@@ -533,7 +533,7 @@ pub fn run(args: &[String], data: &Path, env: impl Fn(&str) -> Option<String>) -
             Some(var) => match env(var) { Some(k) => k, None => { out(a.json, "agent", "failed", &format!("${var} is not set")); return 4; } },
             None => String::new(),
         };
-        match connect_custom(kind, a.custom_url.as_deref().unwrap_or_default(), &key, &crate::custom_opencode::Env::current(), &crate::custom_opencode::Real) {
+        match connect_custom(kind, a.custom_url.as_deref().unwrap_or_default(), &key, &crate::custom_opencode::Env { data: data.to_path_buf(), ..crate::custom_opencode::Env::current() }, &crate::custom_opencode::Real) {
             Ok(_) => { out(a.json, "agent", "done", "the custom server answered and is kept"); commands.insert(0, Command::CustomConnected { provider: kind.into() }) }
             Err(why) => { out(a.json, "agent", "failed", &why); return 4; }
         }

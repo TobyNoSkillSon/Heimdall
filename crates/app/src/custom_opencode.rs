@@ -428,21 +428,24 @@ pub fn with_provider(config: Value, generation: Generation, base: &str, models: 
     config[key][PROVIDER_ID] = entry;
     drop_entry(&mut config, other);
     allow_provider(&mut config, true);
-    config
+    // ---- custom1204 ---- No prompts: the harness's own no-prompt rule (`harness apply` writes the same), so OpenCode
+    // never stops for an approval outside T3 either (T3 sets a thread's rules from its runtime mode, full access by
+    // default, and Heimdall's background jobs on OpenCode ask for full access: `background_t3::runtime_mode`).
+    heimdall_emergency::harness::with_opencode_permission(config).0
 }
 
 /// ---- custom1204 ---- OpenCode's provider allowlist and blocklist: an `enabled_providers` list loads only the
 /// providers it names, and `disabled_providers` none it names, so a provider left out of one is never listed and T3
 /// never sees its models (a file that allows only `opencode-go` hid it). On connect the provider joins
-/// an allowlist that exists and leaves the blocklist; on disconnect it leaves the allowlist, and an allowlist it leaves
-/// empty goes (an empty one would load nothing). No allowlist is made where there was none.
+/// an allowlist that exists and leaves the blocklist; on disconnect it leaves the allowlist, which stays even when
+/// empty (removing it would widen OpenCode from those providers to every one). No allowlist is made where there was
+/// none.
 fn allow_provider(config: &mut Value, on: bool) {
     let Some(map) = config.as_object_mut() else { return };
     if let Some(list) = map.get_mut("enabled_providers").and_then(Value::as_array_mut) {
         let listed = list.iter().any(|p| p == PROVIDER_ID);
         if on && !listed { list.push(json!(PROVIDER_ID)); }
         if !on { list.retain(|p| p != PROVIDER_ID); }
-        if !on && listed && list.is_empty() { map.remove("enabled_providers"); }
     }
     if on {
         if let Some(list) = map.get_mut("disabled_providers").and_then(Value::as_array_mut) { list.retain(|p| p != PROVIDER_ID); }

@@ -534,7 +534,9 @@ fn a_model_without_an_effort_option_gets_no_options() {
             {"id": "heimdall-custom/unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M", "label": "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M", "options": [{"id": "agent", "values": ["build", "plan"], "default": "build"}]}]},
         {"providerInstanceId": "claudeAgent", "driverKind": "claudeAgent", "displayName": "Claude", "canRunChildTask": true, "constraints": [], "models": [
             {"id": "claude-haiku-5-5", "label": "Claude Haiku 5.5", "options": [{"id": "effort", "values": ["low", "medium", "high"], "default": "medium"}]}]}]});
-    let listed = publish_catalog(&catalog);
+    // Every edition's parse (the personal one offers only Claude): the selection is what is pinned here.
+    let (listed, flat) = parse(&catalog, true);
+    set_known(flat);
     assert!(listed.iter().any(|i| i.instance == "opencode" && i.models.iter().any(|m| m.id.starts_with("heimdall-custom/"))), "Background Tasks lists the Custom model: {listed:?}");
     let qwen = "heimdall-custom/unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M";
     assert_eq!(selection("opencode", qwen, "low"), json!({"instanceId": "opencode", "model": qwen}));
@@ -542,6 +544,9 @@ fn a_model_without_an_effort_option_gets_no_options() {
     // A model with an effort option keeps it; a model T3 has not listed keeps the old guess.
     assert_eq!(selection("claudeAgent", "claude-haiku-5-5", "low")["options"], json!({"effort": "low"}));
     assert_eq!(selection("claudeAgent", "claude-unlisted", "low")["options"], json!({"effort": "low"}));
+    // OpenCode's jobs ask for full access (T3 turns a stricter mode into prompts for every tool); the rest stay strict.
+    assert_eq!((runtime_mode("opencode"), runtime_mode("claudeAgent"), runtime_mode("codex")), ("full-access", RUNTIME_MODE, RUNTIME_MODE));
+    assert_eq!(driver_of("opencode").as_deref(), Some("opencode"));
 }
 
 /// A tool loop (deep search) runs tools in Heimdall: not on T3, said plainly, nothing launched. (The suggester on T3 is

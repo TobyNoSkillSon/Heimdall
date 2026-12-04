@@ -547,19 +547,30 @@ fn codex_mcp_keys(t: &str, m: &McpEntry) -> Vec<(&'static str, String)> {
     keys
 }
 
+/// OpenCode's no-prompt rule (docs/harness-autonomy.md): every permission allowed, the question tool off. Shared with
+/// the Custom provider's connect (`custom_opencode`), which writes it too: by default OpenCode runs in the least
+/// supervised way possible.
+pub fn opencode_permission() -> Value { json!({"*": "allow", "question": "deny"}) }
+
+/// `v` (OpenCode's settings) with the no-prompt rule; what was different, for the report.
+pub fn with_opencode_permission(mut v: Value) -> (Value, Vec<String>) {
+    let want = opencode_permission();
+    let mut what = vec![];
+    if !v.is_object() { v = json!({}); }
+    if v["permission"] != want {
+        what.push(format!("permission was {}", v["permission"]));
+        v["permission"] = want;
+    }
+    (v, what)
+}
+
 fn opencode(setup: &Setup, apply: bool, r: &mut Report) {
     let dir = setup.user.join(".config/opencode");
     if !dir.is_dir() { return; }
     r.checked.push("OpenCode");
     let file = opencode_file(setup.user);
-    json_file(setup, "OpenCode", &file, apply, r, |mut v| {
-        let want = json!({"*": "allow", "question": "deny"});
-        let mut what = vec![];
-        if !v.is_object() { v = json!({}); }
-        if v["permission"] != want {
-            what.push(format!("permission was {}", v["permission"]));
-            v["permission"] = want;
-        }
+    json_file(setup, "OpenCode", &file, apply, r, |v| {
+        let (mut v, mut what) = with_opencode_permission(v);
         if let Some(m) = &setup.mcp { opencode_mcp(&mut v, m, &mut what); }
         (v, what)
     }, true);

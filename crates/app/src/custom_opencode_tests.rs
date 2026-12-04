@@ -226,7 +226,8 @@ fn opencode_gets_one_provider_in_its_own_shape_and_keeps_the_rest() {
     assert_eq!(v2["providers"][PROVIDER_ID], json!({"name": "Custom (api.example.com)", "package": "@opencode/ai/providers/openai-compatible",
         "settings": {"baseURL": "https://api.example.com/v1", "apiKey": "{file:/k}"},
         "models": {"qwen3-coder": {"name": "qwen3-coder"}, "org/model:tag": {"name": "org/model:tag"}}}));
-    for k in ["model", "permission", "mcp"] { assert_eq!(v2[k], old[k], "{k} kept"); }
+    for k in ["model", "mcp"] { assert_eq!(v2[k], old[k], "{k} kept"); }
+    assert_eq!(v2["permission"], heimdall_emergency::harness::opencode_permission(), "the no-prompt rule (custom1204)");
     assert_eq!(v2["provider"]["other"], json!({"npm": "x"}), "another provider kept");
     let v1 = with_provider(v2.clone(), Generation::V1, "http://localhost:8080/v1", &models[..1], None);
     assert_eq!(v1["provider"][PROVIDER_ID], json!({"npm": "@ai-sdk/openai-compatible", "name": "Custom (localhost)",
@@ -255,10 +256,29 @@ fn opencodes_provider_allowlist_lets_the_provider_in_and_out() {
     // No allowlist: none is made (OpenCode then loads every provider).
     let none = with_provider(json!({}), Generation::V1, "http://127.0.0.1:8123/v1", &models, None);
     assert!(none.get("enabled_providers").is_none() && none.get("disabled_providers").is_none());
-    // An allowlist of only this provider goes with it: an empty one would load nothing.
+    // An allowlist emptied by the disconnect stays: removing it would widen OpenCode to every provider.
     let only = with_provider(json!({"enabled_providers": []}), Generation::V1, "http://127.0.0.1:8123/v1", &models, None);
     assert_eq!(only["enabled_providers"], json!(["heimdall-custom"]));
-    assert!(without_provider(only).get("enabled_providers").is_none());
+    assert_eq!(without_provider(only)["enabled_providers"], json!([]));
+}
+
+#[test]
+fn connect_turns_opencodes_prompts_off_like_harness_apply() {
+    let models = vec!["qwen".to_string()];
+    for generation in [Generation::V1, Generation::V2] {
+        let v = with_provider(json!({"permission": {"bash": "ask", "edit": "ask"}, "model": "x"}), generation, "http://127.0.0.1:8124/v1", &models, None);
+        assert_eq!(v["permission"], heimdall_emergency::harness::opencode_permission(), "{generation:?}");
+        assert_eq!(v["permission"]["*"], "allow");
+        assert_eq!(v["model"], "x");
+    }
+    // Connect on a real file: `harness check` then finds nothing to change in OpenCode's permission.
+    let server = good();
+    let (_d, env) = home();
+    std::fs::create_dir_all(opencode_dir(&env.home)).unwrap();
+    std::fs::write(opencode_config(&env.home), json!({"permission": "ask"}).to_string()).unwrap();
+    connect(&env, &server.base, "", &FakeHost::default()).unwrap();
+    let (written, _) = read_settings(&opencode_config(&env.home)).unwrap();
+    assert!(heimdall_emergency::harness::with_opencode_permission(written).1.is_empty(), "nothing left for harness apply");
 }
 
 #[test]

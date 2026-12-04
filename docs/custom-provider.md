@@ -46,6 +46,11 @@ Agent and Model ▸ Custom Provider…, or Custom Provider… at the foot of Bac
    - If the file has an `enabled_providers` allowlist, `heimdall-custom` joins it, and it leaves `disabled_providers`.
      Without that, OpenCode loads only the providers the allowlist names and T3 never sees the endpoint's models. No
      allowlist is created where there was none. Disconnect takes it out of the allowlist again.
+   - It sets OpenCode's no-prompt rule, `"permission": {"*": "allow", "question": "deny"}`, the same one
+     `heimdall-emergency harness apply` writes ([harness-autonomy.md](harness-autonomy.md)), so nothing waits for an
+     approval. Inside T3 Code, a thread's runtime mode sets OpenCode's rules: full access (T3's default for new threads,
+     and the relay's) allows everything, and Heimdall's background jobs on OpenCode ask for full access too
+     (`background_t3::runtime_mode`).
 7. Turns on T3 Code's OpenCode instance in `~/.t3/userdata/settings.json` (`providerInstances.opencode`,
    `enabled: true`, `config.binaryPath`), leaving every other instance and setting alone. T3 Code reloads that file by
    itself, and leaves OpenCode off until something turns it on.

@@ -64,6 +64,20 @@ pub const PROJECT_TITLE: &str = "Heimdall background";
 pub const PROJECT_DIR: &str = "background-t3";
 /// T3's most restrictive runtime mode (`approval-required`, `auto-accept-edits`, `auto`, `full-access`).
 pub const RUNTIME_MODE: &str = "approval-required";
+/// ---- custom1204 ---- T3's least supervised mode, for OpenCode's jobs.
+pub const FULL_ACCESS: &str = "full-access";
+
+/// The runtime mode a job asks T3 for on a driver: OpenCode (the Custom provider's route) runs with full access, as the
+/// relay and T3's own new threads do; T3 turns a stricter mode into OpenCode rules that deny or ask for every tool, and
+/// by default OpenCode runs in the least supervised way possible. The others keep `RUNTIME_MODE`.
+pub fn runtime_mode(driver: &str) -> &'static str {
+    if driver.eq_ignore_ascii_case("opencode") { FULL_ACCESS } else { RUNTIME_MODE }
+}
+
+/// A known instance's driver (`None` before T3's list is in).
+fn driver_of(instance: &str) -> Option<String> {
+    known().into_iter().flatten().find(|k| k.instance == instance).map(|k| k.driver)
+}
 /// Timeline items that are not a tool: the messages, thinking, and T3's own bookkeeping. T3 names a Claude thread's
 /// compaction `compaction` (lab/compaction-hold/FINDING.md); `context_compaction` is kept for any other harness.
 const BENIGN: [&str; 8] = ["user_message", "assistant_message", "reasoning", "checkpoint", "plan", "compaction", "context_compaction", "notice"];
@@ -185,7 +199,7 @@ fn parse(catalog: &Value, public: bool) -> (Vec<ui::T3Instance>, Vec<Known>) {
         let disabled = p["enabled"] == false || p["constraints"].as_array().into_iter().flatten().any(|c| c.as_str().is_some_and(|c| c.to_ascii_lowercase().contains("disabled")));
         // A thread must be able to run, in the mode these calls use (no list: every mode).
         let runs = p["canRunChildTask"] != false;
-        let mode = p["runtimeModes"].as_array().is_none_or(|m| m.iter().any(|x| x == RUNTIME_MODE));
+        let mode = p["runtimeModes"].as_array().is_none_or(|m| m.iter().any(|x| x == runtime_mode(&driver)));
         if disabled || !runs || !mode || !offered(&driver, public) { continue }
         let mut models = Vec::new();
         for m in p["models"].as_array().into_iter().flatten() {
@@ -650,7 +664,7 @@ async fn launch(r: &Registered, j: &Job, project: &str, deadline: Duration) -> R
     let tag = &request[..12];
     let title = match &j.session { Some(key) => format!("{TITLE} {} {key} {tag}", j.job), None => format!("{TITLE} {} {tag}", j.job) };
     let args = json!({"projectId": project, "title": title, "message": j.message,
-        "modelSelection": selection(&j.instance, &j.model, &j.effort), "runtimeMode": RUNTIME_MODE, "interactionMode": "default",
+        "modelSelection": selection(&j.instance, &j.model, &j.effort), "runtimeMode": runtime_mode(&driver_of(&j.instance).unwrap_or_else(|| j.instance.clone())), "interactionMode": "default",
         "workspaceStrategy": {"type": "root"}, "clientRequestId": request});
     let launched = r.calls.call("t3_thread_launch", args, deadline).await;
     match launched.as_ref().ok().and_then(|v| v["threadId"].as_str()) {
