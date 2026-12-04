@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 (date set at release)
+## 0.2.0 (4 Dec 2026)
 
 **One agent, through T3 Code.** Heimdall now hands every conversation to an agent thread in
 [T3 Code](https://github.com/pingdotgg/t3code) instead of running its own. Use the agent account you have there:
@@ -25,16 +25,16 @@ maker's mark (Claude, ChatGPT, Grok, Gemini, Antigravity, Custom), and the same 
 model.
 
 **Decider V8.** The wake decision runs Decider V8 in 4-bit, downloaded at Setup from
-[Toby-NoSkillSon/heimdall-d1-v8](https://huggingface.co/Toby-NoSkillSon/heimdall-d1-v8). V7 stays one setting away.
+[Toby-NoSkillSon/heimdall-d1-v8](https://huggingface.co/Toby-NoSkillSon/heimdall-d1-v8). The 8-bit and 16-bit choices stay
+Decider V6.
 
 **Your voice wakes it from the first day.** A voice print now counts only once it has matched you: until then any
 voice may wake Heimdall, and a print carried over from 0.1.0-alpha.2 starts unmatched, so an update never silences
 you.
 
 **Setup.** Connect T3 Code finds the coding agents T3 Code finds and writes Heimdall's entry into each with that one
-click; the button says Continue once the agent can answer. Homebrew installs show their steps, every download is
-HTTPS, and Arsenal is offered as Not now unless you want it. A copy opened from outside Applications offers to move
-itself there.
+click; the button says Continue once the agent can answer. Homebrew installs show their steps and every download is
+HTTPS. A copy opened from outside Applications offers to move itself there.
 
 **Approval grants.** Clicking an option on Heimdall's question card approves the one action it names.
 
