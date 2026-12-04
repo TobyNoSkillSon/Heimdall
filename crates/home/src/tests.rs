@@ -218,10 +218,84 @@ fn a_test_binary_never_resolves_to_the_users_profile() {
     assert!(test_folder(Path::new("/x/target/test/debug/deps/app-0123abcd")).is_some());
     assert!(test_folder(Path::new("/Users/t/Applications/Heimdall.app/Contents/MacOS/Heimdall")).is_none());
     assert!(test_folder(Path::new("/x/target/debug/heimdall-ui-demo")).is_none(), "lab binaries keep their own rules");
+    // Review 1203 #6: any build folder, by cargo's hash suffix on a binary in `deps`.
+    assert!(test_folder(Path::new("/x/target-lane/debug/deps/heimdall-0123456789abcdef")).is_some());
+    assert!(test_folder(Path::new("/x/lane-build/release/deps/heimdall_home-fedcba9876543210")).is_some());
+    assert!(test_folder(Path::new("/x/target-lane/debug/deps/app-0123abcd")).is_none(), "not cargo's hash");
+    assert!(test_folder(Path::new("/x/target-lane/debug/deps/app-0123456789ABCDEF")).is_none(), "cargo's hash is lowercase");
+    assert!(test_folder(Path::new("/x/target-lane/debug/heimdall-0123456789abcdef")).is_none(), "not in deps");
+    assert!(test_folder(Path::new("/x/deps/-0123456789abcdef")).is_none(), "no crate name");
     if std::env::var_os("HEIMDALL_DATA").is_none() {
         let env = Env::current();
         let data = env.data_override.clone().expect("this test binary has a folder of its own");
         assert!(data.starts_with(std::env::temp_dir()), "{}", data.display());
         assert!(!data.starts_with(env.legacy_data()) && !data.starts_with(env.user_home.join(DIR)));
     }
+}
+
+// ---- t3native ----
+#[test]
+fn heimdall_t3_has_its_own_pointer_and_fresh_folder_never_the_personal_or_public_one() {
+    let user = TempDir::new().unwrap();
+    std::fs::create_dir_all(user.path().join("Library/Application Support/Heimdall")).unwrap();
+    let t3 = env(&user, T3_ID);
+    let loc = resolve_in(&t3);
+    assert_eq!((loc.data.clone(), loc.source), (user.path().join("Library/Application Support/Heimdall Data"), Source::Fresh));
+    assert!(!t3.personal());
+    assert_eq!(t3.pointer_path(), user.path().join("Library/Application Support/dev.heimdall.t3app/home.json"));
+    assert_ne!(resolve_in(&env(&user, PUBLIC_ID)).data, loc.data);
+    assert_ne!(resolve_in(&env(&user, PERSONAL_ID)).data, loc.data);
+}
+#[test]
+fn a_binary_outside_a_bundle_takes_this_builds_edition() {
+    assert_eq!(FALLBACK_ID, if cfg!(feature = "t3-identity") { T3_ID } else { PERSONAL_ID });
+}
+
+/// Review 20 Nov, F02: Heimdall T3 and the public edition choosing the same home, in both orders, each keep their own
+/// folder; neither move is refused or taken over by the other's folder.
+#[test]
+fn heimdall_t3_and_alpha_choosing_the_same_home_keep_separate_folders_in_either_order() {
+    for t3_first in [true, false] {
+        let user = TempDir::new().unwrap();
+        let home = user.path().join("Vault");
+        fs::create_dir(&home).unwrap();
+        let real = fs::canonicalize(&home).unwrap();
+        let order: Vec<&str> = if t3_first { vec![T3_ID, PUBLIC_ID] } else { vec![PUBLIC_ID, T3_ID] };
+        for id in order {
+            let e = env(&user, id);
+            let old = resolve_in(&e);
+            fs::create_dir_all(&old.data).unwrap();
+            fs::write(old.data.join("settings.json"), id.as_bytes()).unwrap();
+            let plan = plan_move(&e, &old, &home).unwrap();
+            assert_eq!(plan.to, real.join(dir_for(&e)), "{id}");
+            request_move(&e, &old, &plan).unwrap();
+            assert!(matches!(apply_pending(&e).unwrap(), Some(Applied::Renamed { .. })), "{id}");
+        }
+        assert_eq!(fs::read(real.join(T3_DIR).join("settings.json")).unwrap(), T3_ID.as_bytes());
+        assert_eq!(fs::read(real.join(DIR).join("settings.json")).unwrap(), PUBLIC_ID.as_bytes());
+        assert_eq!(resolve_in(&env(&user, T3_ID)).data, real.join(T3_DIR));
+        assert_eq!(resolve_in(&env(&user, PUBLIC_ID)).data, real.join(DIR));
+    }
+}
+
+/// F02: an interrupted Heimdall T3 move is found again at `<home>/.heimdall-t3`, and a home set with nothing to move
+/// resolves there too, never to `<home>/.heimdall`.
+#[test]
+fn heimdall_t3s_interrupted_move_and_a_set_home_resolve_to_its_own_folder() {
+    let user = TempDir::new().unwrap();
+    let e = env(&user, T3_ID);
+    let old = resolve_in(&e);
+    fs::create_dir_all(&old.data).unwrap();
+    let home = user.path().join("Notes");
+    fs::create_dir(&home).unwrap();
+    let plan = plan_move(&e, &old, &home).unwrap();
+    assert!(plan.to.ends_with(T3_DIR));
+    request_move(&e, &old, &plan).unwrap();
+    fs::rename(&old.data, &plan.to).unwrap();
+    assert_eq!(resolve_in(&e).data, plan.to, "found before the pointer is rewritten");
+    assert_eq!(apply_pending(&e).unwrap(), Some(Applied::Finished { to: plan.to.clone() }));
+    let other = TempDir::new().unwrap();
+    let e2 = env(&other, T3_ID);
+    set_home(&e2, &home).unwrap();
+    assert_eq!(resolve_in(&e2).data, home.join(T3_DIR));
 }

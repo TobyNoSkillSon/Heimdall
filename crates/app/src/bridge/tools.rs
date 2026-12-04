@@ -50,13 +50,25 @@ pub(crate) struct StopPress {
     /// press leaves when no decider line woke the run (pipeline/hotkeys.rs `stop_press`).
     pub(crate) spoken: Vec<String>,
     pub(crate) in_call: bool,
+    /// What was playing was a persona's line (persona mode): only it stopped; no label, no note, no run silenced.
+    pub(crate) persona: bool,
 }
 pub struct Tools {
     pub(crate) send_context: Mutex<decide::send::Conversation>,
+    /// His ask for the hand bar's actions (`crate::hand_ask`): this run's only, never restored. (Heimdall T3 only)
+    #[cfg(feature = "t3native")]
+    pub(crate) hand_ask: Mutex<crate::hand_ask::HandAsk>,
     pub(super) speech_text: Mutex<HashMap<u64,String>>,
     /// The run each queued reply belongs to (`run_speech`): the island's Stop labels its waking line and silences the
     /// rest of that run. Speech that is no run's reply (a quota line, emergency mode) has none.
     pub(super) speech_runs: Mutex<HashMap<u64,super::speech_policy::RunTag>>,
+    /// Queued lines of persona mode (`persona_speech`): never a run's reply, so the island's Stop cuts only that line,
+    /// with no training label and no note to the agent (review 23 Nov). The persona's own lines carry his speaker label,
+    /// so they join the conversation record as his, not Heimdall's; Heimdall's own lines about the mode carry none.
+    pub(super) persona_jobs: Mutex<HashMap<u64,Option<String>>>,
+    /// Loki's speech jobs (`mcp_actions::LOKI_OP`): their words are never in `speech_text`, so nothing of Heimdall's
+    /// (his conversation, talked-over and skipped notes, held lines, the told record) ever reads them.
+    pub(super) loki_jobs: Mutex<HashSet<u64>>,
     /// Agent speech jobs stopped because Speaking went off (not because the user talked): shown as text when their
     /// cancellation arrives.
     pub(super) unheard_by_mode: Mutex<std::collections::HashSet<u64>>,
@@ -123,7 +135,8 @@ pub struct Tools {
     pub(super) voices: Mutex<HashSet<String>>,
     pub(super) models: PathBuf,
     pub buffer: Mutex<Option<Arc<Mutex<screen::ScreenBuffer>>>>,
-    pub archive_session: Mutex<Option<PathBuf>>,
+    /// Shared with the speech gate's journal (bridge/speech_gate.rs), which writes to the same session.
+    pub archive_session: Arc<Mutex<Option<PathBuf>>>,
     /// Pre-generated reply lines and the store of every generated voice clip.
     pub voice_bank: Arc<crate::voice_bank::Bank>,
     pub embeddings: Arc<heimdall_archive::embedding::Service>,
@@ -150,7 +163,8 @@ pub struct Tools {
     pub(super) skipped: Mutex<Vec<String>>,
     /// The once-only wake that answers a skipped reply when no wake of the user's carried its note (night 1022 review 1).
     pub(super) skip_retry: Arc<Mutex<SkipRetry>>,
-    /// Speech jobs queued in a run the user's address by name woke (`SpeechPolicy::addressed_now` at `speak`).
+    /// Speech jobs queued in a run the user's address by name woke, or said with the agent's `now`: a guest's voice on a call
+    /// never cuts his answer (`answer_playing`, bug note 2026-11-13T15-32-42; restored night 1128).
     pub(super) addressed_jobs: Mutex<HashSet<u64>>,
     /// A line of the skipped reply was his answer: its retry may be spoken in a call (bug notes 2026-11-04T20-52-24,
     /// 2026-11-05T00-14-40: the retry's fresh answer was held for minutes because the run's address had settled).
@@ -158,7 +172,7 @@ pub struct Tools {
     /// The island line showing the skipped reply's lines as they are skipped (bug note 2026-11-05T02-32-37): its notice
     /// id and text, updated as more lines are skipped, until the reply is over.
     pub(crate) skipped_notice: Mutex<Option<(String, String)>>,
-    /// The lines cut now were cut by a guest on the call talking, not the user (`guest_talked_over`): the note says so.
+    /// The lines cut now were cut by a guest on the call talking, not the user (`listened_guest_tick`): the note says so.
     pub(super) cut_by_guest: AtomicBool,
     /// Tests: Heimdall's voice counts as audible (the speaking hook is not installed in unit tests).
     #[cfg(test)]
@@ -166,11 +180,13 @@ pub struct Tools {
     /// Tests: each voice level `apply_call_level` chose, oldest first (the speak crate's level is one for the process).
     #[cfg(test)]
     pub(crate) test_levels: Mutex<Vec<f32>>,
-    /// The last final reply sent to the island's pull-down, with its speech jobs: withdrawn if they are dropped unheard
-    /// for a wake of his (night 1022 review 4); one skipped at the speaker stays (bug note 2026-10-26T18-35-49).
-    /// The third part is the replies the user had probably not read when it came, shown above it (`unread`): what the
-    /// pull-down keeps when it is withdrawn.
-    pub(super) final_shown: Mutex<Option<(HashSet<u64>, String, Option<String>)>>,
+    #[cfg(test)]
+    pub(crate) test_told: Mutex<Vec<String>>,
+    /// The last final reply sent to the island's pull-down, with its speech jobs and its text. If those jobs are
+    /// dropped unheard for a wake of his it stays there, as text he has to read (`final_dropped`; night pass 16-17 Nov:
+    /// it used to be withdrawn, and that reply was neither said nor shown), like one skipped at the speaker (bug note
+    /// 2026-10-26T18-35-49).
+    pub(super) final_shown: Mutex<Option<(HashSet<u64>, String)>>,
     /// Final replies shown as text whose reading time has not passed (bug note 22 Oct 15:13): a reply arriving in it
     /// keeps them in the pull-down, above it, and the agent learns he probably missed them.
     pub(super) unread: Mutex<super::unread::Unread>,
@@ -179,6 +195,10 @@ pub struct Tools {
     pub(super) run_active: AtomicBool,
     /// The wake sound and conversations: when Heimdall makes a sound and when it keeps quiet (speech_policy.rs).
     pub(crate) speech_policy: super::speech_policy::SpeechPolicy,
+    // ---- night1130 speech-gate ----
+    /// The one place that decides whether, when and what plays, and journals each play or skip once (speech_gate.rs).
+    pub(crate) speech_gate: Arc<super::speech_gate::Gate>,
+    // ---- end night1130 speech-gate ----
     /// Emergency mode (docs/emergency.md): the controller of the cover thread while the agent is down.
     pub emergency: Arc<crate::emergency::Emergency>,
     /// What Agent ▸ Model ▸ Claude Code subscription offers: T3's Claude models and accounts (`crate::relay_catalog`).
@@ -198,7 +218,7 @@ pub struct Tools {
 #[derive(Default)]
 pub(crate) struct SkipRetry {
     /// The skipped lines waiting for the user's pause to end; a wake carrying his words takes them first.
-    pending: Option<Vec<String>>,
+    pub(crate) pending: Option<Vec<String>>,
     spent: bool,
     /// The skipped reply answered his address by name: the retry carries it (`after_skip`).
     addressed: bool,
@@ -221,10 +241,11 @@ pub(crate) const SPEECH_FAILURE_SHOWN_FOR: std::time::Duration = std::time::Dura
 pub(crate) fn skipped_note(lines:&[String]) -> String {
     format!("This was not said: User was talking when it would have played, so it was shown on the island as text instead, and it will not be replayed. Answer fresh in your next turn without repeating it, folding in what still matters with his new words: {}",lines.join(" "))
 }
-/// The note for lines waiting out his pause that his words made stale (`drop_held_speech`): dropped unheard and
-/// unshown; the agent answers his words fresh.
+/// The note for lines waiting out his pause that his words made stale (`drop_held_speech`): never said, but shown on
+/// the island as text (night pass 16-17 Nov: a held reply was once neither said nor shown); the agent answers his
+/// words fresh.
 pub(crate) fn dropped_note(lines:&[String]) -> String {
-    format!("This never reached User: his words came while it waited for his pause, so it was neither said nor shown, and it will not be replayed. Answer fresh in your next turn, folding in what still matters with his new words: {}",lines.join(" "))
+    format!("This was not said: User's words came while it waited for his pause, so it was shown on the island as text instead, and it will not be replayed. Answer fresh in your next turn without repeating it, folding in what still matters with his new words: {}",lines.join(" "))
 }
 impl Tools {
     pub(crate) fn persist_send_context(&self, context: &decide::send::Conversation) -> Result<()> {
@@ -282,6 +303,14 @@ impl Tools {
     /// His typed message shows at once, in the Agent window and the pulled-down notch, before the supervisor takes it
     /// (bug note 2026-11-01T00-20-27); a send refused here or later marks it not sent.
     pub fn window_action(&self,action:ui::AgentWindowAction)->Result<()> {
+        // ---- hands (re-review R1): typed on this Mac is his line; an edit of an older one is none ----
+        #[cfg(feature = "t3native")]
+        match &action {
+            ui::AgentWindowAction::Send { text, .. } => self.hand_ask.lock().unwrap().typed(text, capture::host_now_ns()),
+            ui::AgentWindowAction::EditAndResend { .. } => self.hand_line_elsewhere(),
+            _ => {}
+        }
+        // ---- end hands ----
         match action {
             // Typed at the Mac: a phone turn still open is over (remote.rs `mac_turn_started`).
             ui::AgentWindowAction::Send{text,steer} if validate_message(&text).is_ok() => { let echo=uuid::Uuid::new_v4().to_string(); crate::remote::mac_turn_started_via(crate::remote::MacVia::Typed); crate::remote::mac_turn_delivery(&echo); self.send_typed(text,steer,echo) },
@@ -294,6 +323,27 @@ impl Tools {
     /// The user's typed message under delivery id `echo` (the bubble's id, and the agent's delivery key): the phone
     /// endpoint names it first, so it can follow that delivery to the agent (remote.rs `phone_turn_delivery`).
     pub(crate) fn send_typed(&self,text:String,steer:bool,echo:String)->Result<()> {
+        // Loki's private mode: a typed message goes to the side on air; Heimdall never sees it.
+        // A typed return ("back to Heimdall") switches back as the spoken one does; an address with more words then goes
+        // on to Heimdall here. A line his session can't take says so on the island.
+        #[cfg(not(feature = "public"))]
+        if let Some(l)=crate::loki::get().filter(|l|l.private()) {
+            let assistant=decide::names::current().assistant.clone();
+            match l.route(&assistant,&text) {
+                crate::loki::route::Route::ToHeimdall{forward} => {
+                    if l.to_heimdall("switch")? {
+                        self.speech_policy.mode_cue(false);
+                        self.window_update(ui::UiUpdate::Health(ui::HealthCue::Notice{part:ui::Part::Agent,label:assistant}));
+                    }
+                    crate::loki::notch::push();
+                    if !forward { return Ok(()); }
+                }
+                _ => {
+                    if !l.typed(&text) { self.window_update(ui::UiUpdate::Health(ui::HealthCue::Notice{part:ui::Part::Agent,label:crate::loki::NOT_HEARD.into()})); }
+                    return Ok(());
+                }
+            }
+        }
         let permit=self.agent_enabled.permit()?;
         validate_message(&text)?;
         self.window_update(typed_echo(&echo,&text,Echo::Pending));
@@ -308,6 +358,8 @@ impl Tools {
         if let Some(u)=*self.notice_ui.lock().unwrap(){u.send(update);}
     }
     pub fn notice_action(&self,action:ui::agent_notice::AgentNoticeAction)->Result<()> {
+        #[cfg(feature = "t3native")]
+        if matches!(action, ui::agent_notice::AgentNoticeAction::Answer { .. }) { self.hand_line_elsewhere(); } // hands (re-review R1)
         let permit=self.agent_enabled.permit()?;
         self.enqueue_agent_action(Command::NoticeAction{action,permit})
     }
@@ -368,6 +420,8 @@ impl Tools {
     /// The relay's island updates: the notch indicator, the send arrow (`crate::emergency::AppSide`).
     pub(crate) fn emergency_ui(&self,update:ui::UiUpdate){
         #[cfg(test)] self.test_island.lock().unwrap().push(update.clone());
+        // ---- t3native: journal ---- an emergency card as shown (integrator wiring 5).
+        #[cfg(feature = "relay-only")] crate::diagnostics::journal_shown(&update);
         if let Some(u)=*self.notice_ui.lock().unwrap(){u.send(update);}
     }
     /// T3's Claude models and accounts asked again; the menu and the `settings` tool get them (`crate::relay_catalog`).
@@ -387,7 +441,11 @@ impl Tools {
     /// The T3 work Heimdall follows, one line each, for the relay's context file.
     pub(crate) fn emergency_tasks(&self)->Option<String>{
         let workers=self.mcp_actions.workers.lock().unwrap().clone()?;
-        workers.restart_notice(true).ok().flatten()
+        // Bug note 2026-11-14T09-16-42: each task line says what the user already heard of it, and the replies he heard today
+        // follow, so the relay that takes over never tells him the same news twice.
+        let tasks=workers.restart_notice(true).ok().flatten();
+        let told=workers.told_summary(agent::now_ms()).unwrap_or_else(|e|{eprintln!("emergency: told list unreadable: {e:#}");None});
+        match (tasks,told) {(None,None)=>None,(Some(t),None)=>Some(t),(None,Some(h))=>Some(h),(Some(t),Some(h))=>Some(format!("{t}\n\n{h}"))}
     }
     /// A menu action the user chose on a recovery card ("Stay on …", `emergency::Side::keep_relay`), applied as his own
     /// click; nothing calls it to switch the agent by itself (30 Oct 01:2x).
@@ -409,7 +467,12 @@ impl Tools {
         let listen_latch = Arc::new(agent::delivery::DeliveryGate::new(true));
         let intent_path = data.join("stop-intent.json");
         let intent_writer = IntentWriter::new(intent_path.clone(), agent_enabled.clone(), listen_latch.clone()).map_err(|e| format!("{e:#}"));
+        // ---- night1130 speech-gate: the journal writes to the archive session, once one is attached ----
+        let archive_session: Arc<Mutex<Option<PathBuf>>> = Default::default();
+        let speech_gate = Arc::new(super::speech_gate::Gate::new(archive_session.clone()));
         let drama3=speak::drama3::Service::new(models.join("drama3"));
+        // Quoted voices (personal edition only): <data>/voices/<name>/<mood>.*
+        drama3.set_voice_data(&data);
         // The memory line (bug note 2026-11-03T22-38-44): over 105 GB in use with a job's declared need, Jarvis gives
         // way to Phonon S; tests never read this Mac's memory.
         if !cfg!(test) { drama3.set_memory_gate(speak::memory_line::Gate::native(data)); }
@@ -434,8 +497,12 @@ impl Tools {
             agent_commands: Mutex::new(None),
             api: crate::api_providers::Hub::new(None, data.into(), Default::default()),
             send_context: Mutex::new(Default::default()),
+            #[cfg(feature = "t3native")]
+            hand_ask: Mutex::new(Default::default()),
             speech_text: Mutex::new(HashMap::new()),
             speech_runs: Mutex::new(HashMap::new()),
+            persona_jobs: Mutex::new(HashMap::new()),
+            loki_jobs: Mutex::new(HashSet::new()),
             unheard_by_mode: Mutex::new(Default::default()),
             replies: Mutex::new(Default::default()),
             reload_data: data.into(),
@@ -472,7 +539,7 @@ impl Tools {
             voices: Mutex::new(HashSet::new()),
             models: models.join("supertonic-3"),
             buffer: Mutex::new(None),
-            archive_session: Mutex::new(None),
+            archive_session: archive_session.clone(),
             voice_bank: Arc::new(crate::voice_bank::Bank::new(&data.join("archive"), &models.join("decide"))),
             embeddings: embeddings.clone(),
             fast_reads: crate::fast_read::Reads::new(data),
@@ -492,10 +559,13 @@ impl Tools {
             test_audible: AtomicBool::new(false),
             #[cfg(test)]
             test_levels: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            test_told: Mutex::new(vec![]),
             final_shown: Mutex::new(None),
             unread: Mutex::new(Default::default()),
             run_active: AtomicBool::new(false),
-            speech_policy: Default::default(),
+            speech_policy: super::speech_policy::SpeechPolicy::with_journal(speech_gate.journal.clone()),
+            speech_gate,
             emergency: crate::emergency::Emergency::new(data, crate::emergency::Emergency::cli_for(data), crate::emergency::docs_path()),
             relay_catalog: Default::default(),
             #[cfg(test)]
@@ -512,6 +582,9 @@ impl Tools {
         let ui = self.notice_ui.lock().unwrap().context("UI_UNAVAILABLE: island is unavailable")?;
         let asked = question.questions.iter().map(|i| i.question.as_str()).collect::<Vec<_>>().join(" ");
         let title = question.questions.first().map(|i| i.question.clone()).unwrap_or_default();
+        // ---- t3native: journal ---- the question card as shown, every question and option (integrator wiring 5).
+        #[cfg(feature = "relay-only")]
+        heimdall_journal::hook::shown(&question.id, "question", &asked, serde_json::json!({"questions": question.questions, "expires_ms": question.expires_ms}));
         permit.with(|| {
             self.pending_questions.lock().unwrap().insert(question.id.clone(), OpenQuestion {
                 permit: permit.clone(),
@@ -626,8 +699,19 @@ impl Tools {
         let vault = heimdall_home::home_dir();
         for (question, label, g) in grants {
             // Signed like the rest; a keychain grant (bug note 2026-11-04T23-01-22) is checked new again at the click.
-            match heimdall_emergency::grants::write_with(&self.reload_data, &user, &vault, id, &question, &label, &g.delete, &g.login_items, g.keychain.as_deref(), agent::now_ms()) {
-                Ok(_) => eprintln!("Question {id}: User's click on {label:?} grants deleting {:?}, removing login items {:?} and making keychain {:?} for 30 minutes", g.delete, g.login_items, g.keychain),
+            // ---- night1201 system ---- a launch agent's grant holds for the thread the card named, else the relay's
+            // own (bug note 2026-11-30T15-01-46); the transcript prune once or daily (2026-11-30T13-19-30).
+            let relay = heimdall_emergency::relay_thread(&self.reload_data);
+            let thread = g.launch_agent.as_ref().and_then(|a| a.thread.clone()).or(relay);
+            let extra = heimdall_emergency::grants::Extra {
+                delete: &g.delete, login_items: &g.login_items, keychain: g.keychain.as_deref(),
+                launch_agent: g.launch_agent.as_ref().map(|a| (a.label.as_str(), a.plist.as_str())),
+                thread: thread.as_deref(), uid: None,
+                prune: g.prune_transcripts.is_some(), prune_daily: g.prune_transcripts.as_deref() == Some("daily"),
+            };
+            // ---- end night1201 system ----
+            match heimdall_emergency::grants::write_grant(&self.reload_data, &user, &vault, id, &question, &label, &extra, agent::now_ms()) {
+                Ok(_) => eprintln!("Question {id}: User's click on {label:?} grants deleting {:?}, removing login items {:?}, making keychain {:?}, removing launch agent {:?} (for thread {thread:?}) and pruning transcripts {:?} for 30 minutes", g.delete, g.login_items, g.keychain, g.launch_agent.as_ref().map(|a| &a.label), g.prune_transcripts),
                 Err(e) => eprintln!("Question {id}: the grant on {label:?} was not written: {e}"),
             }
         }
@@ -1031,34 +1115,102 @@ impl Tools {
         spoken.sort_by_key(|(job,_)|*job);
         // The oldest job left is the one playing (or about to).
         let run=spoken.first().and_then(|(job,_)|self.speech_runs.lock().unwrap().get(job).cloned());
+        let persona=spoken.first().is_some_and(|(job,_)|self.persona_jobs.lock().unwrap().contains_key(job));
         let spoken:Vec<String>=spoken.into_iter().map(|(_,t)|t).collect();
         let playing=self.heimdall_speaking();
         let speaking=playing || !spoken.is_empty();
+        // night1130 speech-gate: what Stop drops is journalled with its reason.
+        for job in self.speech_text.lock().unwrap().keys() {self.speech_gate.ending(*job,"stop_pressed");}
         self.interrupt();
+        // Night 1127 (bug note 2026-11-27T13-10-42: the Stop button is the "shut up", and nothing replays later): a
+        // skipped reply's retry still waiting is dropped too (its lines were shown on the island as they were skipped),
+        // and the skip is released with the queue it covered.
+        self.drop_skip_retry();
+        #[cfg(not(feature = "public"))]
+        if let Some(c)=crate::persona::conductor() {c.stop_speaking();}
         if !speaking {return StopPress::default();}
+        // A persona's line (review 23 Nov): Stop ends that line only. It is no run's reply (nothing later is muted), the
+        // moment is not a training signal about Heimdall, and the agent was not the one talking.
+        if persona {
+            self.persona_jobs.lock().unwrap().clear();
+            eprintln!("Speech: User pressed Stop on a persona's line; that line stopped");
+            return StopPress {playing,run:None,in_call:self.speech_policy.in_conversation(now),spoken,persona:true};
+        }
         if let Some(run)=&run {self.speech_policy.stop_run(run.run);}
         eprintln!("Speech: User pressed Stop; Heimdall stopped talking (training signal: this moment wasn't for Heimdall)");
         self.record_diagnostic("speech_stopped",json!({"reason":"stop_button","label":"not_for_heimdall","in_call":self.speech_policy.in_conversation(now),
             "words":self.speech_policy.run_words(),"spoken":spoken}));
         let _=self.context_note("unheard-speech:stopped","User pressed Stop while you were talking: this moment was not for you. Do not say it again unless he asks; keep any result on the island.".into());
-        StopPress {playing,run,in_call:self.speech_policy.in_conversation(now),spoken}
+        StopPress {playing,run,in_call:self.speech_policy.in_conversation(now),spoken,persona:false}
     }
-    /// The call state now sets how Heimdall sounds (bug note 2026-11-05T00-10-37): in a call his voice is quieter
-    /// (`speech_policy::voice_gain`) and queued lines wait for a gap (`hold`, `set_patient`); out of one, full level at
-    /// once. The one place both are set, read as speech is queued (`speak`), as a bank line or acknowledgement starts
+    /// Stop (night 1127): the skipped reply's retry, if one is still waiting for the user's pause, never wakes the agent; the
+    /// skipped lines stay on the island as they were shown.
+    fn drop_skip_retry(&self) {
+        let pending=self.skip_retry.lock().unwrap().pending.take();
+        let mut lines=pending.unwrap_or_default();
+        lines.extend(std::mem::take(&mut *self.skipped.lock().unwrap()));
+        *self.skipped_notice.lock().unwrap()=None;
+        self.skipped_addressed.store(false,Ordering::Release);
+        self.owner.resume();
+        if lines.is_empty() {return;}
+        // No note: the Stop's own note tells the agent the moment was not for it, and "answer fresh" would replay it.
+        eprintln!("Hold: Stop dropped a skipped reply's retry ({} line(s)); nothing of it is said later",lines.len());
+    }
+    /// The call state now sets how loud Heimdall sounds (bug note 2026-11-05T00-10-37): in a call his voice is quieter
+    /// (`speech_policy::voice_gain`); out of one, full level at once. It holds and queues nothing (night 1127, bug note
+    /// 2026-11-27T13-11-43: only the user's own voice holds a line, `hold`). The one place both are set, read as speech is queued (`speak`), as a bank line or acknowledgement starts
     /// (`voice_bank::play_line`) and as each sentence starts playing (the spoken-text hook). Review 5 Nov: they were set
     /// only when the agent queued speech, so the in-call name ack played at full level and lines after the call stayed
     /// quiet until the agent spoke again. Returns the level.
     pub(crate) fn apply_call_level(&self) -> f32 {
         let now = capture::host_now_ns();
         let gain = self.speech_policy.voice_gain(now);
-        self.owner.set_patient(self.speech_policy.in_conversation(now));
         // App-wide (unit tests never set it: the speak crate's level is one for the whole test process).
         #[cfg(not(test))]
         speak::set_voice_gain(gain);
         #[cfg(test)]
         self.test_levels.lock().unwrap().push(gain);
         gain
+    }
+    /// Line `job` is persona mode's (`mcp_actions::Host::say_as`, op `persona:` or `persona-note:`); `speaker`, the
+    /// persona's label for his own line.
+    pub(crate) fn persona_speech(&self,job:u64,speaker:Option<String>) {
+        let live:HashSet<u64>=self.speech_text.lock().unwrap().keys().copied().collect();
+        let mut jobs=self.persona_jobs.lock().unwrap();
+        jobs.retain(|j,_|live.contains(j));
+        jobs.insert(job,speaker);
+    }
+    /// The sentence starting now is the live persona's own line (fresh review 23 Nov: Heimdall's lines in persona mode
+    /// wore his header): the oldest queued line is the one playing (as `stop_pressed` reads it), and it is his when it
+    /// was queued with his speaker label; an acknowledgement playing is Heimdall's.
+    pub(crate) fn persona_line_playing(&self) -> bool {
+        if self.voice_bank.ack_playing() { return false }
+        let playing=self.speech_text.lock().unwrap().keys().min().copied();
+        playing.is_some_and(|job|self.persona_jobs.lock().unwrap().get(&job).is_some_and(Option::is_some))
+    }
+    /// Persona mode ended (fresh review 23 Nov): the persona's own lines still queued or playing are dropped; Heimdall's
+    /// lines (his own, the mode's notes) go on. Returns how many were dropped.
+    pub(crate) fn drop_persona_speech(&self) -> usize {
+        let live:HashSet<u64>=self.speech_text.lock().unwrap().keys().copied().collect();
+        let his:Vec<u64>=self.persona_jobs.lock().unwrap().iter().filter(|(j,s)|s.is_some()&&live.contains(j)).map(|(j,_)|*j).collect();
+        if his.is_empty() { return 0 }
+        // The one playing is his: the island's speaking look ends with it.
+        if live.iter().min().is_some_and(|j|his.contains(j)) { super::speech::cut_speech(); }
+        if let Some(q) = self.queue.lock().unwrap().as_ref() { q.cancel_jobs(&his); }
+        his.len()
+    }
+    /// Line `job` is Loki's (`mcp_actions::Host::say_as`, op `loki:`).
+    pub(crate) fn loki_speech(&self,job:u64) {
+        self.speech_text.lock().unwrap().remove(&job);
+        self.loki_jobs.lock().unwrap().insert(job);
+    }
+    /// Back to Heimdall: Loki's lines still queued or playing stop. How many.
+    pub(crate) fn drop_loki_speech(&self) -> usize {
+        let his:Vec<u64>=self.loki_jobs.lock().unwrap().iter().copied().collect();
+        if his.is_empty() { return 0 }
+        super::speech::cut_speech();
+        if let Some(q) = self.queue.lock().unwrap().as_ref() { q.cancel_jobs(&his); }
+        his.len()
     }
     /// Reply `job` was queued for the current run (`mcp_actions::Host::say_as`).
     pub(crate) fn run_speech(&self,job:u64) {
@@ -1068,29 +1220,18 @@ impl Tools {
         runs.retain(|j,_|live.contains(j));
         runs.insert(job,tag);
     }
-    /// Bug note 2026-11-05T02-32-17 item 5 (listen to the call audio, speak only in a quiet gap, and stop as soon as
-    /// anyone talks, guests included): a guest's voice on call source `source`, begun at `at_ns` and still open
-    /// `speech_policy::GUEST_CUT_AFTER` later, while the user is in the call and Heimdall is audible, stops Heimdall as
-    /// the user's own voice does (`talked_over`), keeping lines held for later; the agent is told what was cut. The
-    /// user's turn is not claimed: the next line waits for the gap (`hold`).
-    pub(crate) fn guest_talked_over(&self,source:&str,at_ns:u64) {
-        // It ended (a click, a cough, a blip of echo) or a newer voice opened since.
-        if self.speech_policy.voice_open_since(source)!=Some(at_ns) {return;}
-        if !self.speech_policy.in_conversation(capture::host_now_ns()) || !self.heimdall_audible() {return;}
-        if self.answer_playing() {self.answer_kept(source,None);return;}
-        eprintln!("A guest on the call spoke while Heimdall talked: stopped (guest_voice, {source})");
-        self.record_diagnostic("speech_stopped",json!({"reason":"guest_voice","source":source}));
+    /// The cut itself: every line still queued is cut by the guest (the agent's note says so) and stops now.
+    fn guest_cut(&self) {
         self.speech_status();
         let jobs:Vec<u64>=self.speech_text.lock().unwrap().keys().copied().collect();
         if !jobs.is_empty() {self.cut_by_guest.store(true,Ordering::Release);}
         self.cut_by_owner.lock().unwrap().extend(jobs);
         self.stop_speech();
     }
-    // His answer plays on over guests.
     /// The line playing now (the oldest job left, as `stop_pressed` reads it) is an answer in a run the user started by name
-    /// or his key (`addressed_jobs`). Bug note 2026-11-13T15-32-42 (the user: "the reply is spoken even on a call, waiting
-    /// only for the user's own pause, not for silence from the mixed call audio"): such an answer is not stopped by guest
-    /// voices, only by his own talk-over (`talked_over`) or Stop. Unprompted speech keeps the 5 Nov rule.
+    /// or his key, or one the agent said with `now` (`addressed_jobs`). Bug note 2026-11-13T15-32-42 (the user: "the reply
+    /// is spoken even on a call"): such an answer is not stopped by guest voices, only by his own talk-over
+    /// (`talked_over`) or Stop. Other speech keeps the 5 Nov rule.
     pub(crate) fn answer_playing(&self)->bool {
         let oldest=self.speech_text.lock().unwrap().keys().copied().min();
         oldest.is_some_and(|job|self.addressed_jobs.lock().unwrap().contains(&job))
@@ -1102,20 +1243,21 @@ impl Tools {
     }
     /// Listening mode (bridge/call_interrupt.rs, Only he and the listened guest may interrupt): one look
     /// at the voice that began at `at_ns` on call source `source`, `GUEST_CUT_AFTER` or more after it began. Returns
-    /// whether to look again after `call_interrupt::POLL`. It cuts only when the tracker puts a listened guest's or an
-    /// unlabelled track in the voice, or gave no verdict by `call_interrupt::PENDING_MAX`; another guest's voice or
-    /// noise is noted once (`speech_kept`) and leaves Heimdall talking. Listening turned off meanwhile: today's rule.
+    /// whether to look again after `call_interrupt::POLL`. It cuts only when the tracker puts a listened guest's track
+    /// in the voice; anything else (another guest, an unnamed voice, noise, no verdict yet) is noted once
+    /// (`speech_kept`) and leaves Heimdall talking (night 1130). Listening turned off meanwhile: no
+    /// call voice cuts.
     pub(crate) fn listened_guest_tick(&self,source:&str,at_ns:u64,now_ns:u64,kept_noted:&mut bool)->bool {
-        use super::call_interrupt::{CallVoiceWho, PENDING_MAX};
+        use super::call_interrupt::CallVoiceWho;
         if self.speech_policy.voice_open_since(source)!=Some(at_ns) {return false;}
-        if !self.speech_policy.listening_guests() {self.guest_talked_over(source,at_ns);return false;}
-        // Nothing left to say. A line waiting at its start (`hold`) still counts: it may play while this voice lasts.
+        if !self.speech_policy.listening_guests() {return false;}
+        // Nothing left to say.
         if !self.heimdall_speaking() && !self.heimdall_audible() && self.speech_text.lock().unwrap().is_empty() {return false;}
         let open_ns=now_ns.saturating_sub(at_ns);
         if open_ns>super::speech_policy::OPEN_VOICE_MAX.as_nanos() as u64 {return false;}
         let who=match self.speech_policy.voice_who(source,at_ns) {
             CallVoiceWho::MayInterrupt(who) => who,
-            CallVoiceWho::Pending if open_ns>=PENDING_MAX.as_nanos() as u64 => "no tracker verdict in time".to_owned(),
+            // No verdict yet: unidentified is not listened to (night 1130); look again while the voice lasts.
             CallVoiceWho::Pending => return true,
             CallVoiceWho::Bystander(who) => {
                 if !*kept_noted {
@@ -1131,17 +1273,13 @@ impl Tools {
             if !*kept_noted {*kept_noted=true;self.answer_kept(source,Some(&who));}
             return true;
         }
-        eprintln!("A listened-to or unlabelled voice on the call spoke while Heimdall talked: stopped (guest_voice, {source}, {who})");
+        eprintln!("A listened-to guest on the call spoke while Heimdall talked: stopped (guest_voice, {source}, {who})");
         self.record_diagnostic("speech_stopped",json!({"reason":"guest_voice","source":source,"listening":true,"speaker":who,"after_ms":open_ns/1_000_000}));
-        self.speech_status();
-        let jobs:Vec<u64>=self.speech_text.lock().unwrap().keys().copied().collect();
-        if !jobs.is_empty() {self.cut_by_guest.store(true,Ordering::Release);}
-        self.cut_by_owner.lock().unwrap().extend(jobs);
-        self.stop_speech();
+        self.guest_cut();
         false
     }
     /// Heimdall's voice is reaching the speaker now (agent speech or a bank line), not merely queued.
-    fn heimdall_audible(&self)->bool {
+    pub(super) fn heimdall_audible(&self)->bool {
         #[cfg(test)]
         if self.test_audible.load(Ordering::Acquire) {return true;}
         super::hold::audible() || self.voice_bank.line_playing()
@@ -1215,15 +1353,57 @@ impl Tools {
     pub fn sample_holds_jarvis(&self) -> bool {
         self.sample_hold.lock().unwrap().is_some_and(|until| std::time::Instant::now() < until)
     }
+    // ---- night1130 speech-gate ----
+    /// A queued line ended: played, stopped once heard, skipped unheard (the user talking, Stop, a cut, his words), shown as
+    /// text (Speaking off), or failed. Journalled once in the speech gate's shape (bridge/speech_gate.rs), read before the
+    /// event's own bookkeeping clears the job's marks.
+    fn journal_speech_event(&self,event:&speak::SpeechEvent) {
+        let (job,outcome,reason):(u64,&str,Option<String>)=match event {
+            speak::SpeechEvent::Complete{job,..}=>(*job,"played",None),
+            speak::SpeechEvent::Failed{job,error} if *error==super::hold::hold_skipped()=>(*job,"skipped",Some("owner_talking".into())),
+            speak::SpeechEvent::Failed{job,error}=>(*job,"failed",Some(error.to_string())),
+            speak::SpeechEvent::Cancelled{job,heard}=>{
+                let cut=self.cut_by_owner.lock().unwrap().contains(job);
+                let outcome=if *heard {"stopped"} else {"skipped"};
+                if self.unheard_by_mode.lock().unwrap().contains(job) {(*job,"shown",Some("speaking_off".into()))}
+                else if cut && self.cut_by_guest.load(Ordering::Acquire) {(*job,outcome,Some("guest_talked_over".into()))}
+                else if cut {(*job,outcome,Some("owner_talked_over".into()))}
+                else {(*job,outcome,None)}
+            }
+            _=>return,
+        };
+        let text=self.speech_text.lock().unwrap().get(&job).cloned();
+        self.speech_gate.ended(job,outcome,reason.as_deref(),text.as_deref());
+    }
+    // ---- end night1130 speech-gate ----
     pub(super) fn speech_event(&self,event:speak::SpeechEvent) {
+        self.journal_speech_event(&event); // night1130 speech-gate: every queued line's end, once
+        // Loki's line (`loki_speech`): its end is his alone; nothing of it reaches Heimdall's conversation or notes.
+        if let speak::SpeechEvent::Failed{job,..}|speak::SpeechEvent::Cancelled{job,..}|speak::SpeechEvent::Complete{job,..}=&event {
+            if self.loki_jobs.lock().unwrap().remove(job) {
+                self.addressed_jobs.lock().unwrap().remove(job);
+                self.speech_policy.forget_job(*job);
+                self.unheard_by_mode.lock().unwrap().remove(job);
+                self.cut_by_owner.lock().unwrap().remove(job);
+                self.speech_text.lock().unwrap().remove(job);
+                self.settle_notes(false);
+                return;
+            }
+        }
         match event {
             speak::SpeechEvent::Failed {job,error}=>{
-                let addressed=self.forget_addressed(job);
+                self.addressed_jobs.lock().unwrap().remove(&job);
                 self.unheard_by_mode.lock().unwrap().remove(&job);
                 self.cut_by_owner.lock().unwrap().remove(&job);
                 let unheard=self.speech_text.lock().unwrap().remove(&job);
                 // ---- quiet hold (lane S, night 1113): a notice's line skipped while the user talked waits for his silence ----
                 let notice=self.speech_policy.forget_job(job);
+                // A persona's line (bug note 2026-11-27T18-56-00): his, not the agent's reply. The user was talking, so
+                // it shows as his text; it never joins the agent's "not said" note or wakes the agent.
+                let persona=self.persona_jobs.lock().unwrap().remove(&job);
+                if let Some(speaker)=persona.filter(|_|error==super::hold::hold_skipped()) {
+                    if let Some(text)=unheard {self.persona_line_unsaid(speaker.as_deref(),&text);}
+                } else
                 if error==super::hold::hold_skipped() && notice.is_some() {
                     if let (Some(text),Some(notice))=(unheard,notice) {self.hold_for_quiet(&text,notice);}
                 } else
@@ -1234,7 +1414,7 @@ impl Tools {
                     // is over (`settle_notes`, bug note 2026-10-26T18-35-49). Speech itself is fine.
                     // His answer (an addressed run): the retry may speak in a call. Shown on the island at once, as
                     // quiet text (bug note 2026-11-05T02-32-37: "held replies sometimes show nothing for minutes").
-                    if addressed {self.skipped_addressed.store(true,Ordering::Release);}
+                    if self.speech_policy.addressed_now() {self.skipped_addressed.store(true,Ordering::Release);}
                     if let Some(text)=unheard {self.skipped.lock().unwrap().push(text);self.show_skipped_live();}
                 } else {
                     eprintln!("Speech failed: {error}");
@@ -1243,7 +1423,7 @@ impl Tools {
                 }
             },
             speak::SpeechEvent::Cancelled {job,heard}=>{
-                self.forget_addressed(job);
+                self.addressed_jobs.lock().unwrap().remove(&job);
                 self.speech_policy.forget_job(job); // quiet hold (lane S)
                 let unheard=self.speech_text.lock().unwrap().remove(&job);
                 // Speaking switched off mid-line: the agent was told it was queued, so the user reads it instead.
@@ -1253,7 +1433,7 @@ impl Tools {
                 let cut=self.cut_by_owner.lock().unwrap().remove(&job);
                 if self.unheard_by_mode.lock().unwrap().remove(&job) { if let Some(text)=unheard {self.unheard_line(&text);} }
                 else if let Some(text)=unheard {
-                    if heard {self.spoken_line(&text,capture::host_now_ns());}
+                    if heard {self.spoken_line(&text,capture::host_now_ns());self.told(&text);}
                     if cut {self.missed.lock().unwrap().push((text,heard));}
                 }
             }
@@ -1264,26 +1444,26 @@ impl Tools {
             speak::SpeechEvent::Complete {job,completed_at,..}=>{
                 // A line reached the user: a later skipped reply may wake the agent once again.
                 self.skip_retry.lock().unwrap().spent=false;
-                self.forget_addressed(job);
+                self.addressed_jobs.lock().unwrap().remove(&job);
                 self.speech_policy.forget_job(job); // quiet hold (lane S)
                 self.unheard_by_mode.lock().unwrap().remove(&job);
                 self.cut_by_owner.lock().unwrap().remove(&job);
-                if let Some(text)=self.speech_text.lock().unwrap().remove(&job) {
+                let said=self.speech_text.lock().unwrap().remove(&job);
+                // A persona's line is his in the record, and not something Heimdall told the user (review 23 Nov).
+                let persona=self.persona_jobs.lock().unwrap().remove(&job).flatten();
+                if let Some(text)=said {
                     let at=capture::host_now_ns().saturating_sub(completed_at.elapsed().as_nanos() as u64);
-                    let mut context=self.send_context.lock().unwrap();
-                    context.append_at("Heimdall",&text,false,at);
-                    if let Err(e)=self.persist_send_context(&context) {eprintln!("Send context evidence failed: {e:#}");}
+                    {
+                        let mut context=self.send_context.lock().unwrap();
+                        context.append_at(persona.as_deref().unwrap_or("Heimdall"),&text,false,at);
+                        if let Err(e)=self.persist_send_context(&context) {eprintln!("Send context evidence failed: {e:#}");}
+                    }
+                    if persona.is_none() {self.told(&text);}
                 }
                 self.clear_speech_failures();
             }
         }
         self.settle_notes(false);
-    }
-    /// Job `job` settled: it no longer marks his answer in the queue or the hold (`hold::OwnerVoice::set_addressed`).
-    /// Whether it was his answer.
-    fn forget_addressed(&self,job:u64)->bool {
-        self.owner.set_addressed(job,false);
-        self.addressed_jobs.lock().unwrap().remove(&job)
     }
     /// Sends the batched speech notes once their jobs have settled: the talked-over lines when every cut job has; the
     /// skipped lines once the skipped reply is over (the agent's turn has ended and no line is left), which also
@@ -1293,10 +1473,7 @@ impl Tools {
         let cut_settled={let mut cut=self.cut_by_owner.lock().unwrap();if idle {cut.clear();}cut.is_empty()};
         // Nothing queued: no answer of his is waiting (a retired queue never reports its jobs). Read again: a line
         // queued since `idle` was read keeps its mark.
-        if idle && !self.agent_speech_busy() {
-            let jobs:Vec<u64>=self.addressed_jobs.lock().unwrap().drain().collect();
-            for job in jobs {self.owner.set_addressed(job,false);}
-        }
+        if idle && !self.agent_speech_busy() {self.addressed_jobs.lock().unwrap().clear();}
         if cut_settled {
             let missed=std::mem::take(&mut *self.missed.lock().unwrap());
             if !missed.is_empty() {self.missed_lines(&missed);}
@@ -1387,22 +1564,24 @@ impl Tools {
     }
     /// An island line of `text`, or `update` of one already shown; its id.
     fn show_notice(&self,text:&str,update:Option<&str>)->Option<String> {
+        // Drama 3's delivery tags (21 Nov) are for the voice alone; a skipped reply reads without them.
+        let text=&speak::drama3::without_delivery_tags(text);
         let shown=self.agent_enabled.permit().and_then(|p| {
             let actions=self.mcp_actions.actions.as_ref().map_err(|e|anyhow::anyhow!(e.clone()))?;
             actions.notice(&format!("unheard-speech:{}",uuid::Uuid::new_v4()),text,"info",update,&p)
         });
         shown.map_err(|e|eprintln!("Skipped reply not shown: {e:#}")).ok()
     }
-    /// The final reply's speech jobs among `jobs` never reached the user: it leaves the island's pull-down too.
-    fn withdraw_final(&self,jobs:&[u64]) {
+    /// The final reply's speech jobs among `jobs` were dropped unsaid: it stays in the island's pull-down as text the user
+    /// has to read, so the next reply keeps it above itself (`unread`, bug note 22 Oct 15:13).
+    fn final_dropped(&self,jobs:&[u64]) {
         let mut shown=self.final_shown.lock().unwrap();
-        if !shown.as_ref().is_some_and(|(final_jobs,_,_)|jobs.iter().any(|j|final_jobs.contains(j))) {return;}
-        let (_,text,earlier)=shown.take().unwrap();
+        if !shown.as_ref().is_some_and(|(final_jobs,_)|jobs.iter().any(|j|final_jobs.contains(j))) {return;}
+        let (_,text)=shown.take().unwrap();
         drop(shown);
+        // The chat panel still marks it never heard (faint), as for any held line dropped unsaid.
         crate::chat_history::withdrawn(&text);
-        self.reply_to_island(ui::UiUpdate::WithdrawReply(text));
-        // The unread replies it was shown below stay (bug note 22 Oct 15:13).
-        if let Some(earlier)=earlier {self.reply_to_island(ui::UiUpdate::LastReply(earlier));}
+        self.unread.lock().unwrap().shown_as_text(&text,std::time::Instant::now());
     }
     /// The island's pull-down: the last reply, or its withdrawal.
     fn reply_to_island(&self,update:ui::UiUpdate) {
@@ -1423,6 +1602,7 @@ impl Tools {
             if self.owner.skipping() && !self.speech_text.lock().unwrap().is_empty() {
                 q.interrupt();
                 dropped=self.speech_text.lock().unwrap().drain().collect();
+                for (job,_) in &dropped {self.speech_gate.ending(*job,"a_new_run_after_a_skip");} // night1130 speech-gate
             }
         }
         if !self.owner.skipping() {return;}
@@ -1469,6 +1649,7 @@ impl Tools {
             q.interrupt();
             // Still under the queue's lock: a line `speak` queues after the interrupt is not taken for a dropped one.
             dropped=self.speech_text.lock().unwrap().drain().collect();
+            for (job,_) in &dropped {self.speech_gate.ending(*job,"his_words_reached_the_agent");} // night1130 speech-gate
             eprintln!("Hold: User's words reached the agent; {} waiting line(s) dropped unheard",dropped.len());
         }
         // Released only after the interrupt: a line of the skipped reply still queued never plays.
@@ -1476,24 +1657,32 @@ impl Tools {
         drop(queue);
         dropped.sort_by_key(|(job,_)|*job);
         let jobs:Vec<u64>=dropped.iter().map(|(job,_)|*job).collect();
-        self.withdraw_final(&jobs);
+        self.final_dropped(&jobs);
         // His words reached the agent: they carry a skipped reply still waiting for its retry, and the next skipped
         // reply may retry again.
         let mut skipped={let mut retry=self.skip_retry.lock().unwrap();retry.spent=false;retry.addressed=false;retry.pending.take().unwrap_or_default()};
         self.skipped_addressed.store(false,Ordering::Release);
-        // Lines skipped while he talked show now; the retry's were shown when it took them. The lines dropped here
-        // never show (they are stale).
+        // Lines skipped while he talked show now; the retry's were shown when it took them.
         let unshown=std::mem::take(&mut *self.skipped.lock().unwrap());
         self.show_skipped(&unshown);
         skipped.extend(unshown);
+        // The lines dropped here are stale, but never vanish: unsaid, they show as text (night pass 16-17 Nov: at
+        // 11:15:25, 14:40:47, 15:21:04, 17:14:49, 17:26:11 and 17:39:28 on 16 Nov a held reply was neither said nor
+        // shown, and the agent was told so).
+        let dropped:Vec<String>=dropped.into_iter().map(|(_,text)|text).collect();
+        if !dropped.is_empty() {
+            eprintln!("Hold: {} line(s) his words made stale are shown on the island as text",dropped.len());
+            self.unheard_line(&dropped.join(" "));
+        }
         // ---- quiet hold (lane S, night 1113): notices held for his silence join his wake (shown when held) ----
-        let quiet=self.speech_policy.take_quiet();
+        // Lines held after an arrival home were never said or shown: they get their own note (review n16).
+        let (quiet,arrival)=self.speech_policy.take_quiet();
         if !quiet.is_empty() {eprintln!("Hold: User's words carry {} notice line(s) held for his silence",quiet.len());}
+        if !arrival.is_empty() {eprintln!("Hold: User's words carry {} line(s) held after the arrival home",arrival.len());}
         skipped.splice(0..0,quiet);
         // ---- end quiet hold ----
-        let dropped:Vec<String>=dropped.into_iter().map(|(_,text)|text).collect();
         if !skipped.is_empty() {eprintln!("Hold: User's words carry the note for {} skipped line(s) to the agent",skipped.len());}
-        let notes:Vec<String>=[(!skipped.is_empty()).then(||skipped_note(&skipped)),(!dropped.is_empty()).then(||dropped_note(&dropped))].into_iter().flatten().collect();
+        let notes:Vec<String>=[(!arrival.is_empty()).then(||super::speech_policy::arrival_note(&arrival)),(!skipped.is_empty()).then(||skipped_note(&skipped)),(!dropped.is_empty()).then(||dropped_note(&dropped))].into_iter().flatten().collect();
         (!notes.is_empty()).then(||notes.join("\n"))
     }
     /// Called once for each reply (`heimdall_final_answer`: each finished model turn, or a run's settlement), with
@@ -1504,7 +1693,24 @@ impl Tools {
     /// aborted or failed one says nothing. The whole reply as written goes to the island's pull-down
     /// (`UiUpdate::LastReply`). Playback receipts alone still own the follow-up clock.
     pub(crate) fn agent_final_answer(&self, text: &str, stop_reason: &str) -> Result<()> {
-        let reply=self.replies.lock().unwrap().finish(text,stop_reason);
+        // Loki's private mode (loki/mod.rs): Heimdall's reply while Loki is on air is held for his return, never said
+        // into Loki's span.
+        #[cfg(not(feature = "public"))]
+        if crate::loki::heimdall_holds(text) { let _ = self.replies.lock().unwrap().finish(text, stop_reason); return Ok(()); }
+        // Bug note 2026-11-14T09-16-42: what this turn's `speak` lines said, before `finish` takes them.
+        let spoken=self.replies.lock().unwrap().spoken().join("\n");
+        let mut reply=self.replies.lock().unwrap().finish(text,stop_reason);
+        // Drama 3's delivery tags (21 Nov) are for the voice alone: the pull-down and the unread record read the reply
+        // without them; `say` keeps them for Jarvis.
+        reply.shown=reply.shown.map(|shown|speak::drama3::without_delivery_tags(&shown));
+        // Night 1122: a reply skipped because the user was talking is not what he heard; only this turn's `speak` lines are
+        // (T3's 19:00 restart notice said he heard two lines at 17:31 and 18:49 that he never heard).
+        let skipping=self.owner.skipping();
+        // Spoken lines are recorded as they play (`speech_event`): one held in a call and dropped stale was recorded
+        // here as heard (21 Nov 18:49). Here only what reaches him as text to read.
+        if self.replies_are_read() {
+            self.told(&told_text(&speak::drama3::without_delivery_tags(&spoken),reply.shown.as_deref().filter(|_|!skipping)));
+        }
         {
             let mut context=self.send_context.lock().unwrap();
             context.working=false;
@@ -1521,7 +1727,7 @@ impl Tools {
         // Night pass 1022: a reply already skipped because the user was talking is skipped to its end; it stays in the
         // pull-down as text he has to read, its lines show once it is over and the note follows (`settle_notes`, bug
         // note 2026-10-26T18-35-49).
-        if self.owner.skipping() {
+        if skipping {
             if let Some(shown)=&reply.shown {self.unread.lock().unwrap().shown_as_text(shown,std::time::Instant::now());}
             if let Some(say)=reply.say {
                 self.record_diagnostic("speech_skipped",json!({"event":"the rest of a reply skipped: User was talking"}));
@@ -1543,12 +1749,26 @@ impl Tools {
         if let (Ok(said),Some(shown))=(&said,&reply.shown) {
             if said==crate::mcp_actions::Host::SHOWN_ON_ISLAND {self.unread.lock().unwrap().shown_as_text(shown,std::time::Instant::now());}
         }
-        // Its speech jobs: dropped unheard for a wake of his later, it is withdrawn from the pull-down (`withdraw_final`).
-        if let Some(arrival)=arrival {
+        // Its speech jobs: dropped unheard for a wake of his later, it stays as text he has to read (`final_dropped`).
+        if let Some(shown)=&reply.shown {
             let jobs:HashSet<u64>=self.speech_text.lock().unwrap().keys().filter(|j|!before.contains(j)).copied().collect();
-            if !jobs.is_empty() {*self.final_shown.lock().unwrap()=Some((jobs,arrival.pull_down,arrival.earlier));}
+            if !jobs.is_empty() {*self.final_shown.lock().unwrap()=Some((jobs,shown.clone()));}
         }
         Ok(())
+    }
+    /// Whether replies reach the user as text to read rather than his Mac's voice: Speaking off, the phone owns the
+    /// output, or another Heimdall is the voice (`mcp_actions::Host::say_as`, before its holds).
+    fn replies_are_read(&self)->bool {
+        !self.enabled.load(Ordering::Acquire) || crate::remote::phone_owns_output() || (crate::edition::COEXIST && t3::quiet::on())
+    }
+    /// Bug note 2026-11-14T09-16-42: what reached the user (a line as it plays, or a reply he reads) is what he heard of
+    /// the task results it speaks of (`t3::told`); a silent, aborted, failed or never-played line tells nothing.
+    fn told(&self,said:&str) {
+        if said.trim().is_empty() {return;}
+        #[cfg(test)]
+        self.test_told.lock().unwrap().push(said.to_owned());
+        let Some(workers)=self.mcp_actions.workers.lock().unwrap().clone() else {return};
+        if let Err(e)=workers.told_reply(said,agent::now_ms()) {eprintln!("t3: told record not kept: {e:#}");}
     }
     /// A plan usage-limit event from the agent's extension (`agent/runtime/quota.mjs`): a spent limit with its reset, or
     /// the five-hour window past 80%. Every event is logged under `quota:`; a new one is said once through the reply
@@ -1571,8 +1791,12 @@ impl Tools {
     /// conversation as a Heimdall turn. Only real playback opens the 30-second reply window
     /// (docs/briefs/decider-phase2-text.md), so this never does.
     pub(crate) fn island_line_said(&self,text:&str,at:u64) {
+        self.island_line_said_as("Heimdall",text,at);
+    }
+    /// `island_line_said` for another speaker: a persona's line shown as text is his.
+    pub(crate) fn island_line_said_as(&self,speaker:&str,text:&str,at:u64) {
         let mut context=self.send_context.lock().unwrap();
-        context.append_at("Heimdall",text,false,at);
+        context.append_at(speaker,text,false,at);
         if let Err(e)=self.persist_send_context(&context) {eprintln!("Island line context evidence failed: {e:#}");}
     }
     /// An `ask` question: one Heimdall turn now. When it is also spoken, its playback still opens the reply window
@@ -1585,7 +1809,7 @@ impl Tools {
     /// turn, so it knows what he missed when he finishes. Not replayed by itself: what he said over it usually changes
     /// what is worth saying, so the agent decides with his words in hand (prompt: "Talked over"). The reply as written
     /// stays in the island's pull-down.
-    /// Cut by a guest on the call talking (`guest_talked_over`), the note says so.
+    /// Cut by a guest on the call talking (`listened_guest_tick`), the note says so.
     pub(super) fn missed_lines(&self,lines:&[(String,bool)]) {
         let started:Vec<&str>=lines.iter().filter(|(_,heard)|*heard).map(|(text,_)|text.as_str()).collect();
         let unheard:Vec<&str>=lines.iter().filter(|(_,heard)|!*heard).map(|(text,_)|text.as_str()).collect();
@@ -1612,13 +1836,51 @@ impl Tools {
     }
     /// Queued speech that was never heard (synthesis failed, or Speaking went off mid-line): shown once as the
     /// island line, and entered as a Heimdall turn.
-    pub(super) fn unheard_line(&self,text:&str) {
+    pub(crate) fn unheard_line(&self,text:&str) {
+        let text=&speak::drama3::without_delivery_tags(text);
         let shown=self.agent_enabled.permit().and_then(|p| {
             let actions=self.mcp_actions.actions.as_ref().map_err(|e|anyhow::anyhow!(e.clone()))?;
             actions.notice(&format!("unheard-speech:{}",uuid::Uuid::new_v4()),text,"info",None,&p)
         });
         if let Err(e)=shown {eprintln!("Unheard speech not shown: {e:#}");return;}
         self.island_line_said(text,capture::host_now_ns());
+    }
+    /// A persona's line skipped because the user was talking (night 1127, bug note 2026-11-27T18-56-00): shown on the
+    /// island as text and recorded as his line, never told to the agent (it is not the agent's reply, and the persona
+    /// answers the user's new words himself).
+    fn persona_line_unsaid(&self,speaker:Option<&str>,text:&str) {
+        eprintln!("Hold: a persona's line was not said: User was talking; shown on the island as his text");
+        let text=&speak::drama3::without_delivery_tags(text);
+        let shown=self.agent_enabled.permit().and_then(|p| {
+            let actions=self.mcp_actions.actions.as_ref().map_err(|e|anyhow::anyhow!(e.clone()))?;
+            actions.notice(&format!("unheard-speech:persona:{}",uuid::Uuid::new_v4()),text,"info",None,&p)
+        });
+        if let Err(e)=shown {eprintln!("Persona line not shown: {e:#}");}
+        if let Some(speaker)=speaker {self.island_line_said_as(speaker,text,capture::host_now_ns());}
+    }
+    /// The user's words reached the persona (pipeline/utterances.rs, persona mode): he is talking with the persona, so a
+    /// skip latched by the persona's earlier answer is released and the answer to these words plays by the same rules
+    /// (bug note 2026-11-27T18-56-00). The latch otherwise waited for the agent's turn to end, and the agent is not in
+    /// this conversation. Lines of the agent's own skipped reply keep their note.
+    pub(crate) fn persona_heard(&self) {
+        if !self.owner.skipping() {return;}
+        // Drain what settled first: a persona line still queued from the earlier answer is dropped below.
+        let queue=self.queue.lock().unwrap();
+        if let Some(q)=queue.as_ref() {
+            while let Ok(event)=q.events.try_recv() {self.speech_event(event);}
+            let his:Vec<u64>={let live=self.speech_text.lock().unwrap();self.persona_jobs.lock().unwrap().keys().copied().filter(|j|live.contains_key(j)).collect()};
+            if !his.is_empty() {q.cancel_jobs(&his);}
+        }
+        drop(queue);
+        // Night 1127 review: a skip that also covers Heimdall's own reply (its skipped lines wait in `skipped` for the
+        // agent's note) is the agent's latch, released when that reply settles; his words to the persona must not
+        // let the rest of Heimdall's reply play without its first half.
+        if !self.skipped.lock().unwrap().is_empty() {
+            eprintln!("Hold: User's words reached the persona; the skip stays, it covers Heimdall's own reply");
+            return;
+        }
+        self.owner.resume();
+        eprintln!("Hold: User's words reached the persona; the skip of the earlier answer is released");
     }
     pub(crate) fn spoken_line(&self,text:&str,at:u64) {
         let mut context=self.send_context.lock().unwrap();
@@ -1678,12 +1940,20 @@ impl Tools {
     }
     #[cfg(test)]
     pub(crate) fn test_finish_speech(&self) -> Result<()> {
-        loop {
-            let event=self.queue.lock().unwrap().as_ref().unwrap().events.recv_timeout(std::time::Duration::from_secs(2))?;
+        // The wait never holds the queue lock: the cut that sends the terminal event (`stop_speech`) takes that lock
+        // too. Waiting under it for 2 s starved a cutting thread the test had raced past (it saw `cut_by_guest`, set
+        // just before `stop_speech`) until the wait timed out (flaky
+        // listening_the_listened_guest_joining_another_voice_stops_heimdall, full check 4 Dec under GPU load). The
+        // receiver is borrowed out for the wait, so other drains still cannot take the event this test waits for.
+        let events=std::mem::replace(&mut self.queue.lock().unwrap().as_mut().unwrap().queue.events,std::sync::mpsc::channel().1);
+        let finished=(|| loop {
+            let event=events.recv_timeout(std::time::Duration::from_secs(2))?;
             let terminal=!matches!(event,speak::SpeechEvent::PlaybackEnded {..});
             self.speech_event(event);
             if terminal {return Ok(());}
-        }
+        })();
+        if let Some(q)=self.queue.lock().unwrap().as_mut() {q.queue.events=events;}
+        finished
     }
     #[cfg(test)]
     pub(crate) fn test_sample_speech(&self, synth: impl speak::Synthesizer, output: impl speak::AudioOutput) {
@@ -1742,15 +2012,33 @@ impl agent::mcp::ToolHost for Tools {
     async fn screen_frames(&self,args:Value,p:&agent::delivery::DeliveryPermit)->Result<Value>{crate::mcp_frames::frames(self,args,p).await}
     async fn action(&self,name:&str,args:Value,id:&str,p:&agent::delivery::DeliveryPermit)->Result<String>{self.mcp_actions.action(self,name,args,id,p).await}
     async fn look(&self,app:Option<&str>,p:&agent::delivery::DeliveryPermit)->Result<Value>{crate::drawing::look(self,app,p).await}
+    async fn computer(&self,args:Value,id:&str,p:&agent::delivery::DeliveryPermit)->Result<Value>{
+        let (text,image)=self.mcp_actions.computer(self,args,id,p).await?;
+        let mut content=vec![];
+        if let Some(jpeg)=image{use base64::Engine as _;content.push(json!({"type":"image","data":base64::engine::general_purpose::STANDARD.encode(jpeg),"mimeType":"image/jpeg"}));}
+        content.push(json!({"type":"text","text":text}));
+        Ok(json!({"content":content}))
+    }
     fn speak(&self, text: &str, lang: &str, permit: &agent::delivery::DeliveryPermit) -> Result<u64> {
+        // Loki's private mode: Heimdall's `speak` while Loki is on air is held for his return (Loki's own lines pass).
+        #[cfg(not(feature = "public"))]
+        if crate::loki::heimdall_holds(text) { anyhow::bail!("HELD: User is talking with Loki, his private mode; your line is held and said when he switches back to you."); }
         let result = (|| -> Result<u64> {
         permit.check()?;
         // Evidence only: a failed write never costs the user the line (1 Nov 00:17-00:21, three replies lost to "database
         // is locked"). Through the store's live writer, as `persist_send_context`.
         let session = self.archive_session.lock().unwrap().clone();
         if let Some(session) = session {
-            let payload = json!({"text":text,"language":lang,"enabled":self.enabled.load(Ordering::Acquire)});
-            if let Err(e) = crate::index::live_event(&session, "speak_back", "agent", &[], capture::host_now_ns(), payload) {
+            // Drama 3's delivery tags (21 Nov): the record reads clean, the tagged line beside it.
+            let clean = speak::drama3::without_delivery_tags(text);
+            let mut payload = json!({"text":clean,"language":lang,"enabled":self.enabled.load(Ordering::Acquire)});
+            if clean != text { payload["voiced"] = json!(text); }
+            // Loki's own line is his record (it follows him to his archive, archive seal.rs); Heimdall's is the agent's.
+            #[cfg(not(feature = "public"))]
+            let by = if crate::loki::is_speaking() { "loki" } else { "agent" };
+            #[cfg(feature = "public")]
+            let by = "agent";
+            if let Err(e) = crate::index::live_event(&session, "speak_back", by, &[], capture::host_now_ns(), payload) {
                 eprintln!("speak_back not archived; the line is spoken anyway: {e:#}");
             }
         }
@@ -1767,20 +2055,32 @@ impl agent::mcp::ToolHost for Tools {
                 permit.clone(),
             ));
         }
-        // In a call (bug notes 2026-11-04T20-52-24, 2026-11-05T00-14-40, 2026-11-05T00-10-37): only his answers reach
-        // here then; they wait for a gap instead of being skipped while anyone talks (`hold`), and play quieter.
+        // In a call it plays quieter (bug note 2026-11-05T00-10-37); a call holds nothing (night 1127).
         self.apply_call_level();
-        let addressed = self.speech_policy.addressed_now();
-        // The agent's `now` (night 1115): said as soon as he pauses, over the others on a call (`hold::OwnerVoice::set_urgent`).
-        let urgent = super::speech_policy::NEXT_URGENT.with(|n| n.take());
-        let id = permit.with(|| queue.as_ref().unwrap().speak(text, lang))?;
-        if addressed || urgent { self.addressed_jobs.lock().unwrap().insert(id); self.owner.set_addressed(id, true); }
-        if urgent { self.owner.set_urgent(id); }
+        // His answer (a run his address by name woke) or the agent's `now`: a guest's voice never cuts it
+        // (`answer_playing`). Read, not taken: `mcp_actions::Host::speak_now` clears it after the call.
+        let addressed = self.speech_policy.addressed_now() || super::speech_policy::NEXT_URGENT.with(|n| n.get());
+        // Loki's line (`loki::speaking_as`): his own stock voice is marked on it here, after every text change.
+        #[cfg(not(feature = "public"))]
+        let routed = crate::loki::speaking_voice().map(|v| crate::speech_voice::with_route(&v, text));
+        #[cfg(feature = "public")]
+        let routed: Option<String> = None;
+        let id = permit.with(|| queue.as_ref().unwrap().speak(routed.as_deref().unwrap_or(text), lang))?;
+        if addressed { self.addressed_jobs.lock().unwrap().insert(id); }
+        // Drama 3's delivery tags (21 Nov) reach Jarvis through the queue; what Heimdall is recorded as saying is the
+        // line without them, the tagged line kept beside it.
+        let clean = speak::drama3::without_delivery_tags(text);
+        // ---- t3native: journal (spoken: queued on the Mac; Speak Replies off or a failed queue records nothing) ----
+        #[cfg(feature = "relay-only")]
+        heimdall_journal::hook::spoken_voiced(&uuid::Uuid::new_v4().to_string(), &clean, text, lang, "mac");
         // Quiet hold (lane S): a notice run's line, recorded before any skip of it can be drained.
         if let Some(first_held) = super::speech_policy::NEXT_NOTICE.with(|n| n.take()) { self.speech_policy.notice_job(id, lang, permit, first_held); }
         crate::latency::speak_queued(); // Latency map (lab/latency).
-        self.note_spoken(text);
-        self.speech_text.lock().unwrap().insert(id,text.into());
+        self.note_spoken(&clean);
+        // Loki's line (`loki::speaking`): its job is his, its words never in Heimdall's speech bookkeeping.
+        #[cfg(not(feature = "public"))]
+        if crate::loki::is_speaking() { self.loki_jobs.lock().unwrap().insert(id); return Ok(id); }
+        self.speech_text.lock().unwrap().insert(id,clean);
         Ok(id)
         })();
         drop(queue);
@@ -1821,6 +2121,13 @@ impl Tools {
         lines.drain(..lines.len().saturating_sub(30));
         lines
     }
+    // ---- hands (re-review R1) ----
+    /// His newest message came by a way that never turns hand actions on (the phone, a drop, a card, an edit).
+    #[cfg(feature = "t3native")]
+    pub(crate) fn hand_line_elsewhere(&self) {
+        self.hand_ask.lock().unwrap().elsewhere(capture::host_now_ns());
+    }
+    // ---- end hands ----
     /// What the agent gets when it asks for the screen while Seeing is off.
     pub(crate) fn seeing_off_error(&self) -> String {
         let since = match self.seeing_off_at.lock().unwrap().as_deref() {
@@ -1874,8 +2181,18 @@ pub(crate) fn archive_screenshot_action(
     let mut attached = std::collections::HashSet::new();
     for shot in &action.shots {
         let bytes = std::fs::read(&shot.path)?;
+        // Camera and gaze (personal edition, night 1120): where the user was looking, drawn as a thin blue ring and kept
+        // with the evidence. No gaze then: the screenshot is unchanged.
+        #[cfg(all(feature = "camera", not(feature = "public")))]
+        let (bytes, attention) = match crate::gaze_tools::mark_screenshot(journal.root(), shot.display_id, shot.frame_ns, &bytes) {
+            Some((marked, attention)) => (marked, Some(attention)),
+            None => (bytes, None),
+        };
         let id = journal.image(&bytes, "image/png")?;
-        let reference = json!({"image_id":id,"command_host_ns":command_ns,"captured_host_ns":shot.frame_ns,"display_id":shot.display_id,"kind":shot.kind,"width":shot.width,"height":shot.height,"grab_latency_ns":shot.grab_latency_ns});
+        #[allow(unused_mut)]
+        let mut reference = json!({"image_id":id,"command_host_ns":command_ns,"captured_host_ns":shot.frame_ns,"display_id":shot.display_id,"kind":shot.kind,"width":shot.width,"height":shot.height,"grab_latency_ns":shot.grab_latency_ns});
+        #[cfg(all(feature = "camera", not(feature = "public")))]
+        if let Some(a) = attention { reference["attention"] = a; }
         journal.event("screenshot", source, utterance_ids, shot.frame_ns, reference.clone())?;
         captured.push(reference);
         // A full-resolution frame replaces its display's phrase-time frame only when grabbed at about the same moment
@@ -1891,6 +2208,12 @@ pub(crate) fn archive_screenshot_action(
     Ok((images, captured))
 }
 
+/// What the user heard of a turn (`Tools::told`): its `speak` lines and the reply as shown, each once; a skipped reply
+/// (`None`) adds nothing.
+pub(crate) fn told_text(spoken:&str,shown:Option<&str>)->String {
+    let shown=shown.unwrap_or_default();
+    if spoken.trim().is_empty()||shown.contains(spoken.trim()) {shown.to_owned()} else if shown.trim().is_empty()||spoken.contains(shown.trim()) {spoken.to_owned()} else {format!("{spoken}\n{shown}")}
+}
 /// The `heimdall.log` line for a plan usage-limit event: what happened, the line, the reset in local time and where it
 /// came from (`header`, `body` or `none`), and whether it was already said in this window.
 pub(crate) fn quota_log(v:&Value)->String {

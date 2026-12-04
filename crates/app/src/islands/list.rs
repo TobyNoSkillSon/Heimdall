@@ -28,7 +28,7 @@ impl Kind {
 
 pub fn kind(id: &str, o: &Map<String, Value>, bound: bool) -> Kind {
     let preset = o.get("preset").and_then(Value::as_str);
-    if matches!(preset, Some("todo" | "timeline")) || matches!(id, "goals" | "scheduled" | "settled" | "day") { return Kind::Plan }
+    if matches!(preset, Some("todo" | "timeline")) || matches!(id, "goals" | "scheduled" | "settled" | "day" | "crew") { return Kind::Plan }
     if preset == Some("viewer") { return Kind::Viewer }
     if super::kept_report::is_report(o) { return Kind::Report }
     if bound { return Kind::Job }
@@ -48,7 +48,11 @@ pub fn span(secs: f64) -> String {
 
 /// The list, from the island files, the bindings, the helper's `state.json` (what is drawn, what is open) and the
 /// global hide flag, at `now` (epoch seconds).
-pub fn text(root: &Root, bindings: &Bindings, hidden: bool, now: f64) -> String {
+pub fn text(root: &Root, bindings: &Bindings, hidden: bool, now: f64) -> String { text_seen(root, bindings, hidden, None, now) }
+
+/// `text`, with `dark` saying why no display can show anything (night1203 islands, bug note 2026-12-02T01-59-42:
+/// at 02:02 an island was "open on screen" while look found the display asleep or dark).
+pub fn text_seen(root: &Root, bindings: &Bindings, hidden: bool, dark: Option<&str>, now: f64) -> String {
     let screen = root.screen_state();
     let drawn = screen.get("islands").and_then(Value::as_object).cloned().unwrap_or_default();
     let mut lines = vec![];
@@ -72,9 +76,20 @@ pub fn text(root: &Root, bindings: &Bindings, hidden: bool, now: f64) -> String 
             (_, None) => bits.push("running".into()),
         }
         if let Some(s) = at("started") { bits.push(format!("up {}", span(now - s))) }
+        // Night1201 viewer (bug note 2026-11-30T18-23-55): "on screen" only when the helper says its window can be seen.
+        // Night1202 islands (bug note 2026-11-30T23-00-00): with every island hidden, none is "on screen", whatever an
+        // older state file says.
         match drawn.get(&id) {
-            Some(d) if d.get("open").and_then(Value::as_bool) == Some(true) => bits.push("open on screen".into()),
-            Some(_) => bits.push("closed on screen".into()),
+            Some(d) => {
+                let open = if d.get("open").and_then(Value::as_bool) == Some(true) { "open" } else { "closed" };
+                bits.push(match d.get("visible").and_then(Value::as_bool) {
+                    _ if hidden => format!("{open}, hidden with every island"),
+                    _ if dark.is_some() => format!("{open} but not on screen: {}", dark.unwrap_or_default()),
+                    Some(true) => format!("{open} on screen"),
+                    Some(false) => format!("{open} but not visible on screen"),
+                    None => format!("{open} (the helper does not say whether it is visible)"),
+                });
+            }
             None => bits.push("not drawn yet".into()),
         }
         match k {
@@ -110,7 +125,7 @@ pub fn text(root: &Root, bindings: &Bindings, hidden: bool, now: f64) -> String 
 
 /// `islands_list` on the live host.
 pub fn list(h: &super::Host) -> anyhow::Result<String> {
-    Ok(text(&h.root, &h.bindings, super::visibility::hidden(), super::tools::now_s()))
+    Ok(text_seen(&h.root, &h.bindings, super::visibility::hidden(), super::visibility::displays_dark().as_deref(), super::tools::now_s()))
 }
 
 #[cfg(test)]
@@ -145,7 +160,7 @@ mod tests {
         root.put("view-report.html", &obj(json!({"title": "Report", "preset": "viewer", "path": "/tmp/report.html", "started": now - 90.0, "hidden": false}))).unwrap();
         root.put("goals", &obj(json!({"title": "Goals", "preset": "todo", "list": "goals"}))).unwrap();
         root.put("settled", &obj(json!({"title": "Settled", "preset": "todo", "list": "settled", "hidden": true}))).unwrap();
-        super::super::files::write_atomic(&root.state(), &json!({"islands": {"task-voice-isolation": {"open": false}, "view-report.html": {"open": true}}})).unwrap();
+        super::super::files::write_atomic(&root.state(), &json!({"islands": {"task-voice-isolation": {"open": false, "visible": true}, "view-report.html": {"open": true, "visible": true}}})).unwrap();
         let t = text(&root, &b, false, now);
         let lines: Vec<&str> = t.lines().collect();
         assert_eq!(lines[0], "3 islands up:");
@@ -157,6 +172,58 @@ mod tests {
         let hidden = text(&root, &b, true, now);
         assert!(hidden.starts_with("3 islands up: Every island is hidden now"), "{hidden}");
     }
+
+    /// Bug note 2026-11-30T18-23-55: an island the helper drew open but cannot be seen is never "open on screen".
+    #[test]
+    fn open_on_screen_only_when_the_helper_says_it_is_visible() {
+        let d = tempfile::tempdir().unwrap();
+        let root = Root(d.path().to_path_buf());
+        let b = Bindings::load(None);
+        root.put("view-cv.pdf", &obj(json!({"title": "CV", "preset": "viewer", "path": "/tmp/cv.pdf", "started": 0.0}))).unwrap();
+        let line = |state: Value| {
+            super::super::files::write_atomic(&root.state(), &json!({"islands": {"view-cv.pdf": state}})).unwrap();
+            text(&root, &b, false, 60.0).lines().nth(1).unwrap().to_owned()
+        };
+        assert!(line(json!({"open": true, "visible": true})).contains("open on screen"));
+        let hidden = line(json!({"open": true, "visible": false}));
+        assert!(hidden.contains("open but not visible on screen") && !hidden.contains("open on screen"), "{hidden}");
+        let older = line(json!({"open": true}));
+        assert!(older.contains("open (the helper does not say whether it is visible)") && !older.contains("on screen"), "{older}");
+    }
+
+    /// Bug note 2026-11-30T23-00-00: with Show Islands off the list began "Every island is hidden now" and still said
+    /// the viewer 'Applications' was "open on screen". Hidden, nothing is on screen.
+    #[cfg_attr(feature = "public", ignore = "personal edition: the owner's wording and labels (public says the user)")]
+    #[test]
+    fn with_every_island_hidden_nothing_is_on_screen() {
+        let d = tempfile::tempdir().unwrap();
+        let root = Root(d.path().to_path_buf());
+        let b = Bindings::load(None);
+        root.put("view-applications", &obj(json!({"title": "Applications", "preset": "viewer", "path": "/Applications", "started": 0.0}))).unwrap();
+        super::super::files::write_atomic(&root.state(), &json!({"islands": {"view-applications": {"open": true, "visible": true}}})).unwrap();
+        let t = text(&root, &b, true, 60.0);
+        assert!(t.starts_with("1 island up: Every island is hidden now"), "{t}");
+        assert!(!t.contains("on screen"), "{t}");
+        assert!(t.contains("viewer 'Applications' (id view-applications): up 1 min, open, hidden with every island, stays until the user closes it."), "{t}");
+        assert!(text(&root, &b, false, 60.0).contains("open on screen"), "shown again, the helper's word counts");
+    }
+
+    // ---- night1203 islands ----
+    /// Bug note 2026-12-02T01-59-42: at 02:02 islands_list said 'Round 6 data' was "open on screen" while look found
+    /// the display asleep or dark. With the displays dark, nothing is on screen, whatever the helper last wrote.
+    #[test]
+    fn with_the_display_dark_nothing_is_on_screen() {
+        let d = tempfile::tempdir().unwrap();
+        let root = Root(d.path().to_path_buf());
+        let b = Bindings::load(None);
+        root.put("view-round6.html", &obj(json!({"title": "Round 6 data", "preset": "viewer", "path": "/tmp/round6.html", "started": 0.0}))).unwrap();
+        super::super::files::write_atomic(&root.state(), &json!({"islands": {"view-round6.html": {"open": true, "visible": true}}})).unwrap();
+        let t = text_seen(&root, &b, false, Some("the display is asleep or dark"), 60.0);
+        assert!(!t.contains("open on screen"), "{t}");
+        assert!(t.contains("viewer 'Round 6 data' (id view-round6.html): up 1 min, open but not on screen: the display is asleep or dark, stays until the user closes it."), "{t}");
+        assert!(text_seen(&root, &b, false, None, 60.0).contains("open on screen"), "awake, the helper's word counts");
+    }
+    // ---- end night1203 islands ----
 
     #[test]
     fn nothing_up_says_so() {

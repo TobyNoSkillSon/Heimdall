@@ -814,21 +814,16 @@ pub fn run() {
     goals_steps(k, 18.5, Box::new(|k| refresh_steps(k, 0.3)));
 }
 
-/// Goals (2 Nov, the one system): a goal with its queued line and its front step proposal as a ghost row; a click on
-/// the ghost's title shows its why; Yes answers in one click (no "Sure?": the approval response at once); the file then
-/// carrying the yes (the proposal's id now a task) fills the ghost in where it sat. `t0`: when they start
+/// Goals (reworked 15 Nov): a goal is its name, one line of what it is and one line of where it stands; its old
+/// steps and a leftover proposal draw nothing, and nothing in it answers a click. `t0`: when they start
 /// (FI_SELFTEST_ONLY=goals runs them alone, then `then`).
 fn goals_steps(k: Rc<Checks>, t0: f64, then: Box<dyn FnOnce(Rc<Checks>)>) {
     let at = move |t: f64, f: Box<dyn FnOnce()>| sys::after(t0 + t, f);
-    let goal = |tasks: serde_json::Value, proposals: serde_json::Value| {
-        jobj! {"preset": "todo", "list": "goals", "title": "Goals", "icon": "flag", "expanded": true, "items": [],
-            "goals": [{"id": "g-ship", "title": "Ship Heimdall publicly", "now": "Opening film nearly final", "tasks": tasks}],
-            "proposals": proposals}
-    };
     at(0.0, Box::new(move || {
-        put("goals", goal(serde_json::json!([{"id": "t1", "title": "Opening film", "state": "done"}, {"id": "t2", "title": "Privacy scan", "state": "next"}]),
-            serde_json::json!([{"id": "p-sign", "title": "Signing", "kind": "step", "goal": "g-ship", "why": "User: sign it first", "shown": time::now()},
-                               {"id": "p-two", "title": "Updater", "kind": "step", "goal": "g-ship"}])));
+        put("goals", jobj! {"preset": "todo", "list": "goals", "title": "Goals", "icon": "flag", "expanded": true, "items": [],
+            "goals": [{"id": "g-ship", "title": "Ship Heimdall publicly", "about": "The public release", "now": "Opening film nearly final",
+                       "tasks": [{"id": "t1", "title": "Opening film", "state": "done"}, {"id": "t2", "title": "Privacy scan", "state": "next"}]}],
+            "proposals": [{"id": "p-sign", "title": "Signing", "kind": "step", "goal": "g-ship", "shown": time::now()}]});
     }));
     // Opened by its file (as an agent's write opens it); the steps run once it is open, the open spring settled.
     let k0 = k.clone();
@@ -844,54 +839,13 @@ fn goals_steps(k: Rc<Checks>, t0: f64, then: Box<dyn FnOnce(Rc<Checks>)>) {
                     return;
                 };
                 let t = g.body_texts();
-                let (head, queued, ghost) = (g.row_frame("goal:g-ship"), g.row_frame("row:t2"), g.row_frame("row:p-sign"));
                 k.check(
-                    "a goal, its queued line, then its front step proposal as a ghost with +1",
-                    t.iter().any(|x| x == "Signing") && t.iter().any(|x| x == "+1") && !t.iter().any(|x| x == "Updater")
-                        && matches!((head, queued, ghost), (Some(h), Some(q), Some(p)) if h.max_y() <= q.min_y() && q.max_y() <= p.min_y()),
-                    format!("{head:?} {queued:?} {ghost:?} {t:?}"),
+                    "a goal shows its name, about and status, and no step or proposal",
+                    ["Ship Heimdall publicly", "The public release", "Opening film nearly final"].iter().all(|w| t.iter().any(|x| x == w))
+                        && !t.iter().any(|x| x == "Privacy scan" || x == "Signing"),
+                    format!("{t:?}"),
                 );
-                click(&k, &g, |c| matches!(c, Control::Disclose { key } if key == "why:p-sign"));
-                k.check("a click on the ghost's title shows its why", g.body_texts().iter().any(|x| x == "User: sign it first"), "");
-                let (yes, no) = (
-                    g.control_centre(|c| matches!(c, Control::Yes { list, id } if list == "goals" && id == "p-sign")),
-                    g.control_centre(|c| matches!(c, Control::No { list, id } if list == "goals" && id == "p-sign")),
-                );
-                k.check("a proposal's ghost shows No beside its Yes", matches!((yes, no), (Some(y), Some(n)) if y.x < n.x && (y.y - n.y).abs() < 1.0), format!("{yes:?} {no:?}"));
-                click(&k, &g, |c| matches!(c, Control::Yes { list, id } if list == "goals" && id == "p-sign"));
-                let r = responses().into_iter().find(|r| j::str(r.get("kind")) == Some("approval") && j::str(r.get("island")) == Some("goals"));
-                k.check(
-                    "Yes answers in one click",
-                    !g.is_confirming() && r.as_ref().is_some_and(|r| j::str(r.get("action")) == Some("yes") && j::str(r.get("value")) == Some("p-sign")),
-                    format!("{r:?}"),
-                );
-                k.check("an answered ghost shows no Yes and no No", g.control_centre(|c| matches!(c, Control::Yes { .. } | Control::No { .. })).is_none(), "");
-            }));
-            let k1 = k.clone();
-            sys::after(1.2, Box::new(move || {
-                let before = c("goals").and_then(|g| g.row_frame("row:p-sign"));
-                put("goals", goal(serde_json::json!([{"id": "t1", "title": "Opening film", "state": "done"}, {"id": "t2", "title": "Privacy scan", "state": "next"},
-                                                     {"id": "p-sign", "title": "Signing", "state": "next", "yes": {"by": "click", "at": time::now()}}]),
-                    serde_json::json!([{"id": "p-two", "title": "Updater", "kind": "step", "goal": "g-ship", "shown": time::now()}])));
-                let k = k1.clone();
-                sys::after(0.8, Box::new(move || {
-                    let after = c("goals").and_then(|g| g.row_frame("row:p-sign"));
-                    k.check(
-                        "the yes fills the ghost in where it sat (its id is the task's)",
-                        matches!((before, after), (Some(b), Some(a)) if (a.min_y() - b.min_y()).abs() < 1.0),
-                        format!("{before:?} {after:?}"),
-                    );
-                    // The next front step answers No in one click: the `approval` "no" the app declines.
-                    let Some(g) = c("goals") else { return };
-                    click(&k, &g, |c| matches!(c, Control::No { list, id } if list == "goals" && id == "p-two"));
-                    let r = responses().into_iter().find(|r| j::str(r.get("kind")) == Some("approval") && j::str(r.get("value")) == Some("p-two"));
-                    k.check(
-                        "No answers a proposal in one click",
-                        !g.is_confirming() && r.as_ref().is_some_and(|r| j::str(r.get("action")) == Some("no") && j::str(r.get("island")) == Some("goals")),
-                        format!("{r:?}"),
-                    );
-                    k.check("a declined ghost shows no Yes and no No", g.control_centre(|c| matches!(c, Control::Yes { .. } | Control::No { .. })).is_none(), "");
-                }));
+                k.check("nothing in Goals answers a click", g.control_centre(|c| matches!(c, Control::Yes { .. } | Control::No { .. })).is_none(), "");
             }));
             let k1 = k.clone();
             sys::after(3.5, Box::new(move || {
@@ -903,8 +857,9 @@ fn goals_steps(k: Rc<Checks>, t0: f64, then: Box<dyn FnOnce(Rc<Checks>)>) {
     }));
 }
 
-/// Viewer refresh (bugs 22 Oct 20:45 and 20:46): an open viewer follows its file, keeps its scroll position, and
-/// reads the file anew when opened again. `t0`: when the steps start (FI_SELFTEST_ONLY=refresh runs them alone).
+/// Viewer refresh (bugs 22 Oct 20:45 and 20:46; bug note 2026-12-01T12-45-20, `model::viewer_refresh`): an open viewer
+/// reads its file again by itself when it changes, keeping the scroll position, with no mark to click; it reads the
+/// file anew when opened again. `t0`: when the steps start (FI_SELFTEST_ONLY=refresh runs them alone).
 fn refresh_steps(k: Rc<Checks>, t0: f64) {
     let after = |t: f64, f: Box<dyn FnOnce()>| sys::after(t - 18.5 + t0, f);
     let refresh = Paths::root().join("selftest-refresh.md");
@@ -931,7 +886,7 @@ fn refresh_steps(k: Rc<Checks>, t0: f64) {
                 write_by_rename(&rf, &l2);
                 let v2 = v.clone();
                 k.eventually(
-                    "an open viewer re-renders when its file is replaced",
+                    "an open viewer reads its replaced file by itself",
                     2.0,
                     move || viewer_text(&v).is_some_and(|t| t.starts_with("Second")),
                     move || viewer_text(&v2).map(|t| t.chars().take(40).collect::<String>()).unwrap_or("nil".into()),
@@ -953,7 +908,7 @@ fn refresh_steps(k: Rc<Checks>, t0: f64) {
         let (v2, k2) = (v.clone(), k1.clone());
         k1.wait_for(2.0, move || viewer_text(&v2).is_some_and(|t| t.starts_with("Third")), move |ok| {
             k2.check(
-                "an open viewer re-renders when its file is written in place",
+                "an open viewer reads an in-place write by itself",
                 ok,
                 viewer_text(&v).map(|t| t.chars().take(40).collect::<String>()).unwrap_or("nil".into()),
             );

@@ -15,7 +15,7 @@ fn question(id: &str, header: Option<&str>, multi: bool, labels: &[&str]) -> Ask
         header: header.map(str::to_owned),
         text: format!("{id}: which?"),
         multi_select: multi,
-        allow_other: true, field: None,
+        allow_other: true, context: None, field: None,
         options: labels.iter().map(|l| AskOption { label: (*l).into(), description: None, grant: vec![] }).collect(),
     }
 }
@@ -652,8 +652,9 @@ fn a_granting_option_takes_only_a_hardware_click() {
     i.apply(Event::AskSend("g".into()), 1.2);
     assert!(matches!(&take_notices(&mut i)[..], [AgentNoticeAction::Answer { answers, .. }] if answers[0].labels.is_empty() && answers[1].labels == ["Yes"]), "his voice never picks a grant");
 
-    // A grant taller than the window (bypassing the agent's own limit): drawn, but no click target.
-    let tall = (0..24).map(|k| GrantItem::Delete(format!("~/Backups/{}-{k}", "a".repeat(70)))).collect();
+    // A grant taller than the window (bypassing the agent's own limit): drawn, but no click target. A delete list
+    // scrolls in its well since 17 Nov, so the tall grant here is login items, each drawn whole.
+    let tall = (0..24).map(|k| GrantItem::LoginItem(format!("Helper {}-{k}", "a".repeat(70)))).collect();
     let mut i = island();
     i.apply(card("g", vec![granting("q1", tall)], 600_000), 0.0);
     settle(&mut i, 2.0);
@@ -664,3 +665,168 @@ fn a_granting_option_takes_only_a_hardware_click() {
     settle(&mut i, 2.0);
     assert!(i.targets().iter().any(|(t, _)| *t == pick(0, 0)), "a grant that fits takes his click");
 }
+
+/// Bug note 2026-11-17T12-10-53 ("There should be more than four"): a reviewed batch of 40 cache folders is one card.
+/// The well shows the count and size, the folder once, and the names in a window of `GRANT_LIST_LINES` that the wheel
+/// over the option scrolls, within its end; the option still takes his click, and the card fits the window.
+#[test]
+fn a_batch_of_forty_names_scrolls_in_one_well() {
+    use super::layout::GRANT_LIST_LINES;
+    use crate::agent_notice::GrantItem;
+    let names: Vec<String> = (0..40).map(|k| format!("models--mlx-community--Qwen3-Coder-30B-A3B-Instruct-{k}bit")).collect();
+    let mut q = question("q1", None, false, &["Delete all 40", "Keep them"]);
+    q.options[0].grant = vec![
+        GrantItem::Size { count: 40, bytes: 28_600_000_000, complete: true },
+        GrantItem::Batch { folder: "~/.cache/huggingface/hub".into(), names: names.clone() },
+    ];
+    let mut i = island();
+    i.apply(card("g", vec![q], 600_000), 0.0);
+    settle(&mut i, 2.0);
+    let pick = Target::AskPick { id: "g".into(), question: 0, option: 0 };
+    assert!(i.targets().iter().any(|(t, _)| *t == pick), "one click covers the batch");
+    let texts: Vec<String> = i.layout().items.iter().filter_map(|it| match &*it.content {
+        super::Content::Text { lines, .. } => Some(lines.concat()),
+        _ => None,
+    }).collect();
+    assert!(texts.iter().any(|t| t == "40 items  ·  28.6 GB"), "the count and size: {texts:?}");
+    assert_eq!(texts.iter().filter(|t| t.contains("huggingface")).count(), 1, "the folder once: {texts:?}");
+    // The start every name shares goes up with the folder: the folder lines then each name are its exact path.
+    let head = texts.iter().skip_while(|t| !t.starts_with("~/.cache")).take_while(|t| !t.is_empty()).take(2).cloned().collect::<String>();
+    let shared = "models--mlx-community--Qwen3-Coder-30B-A3B-Instruct-";
+    assert_eq!(head, format!("~/.cache/huggingface/hub/{shared}"), "{texts:?}");
+    let list = |i: &Island| i.layout().items.iter().find_map(|it| match &*it.content {
+        super::Content::Body { lines, h, scroll, line_h, .. } if it.id.ends_with(".grant.list") => Some((lines.clone(), *h, *scroll, *line_h)),
+        _ => None,
+    });
+    let (rows, h, scroll, line_h) = list(&i).expect("the names scroll in a list");
+    let rests: Vec<&str> = names.iter().map(|n| n.strip_prefix(shared).unwrap()).collect();
+    assert_eq!(rows.iter().map(|r| r.text.as_str()).collect::<Vec<_>>().concat(), rests.concat(), "every name, whole and in order");
+    assert_eq!(rows.len(), 40, "one line each");
+    assert!((h - GRANT_LIST_LINES as f64 * line_h).abs() < 1e-6 && scroll == 0.0);
+    let full = rows.len() as f64 * line_h;
+    assert!(i.layout().h <= Display::MBP16.island_max_h(), "the card fits the window: {}", i.layout().h);
+    // The wheel over another place scrolls nothing here; over the option it scrolls the list, and stops at its end.
+    i.apply(Event::Scroll(60.0), 2.1);
+    assert_eq!(list(&i).unwrap().2, 0.0);
+    i.apply(Event::Hover(Some(pick.clone())), 2.2);
+    i.apply(Event::Scroll(60.0), 2.3);
+    assert!((list(&i).unwrap().2 - 60.0).abs() < 1e-6, "scrolled: {:?}", list(&i).map(|l| l.2));
+    i.apply(Event::Scroll(10_000.0), 2.4);
+    assert!((list(&i).unwrap().2 - (full - h)).abs() < 1e-6, "at its end");
+    i.apply(Event::Scroll(-10_000.0), 2.5);
+    assert_eq!(list(&i).unwrap().2, 0.0, "back at its top");
+    assert!(i.targets().iter().any(|(t, _)| *t == pick), "still takes his click");
+    // Four short paths need no scrolling: drawn whole, as before.
+    let mut q = question("q1", None, false, &["Delete them", "Keep them"]);
+    q.options[0].grant = vec![
+        GrantItem::Size { count: 4, bytes: 1_600_000_000, complete: false },
+        GrantItem::Batch { folder: "~/.cache/huggingface/hub".into(), names: names[..4].to_vec() },
+    ];
+    let mut i = island();
+    i.apply(card("g", vec![q], 600_000), 0.0);
+    settle(&mut i, 2.0);
+    assert!(list(&i).is_none());
+    assert!(i.layout().items.iter().any(|it| matches!(&*it.content, super::Content::Text { lines, .. } if lines.concat() == "4 items  ·  at least 1.6 GB")));
+}
+
+/// Review 18 Nov: only one batch's names scroll. Its folder is pinned above them and every loose path below, so
+/// nothing granted sits out of sight; several batches (or loose paths alone) are drawn whole, never scrolled.
+#[test]
+fn every_folder_line_and_loose_path_stays_in_sight() {
+    use crate::agent_notice::GrantItem;
+    let names: Vec<String> = (0..40).map(|k| format!("models--mlx-community--Qwen3-Coder-30B-A3B-Instruct-{k}bit")).collect();
+    let texts = |i: &Island| -> Vec<(String, f64)> { i.layout().items.iter().filter_map(|it| match &*it.content {
+        super::Content::Text { lines, .. } => Some((lines.concat(), it.rect.y)),
+        _ => None,
+    }).collect() };
+    let list = |i: &Island| i.layout().items.iter().find_map(|it| match &*it.content {
+        super::Content::Body { lines, .. } if it.id.ends_with(".grant.list") => Some((lines.iter().map(|l| l.text.clone()).collect::<Vec<_>>(), it.rect)),
+        _ => None,
+    });
+    let pick = Target::AskPick { id: "g".into(), question: 0, option: 0 };
+    // One batch of 40 and two loose paths: the names scroll; the folder and both paths are drawn, whole, at any scroll.
+    let loose = ["~/Backups/T3 Code (Nightly).app", "/Volumes/Archive/old-renders/2026-10"];
+    let mut q = question("q1", None, false, &["Delete them", "Keep them"]);
+    q.options[0].grant = vec![
+        GrantItem::Size { count: 42, bytes: 28_600_000_000, complete: true },
+        GrantItem::Delete(loose[0].into()),
+        GrantItem::Batch { folder: "~/.cache/huggingface/hub".into(), names: names.clone() },
+        GrantItem::Delete(loose[1].into()),
+    ];
+    let mut i = island();
+    i.apply(card("g", vec![q], 600_000), 0.0);
+    settle(&mut i, 2.0);
+    for scroll in [0.0, 200.0, 10_000.0] {
+        if scroll > 0.0 {
+            i.apply(Event::Hover(Some(pick.clone())), 2.1);
+            i.apply(Event::Scroll(scroll), 2.2);
+        }
+        let (rows, rect) = list(&i).expect("the names scroll");
+        assert_eq!(rows.len(), 40, "only the names scroll: {rows:?}");
+        assert!(rows.iter().all(|r| !r.contains("Backups") && !r.contains("Volumes") && !r.contains(".cache")), "{rows:?}");
+        let t = texts(&i);
+        let folder = t.iter().find(|(s, _)| s.starts_with("~/.cache")).expect("the folder is drawn");
+        assert!(folder.1 < rect.y, "the folder above the names");
+        for p in loose {
+            let at = t.iter().find(|(s, _)| s == p).unwrap_or_else(|| panic!("{p} drawn whole: {t:?}"));
+            assert!(at.1 >= rect.max_y() - 1e-6, "{p} pinned below the window");
+        }
+    }
+    assert!(i.targets().iter().any(|(t, _)| *t == pick), "it fits and takes his click");
+    // Two batches and loose paths, longer than the window: nothing scrolls, every line is drawn.
+    let mut q = question("q1", None, false, &["Clear them", "Keep them"]);
+    q.options[0].grant = vec![
+        GrantItem::Size { count: 13, bytes: 31_200_000_000, complete: true },
+        GrantItem::Batch { folder: "~/.cache/huggingface/hub".into(), names: names[..6].to_vec() },
+        GrantItem::Batch { folder: "~/Library/Caches/org.swift.swiftpm".into(), names: vec!["repositories".into(), "manifests".into(), "artifacts".into(), "collections".into()] },
+        GrantItem::Delete(loose[0].into()),
+        GrantItem::Delete(loose[1].into()),
+        GrantItem::Delete("~/.t3-backup-before-nightly-20261005".into()),
+    ];
+    let mut i = island();
+    i.apply(card("g", vec![q], 600_000), 0.0);
+    settle(&mut i, 2.0);
+    assert!(list(&i).is_none(), "two batches never scroll");
+    let t = texts(&i);
+    for want in ["~/Library/Caches/org.swift.swiftpm/", "repositories", "collections", loose[0], loose[1], "~/.t3-backup-before-nightly-20261005"] {
+        assert!(t.iter().any(|(s, _)| s.contains(want)), "{want} drawn: {t:?}");
+    }
+}
+
+// ---- night1126 mic-neon-cards ----
+/// Bug note 2026-11-23T21-16-48 ("I had no idea that you even asked me that"): a question's context
+/// sits right under the question, in its column, dimmer and smaller than it: one line when short, two at most for the
+/// longest the agent may send (100 characters), never cut; the options move down to make room, and a card without
+/// context is laid out as before.
+#[test]
+fn a_questions_context_is_a_quiet_line_under_it_and_the_options_follow() {
+    let lay = |context: Option<&str>| {
+        let mut i = island();
+        let q = AskQuestion { context: context.map(str::to_owned), ..question("c1", None, false, &["Send them", "Don't send"]) };
+        i.apply(card("c", vec![q], 600_000), 0.1);
+        settle(&mut i, 1.5);
+        i.layout().clone()
+    };
+    let text = |l: &super::layout::Layout, id: &str| l.items.iter().find(|it| &*it.id == id).map(|it| match &*it.content {
+        super::Content::Text { lines, font, color, .. } => (lines.clone(), *font, *color, it.rect),
+        other => panic!("{id}: {other:?}"),
+    });
+    let row = |l: &super::layout::Layout| l.items.iter().filter(|it| it.id.starts_with("q.o") && it.id.ends_with(".row")).map(|it| it.rect.y).fold(f64::INFINITY, f64::min);
+    let plain = lay(None);
+    assert!(text(&plain, "q.context").is_none());
+    let short = lay(Some("Your three answers go to their recruiter by email."));
+    let (q_lines, q_font, q_color, q) = text(&short, "q.q").expect("the question");
+    let (lines, font, color, c) = text(&short, "q.context").expect("the context line");
+    assert_eq!((q_lines.len(), lines.len()), (1, 1), "{lines:?}");
+    assert!(font.size() < q_font.size() && color.0[3] < q_color.0[3], "quieter than the question: {font:?} {color:?}");
+    assert!((c.x - q.x).abs() < 1e-9 && c.y >= q.max_y() && c.y - q.max_y() < 6.0, "right under the question, in its column: {q:?} {c:?}");
+    assert!(row(&short) >= c.max_y(), "the options start below it");
+    assert!((row(&short) - row(&plain) - (c.max_y() - q.max_y())).abs() < 1e-6, "they move down by its room, nothing else");
+    let longest = "Your three answers (start now, 8–10k zł net) go to the ACME GYM recruiter by email, and they reply.";
+    assert!(longest.chars().count() <= 100);
+    let l = lay(Some(longest));
+    let (lines, ..) = text(&l, "q.context").unwrap();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines.join(" "), longest, "never cut");
+}
+// ---- end night1126 mic-neon-cards ----

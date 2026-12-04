@@ -18,6 +18,9 @@
 //! - A turn that failed or was interrupted is resumed once by itself, with one notice; a second failure is reported.
 //! - A crewmate that waited on its own sub-agents or background commands is woken when they have all ended and no
 //!   turn of it started meanwhile (`WAKE_GRACE_MS`).
+/// The account change's refusal without the harness engine (public-t3: the public edition names no other app).
+const ACCOUNT_NEEDS_ENGINE: &str = if cfg!(feature = "public") { "ACCOUNT_NEEDS_ENGINE: a crewmate changes account through the harness engine, which is not running" }
+    else { "ACCOUNT_NEEDS_ENGINE: a crewmate changes account through the harness engine, which runs in Heimdall T3 only" };
 use crate::workers::Workers;
 use agent::delivery::DeliveryPermit;
 use anyhow::{bail, ensure, Context, Result};
@@ -45,6 +48,8 @@ pub const RETRY_MAX_MS: u64 = 10 * 60 * 1000;
 /// The shortest repeat of an `every` schedule.
 pub const MIN_EVERY_MIN: u64 = 15;
 pub const TITLE_PREFIX: &str = "Crew · ";
+/// night1126 crew-switchover: the start of the error a delivery held behind a usage limit returns (`deliver`).
+const HELD_ON_LIMIT: &str = "CREW_HELD_ON_LIMIT: ";
 
 /// One crewmate's record.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -67,6 +72,20 @@ pub struct Mate {
     /// A thread that was lost, named when its replacement starts.
     pub lost: Option<String>,
 }
+
+// ---- night1201 network (bug note 2026-11-30T16-06-00) ----
+/// Whether a crewmate's stopped turn (`v`, recorded at `failed_ms`) failed on a network drop that `net` has not seen
+/// end since: its resume waits rather than fail into a dead network. `net`: the network of the turn's own provider
+/// (`agent::net::for_name(&v.instance)`, review 1201 #1); `None` (a provider with no host of its own) never waits.
+pub fn waits_for_network(v: &crate::harness::ThreadView, failed_ms: u64, net: Option<&agent::net::Net>, now_ms: u64) -> bool {
+    let Some(net) = net else { return false };
+    matches!(crate::harness::classify(v, now_ms), Some(crate::harness::Trouble::Failed { text, .. }) if agent::net::is_network_drop(&text))
+        && net.seen(failed_ms, now_ms) != agent::net::Seen::Up
+}
+/// Whether nothing goes into a crewmate on `provider` (its T3 instance) now: its own provider's host is confirmed down
+/// (review 1201 #1: a crewmate on Codex goes on while Anthropic's host is down).
+fn offline(provider: Option<&str>) -> bool { provider.is_some_and(agent::net::down_for) }
+// ---- end night1201 network ----
 
 /// The crew's store. The local command (`cli`) opens only this, never the T3 client.
 pub struct CrewStore {
@@ -148,9 +167,12 @@ impl CrewStore {
         let sql = format!("SELECT {MATE_COLUMNS} FROM crew {} ORDER BY created_ms", if retired { "" } else { "WHERE retired_ms IS NULL" });
         Ok(self.db.lock().unwrap().prepare(&sql)?.query_map([], mate)?.collect::<rusqlite::Result<_>>()?)
     }
-    /// The crewmate whose body `thread` is (retired ones included: their old thread stays theirs).
+    /// The active crewmate whose body `thread` is. Bug note 2026-11-22T17-06-10: a retired crewmate's row keeps its old
+    /// thread for a re-add, and that row made the thread a crew thread for good (archive refused with CREW_THREAD naming
+    /// "Heimdall public build" and "MediaDesk, notes", which crew_status no longer listed). Only an active crewmate's
+    /// thread is a crew thread.
     pub fn crewmate_of(&self, thread: &str) -> Result<Option<String>> {
-        Ok(self.db.lock().unwrap().query_row("SELECT name FROM crew WHERE thread=? ORDER BY retired_ms IS NOT NULL LIMIT 1", [thread], |r| r.get(0)).optional()?)
+        Ok(self.db.lock().unwrap().query_row("SELECT name FROM crew WHERE thread=? AND retired_ms IS NULL LIMIT 1", [thread], |r| r.get(0)).optional()?)
     }
     /// A new crewmate, or a retired one re-added with its history.
     pub fn add(&self, m: &Mate) -> Result<bool> {
@@ -210,6 +232,20 @@ impl CrewStore {
         Ok(self.db.lock().unwrap().query_row(&format!("SELECT {column} FROM crew WHERE name=?"), [name], |r| r.get(0)).optional()?.flatten())
     }
     /// The source a thread's run answers to: the message that started it, else the thread's latest known one.
+    /// ---- t3native ---- The source of the thread's latest turn (whom its result goes to): Heimdall T3's harness engine
+    /// queues a moved crewmate's resume message with it, so the continuation reports like the turn it continues.
+    pub fn latest_source(&self, thread: &str) -> Result<String> {
+        Ok(self.run_source(thread, "")?.0)
+    }
+    /// ---- t3native ---- Whether a message the harness engine queued for `thread`'s crewmate (its request ids start
+    /// `heimdall-harness-`) still waits in the inbox: its move's check waits for it (review r3, neon S6).
+    pub fn harness_held(&self, thread: &str) -> Result<bool> {
+        Ok(self.db.lock().unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM inbox i JOIN crew c ON c.name=i.name WHERE c.thread=? AND i.state='pending' AND substr(i.op,1,17)='heimdall-harness-')",
+            [thread],
+            |r| r.get(0),
+        )?)
+    }
     fn run_source(&self, thread: &str, run: &str) -> Result<(String, bool)> {
         let db = self.db.lock().unwrap();
         let exact: Option<(String, i64)> = db.query_row("SELECT source,retry FROM runs WHERE thread=? AND run=?", params![thread, run], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
@@ -235,6 +271,16 @@ impl CrewStore {
     }
     pub fn pending(&self) -> Result<Vec<(i64, String, String)>> {
         Ok(self.db.lock().unwrap().prepare("SELECT id,name,source FROM inbox WHERE state='pending' AND next_try_ms<=? ORDER BY id")?.query_map([now()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?)
+    }
+    /// A crewmate's last `n` results (`history` rows of kind `out`, "state: reply"), newest first, with their time.
+    pub fn replies(&self, name: &str, n: usize) -> Result<Vec<(i64, String)>> {
+        Ok(self
+            .db
+            .lock()
+            .unwrap()
+            .prepare("SELECT ms,text FROM history WHERE name=? AND kind='out' ORDER BY id DESC LIMIT ?")?
+            .query_map(params![name, n as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
     }
     pub fn history_lines(&self, name: &str, since_ms: i64, limit: usize) -> Result<Vec<String>> {
         let rows: Vec<(i64, String, Option<String>, String)> = self
@@ -328,6 +374,34 @@ fn clock(ms: i64) -> String {
     use chrono::TimeZone;
     chrono::Local.timestamp_millis_opt(ms).single().map(|t| t.format("%a %d %b %H:%M").to_string()).unwrap_or_default()
 }
+/// night1126 crew-switchover (bug note 2026-11-24T08-10-45): the account whose usage limit holds `thread`'s queue, if
+/// one does: T3 holds every new message of a thread whose latest executed run (queued ones skipped) failed on a usage
+/// limit on the account the thread is still on (T3's `usageLimitHoldsQueue`). Once the thread is on another account the
+/// old run no longer holds it, so a moved thread's messages go at once. `row`: the thread's shell. Unreadable: None.
+async fn held_on_limit(client: &crate::Client, thread: &str, row: &Value) -> Option<String> {
+    let on = row["providerInstanceId"].as_str()?;
+    let head = client.call("t3_thread_read", json!({"threadId":thread,"view":"activity","limit":1,"maxCharsPerItem":1,"runLimit":10})).await.ok()?;
+    let runs = head["recentRuns"].as_array()?;
+    let executed = runs
+        .iter()
+        .filter(|r| r["status"] != "queued" && !(r["status"] == "cancelled" && r["startedAt"].is_null()))
+        .max_by_key(|r| r["ordinal"].as_i64().unwrap_or(0))?;
+    if executed["status"] != "failed" || executed["providerInstanceId"].as_str() != Some(on) {
+        return None;
+    }
+    let run = executed["runId"].as_str()?;
+    let after = head["thread"]["itemCount"].as_i64().map_or(-1, |n| (n - 41).max(-1));
+    let read = client.call("t3_thread_read", json!({"threadId":thread,"view":"activity","limit":40,"maxCharsPerItem":600,"runLimit":1,"afterPosition":after})).await.ok()?;
+    let error = crate::harness::failure_text(read["items"].as_array().map(Vec::as_slice).unwrap_or_default(), Some(run));
+    let view = crate::harness::ThreadView { instance: on.to_owned(), model: String::new(), run: Some(run.to_owned()), state: "failed".into(), error, options: None };
+    // The reset as the limit said it when the run stopped ("resets in 73h 1m" counts from then, not from now): past it,
+    // nothing holds the message any more. A limit that names no reset holds nothing here (T3 decides, as before).
+    let stopped = executed["completedAt"].as_str().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).map_or(now(), |t| t.timestamp_millis());
+    match crate::harness::classify(&view, stopped.max(0) as u64) {
+        Some(crate::harness::Trouble::UsageLimit { reset_ms: Some(reset), .. }) if (reset as i64) > now() => Some(on.to_owned()),
+        _ => None,
+    }
+}
 /// "not found" and the like: the thread no longer exists in T3.
 pub fn gone(error: &str) -> bool {
     let e = error.to_lowercase();
@@ -389,8 +463,34 @@ impl Crew {
     pub fn open(path: &Path, workers: &Arc<Workers>) -> Result<Arc<Self>> {
         let crew = Arc::new(Self { store: CrewStore::open(path)?, workers: Arc::downgrade(workers), deliver: tokio::sync::Mutex::new(()), timing: Mutex::new((WAKE_GRACE_MS, BODY_CHECK_MS, 30_000)) });
         workers.set_crew(crew.clone());
+        // Review 22 Nov N9: a move said ("moving to …") before a restart is asked again, a taken-back one dropped again.
+        if let Err(e) = crew.restore_asks() { eprintln!("t3: asked moves not restored: {e:#}"); }
         Ok(crew)
     }
+    // ---- fix-rest (review 22 Nov N9): an account ask outlives a restart ----
+    fn ask_key(thread: &str) -> String { format!("asked:{thread}") }
+    fn restore_asks(&self) -> Result<()> {
+        let kept: Vec<(String, String)> = self.store.db.lock().unwrap().prepare("SELECT substr(key,7),value FROM meta WHERE key LIKE 'asked:%' AND value<>''")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        for (thread, value) in kept {
+            match serde_json::from_str::<crate::harness::Asked>(&value) {
+                Ok(ask) => crate::harness::ask_move(&thread, ask),
+                Err(_) => crate::harness::drop_move(&thread),
+            }
+        }
+        Ok(())
+    }
+    /// A move the engine made or refused no longer waits in the store.
+    fn forget_settled_asks(&self, mates: &[Mate]) -> Result<()> {
+        for thread in mates.iter().filter_map(|m| m.thread.as_deref()) {
+            let key = Self::ask_key(thread);
+            if self.store.meta(&key)?.is_some_and(|v| v.starts_with('{')) && crate::harness::asked_move(thread).is_none() {
+                self.store.set_meta(&key, "")?;
+            }
+        }
+        Ok(())
+    }
+    // ---- end fix-rest ----
     /// Tests: every schedule comes due `by_ms` earlier.
     #[doc(hidden)]
     pub fn shift_schedules_for_tests(&self, by_ms: i64) {
@@ -431,7 +531,7 @@ impl Crew {
                 let id = self.store.queue(&who, &message, "agent", &format!("tell:{op}"), false)?;
                 self.deliver(id, permit).await
             }
-            "crew_status" => self.status(s("name").as_deref(), a["days"].as_u64()),
+            "crew_status" => self.status(s("name").as_deref(), a["days"].as_u64(), a["replies"].as_u64()),
             "crew_change" => self.change(&a, op, permit).await,
             "crew_schedule" => self.schedule(&a),
             "crew_retire" => self.retire(&s("name").context("name missing")?, s("reason").as_deref(), op, permit).await,
@@ -470,6 +570,26 @@ impl Crew {
                 f
             }
         };
+        // Review 23 Nov: a re-added crewmate keeps its old thread only while T3 still has it unarchived (retiring
+        // archives it): an archived or deleted body would take its messages nowhere, so it starts a fresh one.
+        let mut kept = None;
+        if !fresh && m.thread.is_none() {
+            if let Some(old) = self.store.get(&name)?.and_then(|x| x.thread) {
+                let read = self.w()?.client.call("t3_thread_read", json!({"threadId":old,"limit":1,"maxCharsPerItem":1,"runLimit":1})).await;
+                let dead = match &read {
+                    Ok(r) => r["thread"]["archived"] == true,
+                    Err(e) => gone(&format!("{e:#}")),
+                };
+                if dead {
+                    self.store.db.lock().unwrap().execute("UPDATE crew SET thread=NULL,adopted=0 WHERE name=?", [&name])?;
+                    self.w()?.forget(&old)?;
+                    crate::harness::drop_move(&old);
+                    self.store.record(&name, "event", None, None, &format!("its old thread {old} is archived or gone; a fresh one starts with its next message"))?;
+                } else {
+                    kept = Some(old);
+                }
+            }
+        }
         let mut out = format!(
             "Crewmate {name} {}: {} · {} {}{}.",
             if fresh { "added" } else { "re-added with its history" },
@@ -490,23 +610,61 @@ impl Crew {
                 out.push(' ');
                 out.push_str(&self.deliver(id, permit).await?);
             }
-            None if m.thread.is_none() => out.push_str(" Its thread starts with its first message (crew_tell)."),
+            None if m.thread.is_none() && kept.is_none() => out.push_str(" Its thread starts with its first message (crew_tell)."),
+            None if m.thread.is_none() => out.push_str(&format!(" Its body is still thread {}.", kept.unwrap_or_default())),
             None => {}
         }
         Ok(out)
     }
     /// Makes `thread` the body of `name`: one of Heimdall's tasks from now on.
+    ///
+    /// Bug note 2026-11-22T17-06-10: a move to another thread overwrote the record's thread and left the old body
+    /// followed as a crew task, and a retired crewmate's row could still hold the thread it moved to or from. Now the
+    /// move refuses a thread another active crewmate holds, takes the thread off any retired row (one thread, one
+    /// crewmate), and releases the old body: no longer followed, no move asked for it, nothing routed to it, and free to
+    /// be archived like any other thread.
     async fn adopt(&self, name: &str, thread: &str) -> Result<()> {
         let w = self.w()?;
-        let r = w.client.call("t3_thread_read", json!({"threadId":thread,"limit":1,"maxCharsPerItem":1,"runLimit":1})).await?;
         let m = self.store.need(name)?;
+        if let Some(other) = self.store.crewmate_of(thread)?.filter(|o| !o.eq_ignore_ascii_case(&m.name)) {
+            bail!("CREW_THREAD: {thread} is already {other}'s thread");
+        }
+        let r = w.client.call("t3_thread_read", json!({"threadId":thread,"limit":1,"maxCharsPerItem":1,"runLimit":1})).await?;
         let title = r["thread"]["title"].as_str().map(str::to_owned).unwrap_or_else(|| format!("{TITLE_PREFIX}{name}"));
         w.adopt_thread(&r["thread"], m.folder.as_deref().unwrap_or(""), &title)?;
-        let db = self.store.db.lock().unwrap();
-        db.execute("UPDATE crew SET thread=?,adopted=1,provider=?,checked_ms=? WHERE name=?", params![thread, r["thread"]["providerInstanceId"].as_str(), now(), m.name])?;
-        drop(db);
+        let retired: Vec<String> = {
+            let db = self.store.db.lock().unwrap();
+            let names = db
+                .prepare("SELECT name FROM crew WHERE thread=?1 AND name!=?2 AND retired_ms IS NOT NULL")?
+                .query_map(params![thread, m.name], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?;
+            db.execute("UPDATE crew SET thread=NULL,adopted=0 WHERE thread=?1 AND name!=?2 AND retired_ms IS NOT NULL", params![thread, m.name])?;
+            db.execute("UPDATE crew SET thread=?,adopted=1,provider=?,checked_ms=? WHERE name=?", params![thread, r["thread"]["providerInstanceId"].as_str(), now(), m.name])?;
+            names
+        };
+        for old in &retired {
+            self.store.record(old, "event", None, None, &format!("thread {thread} is {}'s body now", m.name))?;
+        }
         self.store.record(&m.name, "event", None, None, &format!("thread {thread} is its body"))?;
+        if let Some(old) = m.thread.as_deref().filter(|o| *o != thread) {
+            self.release(&m.name, old)?;
+        }
         Ok(())
+    }
+    /// `old` is no longer `name`'s body (it moved to another thread): Heimdall stops following it as a crew task, any
+    /// move asked for it is taken back, and nothing is routed to it. The thread itself stays in T3, to be archived.
+    fn release(&self, name: &str, old: &str) -> Result<()> {
+        // Still another active crewmate's body (two rows on one thread from before this fix): theirs, kept.
+        if self.store.crewmate_of(old)?.is_some() {
+            return Ok(());
+        }
+        self.w()?.forget(old)?;
+        crate::harness::drop_move(old);
+        if self.store.meta(&Self::ask_key(old))?.is_some() {
+            self.store.set_meta(&Self::ask_key(old), "dropped")?;
+        }
+        eprintln!("t3: crewmate {name} moved off thread {old}; the old thread is released");
+        self.store.record(name, "event", None, None, &format!("released its old thread {old}"))
     }
     /// The standing words above a new thread's first message.
     fn intro(&self, m: &Mate) -> String {
@@ -578,6 +736,19 @@ impl Crew {
             if w.task_row(&thread)?.is_none() {
                 w.adopt_thread(&row, m.folder.as_deref().unwrap_or(""), row["title"].as_str().unwrap_or(&format!("{TITLE_PREFIX}{name}")))?;
             }
+            // ---- night1126 crew-switchover (bug notes 2026-11-24T08-10-45, 08-06-35) ----
+            // A thread whose last turn stopped on a usage limit: T3 holds every message sent to it behind that turn
+            // (its queue waits for the limit to reset on that account), where the user saw "could not send queued message"
+            // and nobody could send it. The message waits in the inbox instead, while the harness engine moves the
+            // thread to an account with quota; it goes on the first pass after the move (or after the reset).
+            // Archived too (review 26 Nov): an idle crew thread may now be archived, and reopening one whose last turn
+            // stopped on a limit would send straight into T3's held queue again.
+            if !row["activeRunId"].is_string() && matches!(row["status"].as_str(), Some("failed" | "queued")) {
+                if let Some(account) = held_on_limit(&w.client, &thread, &row).await {
+                    bail!("{HELD_ON_LIMIT}{}", crate::harness::name(&account));
+                }
+            }
+            // ---- end night1126 crew-switchover ----
             let how = if row["archived"] == true {
                 "reopened its archived thread and started a turn"
             } else if row["activeRunId"].is_string() {
@@ -611,6 +782,11 @@ impl Crew {
                 self.store.record(&name, "in", Some(&source), run.as_deref(), &text)?;
                 Ok(line)
             }
+            // night1126 crew-switchover: held behind a usage limit is no failed try; it goes once the thread moved.
+            Err(e) if format!("{e:#}").starts_with(HELD_ON_LIMIT) => {
+                let account = format!("{e:#}")[HELD_ON_LIMIT.len()..].to_owned();
+                Ok(format!("Held for {name}: its last turn stopped on {account}'s usage limit, and T3 would only queue this behind it. It stays in {name}'s inbox and goes as soon as Heimdall has moved {name} to an account with quota (or the limit resets)."))
+            }
             Err(e) => {
                 let attempts = attempts + 1;
                 let error = one_line(&format!("{e:#}"), 300);
@@ -633,6 +809,13 @@ impl Crew {
     async fn start(&self, m: &Mate, id: i64, message: &str, permit: &DeliveryPermit) -> Result<(String, Option<String>)> {
         let w = self.w()?;
         let base = format!("crew-start:{id}:{}", m.lost.as_deref().unwrap_or("first"));
+        // night1202 persona-crew (bug note 2026-12-01T22-24-23): a start that failed before its account was set goes
+        // again as a new operation on that account; the old one's record would refuse the changed target
+        // (REPLAY_CONFLICT).
+        let base = match self.store.meta(&Self::start_key(m))?.filter(|v| !v.is_empty()) {
+            Some(account) => format!("{base}:on:{account}"),
+            None => base,
+        };
         // The brief is composed once per start and kept with the message: a retry sends the very same launch, so its
         // operation record (`prepare`) recognises it instead of refusing changed arguments.
         let kept: Option<(String, i64)> = self
@@ -640,8 +823,9 @@ impl Crew {
             .db
             .lock()
             .unwrap()
-            .query_row("SELECT composed,composed_ms FROM inbox WHERE id=? AND composed LIKE ?", params![id, format!("{base}%")], |r| Ok((r.get(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0))))
-            .optional()?;
+            .query_row("SELECT composed,composed_ms FROM inbox WHERE id=? AND composed IS NOT NULL", params![id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0))))
+            .optional()?
+            .filter(|(k, _)| k.split_once('\n').is_some_and(|(op, _)| same_start(op, &base)));
         let (op, task, since) = match kept.as_ref().and_then(|(k, ms)| k.split_once('\n').map(|(o, t)| (o.to_owned(), t.to_owned(), *ms))) {
             Some(k) => k,
             None => {
@@ -681,11 +865,16 @@ impl Crew {
         if !m.effort.is_empty() {
             target["options"] = json!({"effort":m.effort});
         }
+        // n1122/misc (bug note 2026-11-20T09-01-25): a thread-less crewmate starts where crew_change put it; any other
+        // still starts where the quota says (`workers::selection`).
+        let start = self.store.meta(&Self::start_key(m))?.filter(|v| !v.is_empty());
+        if let Some(account) = &start { target["providerInstanceId"] = json!(account); }
         let mut a = json!({"task":task,"title":format!("{TITLE_PREFIX}{}", m.name),"target":target});
         if let Some(f) = &m.folder {
             a["path"] = json!(f);
         }
         w.execute_inner("delegate_task", a, &op, permit).await?;
+        if start.is_some() { self.store.set_meta(&Self::start_key(m), "")?; }
         let thread = w.op_result(&op)?.and_then(|r| r["task_id"].as_str().map(str::to_owned)).context("the new thread's id was not recorded")?;
         let row = w.task_row(&thread)?;
         let db = self.store.db.lock().unwrap();
@@ -707,8 +896,18 @@ impl Crew {
         self.store.record(name, "event", None, None, &format!("lost thread {thread}: {why}"))
     }
     /// Called by `Workers` with each finished run of a crew thread, before its notice: recorded, and true when the
-    /// agent is not told now (a routine result, or a first failure the next pass resumes).
-    pub fn on_result(&self, thread: &str, run: &str, state: &str, reply: Option<&str>, still: Option<&str>, carried: &[String]) -> bool {
+    /// agent is not told now (a routine result, an interim turn, or a first failure the next pass resumes).
+    ///
+    /// `interim`: T3 itself started the run (a "notification", "activity" or "t3" start in `Workers`' `run_starts`,
+    /// not a message), and its reply and every carried turn's are only interim waiting lines. Bug note 2026-11-15T22-53-59: between 22:23 and 22:54 on 15 Nov the Heimdall app crewmate
+    /// ended six turns T3 itself started (a sub-agent or command finished) with "Still waiting on the crew island
+    /// branch; nothing else to act on." or "Nothing has changed.", each a notice that woke the agent, even after it was
+    /// told to stay silent. No open work was listed for those turns, so open-work detection could not hold them. The
+    /// signal used is the run's start plus its reply: a turn no message started, whose reply is only an interim waiting
+    /// line (`text::interim`), answers nobody and is news to nobody, so it goes into the crew's history (the digest)
+    /// only. A turn a message started always answers it, and a self-started turn with a real report, a question or a
+    /// staged build still wakes the agent.
+    pub fn on_result(&self, thread: &str, run: &str, state: &str, reply: Option<&str>, still: Option<&str>, carried: &[String], interim: bool) -> bool {
         let r = (|| -> Result<bool> {
             let Some(name) = self.store.crewmate_of(thread)? else { return Ok(false) };
             let (source, retry) = self.store.run_source(thread, run)?;
@@ -719,6 +918,10 @@ impl Crew {
                 db.execute("UPDATE crew SET last_state=?,last_ms=?,last_result=COALESCE(?,last_result) WHERE name=?", params![state, now(), reply.map(|r| cut(r, HISTORY_TEXT)), name])?;
             }
             let m = self.store.need(&name)?;
+            if interim && state == "completed" {
+                eprintln!("t3: crewmate {name}'s interim turn {run} goes to the digest only");
+                return Ok(true);
+            }
             // Earlier turns this notice carries: if any answers the agent, the notice goes to the agent whole.
             for c in carried.iter().filter(|c| c.as_str() != run) {
                 if !QUIET_SOURCES.contains(&self.store.run_source(thread, c)?.0.as_str()) {
@@ -728,6 +931,10 @@ impl Crew {
             Ok(match state {
                 // A usage limit or a sign-in failure has its own handling (the account move, the sign-in retry).
                 "failed" | "interrupted" if reply.and_then(|r| r.lines().next()).is_some_and(|l| crate::failover::usage_limit(l).is_some() || crate::text::auth_failure(l).is_some()) => false,
+                // ---- t3native ---- every harness's limit, as the relay-only harness engine reads it (`harness::classify`:
+                // Codex, Grok, a spent balance): the engine moves the thread, so no resume lands on the spent account
+                // (review r3, neon S6).
+                "failed" | "interrupted" if cfg!(feature = "relay-only") && reply.is_some_and(|r| r.lines().any(|l| crate::harness::usage_limit(l).is_some()) || agent::limits::parse(r, now() as u64).is_some()) => false,
                 "failed" | "interrupted" if !retry && m.retired_ms.is_none() => {
                     let db = self.store.db.lock().unwrap();
                     db.execute("UPDATE crew SET resume_run=?,resume_state=? WHERE name=?", params![run, state, name])?;
@@ -748,6 +955,7 @@ impl Crew {
         let w = self.w()?;
         let (grace, body_check, _) = *self.timing.lock().unwrap();
         let mates = self.store.all(false)?;
+        self.forget_settled_asks(&mates)?;
         // Threads named but not adopted yet (an import, a failed adoption).
         for m in mates.iter().filter(|m| m.thread.is_some() && !m.adopted) {
             let thread = m.thread.clone().unwrap();
@@ -765,10 +973,41 @@ impl Crew {
                 }
             }
         }
+        // ---- night1201 network (bug note 2026-11-30T16-06-00) ---- while a crewmate's provider's host is down nothing
+        // goes into its thread (no resume, no inbox message, no wake): each would fail on it. It waits, and goes on at
+        // the first pass once the host answers again (the watcher wakes the harness engine; this pass follows). Review
+        // 1201 #1: per crewmate, by its own provider; schedules still fire into the inbox, which keeps them.
         // A turn that failed or was interrupted: resumed once, with one notice.
-        for m in &mates {
+        for m in mates.iter().filter(|m| !offline(m.provider.as_deref())) {
             let resume: Option<(String, String)> = self.store.db.lock().unwrap().query_row("SELECT resume_run,resume_state FROM crew WHERE name=? AND resume_run IS NOT NULL", [&m.name], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
             let (Some((run, state)), Some(thread)) = (resume, m.thread.clone()) else { continue };
+            // ---- t3native ---- T3's own record of the turn decides, not only its reply: a limit in its error items is
+            // the harness engine's to move, so the crew does not resume it on the spent account (review r3, neon S6).
+            // An unreadable thread is looked at again on the next pass.
+            if cfg!(feature = "relay-only") {
+                match crate::harness::read_view(&w.client, &thread).await {
+                    Ok(v) if match crate::harness::classify(&v, now() as u64) {
+                        Some(crate::harness::Trouble::UsageLimit { .. }) => true,
+                        // Bug note 2026-11-22T13-30-45: a sign-in failure is the engine's as well. Review 23 Nov: the
+                        // engine retries a crewmate's first one where it is after `workers::AUTH_RETRY_MS` (as a task's)
+                        // and moves it only once the account is dead, so the crew never resumes it at once itself.
+                        Some(crate::harness::Trouble::Failed { text, .. }) => crate::text::auth_failure(&text).is_some(),
+                        None => false,
+                    } => {
+                        self.store.set(&m.name, "resume_run", rusqlite::types::Value::Null)?;
+                        self.store.record(&m.name, "event", None, Some(&run), "its turn stopped on a usage limit; Heimdall's harness engine moves it rather than resume it there")?;
+                        continue;
+                    }
+                    Err(e) => {
+                        eprintln!("t3: crewmate {}'s stopped turn not resumed yet ({e:#})", m.name);
+                        continue;
+                    }
+                    // ---- night1201 network ---- a turn that failed on a network drop keeps its resume until the host
+                    // answers after it; no account is marked and nothing moves.
+                    Ok(v) if waits_for_network(&v, m.last_ms.unwrap_or_else(now) as u64, agent::net::for_name(&v.instance), now() as u64) => continue,
+                    Ok(_) => {}
+                }
+            }
             let (source, _) = self.store.run_source(&thread, &run)?;
             let note = format!("Heimdall: your last turn ended {state} before it finished (a restart, a crash or a provider error). Carry on from where you left off. First check whether background jobs or sub-tasks you had started still run, and restart any that died.");
             let id = self.store.queue(&m.name, &note, &source, &format!("resume:{thread}:{run}"), true)?;
@@ -796,7 +1035,9 @@ impl Crew {
             };
         }
         // The inbox: whatever has not gone yet.
+        let offline_mates: std::collections::HashSet<String> = self.store.all(false)?.into_iter().filter(|m| offline(m.provider.as_deref())).map(|m| m.name).collect();
         for (id, name, _) in self.store.pending()? {
+            if offline_mates.contains(&name) { continue; }
             permit.check()?;
             if let Err(e) = self.deliver(id, permit).await {
                 eprintln!("t3: crew message {id} to {name} not delivered: {e:#}");
@@ -804,10 +1045,19 @@ impl Crew {
         }
         // Sub-job wakes: the crewmate waited on its sub-agents or background commands; they ended and nothing woke it.
         for m in self.store.all(false)? {
+            if offline(m.provider.as_deref()) { continue; }
             let Some(thread) = m.thread.clone().filter(|_| m.adopted) else { continue };
-            let open = w.open_work(&thread)?;
             let row = w.task_row(&thread)?;
             let (run, status) = row.as_ref().map(|r| (r.0.clone(), r.1.clone())).unwrap_or_default();
+            // night1126 crew-switchover (bug note 2026-11-24T08-06-35): a crewmate waiting on its sub-jobs is waiting
+            // only on those T3 still runs; ones that failed, stopped on a usage limit or were archived have ended.
+            let waits: bool = self.store.db.lock().unwrap().query_row("SELECT waiting IS NOT NULL FROM crew WHERE name=?", [&m.name], |r| r.get(0))?;
+            if waits && !crate::threads::ACTIVE.contains(&status.as_str()) {
+                if let Err(e) = w.settle_dead_children(&thread).await {
+                    eprintln!("t3: crewmate {}'s sub-jobs not checked in T3: {e:#}", m.name);
+                }
+            }
+            let open = w.open_work(&thread)?;
             let waiting: Option<(String, Option<String>, Option<i64>)> = self.store.db.lock().unwrap().query_row("SELECT waiting,waiting_run,waiting_clear_ms FROM crew WHERE name=? AND waiting IS NOT NULL", [&m.name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
             if !open.is_empty() {
                 // Work a running turn waits on inside itself is the turn's own business; only a turn that ended with
@@ -885,12 +1135,38 @@ impl Crew {
             _ => "idle".into(),
         }
     }
-    /// `crew_status`: the crew in one line each with what happened since the agent last looked, or one crewmate.
-    fn status(&self, name: Option<&str>, days: Option<u64>) -> Result<String> {
+    /// The crew at a glance for the Crew island: each active crewmate in crew order with its role,
+    /// its state as one of `GLANCE_STATES`, its next schedule and its last result. Read-only: the store and the task
+    /// rows, no T3 call.
+    pub fn glance(&self) -> Result<Vec<Glance>> {
+        let w = self.w().ok();
+        let next: std::collections::HashMap<String, i64> =
+            self.store.all_schedules()?.into_iter().fold(Default::default(), |mut m, (name, _, _, _, at)| {
+                m.entry(name.to_lowercase()).or_insert(at);
+                m
+            });
+        let mut out = vec![];
+        for m in self.store.all(false)? {
+            let status = m.thread.as_deref().and_then(|t| w.as_ref().and_then(|w| w.task_row(t).ok().flatten())).map(|r| r.1);
+            let sub_jobs = self.store.text_col(&m.name, "waiting")?.is_some();
+            out.push(Glance {
+                state: glance_state(&m, status.as_deref(), sub_jobs).into(),
+                next_ms: next.get(&m.name.to_lowercase()).copied(),
+                last: m.last_result.as_deref().map(|r| one_line(r, 600)),
+                name: m.name,
+                role: one_line(&m.role, 200),
+            });
+        }
+        Ok(out)
+    }
+    /// `crew_status`: the crew in one line each with what happened since the agent last looked, or one crewmate: its
+    /// latest `replies` (1 to 5, default 1) first, newest first, each up to `MESSAGE_CHARS`, then its record.
+    fn status(&self, name: Option<&str>, days: Option<u64>, replies: Option<u64>) -> Result<String> {
         if let Some(name) = name {
             let m = self.store.need(name)?;
-            let mut out = format!("{} · {} · {}", m.name, self.state(&m), m.role);
-            out.push_str(&format!("\nModel: {} {}{}", m.model, m.effort, m.provider.as_deref().map(|p| format!(" on {p}")).unwrap_or_default()));
+            let mut out = self.reply_lines(&m, replies.unwrap_or(1).clamp(1, 5) as usize)?;
+            out.push_str(&format!("{} · {} · {}", m.name, self.state(&m), m.role));
+            out.push_str(&format!("\nModel: {} {}\nAccount: {}", m.model, m.effort, Self::account_words(&m)));
             if let Some(f) = &m.folder {
                 out.push_str(&format!("\nFolder: {f}"));
             }
@@ -905,11 +1181,8 @@ impl Crew {
             if pending > 0 {
                 out.push_str(&format!("\nInbox: {pending} not delivered yet"));
             }
-            if let Some(r) = &m.last_result {
-                out.push_str(&format!("\nLast result ({}, {}):\n{}", m.last_state.as_deref().unwrap_or("?"), m.last_ms.map(clock).unwrap_or_default(), cut(r, 4000)));
-            }
             let since = days.map(|d| now() - (d.min(60) as i64) * 86_400_000).unwrap_or(0);
-            let lines = self.store.history_lines(&m.name, since, if days.is_some() { 200 } else { 10 })?;
+            let lines = self.store.history_lines(&m.name, since, if days.is_some() { 200 } else { 5 })?;
             if !lines.is_empty() {
                 out.push_str(&format!("\nHistory{}:\n{}", days.map(|d| format!(" (last {d} days)")).unwrap_or_default(), lines.join("\n")));
             }
@@ -920,7 +1193,7 @@ impl Crew {
             return Ok("No crewmates yet; add one with crew_add.".into());
         }
         let seen: i64 = self.store.meta("seen_ms")?.and_then(|v| v.parse().ok()).unwrap_or(0);
-        let mut out = vec!["name · state · role · model · since you last looked:".to_owned()];
+        let mut out = vec!["name · state · role · model · account · since you last looked:".to_owned()];
         for m in &mates {
             let (ins, routine, outs): (i64, i64, i64) = self.store.db.lock().unwrap().query_row(
                 "SELECT SUM(kind='in'),SUM(kind='in' AND source IN ('local','schedule')),SUM(kind='out') FROM history WHERE name=? AND ms>?",
@@ -933,7 +1206,7 @@ impl Crew {
                 let last = m.last_result.as_deref().filter(|_| m.last_ms.is_some_and(|l| l > seen)).map(|r| format!("; last: {}", one_line(r, 160))).unwrap_or_default();
                 format!("{ins} in ({routine} routine), {outs} results{last}")
             };
-            out.push(format!("{} · {} · {} · {} {} · {since}", m.name, self.state(m), one_line(&m.role, 80), m.model, m.effort));
+            out.push(format!("{} · {} · {} · {} {} · {} · {since}", m.name, self.state(m), one_line(&m.role, 80), m.model, m.effort, Self::account_words(m)));
         }
         let schedules = self.store.all_schedules()?;
         if let Some((name, _, every, _, next)) = schedules.first() {
@@ -942,11 +1215,68 @@ impl Crew {
         self.store.set_meta("seen_ms", &now().to_string())?;
         Ok(out.join("\n"))
     }
+    /// `crew_status`'s replies block: "Latest reply (<when> · <state>):" and the text, then earlier ones, each cut at
+    /// `MESSAGE_CHARS` with how to read on; empty when the crewmate has not answered yet.
+    fn reply_lines(&self, m: &Mate, n: usize) -> Result<String> {
+        let mut rows = self.store.replies(&m.name, n)?;
+        if rows.is_empty() {
+            // A crewmate from before results were kept in its history: its last result.
+            if let (Some(r), Some(ms)) = (&m.last_result, m.last_ms) {
+                rows.push((ms, format!("{}: {r}", m.last_state.as_deref().unwrap_or("completed"))));
+            }
+        }
+        let mut out = String::new();
+        for (i, (ms, text)) in rows.iter().enumerate() {
+            let (state, reply) = match text.split_once(": ") {
+                Some((state, reply)) if state.len() <= 80 && !state.contains('\n') => (state, reply),
+                _ if text.len() <= 80 && !text.contains('\n') => (text.as_str(), ""),
+                _ => ("", text.as_str()),
+            };
+            let when = [clock(*ms), state.to_owned()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+            let (kept, cut) = crate::threads::first_chars(reply.trim(), crate::threads::MESSAGE_CHARS);
+            let body = if reply.trim().is_empty() { "(no reply text)" } else { kept.trim_end() };
+            out.push_str(&format!("{} reply ({when}):\n{body}\n", if i == 0 { "Latest" } else { "Earlier" }));
+            if cut {
+                let on = match &m.thread {
+                    Some(t) => format!("t3_thread_read {{threadId: \"{t}\"}}"),
+                    None => "the crewmate's thread in T3".to_owned(),
+                };
+                out.push_str(&format!("… cut at {} characters; read on: {on}\n", crate::threads::thousands(crate::threads::MESSAGE_CHARS)));
+            }
+            out.push('\n');
+        }
+        Ok(out)
+    }
     /// `crew_change`: re-brief, move to a model, point at another thread, pause or resume.
     async fn change(&self, a: &Value, op: &str, permit: &DeliveryPermit) -> Result<String> {
         let s = |k: &str| a[k].as_str().map(str::trim).filter(|v| !v.is_empty()).map(str::to_owned);
+        // n1122/misc (bug note 2026-11-20T09-01-25): name "all" moves every active crewmate to an account.
+        if s("name").is_some_and(|n| n.eq_ignore_ascii_case("all")) && self.store.get("all")?.is_none() {
+            let account = s("account").context("name all takes only account: the T3 provider instance to move every crewmate to")?;
+            ensure!(["role", "brief", "folder", "model", "effort", "thread"].iter().all(|k| s(k).is_none()) && a["paused"].is_null(),
+                "name all takes only account; change role, brief, folder, model, effort, thread or paused one crewmate at a time");
+            let mates = self.store.all(false)?;
+            ensure!(!mates.is_empty(), "No crewmates yet; add one with crew_add.");
+            let target = self.account_target(&account).await?;
+            // Every one is checked before any is moved.
+            for m in &mates { Self::can_run(m, &target, None)?; }
+            let lines: Vec<String> = mates.iter().map(|m| self.move_account(m, &target, None, None)).collect::<Result<_>>()?;
+            return Ok(lines.join("\n"));
+        }
         let m = self.store.need(&s("name").context("name missing")?)?;
         ensure!(m.retired_ms.is_none(), "CREW_RETIRED: {} is retired; crew_add brings it back", m.name);
+        // Bug note 2026-11-22T13-30-45: model "claudeAgent_2/claude-opus-5-5" was stored as a model name on
+        // the old account. An account written in front of the model is the account.
+        let (account_arg, model_arg) = self.split_model(s("account"), s("model")).await?;
+        // n1122/misc: an account is checked before anything is changed.
+        let target = match account_arg.clone() {
+            Some(account) => {
+                let target = self.account_target(&account).await?;
+                Self::can_run(&m, &target, model_arg.as_deref())?;
+                Some(target)
+            }
+            None => None,
+        };
         let mut done = vec![];
         let mut rebrief = vec![];
         if let Some(role) = s("role") {
@@ -969,11 +1299,12 @@ impl Crew {
             self.store.set(&m.name, "paused", (p as i64).into())?;
             done.push(if p { "paused" } else { "unpaused" });
         }
-        let (model, effort) = (s("model"), s("effort"));
+        let (model, effort) = (model_arg.clone(), s("effort"));
         if model.is_some() || effort.is_some() {
             let model = model.unwrap_or(m.model.clone());
             let effort = effort.unwrap_or(m.effort.clone());
-            if let (Some(thread), Some(provider)) = (m.thread.as_deref(), m.provider.as_deref()) {
+            // With an account they go with the engine's move: the thread's present account may not offer that model.
+            if let (Some(thread), Some(provider), None) = (m.thread.as_deref(), m.provider.as_deref(), &target) {
                 let selection = json!({"instanceId":provider,"model":model,"options":{"effort":effort}});
                 self.w()?.execute_inner("t3_call", json!({"tool":"t3_thread_configure","args":{"threadId":thread,"modelSelection":selection}}), &format!("crew-model:{op}"), permit).await?;
             }
@@ -985,9 +1316,53 @@ impl Crew {
             self.adopt(&m.name, &thread).await?;
             done.push("thread");
         }
-        ensure!(!done.is_empty(), "nothing to change: give role, brief, folder, model, effort, thread or paused");
-        self.store.record(&m.name, "event", None, None, &format!("changed: {}", done.join(", ")))?;
-        let mut out = format!("{}: changed {}.", m.name, done.join(", "));
+        // night1126 crew-switchover (bug note 2026-11-24T08-10-45): a message stuck in its thread's queue.
+        let mut queue_line = None;
+        if let Some(q) = s("queued") {
+            queue_line = Some(self.queued(&m, &q, op, permit).await?);
+            done.push("queued");
+        }
+        // n1122/misc (bug note 2026-11-20T09-01-25): the account, after a thread change so the move takes the new one.
+        let mut moving = None;
+        let mut waiting = vec![];
+        if let Some(target) = &target {
+            let m = self.store.need(&m.name)?;
+            moving = Some(self.move_account(&m, target, model_arg.clone(), s("effort"))?);
+            done.push("account");
+            // ---- night1202 persona-crew ---- bug note 2026-12-01T22-24-23: "Passport OCR" was given its account with
+            // crew_change at 22:22, but its first brief (queued when the start failed) waited for its retry time until a
+            // crew_tell at 22:24. A thread-less crewmate's waiting messages go at once on the account it was given.
+            if m.thread.is_none() {
+                let ids: Vec<i64> = self.store.db.lock().unwrap()
+                    .prepare("SELECT id FROM inbox WHERE name=? AND state='pending' ORDER BY id")?
+                    .query_map([&m.name], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+                for id in ids {
+                    self.store.db.lock().unwrap().execute("UPDATE inbox SET next_try_ms=0 WHERE id=?", [id])?;
+                    waiting.push(self.deliver(id, permit).await?);
+                }
+            }
+            // ---- end night1202 persona-crew ----
+        }
+        ensure!(!done.is_empty(), "nothing to change: give role, brief, folder, model, effort, thread, account, paused or queued");
+        if done != ["account"] && done != ["queued"] {
+            self.store.record(&m.name, "event", None, None, &format!("changed: {}", done.join(", ")))?;
+        }
+        if let (Some(line), ["queued"]) = (&queue_line, done.as_slice()) {
+            return Ok(line.clone());
+        }
+        let mut out = match &moving {
+            Some(line) if done == ["account"] => line.clone(),
+            Some(line) => format!("{}: changed {}. {line}", m.name, done.iter().filter(|d| **d != "account").copied().collect::<Vec<_>>().join(", ")),
+            None => format!("{}: changed {}.", m.name, done.join(", ")),
+        };
+        if let Some(line) = queue_line {
+            out.push(' ');
+            out.push_str(&line);
+        }
+        for line in waiting {
+            out.push(' ');
+            out.push_str(&line);
+        }
         if !rebrief.is_empty() {
             let note = format!("Heimdall changed your standing orders: {}.", rebrief.join("; "));
             let id = self.store.queue(&m.name, &note, "agent", &format!("rebrief:{op}"), false)?;
@@ -996,6 +1371,156 @@ impl Crew {
         }
         Ok(out)
     }
+    // ---- night1126 crew-switchover: a crewmate's queued messages (bug note 2026-11-24T08-10-45) ----
+    /// At 08:08 on 24 Nov the relay's recovery brief to EU4 sat in its thread's queue behind a turn that had failed on
+    /// the spent account; t3_queue promote_to_steer and cancel were refused (CREW_THREAD) and the user could not send it
+    /// either. `crew_change queued`: `steer` sends every queued message of the crewmate's thread now (into its running
+    /// turn, else through its inbox as a new message, which waits for a move when a usage limit holds the thread);
+    /// `cancel` takes them back. Each is recorded in its history.
+    async fn queued(&self, m: &Mate, how: &str, op: &str, permit: &DeliveryPermit) -> Result<String> {
+        ensure!(matches!(how, "steer" | "cancel"), "queued: steer (send its queued messages now) or cancel (take them back)");
+        let thread = m.thread.clone().with_context(|| format!("{} has no thread, so nothing of it is queued", m.name))?;
+        let w = self.w()?;
+        let list = w.client.call("t3_queue", json!({"action":"list","threadId":thread,"limit":100})).await?;
+        let items: Vec<(String, String, bool)> = list["items"].as_array().into_iter().flatten()
+            .filter_map(|i| Some((i["queuedRunId"].as_str()?.to_owned(), i["text"].as_str().unwrap_or("").to_owned(), i["truncated"] == true)))
+            .collect();
+        if items.is_empty() {
+            return Ok(format!("{}: nothing is queued on its thread.", m.name));
+        }
+        let shell = w.client.call("t3_thread_read", json!({"threadId":thread,"limit":1,"maxCharsPerItem":1,"runLimit":1})).await?;
+        let active = shell["thread"]["activeRunId"].as_str().map(str::to_owned);
+        let mut lines = vec![];
+        for (run, text, truncated) in items {
+            // Keyed by the queued run: a retry after a partial failure finds the handled ones gone (review of night1126).
+            let key = format!("crew-queue:{op}:{run}");
+            match (how, &active) {
+                ("cancel", _) => {
+                    w.execute_inner("t3_call", json!({"tool":"t3_queue","args":{"action":"cancel","threadId":thread,"queuedRunId":run}}), &key, permit).await?;
+                    self.store.record(&m.name, "event", None, Some(&run), &format!("queued message taken back: {}", one_line(&text, 300)))?;
+                    lines.push(format!("took back queued run {run}"));
+                }
+                (_, Some(target)) => {
+                    w.execute_inner("t3_call", json!({"tool":"t3_queue","args":{"action":"promote_to_steer","threadId":thread,"queuedRunId":run,"targetRunId":target}}), &key, permit).await?;
+                    self.store.record(&m.name, "event", None, Some(target), &format!("queued message sent into its running turn: {}", one_line(&text, 300)))?;
+                    lines.push(format!("sent queued run {run} into its running turn"));
+                }
+                _ => {
+                    // No turn to steer: taken out of T3's queue and sent again as a message of its own.
+                    let whole = if truncated {
+                        w.client.call("t3_queue", json!({"action":"read","threadId":thread,"queuedRunId":run})).await?["text"].as_str().unwrap_or(&text).to_owned()
+                    } else {
+                        text.clone()
+                    };
+                    // In the inbox before it leaves T3's queue: a crash between the two never loses it.
+                    let id = self.store.queue(&m.name, crate::workers::unmarked(&whole), "agent", &format!("{key}:again"), false)?;
+                    w.execute_inner("t3_call", json!({"tool":"t3_queue","args":{"action":"cancel","threadId":thread,"queuedRunId":run}}), &key, permit).await?;
+                    lines.push(self.deliver(id, permit).await?);
+                }
+            }
+        }
+        Ok(format!("{}: {}.", m.name, lines.join("; ")))
+    }
+    // ---- end night1126 crew-switchover ----
+    // ---- n1122/misc: a crewmate's account (bug note 2026-11-20T09-01-25) ----
+    /// The T3 provider `account` names, as T3 lists it now; a wrong id answers with the ones it can be.
+    async fn account_target(&self, account: &str) -> Result<crate::harness::Provider> {
+        ensure!(crate::harness::has_engine(), "{ACCOUNT_NEEDS_ENGINE}");
+        let providers = crate::harness::providers_of(&self.w()?.client.call("orchestrator_capabilities", json!({})).await?);
+        providers.iter().find(|p| p.instance == account && p.enabled && !p.models.is_empty()).cloned().with_context(|| {
+            let ids: Vec<&str> = providers.iter().filter(|p| p.enabled && !p.models.is_empty()).map(|p| p.instance.as_str()).collect();
+            format!("account: T3 has no enabled provider instance id {account:?}; it has {}", ids.join(", "))
+        })
+    }
+    /// `model` as `<provider instance>/<model>` (bug note 2026-11-22T13-30-45): the account and the model apart. A model
+    /// id with a slash of its own (no T3 provider instance in front) is left as it is.
+    async fn split_model(&self, account: Option<String>, model: Option<String>) -> Result<(Option<String>, Option<String>)> {
+        let Some((inst, rest)) = model.as_deref().and_then(|m| m.split_once('/')).map(|(i, r)| (i.trim().to_owned(), r.trim().to_owned())) else {
+            return Ok((account, model));
+        };
+        let looks = crate::harness::is_claude(&inst) || inst.starts_with("codex") || inst.starts_with("grok") || account.as_deref() == Some(inst.as_str());
+        let listed = !looks && crate::harness::has_engine() && self.account_target(&inst).await.is_ok();
+        if !looks && !listed {
+            return Ok((account, model));
+        }
+        ensure!(!rest.is_empty(), "model: {inst}/ names no model; give the model id alone and the account as account");
+        if let Some(a) = account.as_deref().filter(|a| *a != inst) {
+            bail!("model: {inst}/{rest} names account {inst}, but account is {a}; give the model id alone and the account as account");
+        }
+        Ok((Some(inst), Some(rest)))
+    }
+    /// A named model must be one the account offers; so must a thread-less crewmate's, which starts there with it.
+    fn can_run(m: &Mate, to: &crate::harness::Provider, model: Option<&str>) -> Result<()> {
+        if let Some(model) = model.or(Some(m.model.as_str()).filter(|v| m.thread.is_none() && !v.is_empty())) {
+            ensure!(to.models.iter().any(|v| v == model), "account: {} does not offer {model} for {}; it offers {}", to.instance, m.name, to.models.join(", "));
+        }
+        Ok(())
+    }
+    /// The meta key of the account a thread-less crewmate was told to start on.
+    fn start_key(m: &Mate) -> String { format!("account:{}", m.name.to_lowercase()) }
+    /// Moves `m` to `to` (another Claude account such as `claudeAgent_2`, or another harness). A crewmate
+    /// with a thread is moved in place by the harness engine (`harness::ask_move`: journaled, once its turn and its
+    /// sub-agents or background commands end); one without a thread starts there. One line for the reply.
+    fn move_account(&self, m: &Mate, to: &crate::harness::Provider, model: Option<String>, effort: Option<String>) -> Result<String> {
+        let account = to.instance.as_str();
+        let shown = crate::harness::name(account);
+        let Some(thread) = m.thread.as_deref() else {
+            self.store.set_meta(&Self::start_key(m), account)?;
+            self.store.set(&m.name, "provider", account.to_owned().into())?;
+            self.store.record(&m.name, "event", None, None, &format!("account: starts on {account}"))?;
+            return Ok(format!("{}: has no thread yet; it starts on {shown} ({account}).", m.name));
+        };
+        if m.provider.as_deref() == Some(account) && model.is_none() && effort.is_none() && crate::harness::asked_move(thread).is_none() {
+            return Ok(format!("{}: already on {shown} ({account}).", m.name));
+        }
+        let ask = crate::harness::Asked { instance: account.to_owned(), model, effort, at_ms: now() as u64 };
+        let kept = serde_json::to_string(&ask)?;
+        crate::harness::ask_move(thread, ask);
+        self.store.set_meta(&Self::ask_key(thread), &kept)?;
+        self.store.record(&m.name, "event", None, None, &format!("account: moving to {account}"))?;
+        Ok(format!("{}: moving from {} to {shown} ({account}) through the harness engine, within about 30 seconds of its turn and any background work ending; crew_status shows it.",
+            m.name, m.provider.as_deref().map(crate::harness::name).unwrap_or_else(|| "its current account".into())))
+    }
+    /// Bug note 2026-11-22T13-30-45: `dead`'s sign-in died. Every active crewmate on it is asked to move to `to` (one
+    /// with a thread through the harness engine, one without starts there), recorded in its history. One line each.
+    pub fn move_off(&self, dead: &str, to: &str, why: &str, now_ms: u64) -> Result<Vec<String>> {
+        let mut out = vec![];
+        for m in self.store.all(false)? {
+            if m.provider.as_deref() != Some(dead) { continue; }
+            match m.thread.as_deref() {
+                Some(thread) => {
+                    if crate::harness::asked_move(thread).is_some_and(|a| a.instance == to) { continue; }
+                    let ask = crate::harness::Asked { instance: to.to_owned(), model: None, effort: None, at_ms: now_ms };
+                    self.store.set_meta(&Self::ask_key(thread), &serde_json::to_string(&ask)?)?;
+                    crate::harness::ask_move(thread, ask);
+                    out.push(format!("crewmate {} ({thread})", m.name));
+                }
+                None => {
+                    self.store.set_meta(&Self::start_key(&m), to)?;
+                    self.store.set(&m.name, "provider", to.to_owned().into())?;
+                    out.push(format!("crewmate {} (no thread yet; starts there)", m.name));
+                }
+            }
+            self.store.record(&m.name, "event", None, None, &format!("account: moving to {to}, because {why}"))?;
+        }
+        Ok(out)
+    }
+    /// The engine put `thread` on `to`: `crew_status` shows that now, not at the next look at the thread.
+    pub(crate) fn moved(&self, thread: &str, to: &crate::harness::Selection) -> Result<()> {
+        let Some(name) = self.store.crewmate_of(thread)? else { return Ok(()) };
+        self.store.record(&name, "event", None, None, &format!("runs on {} now", to.instance))?;
+        self.store.set(&name, "provider", to.instance.clone().into())?;
+        self.store.set(&name, "model", to.model.clone().into())
+    }
+    /// A crewmate's account as `crew_status` shows it: where T3 runs it, and a move asked for and not made yet.
+    fn account_words(m: &Mate) -> String {
+        let on = m.provider.as_deref().map(|p| format!("{} ({p})", crate::harness::name(p))).unwrap_or_else(|| "account not known yet".into());
+        match m.thread.as_deref().and_then(crate::harness::asked_move) {
+            Some(a) => format!("{on}, moving to {}", crate::harness::name(&a.instance)),
+            None => on,
+        }
+    }
+    // ---- end n1122/misc ----
     /// `crew_schedule`: add, remove or list a crewmate's schedules. A firing goes straight into its thread through
     /// the inbox, without a turn of the agent; its result is in the digest.
     fn schedule(&self, a: &Value) -> Result<String> {
@@ -1048,6 +1573,11 @@ impl Crew {
                 Ok(line) => out.push_str(&format!(" {line}")),
                 Err(e) => out.push_str(&format!(" Its thread was not archived: {e:#}")),
             }
+        }
+        // Review 22 Nov N9: its ask goes with it, also from the engine's kept state after a restart.
+        if let Some(thread) = m.thread.as_deref() {
+            crate::harness::drop_move(thread);
+            self.store.set_meta(&Self::ask_key(thread), "dropped")?;
         }
         let db = self.store.db.lock().unwrap();
         db.execute("UPDATE crew SET retired_ms=?,resume_run=NULL,waiting=NULL WHERE name=?", params![now(), m.name])?;
@@ -1120,6 +1650,42 @@ pub fn cli(args: &[String], data: impl FnOnce() -> Result<PathBuf>, stdin: &mut 
     }
 }
 
+/// The states the Crew island draws: working (its thread runs, or it waits on its own sub-jobs), waiting (on the user:
+/// its thread holds a pending question or approval), failed, idle, paused.
+pub const GLANCE_STATES: [&str; 5] = ["working", "waiting", "failed", "idle", "paused"];
+
+/// One crewmate as the Crew island shows it (`Crew::glance`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Glance {
+    pub name: String,
+    pub role: String,
+    /// One of `GLANCE_STATES`.
+    pub state: String,
+    /// Its next schedule, epoch ms.
+    pub next_ms: Option<i64>,
+    /// Its last result on one line (what an opened row shows).
+    pub last: Option<String>,
+}
+
+/// A crewmate's island state from its record, its task row's T3 status and whether it waits on its sub-jobs. T3's own
+/// `waiting` status is a pending approval or question: that waits on the user, not on the crewmate's work. A crewmate
+/// not started yet, or whose thread was lost, is idle (the next message starts it).
+pub fn glance_state(m: &Mate, status: Option<&str>, sub_jobs: bool) -> &'static str {
+    if m.paused {
+        return "paused";
+    }
+    match status {
+        Some("waiting") => "waiting",
+        Some(s) if crate::threads::ACTIVE.contains(&s) => "working",
+        _ if sub_jobs => "working",
+        Some("failed") => "failed",
+        // Only a real pending question or approval in T3 is a wait on the user. A finished reply that only reads like a
+        // question ("awaiting", "staged build") was an orange "waits on you" with nothing to open; Heimdall relays such
+        // a reply by voice instead.
+        _ => "idle",
+    }
+}
+
 /// The active workers of a workers registry file (one line each: project · what it owns · T3 thread · model · standing
 /// brief · started) as crewmates. Paths are made absolute from the Vault root; a brief "(to write)" is kept as the path
 /// it will have.
@@ -1171,9 +1737,29 @@ fn parse_model(text: &str) -> (String, String, Option<String>) {
     (format!("claude-{family}-{version}"), effort.to_owned(), provider)
 }
 
+/// Whether a kept launch's operation `op` is the start `base` names: `base` itself, or a relaunch of it (`{base}:rN`).
+/// Exact, delimiter included (review 1202 #4): a prefix match took `...:on:claudeAgent_2`'s kept launch for
+/// `...:on:claudeAgent`'s, reused its operation for the other account and met REPLAY_CONFLICT (and SQL LIKE reads the
+/// account's `_` as any character).
+fn same_start(op: &str, base: &str) -> bool {
+    op == base || op.strip_prefix(base).and_then(|rest| rest.strip_prefix(":r")).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Review 1202 #4: a kept launch is reused only for the very start it was composed for.
+    #[test]
+    fn a_kept_launch_is_reused_only_for_its_own_start() {
+        let base = "crew-start:7:first:on:claudeAgent";
+        assert!(same_start(base, base));
+        assert!(same_start("crew-start:7:first:on:claudeAgent:r2", base), "its relaunch");
+        assert!(!same_start("crew-start:7:first:on:claudeAgent_2", base), "another account");
+        assert!(!same_start("crew-start:7:first:on:claudeAgent_2:r1", base));
+        assert!(!same_start("crew-start:7:first:on:claudeAgent", "crew-start:7:first"), "the start before its account was set");
+        assert!(!same_start("crew-start:7:first:on:claudeAgentX", base));
+        assert!(!same_start("crew-start:7:first:on:claudeAgent:r", base));
+        assert!(!same_start("crew-start:17:first", "crew-start:1"));
+    }
     #[test]
     fn registry_lines_become_crewmates() {
         let text = "# x\n## Active\n\n- Newsletter, builder · the approval hub · mcp:024c · Opus 5.5 medium (claudeAgent_2) · Projects/Newsletter/WORKER.md · 14 Nov\n- Decider v7 · plan · mcp:aeb6 · Opus 5.5 high (claudeAgent) · Projects/Heimdall/lab/decider-v7/WORKER.md (to write) · 14 Nov\n## Retired\n- Old · x · mcp:1 · Opus 5.5 · a · b\n";
@@ -1185,6 +1771,18 @@ mod tests {
         assert_eq!(got[0].provider.as_deref(), Some("claudeAgent_2"));
         assert_eq!(got[1].brief.as_deref(), Some("/V/Projects/Heimdall/lab/decider-v7/WORKER.md"));
         assert_eq!(got[1].effort, "high");
+    }
+    /// ---- night1201 network ---- bug note 2026-11-30T16-06-00: a crewmate's turn that failed on a drop keeps its
+    /// resume while the network is not seen back; any other failure is resumed as before.
+    #[test]
+    fn a_turn_that_failed_on_a_network_drop_waits_for_the_network() {
+        let view = |text: &str| crate::harness::ThreadView { instance: "claudeAgent".into(), model: "m".into(), run: Some("r1".into()), state: "failed".into(), error: Some(text.into()), options: None };
+        let net = agent::net::Net::new(agent::net::HOST);
+        assert!(waits_for_network(&view("getaddrinfo ENOTFOUND api.anthropic.com"), 1_000, Some(&net), 2_000));
+        assert_eq!(net.state().phase, agent::net::Phase::Checking, "the watcher is asked to look");
+        assert!(!waits_for_network(&view("API Error: 500 internal"), 1_000, Some(&net), 2_000));
+        // Review 1201 #1: a provider with no host of its own never waits.
+        assert!(!waits_for_network(&view("getaddrinfo ENOTFOUND api.anthropic.com"), 1_000, None, 2_000));
     }
     #[test]
     fn schedules_parse_and_advance() {
@@ -1199,6 +1797,34 @@ mod tests {
         assert!(next_fire("every 5 min", base).is_err());
         assert_eq!(next_fire("once 2026-11-13 07:00", base).unwrap(), None);
         assert!(next_fire("sometimes", base).is_err());
+    }
+    #[test]
+    fn the_crew_island_state_reads_the_record_and_the_thread() {
+        let m = |paused: bool, last_state: Option<&str>, last: Option<&str>| Mate {
+            name: "Library".into(),
+            role: "the library".into(),
+            paused,
+            last_state: last_state.map(Into::into),
+            last_result: last.map(Into::into),
+            ..Default::default()
+        };
+        let idle = m(false, None, None);
+        assert_eq!(glance_state(&idle, None, false), "idle", "not started yet");
+        assert_eq!(glance_state(&idle, Some("running"), false), "working");
+        assert_eq!(glance_state(&idle, Some("starting"), false), "working");
+        assert_eq!(glance_state(&idle, Some("waiting"), false), "waiting", "a pending request in T3 waits on the user");
+        assert_eq!(glance_state(&idle, Some("completed"), true), "working", "its sub-jobs still run");
+        assert_eq!(glance_state(&idle, Some("failed"), false), "failed");
+        assert_eq!(glance_state(&m(true, None, None), Some("running"), false), "paused", "paused wins");
+        let asks = m(false, Some("completed"), Some("Built it.\n\nShould I install it on the phone?"));
+        // Bug note 2026-11-20T17-56-51: a reply that reads like a question is no pending request: not orange.
+        assert_eq!(glance_state(&asks, Some("completed"), false), "idle", "only a pending T3 request waits on the user");
+        let staged = m(false, Some("completed"), Some("Staged build ready to install; awaiting the night window."));
+        assert_eq!(glance_state(&staged, Some("completed"), false), "idle");
+        assert_eq!(glance_state(&asks, Some("running"), false), "working", "a new run is under way");
+        let quiet = m(false, Some("completed"), Some("Filed three entries. Nothing needs the user."));
+        assert_eq!(glance_state(&quiet, Some("completed"), false), "idle");
+        assert!(GLANCE_STATES.iter().all(|s| ["working", "waiting", "failed", "idle", "paused"].contains(s)));
     }
     #[test]
     fn missing_threads_are_recognised() {

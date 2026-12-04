@@ -161,7 +161,8 @@ The user can tell Heimdall to act on a call guest's requests ("listen to Vim", "
   like the user's in a call: a name mention or "send it" wakes unless the decider says strongly it is not for
   Heimdall, and the decider's own send follows the user's in-call gate (`held_in_call` unless answering a card). A
   mixed call final keeps only the by-name rule.
-- Guards: the user's microphone, Heimdall's own audio and non-call sources are never guests. A guest line whose words
+- Guards: the user's own voice, Heimdall's own audio and non-call app sources are never guests (a person in the room
+  on the user's microphone can be: see People in the room). A guest line whose words
   Heimdall was playing through speakers is its echo (`guest_wake_held`, reason `heimdalls_echo`).
 - The agent's copy of each listened guest line is labelled `Vim (listened to)`; the decider keeps plain labels. The
   prompt has Heimdall ask the user before anything outward-facing or destructive a guest requests.
@@ -169,20 +170,49 @@ The user can tell Heimdall to act on a call guest's requests ("listen to Vim", "
 
 ## Who may interrupt in a call
 
-- Listening mode off (no guest listened to): any call voice still open after `GUEST_CUT_AFTER` (0.4 s) stops Heimdall.
-- Listening mode on: a call voice stops Heimdall only when the live tracker puts a listened guest's track in it, or a
-  track with no name yet. Unnamed tracks interrupt on purpose: a new voice needs 12 s of clean speech before it is
-  named, and a coded voice first heard in this call, or one near a listened guest, is treated as unnamed. Another named
-  guest, a coded voice from earlier calls, a track labelled as the user or Heimdall, and sound with no track (noise)
-  leave Heimdall talking; they still keep a reply from starting until the gap.
+Narrowed night 1130 (bug note 2026-11-29T08-17-16; "It should only go to the decider when it
+identifies that this is the user's voice, or a voice of someone who I'm supposed to listen to… Anything else doesn't
+interrupt you and doesn't stop you"). Only the user's identified voice (Barge-in below) and a guest the user listens to
+can stop Heimdall. The night 1127 rules stand beside it: a call voice never holds a reply, and a cut stops what plays
+and what is queued, with nothing kept to replay later (the agent gets a context note: "Someone on the call started
+talking, so you stopped…").
+
+- Nobody listened to: no call voice stops Heimdall.
+- Listening mode on: a call voice stops Heimdall only when the live tracker puts a listened guest's track in it. A track
+  with no name yet, another named guest, a coded voice, a track labelled as the user or Heimdall, sound with no track
+  (noise), no tracker and no verdict at all leave Heimdall talking. An answer the user asked for by name (or one the
+  agent said with `now`) plays on even over the listened guest; only the user's own talk-over or Stop ends it
+  (`Tools::answer_playing`, bug note 2026-11-13T15-32-42).
 - `Pipeline::judge_call_voice` judges the open voice on every tracker update (`bridge/call_interrupt.rs`): a track
-  counts after `TRACK_MIN_S` (0.16 s); with no interrupting track after `DECIDE_AFTER_S` (0.6 s) of heard audio the
-  voice is a bystander. The cut waits 0.4 s, then polls the verdict every 40 ms, and cuts anyway if none came within
-  `PENDING_MAX` (2.5 s): tracker loading, failed or behind.
-- After `QUIET_TIMEOUT` the next session starts unnamed, so every guest can interrupt again until named.
+  counts after `TRACK_MIN_S` (0.16 s); with no listened track after `DECIDE_AFTER_S` (0.6 s) of heard audio the voice
+  is a bystander. The cut waits 0.4 s, then polls the verdict every 40 ms while the voice lasts, so the listened
+  guest's track named late still cuts.
 - The user's own microphone is not on this path: see Barge-in below.
 - Evidence: `speech_stopped` (reason `guest_voice`, with `listening`, `speaker`, `after_ms`), `speech_kept` (reason
   `not_listened`).
+
+## People in the room
+
+A person in the room is heard on the user's own microphone, where the call tracker does not run
+(`pipeline/room_voice.rs`; bug note 2026-11-28T05-39-06 item 2: "hey, listen to this guy… he'll be able to interrupt
+you… just normal working").
+
+- A primary-microphone line judged not the user's (`Unknown` below; not playback, not Heimdall) is labelled from the
+  same `speakers.json`: a named person it matches (`identify`), a coded voice it matches (`voice_match`), or, for a
+  safe sample only (1.5 s of speech at speaking level, nothing of Heimdall's or an app's around it), a new coded voice
+  heard in "Microphone". Its sample joins a matched coded voice only when anchored, up to `VOICE_SAMPLES`.
+- The line is archived and shown under that label, so `name_voice` (voice "latest" too) and `listen_to` work as for a
+  call guest. "Listen to this guy" / "posłuchaj tego pana" counts as the user asking (`asks_to_listen`).
+- While listened to, the person's line is `Line::Guest`: their name or "send it" wakes Heimdall as the user's does, the
+  agent sees `Marek (listened to)`, d1 alone never wakes on it, and it never counts as the user's own words
+  (`listen_to` authority, card answers). Not listened to: context under the label, never a wake.
+- Barge-in: the listened people's prints (`heimdall_voice::RoomPrints`, refreshed with the Speakers list) are scored
+  in every barge-in window. A window at the people's cutoff (0.455542) or more against one of them, not Heimdall's own
+  voice and beating Heimdall's score by `USER_MARGIN`, counts as the user's (`barge_verdict_at`): two in a row stop
+  Heimdall, and it skips a waiting line as the user's voice does. Evidence: `room_voice`, `barge_in.voice.listened_voice`.
+- Limits: a short line (under 1.5 s of speech) gets no verdict, so it has the user's authority only while no print of
+  theirs exists (night 1130); prints coded from call
+  audio match room audio less well than prints coded from the microphone.
 
 ## Heimdall's own voice
 
@@ -216,9 +246,27 @@ the user's voice print (`UserVoice`, `user-voice.json`) and Heimdall's voices.
 | Heimdall | Heimdall score ≥ `MIC_HEIMDALL_MIN` (0.50) and above the user's | archived as Heimdall (`archive_only`, reason `heimdalls_voice`), never sent to the decider or agent |
 | User | user score ≥ `MIC_USER_MIN` (0.55) and ≥ 0.10 above Heimdall's | the user's line |
 | Unknown | not the user while Heimdall was audible through speakers, or a reliable utterance (≥ 1.5 s of speech at `SPEECH_RMS` or louder) scoring under `MIC_OTHER_MAX` (0.40) | labelled "Unknown": context only, never wakes, sends early, answers a card or authorises `listen_to` (decider outcome `held_not_user`) |
-| Unverified | anything else: short or unclear, no print yet, encoder down or late | stays the user's, behind the text echo guard |
+| Unverified | anything else: short or unclear, encoder down, never judged (a secondary microphone) | once the user's print exists, not the user's (night 1130): in the transcript and the decider's context under the user's label, never a wake, early send, card answer, `listen_to` authority, cancel or barge-in. Persona mode still hears it, but it never ends the mode. With no print yet: stays the user's |
+
+- Yes until the voice is identified (pub1204; "brand new user, first of all it should be yes until
+  your voice is identified"). A print has authority only once it has verified one of the user's lines (`User` verdict;
+  `UserVoice::identified`, saved as `identified_ms` in `user-voice.json`). Until then an Unknown verdict stays
+  Unverified (reason `unidentified`), every voice on the microphone keeps the rule from before any print, and d1 alone
+  still waits for a known voice. Setup's phrase makes a print that is not yet identified: on 3 Dec Morgan's print from
+  Setup scored his EarPods voice as someone else's, and nothing he said woke Kuzya. While unidentified, three agreeing
+  supported wakes on a microphone the print does not fit start that microphone's set, with no floor against Setup's
+  sample. A print file from before 4 Dec learned from wakes counts as identified; one from Setup's phrase alone does
+  not.
 
 - Over Heimdall's echo only the audio of the words the text echo guard kept is judged.
+- Only an identified voice has the user's authority (night 1130, bug notes 2026-11-29T08-17-16 and 2026-11-29T00-19-22;
+  "the interruptions from me can only happen when you identify my voice as mine"). The phone's live
+  microphone is judged too, on its own audio (with its own set of the user's voice per phone microphone), and the
+  Mac's verdict on its copy of the same words verifies it or overrides it. A phone line that came first with no
+  verdict waits up to `phone_wins::HOLD` (3 s) for the Mac's copy while the Mac's microphone still hears that speech; a
+  verified line never waits. A check that answers after the final's 0.7 s is asked again at the final. Measured on 30
+  Nov's archive (four days, primary microphone): 309 of 1,374 lines had no verdict; 13 of 86 wakes came from such lines
+  (6 too short, 5 with no audio clip, 2 scored between the thresholds).
 - Until the user's voice is known (fewer than `USER_MIN_SAMPLES` = 3 samples), the decider alone never wakes the agent;
   only the wake name does (decider outcome `held_no_user_voice`).
 - Playback from the Mac's own output (`pipeline/playback.rs`), from every recorded app but Heimdall's own output,
@@ -226,7 +274,15 @@ the user's voice print (`UserVoice`, `user-voice.json`) and Heimdall's voices.
   of `RUN` (3) or more words an app said within `PAD_NS` (1 s), is that app's playback: "Unknown" (evidence
   `mic_playback`). A line that addresses Heimdall by name where the app did not, or one the print verified as the
   user's, stays the user's. Lines heard before the app's own words arrive are not caught.
-- While an app talked around a line, an unverified line scoring under 0.40 is Unknown even when quiet
+- Playback by its sound (`pipeline/playback_echo.rs`, bug note 2026-11-27T19-36-02): the stretch of a Mac
+  microphone line's words, with up to 10 s before it as context, is compared with every process tap the app holds
+  (recorded apps and Heimdall's own output) by `capture::playback_match`. Output alone (`Playback`) from an app is
+  "Unknown" (evidence `mic_playback` with `via: "audio"`); from Heimdall's own output (its replies, a persona's voice) it
+  is Heimdall's, archived only. A line the print verified as the user's is overruled only by a certain match. The user
+  talking over it (`Mixed`) or a microphone that does not hear the output (`Near`, headphones) stays the user's. It
+  works when the words are garbled past matching, and before the app's own words arrive. Evidence: `mic_echo`.
+- While an app talked around a line (its words, or since 27 Nov an utterance of the app still open over it), an
+  unverified line scoring under 0.40 is Unknown even when quiet
   (`heimdall_voice::app_audible_verdict`, reason `app_audible`); a short line at speaking level keeps the benefit of
   the doubt.
 - The print (`UserVoice`): learned from the user's own primary-microphone wakes outside calls while Heimdall was
@@ -256,6 +312,8 @@ the user's voice print (`UserVoice`, `user-voice.json`) and Heimdall's voices.
   (0.10) above Heimdall's score. Echo, other people, unsure windows and failed checks never stop it.
 - Before the user's voice is known (fewer than 3 samples), a window confidently not Heimdall's counts as the user's.
 - Checks continue for 1.5 s of audio past the user's last voice (`END_TAIL_NS`), so a short "stop, wait" is judged.
+- A window the Mac's own output explains by its sound (`playback_echo`, before the quiet rule) is never scored and never
+  the user's: barge-in reason `playback`, and the hold hears it is not the user's voice.
   A sound too short for two checks never stops Heimdall. Speaking off and Listening off still stop it at once.
 
 ## Files and evidence
@@ -266,7 +324,7 @@ the user's voice print (`UserVoice`, `user-voice.json`) and Heimdall's voices.
 - `voice-namer.json`: per voice the last check, lines then, the card shown, names turned down, when suggested, its
   snooze; the cards shown today.
 - Journal events: `voice_suggested` (guesses, any model error), `voice_namer`, `voice_card_answer`, `voice_named`,
-  `voice_forgotten`, `voice_question`, `mic_voice`, `mic_playback`, `listening_changed`, `guest_wake_held`,
+  `voice_forgotten`, `voice_question`, `mic_voice`, `mic_playback`, `mic_echo`, `listening_changed`, `guest_wake_held`,
   `speech_stopped`, `speech_kept`. Reading them: [resilience.md](resilience.md).
 
 ## Model and data sources
@@ -282,6 +340,10 @@ Attribution for weights, corpora and annotations (`crates/speakers/THIRD_PARTY.m
 - AMI manual references: https://github.com/pyannote/AMI-diarization-setup/tree/67c2d539286e89f68952d5dcf83912bd9f01dfae
 - AMI forced-alignment references: https://github.com/nttcslab-sp/diar-forced-alignment/tree/9527b7c64846fb38316a610f32e9d3466bd6d8b7/AMI/test
 - AMI corpus mirror: https://groups.inf.ed.ac.uk/ami/AMICorpusMirror/amicorpus/ES2004a/audio/ES2004a.Array1-01.wav
+
+The AMI meeting, its two RTTMs and the 480 s clip cut from it are test and scoring data: only
+`crates/speakers/scripts/fetch_models.py --test-data` fetches them, a build's plain fetch brings the two models alone,
+and no app bundle or public edition carries them (Morgan item 11, 3 Dec).
 - Opus reference source: https://github.com/xiph/opus/tree/7b05f44f4baadf34d8d1073f4ff69f1806d5cdb4
 
 ## See also

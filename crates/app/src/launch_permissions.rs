@@ -82,6 +82,89 @@ pub(crate) fn mic_denied(states: &[(Permission, PermissionState)]) -> bool {
     state(states, Permission::Microphone) == Some(PermissionState::Denied)
 }
 
+// ---- n1122/misc: macOS's own prompts at launch (bug note 2026-11-21T19-24-49) ----
+
+/// The prompts a launch raises for Screen Recording and Accessibility, so macOS lists Heimdall and the user clicks once
+/// instead of hunting with '+' ("I would actually much prefer if you just give me pop-ups so that I can
+/// just, you know, click it.").
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Prompts {
+    /// `CGRequestScreenCaptureAccess`.
+    pub screen: bool,
+    /// `AXIsProcessTrustedWithOptions` with its prompt on.
+    pub accessibility: bool,
+}
+
+/// Which prompts this launch raises. `prompted`: the permissions asked for at a launch since they were last seen
+/// granted (`ui::permissions::prompted`; seeing the grant clears it, `remember_grants`). A permission is asked for when
+/// Setup was allowed, it is not granted, its part is on (Screen Recording while Seeing is on; Accessibility always)
+/// and it was not asked since: once per loss, never again at each update (review 22 Nov S12: a switch he turned off
+/// looks like a grant an update lost, and each nightly build asked for it again). Setup's Allow All and Open Settings
+/// still ask on his click. The microphone and camera are asked where they start (`plan::request_mic`, camera.rs);
+/// System Audio has no request call (the first tap asks).
+pub(crate) fn launch_prompts(setup_allowed: bool, seeing_on: bool, states: &[(Permission, PermissionState)], prompted: &[(Permission, String)]) -> Prompts {
+    let ask = |p: Permission| setup_allowed && state(states, p).is_some_and(|s| s != PermissionState::Granted) && !prompted.iter().any(|(q, _)| *q == p);
+    Prompts { screen: seeing_on && ask(Permission::ScreenRecording), accessibility: ask(Permission::Accessibility) }
+}
+
+/// Whether this launch asks macOS for Screen Recording. In Heimdall T3 only by `launch_prompts`: its once-per-loss
+/// rule also holds for a grant once held (`Plan::request_screen` asks at every launch; review 22 Nov S12).
+pub(crate) fn asks_for_screen(t3: bool, plan: &Plan, prompts: &Prompts) -> bool {
+    if t3 { prompts.screen } else { plan.request_screen }
+}
+
+#[cfg(test)]
+mod prompt_tests {
+    use super::*;
+    use PermissionState::*;
+
+    fn states(screen: PermissionState, ax: PermissionState) -> Vec<(Permission, PermissionState)> {
+        vec![(Permission::Microphone, Granted), (Permission::ScreenRecording, screen), (Permission::Accessibility, ax)]
+    }
+    fn asked(build: &str) -> Vec<(Permission, String)> {
+        vec![(Permission::ScreenRecording, build.into()), (Permission::Accessibility, build.into())]
+    }
+    const BOTH: Prompts = Prompts { screen: true, accessibility: true };
+
+    /// Bug note 2026-11-21T19-24-49: a fresh Heimdall T3 that macOS has no answer for raises both prompts at launch,
+    /// once; a relaunch raises none.
+    #[test]
+    fn a_build_never_asked_raises_macos_prompts_once() {
+        assert_eq!(launch_prompts(true, true, &states(Denied, Denied), &[]), BOTH);
+        assert_eq!(launch_prompts(true, true, &states(Denied, Denied), &asked("b1")), Prompts::default(), "once");
+        assert_eq!(launch_prompts(true, true, &states(Granted, Granted), &[]), Prompts::default(), "granted: nothing");
+        assert_eq!(launch_prompts(false, true, &states(Denied, Denied), &[]), Prompts::default(), "before Setup: Setup's Allow page asks");
+    }
+
+    /// His own "off" choices: Seeing off asks no Screen Recording; one asked and left off stays his "no".
+    #[test]
+    fn owners_off_choices_are_respected() {
+        assert_eq!(launch_prompts(true, false, &states(Denied, Granted), &[]), Prompts::default(), "Seeing off");
+        assert_eq!(launch_prompts(true, true, &states(Denied, Denied), &asked("b0")), Prompts::default(), "declined before");
+    }
+
+    /// Review 22 Nov S12: a permission he held and switched off is asked for once, then never at an update, by neither
+    /// path to macOS's prompt; a grant seen again and lost later is a new loss.
+    #[test]
+    fn a_switched_off_permission_is_not_asked_again_at_each_update() {
+        let held = [Permission::ScreenRecording, Permission::Accessibility];
+        let off = states(Denied, Denied);
+        let first = launch_prompts(true, true, &off, &[]);
+        assert_eq!(first, BOTH, "the loss: once");
+        for update in ["b1", "b2", "b3"] {
+            let prompts = launch_prompts(true, true, &off, &asked(update));
+            let lost = plan(true, true, true, &off, &held);
+            assert_eq!(prompts, Prompts::default(), "{update}");
+            assert!(lost.request_screen && !asks_for_screen(true, &lost, &prompts), "{update}: nor by the lost grant's own request");
+            assert!(asks_for_screen(false, &lost, &prompts), "the other editions as before");
+        }
+        // Granted again (`remember_grants` cleared the record), then lost.
+        assert_eq!(launch_prompts(true, true, &off, &[]), BOTH);
+    }
+}
+
+// ---- end n1122/misc ----
+
 #[cfg(test)]
 mod tests {
     use super::*;

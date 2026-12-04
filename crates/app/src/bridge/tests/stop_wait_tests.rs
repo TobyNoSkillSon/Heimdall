@@ -29,6 +29,7 @@
         r.kind=="agent_transport_reply"&&r.payload["wire"]["type"]=="compaction_end"
     }
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
     fn agent_off_during_a_compaction_waits_for_it_then_stops() -> Result<()> {
         let (_d,data,session,tools,runtime)=setup()?;
         compacting(&data,&session,&runtime)?;
@@ -78,6 +79,7 @@
         drop(runtime);Ok(())
     }
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
     fn agent_off_with_nothing_crucial_stops_at_once() -> Result<()> {
         let (_d,_data,session,tools,runtime)=setup()?;
         assert!(runtime.inspect()?.is_some());
@@ -90,6 +92,7 @@
     /// Agent back on during the wait cancels the stop: the compaction still finishes, then Pi restarts in the new
     /// epoch (an old epoch is never revived), and what the user sent meanwhile reaches the restarted Pi, not the old one.
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
     fn agent_back_on_during_the_wait_cancels_the_stop() -> Result<()> {
         let (_d,data,session,tools,runtime)=setup()?;
         compacting(&data,&session,&runtime)?;

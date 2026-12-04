@@ -3,6 +3,10 @@ name = "speak"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+[features]
+# The public edition (app's `public` feature): quoted voices (`quoted_voices.rs`, docs/personal/quoted-voices.md) are
+# compiled out; their tags are then plain markup every voice drops.
+public = []
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
@@ -15,6 +19,8 @@ rand = "0.8"
 rand_distr = "0.4"
 unicode-normalization = "0.1"
 regex = "1"
+# Quoted voices: the codes cache is checked against its clip by SHA-256.
+sha2 = "0.10"
 hound = "3.5"
 cpal = "0.17"
 half = "2"

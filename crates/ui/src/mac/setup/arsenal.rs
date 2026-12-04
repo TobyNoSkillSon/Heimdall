@@ -19,7 +19,8 @@ use crate::model::*;
 pub(crate) const ARSENAL_SIZE: &str = "70 MB";
 /// Its catalogue (Arsenal's README, 4 Nov 2026: "The catalog holds 102 models").
 pub(crate) const HEAD: &str = "102 local models I can call as tools. I’m built to use it.";
-pub(crate) const LINE: &str = "A Mac app that runs on-device models and lends them to me.";
+/// What Arsenal is, in one line (Morgan item 7, 3 Dec: "what is Arsenal for? I'm so confused").
+pub(crate) const LINE: &str = "Optional. A separate app that runs AI models on this Mac.";
 /// The prototype's eight capabilities (Arsenal's catalogue groups), each with its symbol.
 pub(crate) const KINDS: [(&str, &str); 8] = [
     ("waveform", "Transcription"),
@@ -119,7 +120,8 @@ impl ArsenalPage {
     /// `add`: Add Arsenal (or Use it) is the choice; Not now clears it.
     pub(super) fn sync(&self, a: &ArsenalSetup, add: bool) {
         let app = a.found.as_ref().map(|f| app_icon(&f.path)).or_else(arsenal_mark);
-        let caption = Some(("Suggested".to_string(), t3()));
+        // No "Suggested" on Add (Morgan item 7): Arsenal is optional, chosen only when wanted.
+        let caption = None;
         self.add.set_look(Look::Tile { image: app.clone(), image_side: 34.0, title: arsenal_tiles(a).into(), caption });
         self.add.set_selected(add);
         self.not_now.set_selected(!add);

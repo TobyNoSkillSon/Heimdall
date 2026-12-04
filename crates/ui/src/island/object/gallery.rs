@@ -47,7 +47,7 @@ fn ask_q(id: &str, header: Option<&str>, multi: bool, options: &[(&str, &str)]) 
         header: header.map(str::to_owned),
         text: format!("{} question", header.unwrap_or("Which")),
         multi_select: multi,
-        allow_other: true, field: None,
+        allow_other: true, context: None, field: None,
         options: options.iter().map(|(l, d)| AskOption { label: (*l).into(), description: (!d.is_empty()).then(|| (*d).into()), grant: vec![] }).collect(),
     }
 }
@@ -236,6 +236,45 @@ const READ_TEXT: &str = "The build failed because tests timed out. Three things 
 fn card(name: &'static str, title: &'static str, group: &'static str, what: &'static str, steps: Vec<(f64, Step)>, end: f64, marks: Vec<(f64, &'static str)>) -> Card {
     Card { name, title, group, what, scenario: Scenario::new(name, what, steps), end, marks, full: false }
 }
+
+// ---- hands (g1122/hand-motions) ----
+/// Hand motions: his left hand up in the ears, and each motion's moment.
+fn hand_cards() -> Vec<Card> {
+    use crate::island::hand_bar::{HandAction as A, HandBar as H};
+    let up = |t: f64, watch: bool| ev(t, Event::HandBar(H::Armed { watch }));
+    let down = |t: f64| ev(t, Event::HandBar(H::Off));
+    let mut v = vec![
+        card("hand_watch_armed", "Hands, watch-only: left hand up", "Hands", "The raised hand and the eye rest in the ears.", vec![up(0.1, true), down(1.6)], 2.4, vec![(0.1, "Up")]),
+        card("hand_armed", "Hands: left hand up", "Hands", "The raised hand and the pointing hand rest in the ears.", vec![up(0.1, false), down(1.6)], 2.4, vec![(0.1, "Up")]),
+    ];
+    for (name, action) in [
+        ("hand_would_scroll_down", A::WouldScrollDown),
+        ("hand_would_scroll_up", A::WouldScrollUp),
+        ("hand_would_space_right", A::WouldSpaceRight),
+        ("hand_would_space_left", A::WouldSpaceLeft),
+        ("hand_would_click", A::WouldClick),
+        ("hand_space_right", A::SpaceRight),
+        ("hand_space_left", A::SpaceLeft),
+        ("hand_clicked", A::Clicked),
+        ("hand_no_target", A::NoTarget),
+        ("hand_no_gaze", A::NoGaze),
+        ("hand_needs_accessibility", A::NeedsAccessibility),
+        ("hand_unavailable", A::Unavailable),
+    ] {
+        let steps = vec![up(0.1, name.starts_with("hand_would")), ev(0.7, Event::HandAction(action)), down(2.2)];
+        v.push(card(name, "Hands: a motion's result", "Hands", "The result for a moment, then the hand in the ears again.", steps, 3.0, vec![(0.7, "Motion")]));
+    }
+    let talking = vec![
+        ev(0.05, Event::Speaking(true)),
+        ev(0.1, Event::SpokenText(Some("The build is green.".into()))),
+        up(0.8, true),
+        down(1.8),
+        ev(2.2, Event::Speaking(false)),
+    ];
+    v.push(card("hand_under_voice", "Hands while Heimdall speaks", "Hands", "His words keep the island; the hand waits.", talking, 3.4, vec![(0.8, "Up")]));
+    v
+}
+// ---- end hands ----
 
 /// Every card, in the gallery's order.
 pub fn all() -> Vec<Card> {
@@ -792,6 +831,9 @@ pub fn all() -> Vec<Card> {
     ));
     v.push(card("note_error_log", "Error with its log", "Pull-down", "An error header over a monospaced excerpt.", vec![ev(0.1, Event::Notice { notice: log_note(), body: Some((364.0, 90.0)) }), (3.0, Step::Ev(Event::Click(Target::ReplyBand)))], 4.0, vec![]));
     // Night 1022: floating islands and the notch.
+    // ---- hands (n1122/gestures) ----
+    v.extend(hand_cards());
+    // ---- end hands ----
     v.push(card("nudge_bell", "Nudge: an island waits", "Floating islands", "A floating island newly waits on User: the bell rings under the notch while the pill jiggles, then it retracts.", vec![ev(0.1, Event::Nudge { question: false })], 2.0, vec![(0.1, "Waiting")]));
     // Switches (24 Oct): ⌃⌘. ⌃⌘/ ⌃⌘, or a tile; the glyph turns in its ear, Listening and Seeing off stay as a token.
     let sw = |switch: Switch, on: bool| Event::Switch { switch, on, moment: true };
@@ -1126,7 +1168,7 @@ pub fn all() -> Vec<Card> {
     // one question (Yes / No, no Other row; the download's needs under Yes).
     let no_relay = || line("emergency-local:warning", "Quota ran out · no T3 Code relay can drive Heimdall", NoticeKind::Warning);
     let yes_no = |id: &str, text: &str, needs: Option<&str>| {
-        let q = AskQuestion { id: "q1".into(), header: None, text: text.into(), multi_select: false, allow_other: false, field: None,
+        let q = AskQuestion { id: "q1".into(), header: None, text: text.into(), multi_select: false, allow_other: false, context: None, field: None,
             options: vec![AskOption { label: "Yes".into(), description: needs.map(str::to_owned), grant: vec![] }, AskOption::label("No")] };
         let mut n = AgentNotice::line(id, text, NoticeKind::Warning);
         n.action = Some(NoticeAction::Ask { request_id: id.into(), questions: vec![q], expires_ms: 900_000, countdown: false });
@@ -1156,5 +1198,69 @@ pub fn all() -> Vec<Card> {
     )));
     // Bug note 2026-10-28T19-45-55, review: nothing could bring a tucked card back without a notch, so no lip there.
     v.push(plain(card("no_notch_question", "Question, no notch", "Without a notch", "The card without its lip: there is no notch to bring it back.", vec![ev(0.1, ask("q", "Push the fix to main?", &["Yes", "No"], 600_000))], 2.0, vec![])));
+    persona_cards(&mut v);
     v
+}
+
+/// The personas the persona cards show: two made-up names, or the names in `HEIMDALL_GALLERY_PERSONAS` ("A|B", a
+/// lab render's choice; the public tree names no one).
+fn gallery_personas() -> [String; 2] {
+    let names = std::env::var("HEIMDALL_GALLERY_PERSONAS").unwrap_or_default();
+    let mut it = names.split('|').map(str::trim).filter(|n| !n.is_empty());
+    let a = it.next().unwrap_or("Elena Marsh").to_owned();
+    let b = it.next().unwrap_or("Tomas Reed").to_owned();
+    [a, b]
+}
+
+/// Persona mode (`island::persona`), one set per persona: at rest in the ears, heard and sent, thinking, speaking, the
+/// pulled-down panel empty, with the user's line, thinking, speaking and replied, and Back to Heimdall's conversation.
+fn persona_cards(v: &mut Vec<Card>) {
+    use crate::island::persona::{PersonaLine, PersonaView, ACCENTS};
+    const NAMES: [[&str; 11]; 2] = [
+        ["persona_a_rest", "persona_a_heard", "persona_a_thinking", "persona_a_speaking", "persona_a_open_empty", "persona_a_open_line", "persona_a_open_thinking", "persona_a_open_speaking", "persona_a_open_replied", "persona_a_back", "persona_a_open_long"],
+        ["persona_b_rest", "persona_b_heard", "persona_b_thinking", "persona_b_speaking", "persona_b_open_empty", "persona_b_open_line", "persona_b_open_thinking", "persona_b_open_speaking", "persona_b_open_replied", "persona_b_back", "persona_b_open_long"],
+    ];
+    let ask_line = "What should I read first?";
+    let answer = "Start with the book you keep avoiding. The one that frightens you a little usually holds the thing you need, and you'll know it by how often you put it down.";
+    let earlier = [
+        PersonaLine::Owner("I keep starting things and dropping them. Why?".into()),
+        PersonaLine::Persona("Because nothing you start is yet heavy enough to be worth carrying. Pick something that costs you, and you'll find it harder to put down.".into()),
+    ];
+    let open = |t: f64| (t, Step::Ev(Event::Click(Target::Token(super::Token::Reply))));
+    for (i, name) in gallery_personas().into_iter().enumerate() {
+        let n = &NAMES[i];
+        let view = |lines: Vec<PersonaLine>, thinking: bool| Event::Persona(Some(PersonaView { name: name.clone(), accent: ACCENTS[i], thinking, lines }));
+        let asked = || { let mut l = earlier.to_vec(); l.push(PersonaLine::Owner(ask_line.into())); l };
+        let replied = || { let mut l = asked(); l.push(PersonaLine::Persona(answer.into())); l };
+        let long = || { let mut l = replied(); for k in 0..3 { l.push(PersonaLine::Owner(format!("And then, after that one{}?", ".".repeat(k)))); l.push(PersonaLine::Persona("Then the next hardest. Keep going until the hard books start to feel like company.".into())); } l };
+        v.push(card(n[0], "Persona: at rest", "Persona", "Persona mode at rest: Heimdall's helmet and waveform in the ears, in his accent.", vec![ev(0.1, view(earlier.to_vec(), false))], 1.4, vec![(0.1, "Mode on")]));
+        v.push(card(n[1], "Persona: heard and sent", "Persona", "User's words went to the persona: the send arrow, as for Heimdall's own turns.", vec![ev(0.05, view(earlier.to_vec(), false)), ev(0.6, view(asked(), false)), ev(0.6, Event::Sent)], 1.2, vec![(0.6, "Sent")]));
+        v.push(card(n[2], "Persona: thinking", "Persona", "He prepares his answer: the thinking dots beside the helmet in his accent.", vec![ev(0.05, view(asked(), true))], 1.4, vec![(0.05, "Thinking")]));
+        // His own line, as the app marks it before each sentence (`UiUpdate::SpokenByPersona`).
+        let mut speaking = vec![ev(0.05, view(replied(), false)), ev(0.06, Event::SpokenByPersona(true))];
+        speaking.extend(speak(0.3, "Start with the book you keep avoiding.", 4.0));
+        v.push(card(n[3], "Persona: speaking", "Persona", "He speaks: Heimdall's speaking row, Stop in his accent.", speaking, 1.8, vec![(0.3, "Speaking")]));
+        v.push(card(n[4], "Persona: panel, empty", "Persona", "Pulled down before anything was said: his header, his tint and the composer.", vec![ev(0.05, view(vec![], false)), open(0.3)], 1.6, vec![(0.3, "Open")]));
+        v.push(card(n[5], "Persona: panel, User's line", "Persona", "His conversation alone, User's newest line at the bottom.", vec![ev(0.05, view(asked(), false)), open(0.3)], 1.6, vec![(0.3, "Open")]));
+        v.push(card(n[6], "Persona: panel, thinking", "Persona", "He prepares his answer: the dots under the conversation.", vec![ev(0.05, view(asked(), true)), open(0.3)], 1.6, vec![(0.3, "Open")]));
+        let mut open_speaking = vec![ev(0.05, view(replied(), false)), ev(0.06, Event::SpokenByPersona(true)), open(0.2)];
+        open_speaking.extend(speak(0.3, "Start with the book you keep avoiding.", 4.0));
+        v.push(card(n[7], "Persona: panel, speaking", "Persona", "Pulled down while he speaks: Stop in the left ear, his voice in the right.", open_speaking, 1.8, vec![(0.3, "Speaking")]));
+        v.push(card(n[8], "Persona: panel, replied", "Persona", "His answer under User's question; quiet, the helmet in his accent in the left ear.", vec![ev(0.05, view(replied(), false)), open(0.3)], 1.6, vec![(0.3, "Open")]));
+        v.push(card(n[9], "Persona: Back", "Persona", "Back: the mode ends and Heimdall's own conversation returns in the same panel.", vec![ev(0.02, Event::Chat(chat_day())), ev(0.05, view(replied(), false)), open(0.3), (1.4, Step::Ev(Event::Click(Target::PersonaBack)))], 2.8, vec![(0.3, "Open"), (1.4, "Back")]));
+        v.push(card(n[10], "Persona: panel, long", "Persona", "A longer conversation scrolls under his header.", vec![ev(0.05, view(long(), false)), open(0.3)], 1.6, vec![(0.3, "Open")]));
+    }
+    // Loki, the app's private mode (docs/personal/loki.md), in the same panel with his emerald accent. Personal edition only.
+    #[cfg(not(feature = "public"))]
+    loki_cards(v, open);
+}
+
+#[cfg(not(feature = "public"))]
+fn loki_cards(v: &mut Vec<Card>, open: impl Fn(f64) -> (f64, Step)) {
+    use crate::island::persona::{PersonaLine, PersonaView};
+    let loki = |lines: Vec<PersonaLine>, thinking: bool| Event::Persona(Some(PersonaView { name: "Loki".into(), accent: crate::island::persona::LOKI_ACCENT, thinking, lines }));
+    let private = vec![PersonaLine::Owner("Keep this between us: what should I tell my sister?".into()), PersonaLine::Persona("Tell her the part you are sure of first, and ask before you say the rest.".into())];
+    v.push(card("loki_rest", "Loki: at rest", "Persona", "Loki on air: Heimdall's helmet and waveform in his emerald.", vec![ev(0.1, loki(private.clone(), false))], 1.4, vec![(0.1, "Loki on")]));
+    v.push(card("loki_thinking", "Loki: thinking", "Persona", "He prepares his answer: the thinking dots in his emerald.", vec![ev(0.05, loki(private[..1].to_vec(), true))], 1.4, vec![(0.05, "Thinking")]));
+    v.push(card("loki_open", "Loki: panel", "Persona", "Pulled down: only Loki's conversation, his header and Back to Heimdall.", vec![ev(0.05, loki(private.clone(), false)), open(0.3)], 1.6, vec![(0.3, "Open")]));
 }

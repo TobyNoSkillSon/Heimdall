@@ -861,7 +861,7 @@ fn the_pull_down_never_passes_the_bitmap_limit() {
     let d = Display::MBP16;
     let notes: Vec<NoteView> = ["old", "mid", "new"].iter().map(|id| NoteView { id: id.to_string(), rev: 1, icon: Glyph::new("tablecells"), title: "Jobs".into(), body: (600.0, 3000.0) }).collect();
     let paragraphs = vec!["Sentence after sentence. ".repeat(60); 30];
-    let l = layout::layout(&Scene::Reply { copied: false, secret: false, secret_empty_said: false, paragraphs, notes, chat: Default::default(), follow: false, tail: false, ask: None, status: None, level: 0, flat: true, scroll: 0.0, hot: false, composer_empty: true, attached: vec![], working: false }, &d, &Approx);
+    let l = layout::layout(&Scene::Reply { copied: false, secret: false, secret_empty_said: false, paragraphs, notes, chat: Default::default(), follow: false, tail: false, ask: None, status: None, level: 0, flat: true, scroll: 0.0, hot: false, composer_empty: true, attached: vec![], working: false, persona: None }, &d, &Approx);
     let mut kept = vec![];
     for (_, c) in l.items.iter().filter(|i| i.id.starts_with("reply.")).map(|i| (i.id.clone(), (*i.content).clone())) {
         if let Content::Body { notes, .. } = &c {
@@ -1894,7 +1894,7 @@ fn text_and_ears_size_the_shape() {
     // up to the screen-bound maximum, never past it.
     let turn = |bw: f64, title: &str| {
         let notes = vec![NoteView { id: "n".into(), rev: 1, icon: Glyph::new("photo"), title: title.into(), body: (bw, 80.0) }];
-        layout::layout(&Scene::Reply { copied: false, secret: false, secret_empty_said: false, paragraphs: vec![], notes, chat: Default::default(), follow: false, tail: false, ask: None, status: None, level: 0, flat: true, scroll: 0.0, hot: false, composer_empty: true, attached: vec![], working: false }, &d, &m)
+        layout::layout(&Scene::Reply { copied: false, secret: false, secret_empty_said: false, paragraphs: vec![], notes, chat: Default::default(), follow: false, tail: false, ask: None, status: None, level: 0, flat: true, scroll: 0.0, hot: false, composer_empty: true, attached: vec![], working: false, persona: None }, &d, &m)
     };
     assert_eq!(turn(344.0, "Disk").w, 344.0 + 2.0 * layout::PAD_MAX);
     assert!(turn(120.0, "Disk").w < 344.0 && turn(120.0, "Disk").w >= 285.0, "{}", turn(120.0, "Disk").w);

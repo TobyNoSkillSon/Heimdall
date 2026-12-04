@@ -34,14 +34,20 @@ pub(crate) enum Choice {
 
 /// The agent's choice as the app last said it.
 pub(crate) fn current(api: &ApiProviders, settings: &Settings) -> Option<Choice> {
-    if settings.agent_relay { return Some(Choice::Relay(settings.agent_relay_model.clone())); }
+    if relay_on(settings) { return Some(Choice::Relay(settings.agent_relay_model.clone())); }
     if let Some((provider, id)) = &api.selected { return Some(Choice::Api { provider: provider.clone(), id: id.clone() }); }
     api.local_chosen().then_some(Choice::Local)
 }
 
+// ---- t3native ----
+/// Whether the relay is the agent: the setting, or always in Heimdall T3 (its agent is always a T3 Code thread).
+pub(crate) fn relay_on(settings: &Settings) -> bool {
+    settings.agent_relay || crate::RELAY_ONLY
+}
+
 /// What an account row is compared with: the relay's account while it runs.
 pub(crate) fn current_account(settings: &Settings) -> Option<Choice> {
-    settings.agent_relay.then(|| Choice::RelayAccount(settings.agent_relay_account.clone()))
+    relay_on(settings).then(|| Choice::RelayAccount(settings.agent_relay_account.clone()))
 }
 
 /// A click on a row: the pending choice it leaves. Clicking what runs clears it (nothing to confirm); a relay model
@@ -91,7 +97,7 @@ pub(crate) fn relay_model_on<'a>(pending: Option<&'a Choice>, settings: &'a Sett
         Some(Choice::Relay(m)) => m.as_deref().or(first),
         Some(Choice::RelayAccount(_)) => settings.agent_relay_model.as_deref().or(first),
         Some(_) => None,
-        None if settings.agent_relay => settings.agent_relay_model.as_deref().or(first),
+        None if relay_on(settings) => settings.agent_relay_model.as_deref().or(first),
         None => None,
     }
 }
@@ -103,7 +109,7 @@ pub(crate) fn relay_account_on<'a>(pending: Option<&'a Choice>, settings: &'a Se
         Some(Choice::RelayAccount(a)) => Some(a.as_deref()),
         Some(Choice::Relay(_)) => Some(settings.agent_relay_account.as_deref()),
         Some(_) => None,
-        None => settings.agent_relay.then_some(settings.agent_relay_account.as_deref()),
+        None => relay_on(settings).then_some(settings.agent_relay_account.as_deref()),
     }
 }
 
@@ -281,6 +287,7 @@ mod tests {
 
     /// 28 Oct 17:26: the user clicked Luna, then Claude Code subscription, and Luna loaded. Each confirmed choice sends exactly what
     /// was clicked: the relay's own action, never the model clicked before it.
+    #[cfg(not(feature = "relay-only"))] // ---- t3native ---- the relay is always the agent there (t3native_render)
     #[test]
     fn confirm_sends_what_was_clicked_back_and_forth() {
         let settings = Settings::default();
@@ -313,6 +320,7 @@ mod tests {
 
     /// Agent ▸ Model ▸ Claude Code subscription ▸ an account: Automatic or a T3 Claude instance, click then
     /// Confirm; the relay keeps its model, and the account it runs on is the choice already.
+    #[cfg(not(feature = "relay-only"))] // ---- t3native ---- the relay is always the agent there (t3native_render)
     #[test]
     fn a_relay_account_is_clicked_then_confirmed_and_keeps_the_model() {
         let second = Some("claudeAgent_2".to_string());

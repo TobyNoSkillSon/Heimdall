@@ -25,6 +25,7 @@
         })
     }
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
     fn agent_off_cancels_reviewers_blocked_pi_prompt_without_retry() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir()?;

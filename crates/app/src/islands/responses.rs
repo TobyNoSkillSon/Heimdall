@@ -108,11 +108,18 @@ pub fn handle(h: &Host, r: &Map<String, Value>) -> Option<(Class, String)> {
             let item_id = shown(r.get("value"));
             let list = plan::list_of(island_id, island.as_ref()).unwrap_or("goals");
             let done = action != "undo";
-            let name = match plan::tick(&h.root, list, &item_id, done) {
+            // Morgan item 12 (3 Dec): an item brought in from another app (macOS Reminders) says so in its detail; the
+            // line carries it, so the agent can tick it off at its source too.
+            let detail = h.root.read(list).map(|o| plan::items(&o)).unwrap_or_default().into_iter()
+                .find(|i| i.get("id").and_then(Value::as_str) == Some(item_id.as_str()))
+                .and_then(|i| i.get("detail").and_then(Value::as_str).map(str::trim).filter(|d| !d.is_empty()).map(|d| one_line(d, 200)));
+            // Review 19 Nov (S9): his own click, stamped as his.
+            let name = match plan::tick_by_user(&h.root, list, &item_id, done, super::tools::now_s() as i64) {
                 Ok(t) => t.unwrap_or(item_id),
                 Err(e) => { log(e); item_id }
             };
-            Some((Class::Context, if done { format!("{who} ticked '{name}' in {}.", plan::list_title(list)) } else { format!("{who} unticked '{name}' in {}.", plan::list_title(list)) }))
+            let said = if done { format!("{who} ticked '{name}' in {}.", plan::list_title(list)) } else { format!("{who} unticked '{name}' in {}.", plan::list_title(list)) };
+            Some((Class::Context, match detail { Some(d) => format!("{said} Its detail: {d}"), None => said }))
         }
         // The helper before night 1022 ticks in the file itself and reports the title.
         "todo" => {
@@ -120,6 +127,15 @@ pub fn handle(h: &Host, r: &Map<String, Value>) -> Option<(Class, String)> {
             Some((Class::Context, format!("{who} {} '{action}' in {title}.", if done { "ticked" } else { "unticked" })))
         }
         "button" => {
+            // Persona agents (23 Nov): the Crew island's Back button ends persona mode here; its notice, with the chat's
+            // summary, comes from persona mode itself.
+            #[cfg(not(feature = "public"))]
+            if island_id == super::crew::ISLAND && action == crate::persona::END_ACTION {
+                return match crate::persona::end_from_island() {
+                    Some(_) => None,
+                    None => Some((Class::Context, format!("{who} clicked Back on the Crew island; no persona was active."))),
+                };
+            }
             let label = shown(r.get("value"));
             // A viewer's proposed-action buttons report only their action id: the label comes from the island.
             let label = if label.is_empty() { button_label(island.as_ref(), action) } else { label };
@@ -175,10 +191,19 @@ pub fn handle(h: &Host, r: &Map<String, Value>) -> Option<(Class, String)> {
             if let Some(list) = plan::list_of(island_id, island.as_ref()) {
                 if let Err(e) = plan::keep_closed(&h.root, list, island.as_ref()) { log(e) }
             }
+            // The islands app let it go untouched (night1130, bug notes 2026-11-30T09-45-54 and 09-46-45): nobody
+            // closed it, and nothing needs saying.
+            if action == "aged" { return None }
             Some((Class::Context, format!("{who} closed the island '{title}'.")))
         }
         "open" => {
-            // Lane R (bug note 2026-11-11T12-05-15): a report island goes once opened; a done job island remembers it.
+            // Lane R (bug note 2026-11-11T12-05-15): a done job island remembers the open; a report island stays until
+            // The user closes it (30 Nov 12:49).
+            // A job's T3 thread (its provider mark; an older helper still records it) is not the report: it stays kept.
+            let thread = shown(r.get("value")).starts_with("t3code://threads/");
+            if thread {
+                return Some((Class::Context, format!("{who} opened the job's thread in T3 from the island '{title}'.")));
+            }
             if let Err(e) = super::kept_report::opened(&h.root, island_id) { log(e) }
             Some((Class::Context, format!("{who} opened {} from the island '{title}'.", shown(r.get("value")))))
         }
@@ -277,6 +302,18 @@ mod tests {
         assert_eq!(line, "The user ticked 'Old item' in todo.");
     }
 
+    /// Morgan item 12 (3 Dec): a reminder brought in from macOS Reminders, ticked on Scheduled, tells the agent where
+    /// it came from, so it can tick it off there too.
+    #[test]
+    fn a_ticked_item_from_another_app_names_its_source() {
+        let (_d, h) = host();
+        h.root.put("scheduled", &r(json!({"preset": "todo", "list": "scheduled", "title": "Scheduled", "items": [
+            {"id": "r1", "title": "Clean the house", "detail": "From Reminders, list Home (id x-apple-reminder://ABC)"}]}))).unwrap();
+        let (c, line) = handle(&h, &r(json!({"island": "scheduled", "kind": "tick", "action": "done", "value": "r1"}))).unwrap();
+        assert_eq!((c, line.as_str()), (Class::Context, "The user ticked 'Clean the house' in Scheduled. Its detail: From Reminders, list Home (id x-apple-reminder://ABC)"));
+        assert_eq!(plan::items(&h.root.read("scheduled").unwrap())[0]["done"], true);
+    }
+
     #[test]
     fn buttons_controls_closes_and_opens_read_as_plain_lines() {
         let (_d, h) = host();
@@ -316,6 +353,21 @@ mod tests {
         h.root.put("notes", &r(json!({"title": "Notes"}))).unwrap();
         handle(&h, &r(json!({"island": "notes", "kind": "closed", "action": "close"}))).unwrap();
         assert!(rx.try_recv().is_err());
+    }
+
+    /// Night1130 (bug notes 2026-11-30T09-45-54 and 09-46-45): a failed job island the islands app let go untouched
+    /// is let go here too (unbound, its thread handed over like a close), and nobody is told the user closed it.
+    #[test]
+    fn an_aged_job_island_is_let_go_silently() {
+        let (_d, h) = host();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        h.set_t3(Some(tx));
+        h.root.put("task-library", &r(json!({"title": "Library index", "state": "failed", "thread": "mcp:l"}))).unwrap();
+        h.bindings.bind("task-library", "mcp:l");
+        h.remember(&h.root.all());
+        assert_eq!(handle(&h, &r(json!({"island": "task-library", "kind": "closed", "action": "aged", "value": 120}))), None);
+        assert!(matches!(rx.try_recv(), Ok(Job::Cleared(t)) if t == "mcp:l"));
+        assert!(h.bindings.get("task-library").is_none());
     }
 
     /// Bug note 2026-10-31T15-57-16: closing To do deleted the whole list.
@@ -394,11 +446,11 @@ mod tests {
     #[test]
     fn a_click_on_yes_fills_a_proposal_in_and_report_buttons_reach_heimdall() {
         let (_d, h) = host();
-        let (id, _) = crate::islands::proposals::propose(&h.root, &crate::islands::proposals::Draft { list: "goals".into(), kind: "goal".into(),
-            title: "Get a job".into(), ..Default::default() }, 1).unwrap();
-        let (_, line) = handle(&h, &r(json!({"island": "goals", "kind": "approval", "action": "yes", "value": id}))).unwrap();
-        assert_eq!(line, "The user clicked Yes on the proposal 'Get a job': it is in Goals now.");
-        assert_eq!(h.root.read("goals").unwrap()["goals"][0]["yes"]["by"], "click");
+        let promise = |t: &str| crate::islands::proposals::Draft { list: "scheduled".into(), title: t.into(), due: Some(9_000_000_000), ..Default::default() };
+        let (id, _) = crate::islands::proposals::propose(&h.root, &promise("Send the invoice"), 1).unwrap();
+        let (_, line) = handle(&h, &r(json!({"island": "scheduled", "kind": "approval", "action": "yes", "value": id}))).unwrap();
+        assert_eq!(line, "The user clicked Yes on the proposal 'Send the invoice': it is in Scheduled now.");
+        assert_eq!(h.root.read("scheduled").unwrap()["items"][0]["yes"]["by"], "click");
         h.root.put("view-page", json!({"preset": "viewer", "title": "Latency", "path": "/tmp/x.html"}).as_object().unwrap()).unwrap();
         let (c, line) = handle(&h, &r(json!({"island": "view-page", "kind": "report", "action": "keep", "label": "Keep in record"}))).unwrap();
         assert_eq!((c, line.as_str()), (Class::Answer, "The user chose 'Keep in record' in the report 'Latency' (action keep)."));
@@ -407,31 +459,29 @@ mod tests {
         let (_, line) = handle(&h, &r(json!({"island": "view-page", "kind": "report", "action": "save", "value": {"file": "../x.json", "refused": true}}))).unwrap();
         assert!(line.contains("not saved (../x.json"), "{line}");
         // Seen: the two days start, silently, once.
-        let (pid, _) = crate::islands::proposals::propose(&h.root, &crate::islands::proposals::Draft { list: "goals".into(), kind: "goal".into(),
-            title: "Ship Arsenal".into(), ..Default::default() }, 1).unwrap();
-        assert!(handle(&h, &r(json!({"island": "goals", "kind": "seen", "value": pid}))).is_none());
-        let q = crate::islands::proposals::queue(&h.root.read("goals").unwrap());
+        let (pid, _) = crate::islands::proposals::propose(&h.root, &promise("Call the bank"), 1).unwrap();
+        assert!(handle(&h, &r(json!({"island": "scheduled", "kind": "seen", "value": pid}))).is_none());
+        let q = crate::islands::proposals::queue(&h.root.read("scheduled").unwrap());
         assert!(q.iter().any(|p| p["id"] == pid.as_str() && p["shown"].is_i64()));
     }
 
-    /// "we need some yes and no for the proposed goals". The Mac Goals island's No chip writes
-    /// `{island: "goals", kind: "approval", action: "no", value: <proposal id>}` (the islands crate's
-    /// `Responses::approval`, asserted there); it goes the phone's decline path: the proposal leaves, is recorded as
-    /// declined and is never proposed again. No "on his phone" for a Mac click.
+    /// A No on a proposal declines it for good. Since 15 Nov only Scheduled has proposals; a Mac click writes
+    /// `{island, kind: "approval", action: "no", value}` and goes the phone's decline path (no "on their phone" for a Mac
+    /// click).
     #[cfg(feature = "phone")]
     #[test]
-    fn a_mac_no_on_a_goal_proposal_declines_it_for_good() {
+    fn a_mac_no_on_a_proposal_declines_it_for_good() {
         let (_d, h) = host();
-        let draft = |kind: &str, title: &str| super::super::proposals::Draft { list: "goals".into(), kind: kind.into(), title: title.into(), ..Default::default() };
-        let (id, _) = super::super::proposals::propose(&h.root, &draft("goal", "Euro AGD"), 1).unwrap();
-        let mac = r(json!({"island": "goals", "kind": "approval", "action": "no", "value": id}));
+        let draft = |title: &str| super::super::proposals::Draft { list: "scheduled".into(), title: title.into(), due: Some(9_000_000_000), ..Default::default() };
+        let (id, _) = super::super::proposals::propose(&h.root, &draft("Dentist"), 1).unwrap();
+        let mac = r(json!({"island": "scheduled", "kind": "approval", "action": "no", "value": id}));
         crate::remote_jobs::write_response(&h.root, &mac).unwrap();
         let taken = h.root.take_responses();
         assert_eq!(taken.len(), 1);
         let (c, line) = handle(&h, &taken[0]).unwrap();
-        assert_eq!((c, line.as_str()), (Class::Answer, "User declined the proposal 'Euro AGD'; it left Goals and is not proposed again."));
-        assert!(super::super::proposals::queue(&h.root.read("goals").unwrap()).is_empty());
-        assert!(super::super::proposals::propose(&h.root, &draft("goal", "Euro AGD"), 5).is_err(), "a declined proposal never comes back");
+        assert_eq!((c, line.as_str()), (Class::Answer, "The user declined the proposal 'Dentist'; it left Scheduled and is not proposed again."));
+        assert!(super::super::proposals::queue(&h.root.read("scheduled").unwrap()).is_empty());
+        assert!(super::super::proposals::propose(&h.root, &draft("Dentist"), 5).is_err(), "a declined proposal never comes back");
     }
 
     /// Cleanup 14 Nov (ISL-5): a notice names the user as Personalise sets it, never a fixed "the user".
@@ -449,5 +499,19 @@ mod tests {
         for n in ["", "  ", agent::identity::PUBLIC_USER, "Ada"] {
             assert_eq!(crate::islands::with_user(n, crate::islands::user), crate::remote_presence::name_from(n), "{n:?}");
         }
+    }
+
+    /// Review 23 Nov: the provider mark on a finished job opens its T3 thread; the job's report stays kept, and Heimdall
+    /// is not told a report was opened.
+    #[test]
+    fn a_logo_click_on_a_finished_job_leaves_its_report_kept() {
+        let (_d, h) = host();
+        h.root.put("task-x", &r(json!({"title": "Build", "state": "done", "open": "/tmp/report.html"}))).unwrap();
+        h.remember(&h.root.all());
+        let (c, line) = handle(&h, &r(json!({"island": "task-x", "kind": "open", "action": "open", "value": "t3code://threads/env/th-1"}))).unwrap();
+        assert_eq!((c, line.as_str()), (Class::Context, "The user opened the job's thread in T3 from the island 'Build'."));
+        assert!(h.root.read("task-x").unwrap().get("opened").is_none(), "the report is still kept");
+        handle(&h, &r(json!({"island": "task-x", "kind": "open", "action": "open", "value": "/tmp/report.html"}))).unwrap();
+        assert_eq!(h.root.read("task-x").unwrap()["opened"], true, "opening the report itself still counts");
     }
 }

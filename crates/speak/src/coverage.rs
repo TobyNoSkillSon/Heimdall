@@ -270,6 +270,12 @@ fn unit(word: &str, after_number: bool) -> Option<&'static str> {
         "b" | "bn" if after_number => "billion",
         "mln" if after_number => "million",
         "zł" | "zl" if after_number => "złoty",
+        // Voice-drop sweep 19 Nov (W9): "hertz" heard "Hz" and "decibels" heard "dB" after a number (15 and 16 Nov,
+        // rejected and retried).
+        "hertz" => "hertz",
+        "decibel" | "decibels" => "decibel",
+        "hz" if after_number => "hertz",
+        "db" if after_number => "decibel",
         // "6 ch" is said "6 channel" (`drama3::spell_symbols`; 25-26 Oct: 12 takes rejected for "ch").
         "ch" if after_number => "channel",
         _ => return None,
@@ -280,7 +286,10 @@ fn unit(word: &str, after_number: bool) -> Option<&'static str> {
 fn suffixed(token: &str) -> Option<(&str, &str)> {
     let at = token.find(|c: char| !c.is_ascii_digit())?;
     let (n, suffix) = token.split_at(at);
-    (at > 0 && (unit(suffix, true).is_some() || matches!(suffix, "m" | "k" | "x"))).then_some((n, suffix))
+    // A clock hour with its "am"/"pm" (voice-drop sweep 19 Nov, W3: "7 PM … 10 PM" heard "7pm … 10pm" on all three
+    // takes, 18 Nov 16:47, and the sentence went to the lighter voice).
+    let clock = at <= 2 && matches!(suffix, "am" | "pm");
+    (at > 0 && (unit(suffix, true).is_some() || clock || matches!(suffix, "m" | "k" | "x"))).then_some((n, suffix))
 }
 /// A web address's top-level name straight after its dot ("com" in "X.com"), ending there.
 fn domain(after: &[char]) -> bool {
@@ -349,10 +358,41 @@ pub fn words(text: &str) -> Vec<String> {
     }
     let mut tokens = Vec::new();
     for token in text.split_whitespace().map(|w| w.trim_matches('\'')).filter(|w| !w.is_empty()) {
+        // A number's "'s" is said after the number, however it is written (bug note 2026-11-17T14-48-55: "version
+        // seven's measured numbers" heard "version 7's" on all three takes, and the sentence went to the lighter voice):
+        // the number and its "'s" apart, on both sides.
+        if let Some(stem) = token.strip_suffix("'s").filter(|s| {
+            let written_ordinal = ["st", "nd", "rd", "th"].iter().any(|e| s.strip_suffix(e).is_some_and(digits));
+            digits(s) || written_ordinal || number(s).is_some() || ordinal(s).is_some()
+        }) {
+            tokens.extend([stem, "'s"]);
+            continue;
+        }
+        // The mirror (voice-drop sweep 19 Nov, W2): since the rule above, "the long one's builder" is "1 's" here while
+        // the heard "Long Ones" stayed one token (18 Nov 20:31 and 21:06, all three takes each, lighter voice). A number
+        // word or digits with a plural "s" ("ones", "sevens", "7s") is the number and its "s" apart, on both sides. A
+        // tens number is left whole: "80s" and "eighties" are a decade (`decade`).
+        if let Some(stem) = token.strip_suffix('s').filter(|s| {
+            const ENGLISH: [&str; 18] = ["one", "two", "three", "four", "five", "seven", "eight", "nine", "eleven", "twelve",
+                "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "six"];
+            (digits(s) && !s.ends_with('0')) || ENGLISH.contains(s)
+        }) {
+            tokens.extend([stem, "'s"]);
+            continue;
+        }
         match suffixed(token) {
             Some((n, suffix)) => tokens.extend([n, suffix]),
             None => tokens.push(token),
         }
+    }
+    // "7 p.m." is the hour's "pm" too (W3).
+    let mut k = 1;
+    while k + 1 < tokens.len() {
+        if digits(tokens[k - 1]) && tokens[k - 1].len() <= 2 && matches!(tokens[k], "a" | "p") && tokens[k + 1] == "m" {
+            let merged = if tokens[k] == "a" { "am" } else { "pm" };
+            tokens.splice(k..k + 2, [merged]);
+        }
+        k += 1;
     }
     let mut result: Vec<String> = Vec::new();
     // A number at `at`, spelled or in digits, with a following thousand ("20 thousand", "20k").
@@ -462,7 +502,7 @@ pub fn words(text: &str) -> Vec<String> {
     // A unit or scale said once for a range is written after both numbers: "a hundred to three hundred dollars" heard
     // "$100 to $300", "19 to 42 million" heard "19 million to 42 million" (4 Nov 02:15 and 02:29: every take rejected for
     // "+to" and the sentence went to the lighter voice). The run after the first number is dropped on both sides.
-    let shared = |w: &str| matches!(w, "dollar" | "euro" | "pound" | "złoty" | "percent" | "million" | "billion" | "gigabyte" | "terabyte" | "megabyte" | "kilobyte" | "millisecond");
+    let shared = |w: &str| matches!(w, "dollar" | "euro" | "pound" | "złoty" | "percent" | "million" | "billion" | "gigabyte" | "terabyte" | "megabyte" | "kilobyte" | "millisecond" | "hertz" | "decibel");
     let mut k = 1;
     while k < result.len() {
         let run = result[k..].iter().take_while(|w| shared(w)).count();
@@ -495,6 +535,30 @@ pub fn words(text: &str) -> Vec<String> {
                 }
             }
         }
+    }
+    // The spoken form says "32 dollars and 58 cents", and the recognizer writes "$32.58", here "32 58 dollar" (voice-drop
+    // sweep 19 Nov, W7: 18 Nov 23:46, all three takes, lighter voice). An amount with its cents, "and" or not, is the
+    // amount, its cents in two digits and its unit, on both sides.
+    let cents = |unit: &str, w: &str| match unit {
+        "dollar" | "euro" => matches!(w, "cent" | "cents"),
+        "pound" => matches!(w, "p" | "pence" | "penny"),
+        "złoty" => matches!(w, "grosz" | "grosze" | "groszy"),
+        _ => false,
+    };
+    let mut k = 0;
+    while k + 3 < result.len() {
+        let and = usize::from(result[k + 2] == "and");
+        let at = k + 2 + and;
+        if digits(&result[k])
+            && matches!(result[k + 1].as_str(), "dollar" | "euro" | "pound" | "złoty")
+            && result.get(at).is_some_and(|w| digits(w) && w.len() <= 2)
+            && result.get(at + 1).is_some_and(|w| cents(&result[k + 1], w))
+        {
+            let unit = result[k + 1].clone();
+            let small = format!("{:0>2}", result[at]);
+            result.splice(k + 1..at + 2, [small, unit]);
+        }
+        k += 1;
     }
     // "one dollar thirty six" is written "$1.36", whose cents come before the unit.
     let mut k = 0;
@@ -632,6 +696,8 @@ fn protected(word: &str) -> bool {
             | "centimetre"
             | "millimetre"
             | "kilogram"
+            | "hertz"
+            | "decibel"
     ) || word.ends_with("n't")
         || word.chars().any(char::is_numeric)
 }
@@ -755,6 +821,14 @@ fn sound(word: &str) -> Option<String> {
             // A leading "x" before a consonant is the letter's name: "XLlama" is said "ex-llama" as "ExLlama" is
             // (night 10–11 Nov sweep, row 13: "ExLlamaV3" heard "XLama V3" on all three takes).
             (b'x', Some(c)) if k == 0 && !vowel(c) => (b"eks", 1),
+            // So are "m", "l", "n" and "f" before a consonant (voice-drop sweep 19 Nov, W4: "Emfire" heard "Mfire",
+            // "MFire" and "M Fire", 14 takes rejected over 17–19 Nov and one sentence to the lighter voice). No English
+            // word starts so; "s" is left out, as "stop" is no "estop".
+            // "Mc" is a name's "Mac" ("McLeod"), never "em".
+            (b'm', Some(c)) if k == 0 && !vowel(c) && c != b'c' => (b"em", 1),
+            (b'l', Some(c)) if k == 0 && !vowel(c) => (b"el", 1),
+            (b'n', Some(c)) if k == 0 && !vowel(c) => (b"en", 1),
+            (b'f', Some(c)) if k == 0 && !vowel(c) && c != b'r' && c != b'l' => (b"ef", 1),
             (b'c', Some(b'k')) => (b"k", 2),
             (b'q', Some(b'u')) => (b"kw", 2),
             (b'q', _) => (b"k", 1),
@@ -933,6 +1007,39 @@ fn joined(parts: &[String], whole: &str) -> bool {
         || (!protected(whole) && !parts.iter().any(|p| protected(p)) && sounds_alike(&parts.concat(), whole))
         || compound_alike(&parts.concat(), whole)
 }
+/// Written words the recognizer joined into one heard word (`glued`, `letters_and`). One way only: a written
+/// "workers" heard "work is" is a changed word.
+fn heard_joined(written: &[String], heard: &str) -> bool {
+    glued(written, heard) || letters_and(written, heard)
+}
+/// Two written words heard as one (voice-drop sweep 19 Nov, W1): an unstressed "is", "as" or "us" glued onto the word
+/// before it as "-ers" ("point is" heard "pointers", 15 Nov 15:58; "mark as" heard "markers", 16 Nov 15:43; "island as"
+/// heard "islanders" and "islander's", 17 Nov 12:48; all three takes each, lighter voice), "a" as "-er" or "-a", and a
+/// word said as a letter's name written as the letter on the next word ("you public" heard "UPublic", 18 Nov 18:00).
+/// The first word has three letters or more; no number, negation or unit takes part.
+fn glued(parts: &[String], whole: &str) -> bool {
+    let [first, second] = parts else { return false };
+    if [first.as_str(), second.as_str(), whole].iter().any(|w| protected(w)) || !first.chars().all(|c| c.is_alphabetic()) {
+        return false;
+    }
+    let reduced: &[&str] = match second.as_str() {
+        "is" | "as" | "us" => &["ers", "er's"],
+        "a" => &["er", "a"],
+        _ => &[],
+    };
+    if first.chars().count() >= 3 && whole.strip_prefix(first.as_str()).is_some_and(|rest| reduced.contains(&rest)) {
+        return true;
+    }
+    let letter = match first.as_str() { "you" => "u", "are" => "r", "see" => "c", "why" => "y", "oh" => "o", "be" => "b", _ => return false };
+    second.chars().count() >= 3 && second.chars().all(|c| c.is_alphabetic()) && whole.strip_prefix(letter) == Some(second.as_str())
+}
+/// Single letters joined by "and" heard as the letters (voice-drop sweep 19 Nov, W6: "R and D" heard "RD" on all three
+/// takes, 17 Nov 13:22, lighter voice). `words` writes "R&D" as "r and d" already.
+fn letters_and(parts: &[String], whole: &str) -> bool {
+    let [left, and, right] = parts else { return false };
+    let letter = |w: &str| w.chars().count() == 1 && w.chars().all(|c| c.is_alphabetic());
+    and == "and" && letter(left) && letter(right) && whole == format!("{left}{right}")
+}
 /// The ordinal word of a token `words` wrote in digits ("2nd" is "second"), for the ordinals `ordinal` reads.
 fn ordinal_word(token: &str) -> Option<&'static str> {
     const ORDINALS: [&str; 27] = ["first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth",
@@ -1046,6 +1153,45 @@ fn fused(parts: &[String], whole: &str, names: &HashSet<String>, heard: bool) ->
     parts.len() == 2 && !parts.iter().any(|p| protected(p) || contrast(p) || p.chars().count() < 3)
         && if heard { misheard(whole, &parts.concat(), names) } else { misheard(&parts.concat(), whole, names) }
 }
+/// A short Polish word written apart from the Polish word after it, heard as one word: the recognizer, hearing Polish
+/// in an English sentence, joins a preposition to its noun (voice-drop sweep 27 Nov, P1: "z Dukajem" heard "Zdukayam",
+/// "Zudukaiam" and "Zedukaiam", 27 Nov 17:31; the book title "Po piśmie" heard "Popishmie" and "Poppischmier", 16:03
+/// and 17:30; each sentence went to the lighter voice). The first word is one of the short Polish words ("z", "w", "po",
+/// "na", …), one of the two a name of the text (the first only mid-sentence), and the joined words look Polish unless
+/// the first is never English ("z", "w", "ze", "po"). Compared by `polish_sounds`, a glide "j"/"y"/"i" between vowels left out on both sides;
+/// at most one sound apart from five sounds, exact below.
+fn polish_glued(parts: &[String], whole: &str, names: &HashSet<String>) -> bool {
+    const SHORT: [&str; 13] = ["z", "w", "ze", "we", "po", "od", "za", "na", "do", "o", "u", "i", "a"];
+    if parts.len() != 2 || !SHORT.contains(&parts[0].as_str()) || !whole.chars().all(char::is_alphabetic)
+        || parts.iter().any(|p| protected(p)) || protected(whole) {
+        return false;
+    }
+    let named = |w: &String| names.contains(w) || names.contains(&format!("^{w}"));
+    let joined = parts.concat();
+    let polish = joined.chars().any(|c| "ąćęłńóśźż".contains(c)) || ["sz", "cz", "rz", "dz"].iter().any(|d| joined.contains(d))
+        || ["z", "w", "ze", "po"].contains(&parts[0].as_str());
+    // A name of the text, not a capitalised first word ("We shipped …" is no Polish "we").
+    if !(named(&parts[1]) || names.contains(&parts[0])) || !polish {
+        return false;
+    }
+    // "aya" (a glide between vowels) is "a": "Dukajem" is heard "Dukayam" and "Dukaiam".
+    let glide = |s: String| {
+        let c: Vec<char> = s.chars().collect();
+        let mut out: Vec<char> = Vec::new();
+        for k in 0..c.len() {
+            let between = c[k] == 'y' && k > 0 && c[k - 1] == 'a' && c.get(k + 1) == Some(&'a');
+            if !between && !(c[k] == 'a' && out.last() == Some(&'a')) {
+                out.push(c[k]);
+            }
+        }
+        out.into_iter().collect::<String>()
+    };
+    let x = glide(polish_sounds(&joined, true, 'y'));
+    [polish_sounds(whole, false, 'S'), polish_sounds(whole, false, 'y')].into_iter().map(glide).any(|y| {
+        let (short, long) = (x.chars().count().min(y.chars().count()), x.chars().count().max(y.chars().count()));
+        short >= 4 && edit_distance(&x, &y) <= usize::from(long >= 5)
+    })
+}
 /// A name written as one word of several ("TobyNoSkillSon", a handle) heard as its parts, one of them spelled by sound
 /// ("the user No Skilson", "the user or no Skillsun", "the user no skills and"; 9 Nov 11:58 to 13:22: four sentences went to the
 /// lighter voice). Only a mixed-case or capitalised name of the expected text (`proper_nouns`), of eight letters or more,
@@ -1070,7 +1216,7 @@ fn name_split(parts: &[String], whole: &str, names: &HashSet<String>) -> bool {
 /// The most words one compound may be heard as ("one for all").
 const MAX_PARTS: usize = 4;
 /// Words the recognizer writes for one another: homophones, and a word said in full that it writes short.
-const SAME_SPEECH: [(&str, &str); 28] = [
+const SAME_SPEECH: [(&str, &str); 29] = [
     // Too short to sound out: "a full model add" heard "model ad" (2 Nov 02:49, all three takes).
     ("add", "ad"),
     ("i", "eye"),
@@ -1113,6 +1259,8 @@ const SAME_SPEECH: [(&str, &str); 28] = [
     ("mac", "mach"),
     ("moe", "mo"),
     ("hole", "whole"),
+    // Voice-drop sweep 19 Nov: "mark as read" heard "markers red" (16 Nov 15:43, two takes): the past tense is the colour.
+    ("read", "red"),
 ];
 fn listed(expected: &str, actual: &str) -> bool {
     SAME_SPEECH.iter().any(|&(x, y)| (expected == x && actual == y) || (expected == y && actual == x))
@@ -1386,6 +1534,8 @@ fn spelling_alike(expected: &str, actual: &str, names: &HashSet<String>) -> Opti
         Some("polish name")
     } else if leet_alike(expected, actual) {
         Some("letters")
+    } else if digit_syllable(expected, actual, names) {
+        Some("digit syllable")
     } else if hum(expected).is_some() && hum(expected) == hum(actual) {
         Some("interjection")
     } else if letter_name(expected) == Some(actual) || letter_name(actual) == Some(expected) || lone_letter_said(expected, actual) {
@@ -1424,6 +1574,47 @@ fn leet_alike(expected: &str, actual: &str) -> bool {
     let decoded: String = chars[..at].iter().chain([letter].iter()).chain(after).collect::<String>() + tail;
     decoded == actual || sounds_alike(&decoded, actual)
 }
+/// A syllable of a name heard as digits (voice-drop sweep 19 Nov, W5: "VMware FortiGate" heard "VMware 40gate" on all
+/// three takes, 17 Nov 12:36, lighter voice): the heard word's digits read as their number word ("fortygate") sound like
+/// the written name. Only for a name of the text (`proper_nouns`) written without digits, heard with letters too: a
+/// real number ("costs 14" heard "costs 40") is never compared so.
+fn digit_syllable(expected: &str, actual: &str, names: &HashSet<String>) -> bool {
+    const ONES: [&str; 20] = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven",
+        "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen"];
+    const TENS: [&str; 10] = ["", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"];
+    if !(names.contains(expected) || names.contains(&format!("^{expected}")))
+        || expected.chars().any(|c| c.is_ascii_digit())
+        || !actual.chars().any(|c| c.is_ascii_digit())
+        || !actual.chars().any(|c| c.is_alphabetic())
+        || !actual.chars().all(|c| c.is_ascii_alphanumeric())
+    {
+        return false;
+    }
+    let mut spelled = String::new();
+    let mut run = String::new();
+    for c in actual.chars().chain(std::iter::once(' ')) {
+        if c.is_ascii_digit() {
+            run.push(c);
+            continue;
+        }
+        if !run.is_empty() {
+            let Ok(n) = run.parse::<usize>() else { return false };
+            match n {
+                0..=19 => spelled.push_str(ONES[n]),
+                20..=99 => {
+                    spelled.push_str(TENS[n / 10]);
+                    if n % 10 > 0 { spelled.push_str(ONES[n % 10]) }
+                }
+                _ => return false,
+            }
+            run.clear();
+        }
+        if c != ' ' {
+            spelled.push(c);
+        }
+    }
+    sounds_alike(expected, &spelled) || polish_name_alike(expected, &spelled, names)
+}
 pub fn check(expected: &str, transcript: &str) -> Value {
     let a = words(expected);
     let b = words(transcript);
@@ -1433,6 +1624,19 @@ pub fn check(expected: &str, transcript: &str) -> Value {
     // A currency word after its amount is free in the alignment (`unit_after_number`), so it is no repeat either: "650
     // dollars a day or nearly 20,000 a month" heard "$650 a day or nearly $20,000 a month" has "dollar a" twice (24 Oct
     // 03:23 and 23 Oct 01:25: all three takes rejected as repeated).
+    // A unit the sentence says with one of its numbers, heard again with another number of it (voice-drop sweep 27 Nov,
+    // N1: "72 to 84% … from 18 to around 75" heard "… around 75%", 27 Nov 13:06, three takes and the lighter voice). The
+    // listener hears the same figures; a unit the sentence never says ("90 of the top 300" said "90 percent") stays a
+    // fault, and so does one that replaced a word.
+    let units: HashSet<String> = (1..a.len()).filter(|&k| digits(&a[k - 1]) && unit(&a[k], true).is_some()).map(|k| a[k].clone()).collect();
+    // Only after a number the sentence leaves bare at a clause's end (night 1127 review: "3 items, 10%" heard "3% items"
+    // is a changed figure, not a repeated unit).
+    let bare: HashSet<String> = (0..a.len())
+        .filter(|&k| digits(&a[k]) && a.get(k + 1).is_none_or(|next| ["and", "or", "but", "so", "then", "while"].contains(&next.as_str())))
+        .map(|k| a[k].clone())
+        .collect();
+    let carried = |w: &[String], at: usize| at >= 1 && digits(&w[at - 1]) && bare.contains(&w[at - 1]) && units.contains(&w[at]);
+    let unit_after_number = |w: &[String], at: usize| unit_after_number(w, at) || carried(w, at);
     let spoken = |w: &[String]| (0..w.len()).filter(|&k| !unit_after_number(w, k) && w[k] != RANGE).map(|k| w[k].clone()).collect::<Vec<_>>();
     // Edit distance in words, where the recognizer's other spellings of what was said cost nothing: a compound
     // written as one word or up to four ("pull-down"/"pulldown", "13 51"/"1351", "OneForAll"/"one for all"), a Roman
@@ -1459,7 +1663,8 @@ pub fn check(expected: &str, transcript: &str) -> Value {
                 .min(costs[i - 1][j] + 1)
                 .min(costs[i][j - 1] + 1);
             for k in 2..=MAX_PARTS {
-                if i >= k && (joined(&a[i - k..i], &b[j - 1]) || fused(&a[i - k..i], &b[j - 1], &names, false)) {
+                if i >= k && (joined(&a[i - k..i], &b[j - 1]) || heard_joined(&a[i - k..i], &b[j - 1]) || fused(&a[i - k..i], &b[j - 1], &names, false)
+                    || polish_glued(&a[i - k..i], &b[j - 1], &names)) {
                     cost = cost.min(costs[i - k][j - 1]);
                 }
                 if j >= k && (joined(&b[j - k..j], &a[i - 1]) || fused(&b[j - k..j], &a[i - 1], &names, true)
@@ -1525,8 +1730,9 @@ pub fn check(expected: &str, transcript: &str) -> Value {
             spellings.push(json!({"kind":"unit","actual":b[j-1]}));
             j -= 1;
             true
-        } else if let Some(k) = (2..=MAX_PARTS).find(|&k| i >= k && j > 0 && (joined(&a[i - k..i], &b[j - 1]) || fused(&a[i - k..i], &b[j - 1], &names, false)) && here == costs[i - k][j - 1]) {
-            let exact = joined(&a[i - k..i], &b[j - 1]);
+        } else if let Some(k) = (2..=MAX_PARTS).find(|&k| i >= k && j > 0 && (joined(&a[i - k..i], &b[j - 1]) || heard_joined(&a[i - k..i], &b[j - 1]) || fused(&a[i - k..i], &b[j - 1], &names, false)
+            || polish_glued(&a[i - k..i], &b[j - 1], &names)) && here == costs[i - k][j - 1]) {
+            let exact = joined(&a[i - k..i], &b[j - 1]) || heard_joined(&a[i - k..i], &b[j - 1]);
             misheard_words += usize::from(!exact);
             spellings.push(json!({"kind":if exact { "joined" } else { "fused" },"expected":a[i-k..i].join(" "),"actual":b[j-1]}));
             positions[j - 1] = Some(i - 1);
@@ -1781,6 +1987,26 @@ pub fn keepable(evidence: &Value) -> Option<usize> {
         .all(|e| e["kind"] == "substitution" && !meaning_changed(&e["expected"], &e["actual"]))
         .then_some(edits.len())
 }
+/// How far a take is from the sentence, for the last resort (bug note 2026-11-27T13-08-22, Drama 3
+/// speaks every sentence, and a voice never changes mid-reply): once every retry is spent and no take is `keepable`,
+/// Jarvis says the heard take that scores lowest rather than hand the sentence to the lighter voice. Its wrong, dropped
+/// and added words, two more for a cut end and two more for a repeat; an accepted take (its verdict came too late) is
+/// 0. A take the verifier never heard, one that changed a number, unit or negation, and one with more than half its
+/// words wrong have no score: they are never said (the check fails closed).
+pub fn last_resort_score(evidence: &Value) -> Option<usize> {
+    let count = |k: &str| evidence[k].as_u64();
+    let (i, d, s) = (count("insertions")?, count("deletions")?, count("substitutions")?);
+    if evidence["accepted"] == true {
+        return Some(0);
+    }
+    // Never a take that changed a number, unit or negation, or lost half the sentence: the lighter voice says that
+    // sentence right (review: "Don't delete the backup" heard "Delete the backup" on every take scored 1).
+    if evidence["protected_edit"] != false || evidence["wer"].as_f64().is_none_or(|w| w > 0.5) {
+        return None;
+    }
+    let complete = evidence["last_word"] == true || evidence["last_misheard"] == true;
+    Some((i + d + s) as usize + if complete { 0 } else { 2 } + if evidence["unexpected_repeat"] == false { 0 } else { 2 })
+}
 /// Whether a word heard as another may have changed what was said: a negation, number, unit or ordinal on either side,
 /// or one `contrast` word heard as another ("start"/"stop", "in"/"on"). A contrast word heard as a plain word is a
 /// mishearing ("in Downloads" heard "and downloads" on all three takes, 4 Nov 01:41: the sentence went to the lighter
@@ -1859,6 +2085,20 @@ pub fn accept_agreed_take(evidence: &mut Value, earlier: &[Value]) -> bool {
 }
 #[cfg(test)]
 mod tests {
+    /// Night 1122, 21 Nov 19:20 (the archive's `sentence_coverage` records, whole): the "$20" the recognizer writes
+    /// for a bare "twenty" was never what rejected the take. The two rejected takes said "per hour" once too often;
+    /// the third, "$20" and all, was accepted.
+    #[test]
+    fn a_dollar_sign_the_recognizer_adds_passes_and_an_added_per_hour_is_still_rejected() {
+        let written = "The first report only scratched the surface finding OpenTrain paying around twenty to a hundred dollars an hour depending on the app Matrices at twenty Turing recruiting for usage datasets and an Upwork gig paying a hundred dollars per macOS recording.";
+        let start = "The first report only scratched the surface, finding OpenTrain paying around $20 to $100 an hour, depending on the app, matrices at $20, Turing recruiting for usage datasets, and an Upwork gig";
+        let right = check(written, &format!("{start}. paying $100 per macOS recording."));
+        assert_eq!(right["accepted"], true, "{right}");
+        let wrong = check(written, &format!("{start} paying $100 per hour. per macOS recording."));
+        assert_eq!(wrong["accepted"], false, "{wrong}");
+        assert_eq!(wrong["protected_edit"], true, "{wrong}");
+    }
+
     use super::*;
     #[test]
     fn a_lone_word_misheard_on_two_takes_is_the_recognizer() {
@@ -2439,6 +2679,32 @@ mod night_log_tests {
         ] {
             assert_eq!(check(expected, heard)["accepted"], true, "{expected} / {heard}: {}", check(expected, heard));
         }
+    }
+    /// Bug note 2026-11-17T14-48-55 (14:48, the reply the user was screen-recording): the second sentence went to the
+    /// lighter voice after three takes heard "version 7's" for "version seven's"; the first, with "the 7th" and "the
+    /// 15th", passes however the recognizer writes its ordinals. Both stay on Jarvis.
+    #[test]
+    fn the_17_nov_ordinals_and_numbers_stay_on_jarvis() {
+        let first = "Well spotted: that page is a snapshot from the 7th and still shows version six; version seven went on trial on the 15th.";
+        let second = "I've asked the training worker to bring the page up to date with version seven's measured numbers.";
+        for (expected, heard) in [
+            (first, "Well spotted, that page is a snapshot from the 7th and still shows version 6. Version 7 went on trial on the 15th."),
+            (first, "Well spotted, that page is a snapshot from the seventh and still shows version six. Version seven went on trial on the fifteenth."),
+            (second, "I've asked the training worker to bring the page up to date with version 7's measured numbers."),
+            (second, "I've asked the training worker to bring the page up to date with version seven's measured numbers."),
+            ("Version 7's numbers are in.", "Version seven's numbers are in."),
+            ("The twenty first's report is late.", "The 21st's report is late."),
+        ] {
+            assert_eq!(spoken_check(expected, heard)["accepted"], true, "{expected} / {heard}: {}", spoken_check(expected, heard));
+        }
+        // A different number is still caught.
+        for (expected, heard) in [
+            (second, "I've asked the training worker to bring the page up to date with version 6's measured numbers."),
+            (first, "Well spotted, that page is a snapshot from the 17th and still shows version 6. Version 7 went on trial on the 15th."),
+        ] {
+            assert_eq!(spoken_check(expected, heard)["accepted"], false, "{expected} / {heard}");
+        }
+        assert_eq!(words("seven's 7's it's"), ["7", "'s", "7", "'s", "it's"]);
     }
     #[test]
     fn the_24_oct_spellings_still_catch_real_failures() {
@@ -3233,3 +3499,89 @@ mod sweep_1110_tests {
         }
     }
 }
+#[cfg(test)]
+mod sweep_1119_tests {
+    use super::*;
+    fn spoken(written: &str, heard: &str) -> Value {
+        check(&crate::drama3::normalize(written), heard)
+    }
+    /// Voice-drop sweep 19 Nov (`Assistant/Research/night-pass-2026-11-19/voice-drops.md`): every take logged for the
+    /// eleven check faults, each class with its own lines. Each sentence went to the lighter voice after three takes.
+    #[test]
+    fn sweep_1119_logged_check_faults_pass() {
+        for (class, written, heard) in [
+            // W1: two words heard as one.
+            ("W1", "Your scrolling point is in scenes will carry several frames when the screen changed.",
+             "Your scrolling pointers in scenes will carry several frames when the screen changed."),
+            ("W1", "The mail tool can't do that yet, so a worker is adding it now. Archive, move to a category, mark as read, each with an undo.",
+             "The mail tool can't do that yet, so a worker is adding it now. Archive, move to a category, markers read, each with an undo."),
+            ("W1", "The mail tool can't do that yet, so a worker is adding it now. Archive, move to a category, mark as read, each with an undo.",
+             "The mail tool can't do that yet, so a worker is adding it now. Archive, move to a category, markers red, each with an undo."),
+            ("W1", "If you didn't hear my longer answer, it's on the island as text.", "If you didn't hear my longer answer, it's on the islanders text."),
+            ("W1", "If you didn't hear my longer answer, it's on the island as text.", "If you didn't hear my longer answer, it's on the islander's text."),
+            ("W1", "The Shorts pipeline got three real rules from you public at once, a window every three hours, and the beat climb for the next batch.",
+             "The Shorts pipeline got three real rules from UPublic, at once a window every three hours, and the beat climb for the next batch."),
+            ("W1", "The Shorts pipeline got three real rules from you public at once, a window every three hours, and the beat climb for the next batch.",
+             "The Shorts pipeline got three real rules from UPublic at once a window every three hours and the beat climb for the next batch."),
+            // W2: a spelled number's 's against a heard plural (regression of 110e07e6).
+            ("W2", "One flaw in the test, the long one's builder ran the beat check on its own, though it was told not to.",
+             "One flaw in the test, the Long Ones builder ran the beat check on its own, though it was told not to."),
+            ("W2", "The builder gets more time and rounds, so every beat gets the attention the short one's had, and every picture actually shows its fact.",
+             "The builder gets more time and rounds, so every beat gets the attention the short ones had, and every picture actually shows its fact."),
+            ("W2", "The short ones stayed in space and used NASA's real spacesuit model.", "The short 1s stayed in space and used NASA's real spacesuit model."),
+            ("W2", "The short one's stayed in space and used NASA's real spacesuit model.", "The short ones stayed in space and used NASA's real spacesuit model."),
+            // W3: a clock hour with "pm" glued on.
+            ("W3", "That puts protein folding at 7 PM tonight and the pendulum at 10 PM.", "That puts protein folding at 7pm tonight and the pendulum at 10pm."),
+            ("W3", "We meet at 7 p.m. tonight.", "We meet at 7pm tonight."),
+            // W4: a name that starts with a letter's name.
+            ("W4", "I handed it to another worker, which is running now, you can see it on the right, as CV for Emfire.",
+             "I handed it to another worker which is running now, you can see it on the right, as CV for Mfire."),
+            ("W4", "This one, Emfire's junior AI and automation developer, came out on top.", "This one Mfire's junior AI and automation developer came out on top."),
+            ("W4", "The Emfire application went out with the video.", "The MFire application went out with the video."),
+            ("W4", "The Emfire application went out with the video.", "The M Fire application went out with the video."),
+            // W5: digits heard for a syllable of a name.
+            ("W5", "Nice to have: SQL on Oracle or Microsoft databases, Linux servers, VMware, FortiGate, PowerShell, English, and their system Nexus Eskulap.",
+             "Nice to have SQL on Oracle or Microsoft databases, Linux servers, VMware, 40gate, PowerShell English, and their system Nexus EscuLab."),
+            // W6: letters joined by "and".
+            ("W6", "AI automation inside a company R and D at small firms.", "AI automation inside a company RD at small firms."),
+            ("W6", "AI automation inside a company R and D at small firms.", "AI automation inside a company R&D at small firms."),
+            // W7: money in the spoken form against the recognizer's "$".
+            ("W7", "It cost 32 dollars and 58 cents and took about three hours, which is under the estimate.",
+             "It cost $32.58 and took about three hours, which is under the estimate."),
+            ("W7", "It cost 32 dollars and 5 cents.", "It cost $32.05."),
+            // W9: hertz and decibels.
+            ("W9", "The hum sits at 50 hertz and 30 decibels.", "The hum sits at 50 Hz and 30 dB."),
+        ] {
+            let v = spoken(written, heard);
+            assert_eq!(v["accepted"], true, "{class}: {written} / {heard}: {v}");
+        }
+        // The existing number rule still holds.
+        assert_eq!(words("seven's 7's it's"), ["7", "'s", "7", "'s", "it's"]);
+    }
+    /// The same rules never hide a changed number, a dropped word or another name.
+    #[test]
+    fn sweep_1119_rules_still_catch_real_faults() {
+        for (class, written, heard) in [
+            ("W1", "Your scrolling point in scenes will carry several frames.", "Your scrolling pointers in scenes will carry several frames."),
+            ("W1", "Your scrolling point is in scenes will carry several frames.", "Your scrolling pointer in scenes will carry several frames."),
+            ("W1", "It came from you public at once.", "It came from you republic at once."),
+            ("W2", "The builder ran version seven's check.", "The builder ran version 6's check."),
+            ("W2", "The short one's had more time.", "The short twos had more time."),
+            ("W3", "That puts protein folding at 7 PM tonight.", "That puts protein folding at 8pm tonight."),
+            ("W4", "I handed it on as CV for Emfire.", "I handed it on as CV for M5."),
+            ("W4", "I handed it on as CV for Emfire.", "I handed it on as CV for Mfile."),
+            ("W5", "It costs 14 a month.", "It costs 40 a month."),
+            ("W5", "Linux servers, VMware, FortiGate, PowerShell.", "Linux servers, VMware, 50gate, PowerShell."),
+            ("W6", "AI automation inside a company R and D at small firms.", "AI automation inside a company RT at small firms."),
+            ("W7", "It cost 32 dollars and 58 cents and took about three hours.", "It cost $32.85 and took about three hours."),
+            ("W7", "It cost 32 dollars and 58 cents and took about three hours.", "It cost 32 euros 58 and took about three hours."),
+            ("W9", "The hum sits at 50 hertz.", "The hum sits at 60 Hz."),
+        ] {
+            let v = spoken(written, heard);
+            assert_eq!(v["accepted"], false, "{class}: {written} / {heard}: {v}");
+        }
+    }
+}
+#[cfg(test)]
+#[path = "coverage_sweep_1127_tests.rs"]
+mod sweep_1127_tests;

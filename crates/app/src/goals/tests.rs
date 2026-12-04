@@ -23,7 +23,17 @@ fn task_done(id: &str, parent: &str, at: i64, text: &str) -> Value {
 }
 
 struct Lab { _d: tempfile::TempDir, root: Root, dir: std::path::PathBuf }
+/// A scratch folder whose Goals hold the lab's four seed goals (a live first run starts empty since 15 Nov).
 fn lab() -> Lab {
+    let l = blank_lab();
+    let mut f = ops::fresh();
+    f.insert("goals".into(), Value::Array(ops::seed_goals()));
+    f.insert("seeded".into(), json!(true));
+    ops::write_list(&l.root, "goals", &f).unwrap();
+    l
+}
+/// A scratch folder with no lists at all (a first run).
+fn blank_lab() -> Lab {
     let d = tempfile::tempdir().unwrap();
     let root = Root(d.path().join("fi"));
     root.ensure().unwrap();
@@ -112,6 +122,7 @@ fn the_stream_cursor_survives_a_pi_compaction_and_a_restart_with_a_new_session_f
     assert_eq!(s.ingest(&later, T0, Some(T0 + 100 * S)).unwrap().len(), 1);
 }
 
+#[cfg_attr(feature = "public", ignore = "personal edition: the owner's seeded goals (public starts blank)")]
 #[test]
 fn ops_whose_quote_is_not_in_the_new_lines_are_dropped() {
     let mut f = ops::fresh();
@@ -128,11 +139,11 @@ fn ops_whose_quote_is_not_in_the_new_lines_are_dropped() {
     assert_eq!(out[2].reason, "no quote");
     let g = &f["goals"][2];
     assert_eq!((g["now"].as_str(), g["moved"].as_i64()), (Some("Privacy scan passed"), Some(100)));
-    assert_eq!(g["tasks"][0]["title"], "Privacy scan");
-    assert_eq!((g["tasks"][0]["state"].as_str(), g["tasks"][0]["at"].as_i64()), (Some("done"), Some(100)));
-    assert!(g["tasks"][0]["id"].as_str().unwrap().starts_with("t-"));
+    // Finished work writes no step under the goal (15 Nov): it is Settled's.
+    assert_eq!(g["tasks"], json!([]));
 }
 
+#[cfg_attr(feature = "public", ignore = "personal edition: the owner's seeded goals (public starts blank)")]
 #[test]
 fn caps_unknown_goals_and_tasks_are_enforced_in_code() {
     let mut f = ops::fresh();
@@ -140,13 +151,11 @@ fn caps_unknown_goals_and_tasks_are_enforced_in_code() {
     let lines = "my goal this month is a long title that goes on well past forty characters; and a second; and a third";
     let q = "my goal this month";
     let out = ops::apply(&mut f, &[
-        op(json!({"op":"add_goal","title":"A long title that goes on well past forty characters","icon":"Not A Symbol","now":"n".repeat(80),"quote":q})),
         op(json!({"op":"add_goal","title":"Second big goal","icon":"star","quote":q})),
-        op(json!({"op":"add_goal","title":"Seventh goal","quote":q})),
-        op(json!({"op":"add_goal","title":"get a JOB","quote":q})),
-        op(json!({"op":"progress","goal":"g-nope","title":"X","state":"now","quote":q})),
-        op(json!({"op":"progress","goal":"g-job","task":"t-nope","state":"now","quote":q})),
-        op(json!({"op":"progress","goal":"g-job","title":"X","state":"late","quote":q})),
+        op(json!({"op":"progress","goal":"g-nope","title":"X","state":"now","now":"n","quote":q})),
+        op(json!({"op":"progress","goal":"g-job","title":"X","state":"late","now":"n","quote":q})),
+        op(json!({"op":"progress","goal":"g-job","state":"now","now":"n".repeat(80),"quote":q})),
+        op(json!({"op":"progress","goal":"g-job","state":"now","quote":q})),
         op(json!({"op":"ask","goal":"g-nope","title":"Pick","quote":q})),
         op(json!({"op":"ask","goal":"g-job","title":"Pick the CV photo","detail":"d".repeat(90),"kind":"pick","quote":q})),
         op(json!({"op":"ask","goal":"","title":"pick the CV photo!","quote":q})),
@@ -154,36 +163,28 @@ fn caps_unknown_goals_and_tasks_are_enforced_in_code() {
         op(json!({"op":"rename","quote":q})),
     ], &ops::Evidence::text(lines), 7);
     let kept: Vec<(bool, &str)> = out.iter().map(|o| (o.kept, o.reason.as_str())).collect();
-    assert!(kept[0].0 && kept[1].0, "{kept:?}");
-    assert_eq!(kept[2], (false, "6 active goals already"));
-    assert_eq!(kept[3], (false, "a goal of that title exists"));
-    assert_eq!(kept[4], (false, "unknown goal g-nope"));
-    assert_eq!(kept[5], (false, "unknown task t-nope"));
-    assert!(!kept[6].0 && kept[6].1.contains("not done, now or next"));
+    // The job grows nothing (15 Nov): no goal of its own.
+    assert_eq!(kept[0], (false, ops::NO_GROWTH));
+    assert_eq!(kept[1], (false, "unknown goal g-nope"));
+    assert!(!kept[2].0 && kept[2].1.contains("not done, now or next"));
+    // The now line is capped; with nothing to say, nothing moves.
+    assert!(kept[3].0, "{kept:?}");
+    assert!(f["goals"][0]["now"].as_str().unwrap().chars().count() <= ops::NOW_CHARS);
+    assert_eq!(kept[4], (false, "nothing to show: no now line"));
     // Asks are never the shadow's: what needs him comes as a card.
-    assert!((7..=9).all(|i| !kept[i].0 && kept[i].1.contains("card")), "{kept:?}");
-    assert!(!kept[10].0 && !kept[11].0);
-    // New goals wait for the user's yes (2 Nov): proposed, not added.
+    assert!((5..=7).all(|i| !kept[i].0 && kept[i].1.contains("card")), "{kept:?}");
+    assert!(!kept[8].0 && !kept[9].0);
     let g = f["goals"].as_array().unwrap();
     assert_eq!(g.len(), 4);
-    let queued = crate::islands::proposals::queue(&f);
-    assert_eq!(queued.len(), 2);
-    let added = &queued[0];
-    assert!(added["title"].as_str().unwrap().chars().count() <= ops::TITLE_CHARS, "{added:?}");
-    assert_eq!((added.get("icon"), queued[1]["icon"].as_str()), (None, Some("star")), "an undrawable icon is left out (the flag on a yes)");
-    assert_eq!((added["kind"].as_str(), added["front"].as_i64(), queued[1].get("front").is_none()), (Some("goal"), Some(7), true));
+    assert!(g.iter().all(|g| g["tasks"] == json!([])), "no step written");
+    assert!(crate::islands::proposals::queue(&f).is_empty(), "nothing proposed");
     assert!(f.get("items").and_then(Value::as_array).is_none_or(|a| a.is_empty()));
-    // A paused goal moving again comes back, unless six are active.
+    // A paused goal stays paused: the job never resumes it.
     let mut f2 = ops::fresh();
     f2.insert("goals".into(), json!([{"id":"g-a","title":"A","state":"paused","tasks":[]}]));
-    let r2 = ops::apply(&mut f2, &[op(json!({"op":"progress","goal":"g-a","title":"T","state":"now","quote":q}))], &ops::Evidence::text(lines), 1);
-    assert!(r2[0].kept, "{r2:?}");
-    assert_eq!(f2["goals"][0]["state"], "active");
-    // A task id under another goal is not this goal's.
-    let mut f3 = ops::fresh();
-    f3.insert("goals".into(), json!([{"id":"g-a","title":"A","tasks":[{"id":"t-1","title":"T","state":"now"}]},{"id":"g-b","title":"B","tasks":[]}]));
-    let r = ops::apply(&mut f3, &[op(json!({"op":"progress","goal":"g-b","task":"t-1","state":"done","quote":q}))], &ops::Evidence::text(lines), 1);
-    assert_eq!(r[0].reason, "task t-1 is under another goal");
+    let r2 = ops::apply(&mut f2, &[op(json!({"op":"progress","goal":"g-a","state":"now","now":"T","quote":q}))], &ops::Evidence::text(lines), 1);
+    assert_eq!(r2[0].reason, "goal paused");
+    assert_eq!(f2["goals"][0]["state"], "paused");
 }
 
 #[test]
@@ -196,18 +197,20 @@ fn apply_keeps_owners_ticks_and_unknown_keys_and_asks_he_answered_by_click_leave
                   "tasks":[{"id":"t-1","title":"Scan","state":"done","ticked":true,"at":5},{"id":"t-2","title":"Sign","state":"now"}]}]}).as_object().unwrap()).unwrap();
     let lines = "User: actually the scan needs another pass; signing is done; drop the open thing";
     let (out, after) = ops::apply_file(&l.root, &[
-        op(json!({"op":"progress","goal":"g-a","task":"t-1","state":"now","quote":"the scan needs another pass"})),
         op(json!({"op":"progress","goal":"g-a","task":"t-2","state":"done","now":"Signing works","quote":"signing is done"})),
         op(json!({"op":"drop_task","goal":"g-a","task":"t-1","quote":"the scan needs another pass"})),
         op(json!({"op":"drop_ask","ask":"a-4","quote":"drop the open thing"})),
     ], &ops::Evidence::text(lines), 50).unwrap();
-    assert_eq!(out.iter().map(|o| o.kept).collect::<Vec<_>>(), [false, true, false, true]);
-    assert_eq!(out[0].reason, "User ticked it done");
+    assert_eq!(out.iter().map(|o| o.kept).collect::<Vec<_>>(), [true, false, true]);
+    assert_eq!(out[1].reason, ops::NO_GROWTH);
     let f = goals(&l.root);
     assert_eq!(f, after);
     assert_eq!((f["mine"].as_i64(), f["goals"][0]["x"].as_i64(), f["goals"][0]["expanded"].as_bool()), (Some(1), Some(2), Some(true)));
-    assert_eq!(f["goals"][0]["tasks"][0], json!({"id":"t-1","title":"Scan","state":"done","ticked":true,"at":5}));
-    assert_eq!((f["goals"][0]["tasks"][1]["state"].as_str(), f["goals"][0]["now"].as_str()), (Some("done"), Some("Signing works")));
+    // The old step history stays as it was: kept, never moved or dropped; the now line moves.
+    assert_eq!(f["goals"][0]["tasks"], json!([{"id":"t-1","title":"Scan","state":"done","ticked":true,"at":5},{"id":"t-2","title":"Sign","state":"now"}]));
+    assert_eq!(f["goals"][0]["now"], "Signing works");
+    // The old step named by id settles by its title.
+    assert_eq!(settled_items(&l.root).iter().map(|i| i["title"].as_str().unwrap()).collect::<Vec<_>>(), ["Sign"]);
     let asks: Vec<&str> = f["items"].as_array().unwrap().iter().map(|i| i["id"].as_str().unwrap()).collect();
     assert_eq!(asks, ["a-3"], "chosen and ticked asks left; later stays; the dropped one went");
     // Nothing to change: the file is not rewritten.
@@ -218,8 +221,8 @@ fn apply_keeps_owners_ticks_and_unknown_keys_and_asks_he_answered_by_click_leave
 }
 
 #[test]
-fn first_run_seeds_four_goals_and_migrates_waiting_todo_items_once_after_a_backup() {
-    let l = lab();
+fn first_run_starts_empty_and_migrates_waiting_todo_items_once_after_a_backup() {
+    let l = blank_lab();
     let todo = json!({"preset":"todo","list":"todo","title":"To do","items":[
         {"id":"w1","title":"Approve the voice","group":"waiting","kind":"approve","detail":"Two takes","proposal":{"text":"t"}},
         {"id":"w2","title":"Old ticked","group":"waiting","done":true},
@@ -229,11 +232,8 @@ fn first_run_seeds_four_goals_and_migrates_waiting_todo_items_once_after_a_backu
     assert_eq!(did.len(), 3, "{did:?}");
     let f = goals(&l.root);
     assert_eq!((f["preset"].as_str(), f["list"].as_str(), f["title"].as_str(), f["icon"].as_str()), (Some("todo"), Some("goals"), Some("Goals"), Some("flag")));
-    let titles: Vec<&str> = f["goals"].as_array().unwrap().iter().map(|g| g["title"].as_str().unwrap()).collect();
-    assert_eq!(titles, ["Get a job", "Ship Arsenal", "Ship Heimdall publicly", "Make Jarvis efficient"]);
-    let icons: Vec<&str> = f["goals"].as_array().unwrap().iter().map(|g| g["icon"].as_str().unwrap()).collect();
-    assert_eq!(icons, ["briefcase", "shippingbox", "eye", "waveform"]);
-    assert!(f["goals"].as_array().unwrap().iter().all(|g| g["tasks"] == json!([])));
+    // Nothing enters Goals by itself (15 Nov): no seed goals, in either edition.
+    assert_eq!(f["goals"], json!([]));
     let asks = f["items"].as_array().unwrap();
     assert_eq!(asks.len(), 1);
     assert_eq!(asks[0]["id"], "w1");
@@ -250,7 +250,7 @@ fn first_run_seeds_four_goals_and_migrates_waiting_todo_items_once_after_a_backu
     assert!(ops::ensure(&l.root, 11, true).unwrap().is_empty());
     assert_eq!(goals(&l.root)["items"].as_array().unwrap().len(), 1);
     // The public edition starts empty.
-    let p = lab();
+    let p = blank_lab();
     ops::ensure(&p.root, 1, false).unwrap();
     assert_eq!(goals(&p.root)["goals"], json!([]));
 }
@@ -260,6 +260,7 @@ fn write_session(path: &std::path::Path, entries: &[Value]) {
     for e in entries { writeln!(f, "{e}").unwrap(); }
 }
 
+#[cfg_attr(feature = "public", ignore = "personal edition: the owner's seeded goals (public starts blank)")]
 #[test]
 fn a_day_in_simulated_time_calls_on_owners_quiet_minute_applies_ops_and_keeps_the_turn() {
     let l = lab();
@@ -283,8 +284,9 @@ fn a_day_in_simulated_time_calls_on_owners_quiet_minute_applies_ops_and_keeps_th
     let answer = json!({"ops":[{"quote":"privacy scan for Heimdall now","op":"progress","goal":"g-heimdall-public","task":"","title":"Privacy scan","state":"now","now":"Privacy scan under way","kind":"","detail":"","ask":"","icon":""}]}).to_string();
     let done = s.settle(&req, Answer::Text(answer.clone()), T0 + 72 * S).unwrap().unwrap();
     assert!(done.outcomes[0].kept && done.ended.is_none() && done.malformed.is_none());
-    let task = goals(&l.root)["goals"][2]["tasks"][0].clone();
-    assert_eq!((task["state"].as_str(), task["at"].as_i64()), (Some("now"), Some(T0 / 1000 + 10)), "dated by its quoted line, not the call");
+    let g = goals(&l.root)["goals"][2].clone();
+    assert_eq!((g["now"].as_str(), g["moved"].as_i64()), (Some("Privacy scan under way"), Some(T0 / 1000 + 10)), "dated by its quoted line, not the call");
+    assert_eq!(g["tasks"], json!([]), "no step written");
     assert_eq!(s.segment.turns.len(), 1);
     assert_eq!(s.segment.turns[0].assistant, answer);
     assert!(s.pending.is_empty() && s.due().is_none());
@@ -293,8 +295,7 @@ fn a_day_in_simulated_time_calls_on_owners_quiet_minute_applies_ops_and_keeps_th
     let req = s.request(T0 + 320 * S).unwrap();
     assert_eq!((req.why.as_str(), req.turn, req.history.len()), ("task", 1, 1));
     assert!(req.stable.starts_with("<new_lines>"));
-    let tid = task["id"].as_str().unwrap();
-    assert!(req.volatile.contains(&format!("now {tid} Privacy scan")), "{}", req.volatile);
+    assert!(req.volatile.contains("now: Privacy scan under way"), "{}", req.volatile);
     // A failed call keeps its lines and retries; a restart keeps the segment and what is still pending.
     s.settle(&req, Answer::Retry("boom".into()), T0 + 321 * S).unwrap();
     assert_eq!(s.pending.len(), 1);
@@ -309,6 +310,7 @@ fn a_day_in_simulated_time_calls_on_owners_quiet_minute_applies_ops_and_keeps_th
     assert_eq!(s.segment.turns[1].assistant, "{\"ops\":[]}");
 }
 
+#[cfg_attr(feature = "public", ignore = "personal edition: the owner's seeded goals (public starts blank)")]
 #[test]
 fn a_segment_past_its_budget_compacts_into_a_header_of_the_goals_and_the_last_lines() {
     let l = lab();
@@ -323,7 +325,7 @@ fn a_segment_past_its_budget_compacts_into_a_header_of_the_goals_and_the_last_li
     assert_eq!(done.ended.as_deref(), Some(old_key.as_str()), "the old segment's session ends");
     assert_ne!(s.segment.key(), old_key);
     assert!(s.segment.turns.is_empty());
-    assert!(s.segment.header.contains("done t-") && s.segment.header.contains("Signing"), "finished tasks are the memory: {}", s.segment.header);
+    assert!(s.segment.header.contains("now: Signing works"), "where the goals stand is the memory: {}", s.segment.header);
     assert!(s.segment.header.contains("<earlier_lines") && s.segment.header.contains("We finished the signing step"));
     // Saved: a restart continues in the new segment.
     assert_eq!(Shadow::open(&l.dir, &l.root, T0 + 62 * S, true).unwrap().segment.key(), s.segment.key());
@@ -424,7 +426,8 @@ fn goals_lab_replays_a_window_through_a_runner_into_its_own_folder() {
     assert!(t["user"].as_str().unwrap().contains("Before the window."), "the past opens the header");
     assert_eq!(t["ops"].as_array().unwrap().iter().map(|o| o["kept"].as_bool().unwrap()).collect::<Vec<_>>(), [true, false]);
     assert_eq!(t["ops"][1]["reason"], "quote not in the new lines");
-    assert_eq!(t["goals_after"]["goals"][2]["tasks"][0]["title"], "Privacy scan");
+    assert_eq!(t["goals_after"]["goals"][2]["tasks"], json!([]), "no step written");
+    assert_eq!(t["settled_after"]["items"][0]["title"], "Privacy scan");
     assert!(t["usage"]["cache_read"].as_u64().unwrap() > 0 && t["segment_tokens"].as_u64().unwrap() > 0);
     assert_eq!(summary["goals"]["goals"][2]["now"], "Privacy scan passed");
     assert!(out.join("final.json").exists() && out.join("islands-root/islands/goals.json").exists());
@@ -434,12 +437,13 @@ fn goals_lab_replays_a_window_through_a_runner_into_its_own_folder() {
 
 /// Review 31 Oct: an app that deletes a closed list, then a writer (the shadow, plan_edit, a restart's seeding) used to
 /// start from nothing, overwrite both copies, and lose every goal.
+#[cfg_attr(feature = "public", ignore = "personal edition: the owner's seeded goals (public starts blank)")]
 #[test]
 fn a_list_closed_by_deleting_its_file_is_written_on_from_its_copy_and_comes_back_whole() {
     let l = lab();
     ops::ensure(&l.root, 1, true).unwrap();
     let q = "pick the cut now";
-    ops::apply_file(&l.root, &[op(json!({"op":"progress","goal":"g-arsenal","title":"Homebrew tap","state":"now","quote":q}))], &ops::Evidence::text(q), 2).unwrap();
+    ops::apply_file(&l.root, &[op(json!({"op":"progress","goal":"g-arsenal","state":"now","now":"Homebrew tap","quote":q}))], &ops::Evidence::text(q), 2).unwrap();
     l.root.remove("goals").unwrap();
     crate::islands::plan::keep_closed(&l.root, "goals", None).unwrap();
     // A restart does not seed over it; the shadow's next op lands in the closed list, which stays closed.
@@ -448,10 +452,10 @@ fn a_list_closed_by_deleting_its_file_is_written_on_from_its_copy_and_comes_back
     crate::islands::plan::edit_list(&l.root, "goals", |its| { its.push(json!({"id": "a-1", "title": "Pick the cut", "goal": ""}).as_object().unwrap().clone()); Ok(()) }).unwrap();
     let f = goals(&l.root);
     assert_eq!(f["hidden"], true);
-    assert_eq!((f["goals"].as_array().unwrap().len(), f["goals"][1]["tasks"][0]["title"].as_str(), f["items"].as_array().unwrap().len()), (4, Some("Homebrew tap"), 1));
+    assert_eq!((f["goals"].as_array().unwrap().len(), f["goals"][1]["now"].as_str(), f["items"].as_array().unwrap().len()), (4, Some("Homebrew tap"), 1));
     assert_eq!(crate::islands::plan::reopen_closed(&l.root).unwrap(), ["goals"]);
     let f = goals(&l.root);
-    assert!(f.get("hidden").is_none() && f["goals"][1]["tasks"][0]["title"] == "Homebrew tap" && f["items"][0]["title"] == "Pick the cut");
+    assert!(f.get("hidden").is_none() && f["goals"][1]["now"] == "Homebrew tap" && f["items"][0]["title"] == "Pick the cut");
     // A file that no longer parses is written on from the copy of its last write, not from nothing.
     std::fs::write(l.root.file("goals"), "{ broken").unwrap();
     ops::apply_file(&l.root, &[op(json!({"op":"answered","ask":f["items"][0]["id"].as_str().unwrap(),"quote":q}))], &ops::Evidence::text(q), 5).unwrap();
@@ -487,19 +491,20 @@ fn owners_words_delivered_with_a_notice_are_his() {
 
 /// Review 31 Oct, item 1: islands_remove on Goals, then an app's due move writing a fresh goals.json holding only the
 /// ask, then a reopen, a shadow write and a restart: every goal and finished task survives, with the ask.
+#[cfg_attr(feature = "public", ignore = "personal edition: the owner's seeded goals (public starts blank)")]
 #[test]
 fn removing_goals_then_a_fresh_asks_only_file_loses_no_goal_or_finished_task() {
     let l = lab();
     let h = crate::islands::Host::new(l.root.clone(), None);
     ops::ensure(&l.root, 1, true).unwrap();
     let q = "the homebrew tap is published now";
-    ops::apply_file(&l.root, &[op(json!({"op":"progress","goal":"g-arsenal","title":"Homebrew tap","state":"done","quote":q}))], &ops::Evidence::text(q), 2).unwrap();
+    ops::apply_file(&l.root, &[op(json!({"op":"progress","goal":"g-arsenal","title":"Homebrew tap","state":"done","now":"Homebrew tap published","quote":q}))], &ops::Evidence::text(q), 2).unwrap();
     let line = crate::islands::tools::remove(&h, &json!({"ids": ["goals"]})).unwrap();
     assert!(line.starts_with("Hid 'Goals'"), "{line}");
     assert_eq!(goals(&l.root)["hidden"], true, "hidden, not deleted");
     let check = |f: &Map<String, Value>| {
         assert_eq!(f["goals"].as_array().unwrap().len(), 4, "{f:?}");
-        assert_eq!((f["goals"][1]["tasks"][0]["title"].as_str(), f["goals"][1]["tasks"][0]["state"].as_str()), (Some("Homebrew tap"), Some("done")));
+        assert_eq!(f["goals"][1]["now"].as_str(), Some("Homebrew tap published"));
         assert!(f["items"].as_array().unwrap().iter().any(|i| i["id"] == "due-1"));
     };
     // The app's due move finds no visible list and writes a fresh one with only the ask.
@@ -509,32 +514,42 @@ fn removing_goals_then_a_fresh_asks_only_file_loses_no_goal_or_finished_task() {
     // The same with the file deleted under it and no close reported: the kept copy carries the goals.
     l.root.remove("goals").unwrap();
     crate::islands::files::write_atomic(&l.root.file("goals"), &json!({"list":"goals","items":[{"id":"due-1","title":"Review the night pass"}]})).unwrap();
-    ops::apply_file(&l.root, &[op(json!({"op":"progress","goal":"g-job","title":"CV draft","state":"now","quote":q}))], &ops::Evidence::text(q), 3).unwrap();
+    ops::apply_file(&l.root, &[op(json!({"op":"progress","goal":"g-job","state":"now","now":"CV draft","quote":q}))], &ops::Evidence::text(q), 3).unwrap();
     check(&goals(&l.root));
     // A restart with the file gone again reseeds nothing: the copies show goals existed.
     l.root.remove("goals").unwrap();
     assert!(!ops::ensure(&l.root, 4, true).unwrap().iter().any(|d| d.contains("seeded")));
     let f = ops::current(&l.root, "goals").unwrap();
     check(&f);
-    assert!(f["goals"].as_array().unwrap().iter().all(|g| g["tasks"].as_array().unwrap().len() <= 1), "no reseed added anything");
+    assert!(f["goals"].as_array().unwrap().iter().all(|g| g["tasks"].as_array().unwrap().is_empty()), "no reseed added anything");
 }
 
-/// Bug note 2026-11-06T11-42-43, item 1: the job noticing a goal's aim is met asks the user with a "done?" card under the
-/// goal; it never closes the goal itself, and an ongoing goal is never asked.
+/// The job never adds, proposes, closes or asks about a goal, and writes no step: a goal's aim met
+/// is told by its now line at most; nothing queues.
 #[test]
-fn a_goal_the_job_sees_reached_is_asked_about_never_closed() {
+fn the_job_cannot_grow_goals_or_propose_anything() {
     let mut f = ops::fresh();
     f.insert("goals".into(), json!([
         {"id": "g-arsenal", "title": "Ship Arsenal", "state": "active", "tasks": []},
         {"id": "g-better", "title": "Improve Heimdall and Arsenal", "state": "active", "ongoing": true, "tasks": []}]));
-    let ev = ops::Evidence::text("Heimdall: Arsenal 1.0.3 is published on GitHub and the site is live");
-    let r = ops::apply(&mut f, &[op(json!({"op":"finish_goal","goal":"g-arsenal","quote":"Arsenal 1.0.3 is published on GitHub"}))], &ev, 7);
-    assert!(r[0].kept, "{:?}", r[0]);
+    let line = "Incoming: [Mic · User] Arsenal 1.0.3 is published on GitHub and the site is live; my new goal is a garden; next we do the release notes";
+    let ev = ops::Evidence::text(line);
+    let r = ops::apply(&mut f, &[
+        op(json!({"op":"finish_goal","goal":"g-arsenal","quote":"Arsenal 1.0.3 is published on GitHub"})),
+        op(json!({"op":"add_goal","title":"Grow a garden","quote":"my new goal is a garden"})),
+        op(json!({"op":"progress","goal":"g-arsenal","title":"Release notes","state":"next","quote":"next we do the release notes"})),
+        op(json!({"op":"drop_task","goal":"g-arsenal","task":"t-x","quote":"next we do the release notes"})),
+    ], &ev, 7);
+    assert_eq!(r.iter().map(|o| (o.kept, o.reason.as_str())).collect::<Vec<_>>(),
+        [(false, ops::NO_GROWTH), (false, ops::NO_GROWTH), (false, "nothing to show: no now line"), (false, ops::NO_GROWTH)]);
+    assert_eq!(f["goals"].as_array().unwrap().len(), 2);
     assert_eq!(f["goals"][0]["state"], "active", "the job never closes a goal");
-    let card = crate::islands::proposals::queue(&f).into_iter().next().unwrap();
-    assert_eq!((card["kind"].as_str(), card["goal"].as_str(), card["by"].as_str()), (Some("complete"), Some("g-arsenal"), Some("goals")));
-    let r = ops::apply(&mut f, &[op(json!({"op":"finish_goal","goal":"g-better","quote":"Arsenal 1.0.3 is published on GitHub"}))], &ev, 7);
-    assert!(!r[0].kept && r[0].reason.contains("ongoing"), "{:?}", r[0]);
+    assert!(f["goals"].as_array().unwrap().iter().all(|g| g["tasks"] == json!([])));
+    assert!(crate::islands::proposals::queue(&f).is_empty() && f.get("proposals").is_none());
+    // The schema does not even offer those ops.
+    let schema = ops::schema();
+    let offered: Vec<&str> = schema["properties"]["ops"]["items"]["properties"]["op"]["enum"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    assert_eq!(offered, ["progress", "decided", "pause_goal"]);
 }
 
 /// Item 2: removing ops need a three-word quote; an answer is the user's (his words or his click); an ask the shadow did
@@ -619,6 +634,7 @@ fn the_t3_session_ends_when_goals_is_off_or_off_t3() {
 /// Item 6: the cursor resumes from where it stopped, starts over on a replaced file, and reads the whole branch when
 /// Pi branched back onto entries an earlier read passed over.
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "reads Pi's session file; Heimdall T3 reads its journal (record.rs tests)")]
 fn the_session_cursor_handles_replaced_files_and_branches_back() {
     let d = tempfile::tempdir().unwrap();
     let data = d.path().join("data");
@@ -658,10 +674,10 @@ fn goals_carry_an_about_line_the_model_reads() {
     assert!(f["goals"].as_array().unwrap().iter().all(|g| g["about"].as_str().is_some_and(|a| !a.is_empty())));
     assert!(!f["goals"][3]["about"].as_str().unwrap().contains("prompt-cache"));
     assert!(ops::compact(&f, false).contains("· about: CV, job search, applications, interviews."));
-    let q = "my goal this month is the garden";
     let mut g = f.clone();
-    ops::apply(&mut g, &[op(json!({"op":"add_goal","title":"Grow a garden","about":"a".repeat(200),"quote":q}))], &ops::Evidence::text(q), 2);
-    assert!(crate::islands::proposals::queue(&g)[0]["about"].as_str().unwrap().chars().count() <= ops::ABOUT_CHARS);
+    let id = ops::add_goal(&mut g, "Grow a garden", &"a".repeat(200), "leaf", false, "my goal this month is the garden", 2).unwrap();
+    let added = g["goals"].as_array().unwrap().iter().find(|x| x["id"] == id.as_str()).unwrap();
+    assert!(added["about"].as_str().unwrap().chars().count() <= ops::ABOUT_CHARS);
     // An older Goals file without about gets the seed's, once; one the user emptied stays empty.
     let mut old = f.clone();
     for x in old["goals"].as_array_mut().unwrap() { x.as_object_mut().unwrap().remove("about"); }
@@ -750,6 +766,7 @@ fn the_migration_waits_for_a_readable_scheduled_and_never_duplicates() {
 /// Climb 1 Nov: every completed task notice is numbered and must be accounted for; a `finished` entry becomes a done
 /// task under its goal, quoted from the notice itself; each open ask is checked every turn and an answered one
 /// leaves on his words. What the answer leaves out is logged, and an op of the model's own for the same task wins.
+#[cfg_attr(feature = "public", ignore = "personal edition: the owner's seeded goals (public starts blank)")]
 #[test]
 fn the_ledger_turns_finished_notices_and_checked_asks_into_ops() {
     let l = lab();
@@ -771,7 +788,9 @@ fn the_ledger_turns_finished_notices_and_checked_asks_into_ops() {
     assert!(d.outcomes.iter().all(|o| o.kept), "{:?}", d.outcomes);
     let g = goals(&l.root);
     let heim = g["goals"].as_array().unwrap().iter().find(|x| x["id"] == "g-heimdall-public").unwrap();
-    assert_eq!((heim["tasks"][0]["title"].as_str(), heim["tasks"][0]["state"].as_str()), (Some("Rust Splash engine"), Some("done")));
+    // A task finishing adds no step (15 Nov): its goal's line moves and Settled records it.
+    assert_eq!((heim["tasks"].as_array().map(Vec::len), heim["now"].as_str()), (Some(0), Some("Rust Splash engine merged")));
+    assert_eq!(settled_items(&l.root).iter().map(|i| i["title"].as_str().unwrap()).collect::<Vec<_>>(), ["Rust Splash engine"]);
     assert!(g["items"].as_array().unwrap().is_empty(), "the answered ask left");
     // Left out: logged, nothing invented; the model's own op for the same task is not doubled.
     let (extra, missing) = super::ledger::ops(&json!({"finished":[],"checked":[]}), &r.ledger);
@@ -878,6 +897,7 @@ fn timed(lines: &[(&str, i64)]) -> ops::Evidence {
     ops::Evidence { all: all.clone(), owner: all, times: lines.iter().map(|(t, at)| (t.to_string(), *at)).collect(), removed: Vec::new(), recorded: Vec::new() }
 }
 
+#[cfg_attr(feature = "public", ignore = "personal edition: the owner's seeded goals (public starts blank)")]
 #[test]
 fn a_finished_task_is_settled_under_its_goal_dated_by_its_line_not_the_call() {
     let l = lab();
@@ -888,13 +908,13 @@ fn a_finished_task_is_settled_under_its_goal_dated_by_its_line_not_the_call() {
     assert_eq!(items.len(), 1);
     assert_eq!((items[0]["title"].as_str(), items[0]["kind"].as_str(), items[0]["goal"].as_str(), items[0]["at"].as_i64()), (Some("Homebrew tap passes audit"), Some("shipped"), Some("g-arsenal"), Some(1_000)));
     assert!(items[0].get("when").is_none(), "a time, never a word like Today");
-    // The Goals task carries the same true time.
-    assert_eq!(f["goals"][1]["tasks"][0]["at"], 1_000);
+    // No step is written under the goal.
+    assert_eq!(f["goals"][1]["tasks"], json!([]));
     // Told again in other words (Heimdall to the user): the same task, not a second item.
     let ev2 = timed(&[("Heimdall: The Homebrew tap passes its audit now.", 6_000)]);
     ops::apply_file(&l.root, &[op(json!({"op":"progress","goal":"g-arsenal","title":"Homebrew tap audit passes","state":"done","quote":"Homebrew tap passes its audit"}))], &ev2, 9_500).unwrap();
     assert_eq!(settled_items(&l.root).len(), 1);
-    assert_eq!(goals(&l.root)["goals"][1]["tasks"].as_array().unwrap().len(), 1, "never two tasks for one thing");
+    assert!(goals(&l.root)["goals"][1]["tasks"].as_array().unwrap().is_empty(), "never a step");
 }
 
 #[test]
@@ -911,6 +931,7 @@ fn work_that_serves_no_goal_and_asks_never_reach_settled_or_goals() {
     assert!(o.is_empty() && missing.is_empty());
 }
 
+#[cfg_attr(feature = "public", ignore = "personal edition: the owner's seeded goals (public starts blank)")]
 #[test]
 fn what_owner_removed_never_comes_back_in_other_words() {
     let l = lab();
@@ -928,6 +949,7 @@ fn what_owner_removed_never_comes_back_in_other_words() {
     assert!(goals(&l.root)["goals"][2]["tasks"].as_array().unwrap().is_empty());
 }
 
+#[cfg_attr(feature = "public", ignore = "personal edition: the owner's seeded goals (public starts blank)")]
 #[test]
 fn a_decision_is_settled_only_on_owners_words() {
     let l = lab();
@@ -1001,6 +1023,7 @@ fn a_settled_write_keeps_each_items_own_date_and_invents_none() {
 
 /// Review 2 Nov: a removal is not a ban on its project (one shared word, the "Arsenal:" prefix), it ends after two
 /// weeks, a starting task never reopens a done one, and the decision cap counts only decisions written.
+#[cfg_attr(feature = "public", ignore = "personal edition: the owner's seeded goals (public starts blank)")]
 #[test]
 fn removals_are_narrow_and_brief_and_new_work_is_never_set_back() {
     let rem = vec![json!({"title": "Arsenal: tap", "quote": "tests pass", "at": 1_000}), json!({"title": "Vella: build merged", "quote": "", "at": 1_000})];
@@ -1014,9 +1037,11 @@ fn removals_are_narrow_and_brief_and_new_work_is_never_set_back() {
     let q1 = "Vella icon export is done";
     ops::apply_file(&l.root, &[op(json!({"op":"progress","goal":"g-heimdall-public","title":"Vella icon export","state":"done","quote":q1}))], &ops::Evidence::text(q1), 2).unwrap();
     let q2 = "starting the Vella icon export for iPad";
-    ops::apply_file(&l.root, &[op(json!({"op":"progress","goal":"g-heimdall-public","title":"Vella icon export for iPad","state":"now","quote":q2}))], &ops::Evidence::text(q2), 3).unwrap();
-    let tasks = goals(&l.root)["goals"][2]["tasks"].as_array().unwrap().clone();
-    assert_eq!(tasks.iter().map(|t| t["state"].as_str().unwrap()).collect::<Vec<_>>(), ["done", "now"], "{tasks:?}");
+    ops::apply_file(&l.root, &[op(json!({"op":"progress","goal":"g-heimdall-public","state":"now","now":"Vella icon export for iPad","quote":q2}))], &ops::Evidence::text(q2), 3).unwrap();
+    // The finished piece stays settled; starting new work only moves the goal's line.
+    let shipped: Vec<String> = settled_items(&l.root).iter().filter(|i| i["kind"] == "shipped").map(|i| i["title"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(shipped, ["Vella icon export"]);
+    assert_eq!(goals(&l.root)["goals"][2]["now"], "Vella icon export for iPad");
     // Three decisions, the first a repeat of one already settled: the two new ones are written.
     let heard = "Incoming: [Mic · User] We use Kokoro. We train on MLX always. Arsenal goes public as it is.";
     let ev = ops::Evidence { all: heard.into(), owner: heard.into(), times: vec![(heard.into(), 10)], removed: Vec::new(), recorded: Vec::new() };

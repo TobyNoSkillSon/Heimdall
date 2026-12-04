@@ -10,16 +10,39 @@ name = "heimdall"
 path = "src/main.rs"
 
 [features]
-default = []
+# Plain `cargo build` and `cargo test` give the public relay-only edition, the one this source release ships. Friends,
+# the phone and the camera/gaze sense are not part of this source release (see [lints.rust] below).
+default = ["public", "relay-only"]
 # The public edition (`scripts/bundle.sh --edition public`, the release default; docs/editions.md): Phonon S is the only
-# built-in voice and nothing of the user's ships. Without it the build is the user's personal edition (Drama 3 with Jarvis),
-# which is also what plain `cargo build` and `cargo test` give.
-public = ["agent/public", "listen/public", "t3/public", "ui/public"]
+# built-in voice and nothing of the user's ships. It is on by default, with `relay-only`.
+public = ["agent/public", "listen/public", "t3/public", "ui/public", "screen/public", "speak/public"]
+# ---- t3native ----
+# The third edition, Heimdall T3 (`scripts/bundle.sh --edition t3`, docs/editions.md): the personal edition's voice and
+# data rules with no built-in agent loop, no local engine and no provider settings; the agent is always the T3 relay
+# thread. Its own bundle ID, data folder, Keychain names, T3 pairing and MCP server name (`heimdall_t3`). Never together
+# with `public` (crates/app/src/edition.rs refuses it). It also turns on the journal's hooks and capture
+# (crates/journal, src/journal_t3n.rs): everything heard, decided, sent, spoken and shown, one JSONL file a day.
+t3native = ["relay-only", "t3-identity", "t3-coexist", "agent/t3native", "t3/t3native", "ui/t3native", "keychain/t3native", "heimdall-emergency/t3native", "heimdall-home/t3native", "heimdall-journal/t3native", "heimdall-computer/hand-bar"]
+# The three parts of t3native (docs/editions.md, "The parts of t3native"). Heimdall T3 is personal + all three (and
+# its hand motions). The public edition takes only (a): `--features app/public,app/relay-only`
+# (`scripts/bundle.sh --edition public`), keeping Heimdall Alpha's own name, ID, folder, Keychain and MCP names.
+# (a) The relay-only agent: no Pi, engine or providers; the journal is the conversation record; Setup's Connect T3
+# Code step.
+relay-only = ["agent/relay-only", "t3/relay-only", "ui/relay-only", "heimdall-emergency/relay-only", "heimdall-journal/relay-only"]
+# (b) The side-by-side identity: "Heimdall T3", dev.heimdall.t3app, its Keychain names, MCP name heimdall_t3, folder.
+t3-identity = ["agent/t3-identity", "t3/t3-identity", "ui/t3-identity", "keychain/t3-identity", "heimdall-emergency/t3-identity", "heimdall-home/t3-identity"]
+# (c) Coexistence with another Heimdall on the Mac and the switchover from it (listener guard, daily owner, takeover,
+# secrets import, the shared Drama 3 link).
+t3-coexist = ["agent/t3-coexist", "t3/t3-coexist", "ui/t3-coexist", "heimdall-emergency/t3-coexist"]
+# ---- end t3native ----
 # The old-vs-new timeline_search comparison harness (src/mcp_timeline_live.rs), which compiles lab/timeline-diet/.
 lab-timeline = []
 
 [dependencies]
 heimdall-home = { path = "../home" }
+# ---- t3native ---- Heimdall T3's conversation record and journal (crates/journal): `record.rs` reads it in every
+# edition's code (runtime edition checks); the hooks and capture (`journal_t3n.rs`) compile only under `t3native`.
+heimdall-journal = { path = "../journal" }
 # In-app updates, public edition only (updates.rs, docs/updates.md).
 heimdall-update = { path = "../update" }
 heimdall-archive = { path = "../archive" }
@@ -39,7 +62,7 @@ ui = { path = "../ui" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.39", features = ["bundled", "hooks"] }
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "signal"] }
 async-trait = "0.1"
 crossbeam-channel = "0.5"
 libc = "0.2"
@@ -72,6 +95,9 @@ block2 = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"
+# The paused clock of the islands' tests (aca10a99). A workspace build got it from another crate's features; the
+# public edition's test build (`-p app … --features app/public`) did not compile without it.
+tokio = { version = "1", features = ["test-util"] }
 # Emergency mode's tests drive the real cover-agent CLI against the real scoped server (a normal dependency too).
 axum = "0.8"
 libloading = "0.8"
@@ -88,6 +114,7 @@ path = "src/bin/goals-lab.rs"
 test = false
 
 [lints.rust]
-# Friends (iroh) and the phone are not part of this source release; their cfg(feature = "friends")
-# and cfg(feature = "phone") blocks compile out (src/phone_off.rs holds the phone's no-op names).
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("friends", "phone"))'] }
+# Friends (iroh), the phone and the camera/gaze sense are not part of this source release; their
+# cfg(feature = "friends"), cfg(feature = "phone") and cfg(feature = "camera") blocks compile out (src/phone_off.rs
+# holds the phone's no-op names).
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("friends", "phone", "camera"))'] }

@@ -1,0 +1,379 @@
+//! ---- pub1204 custom ---- The Custom provider through OpenCode in T3 Code: URL checks, the request shapes against a
+//! local fake server, the failure kinds (the 3 Dec network rule), the settings OpenCode and T3 get, and the key never
+//! in a log line, an error or a settings file. No model, no paid call: the server is a thread on 127.0.0.1.
+use super::*;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
+
+const KEY: &str = "sk-test-0123456789-SECRET";
+
+/// One request as the fake server read it.
+#[derive(Clone, Debug, Default)]
+struct Seen {
+    line: String,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+impl Seen {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
+    }
+}
+
+/// A fake OpenAI-compatible server: each request is answered by `answer(method and path)` → (status, body), and kept.
+struct Fake {
+    base: String,
+    seen: Arc<Mutex<Vec<Seen>>>,
+}
+fn fake(answer: impl Fn(&str) -> (u16, String) + Send + Sync + 'static) -> Fake {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let kept = seen.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut s = Seen::default();
+            reader.read_line(&mut s.line).unwrap();
+            s.line = s.line.trim().to_owned();
+            let mut length = 0usize;
+            loop {
+                let mut l = String::new();
+                if reader.read_line(&mut l).unwrap_or(0) == 0 { break; }
+                let l = l.trim_end().to_owned();
+                if l.is_empty() { break; }
+                if let Some((n, v)) = l.split_once(':') {
+                    let (n, v) = (n.trim().to_ascii_lowercase(), v.trim().to_owned());
+                    if n == "content-length" { length = v.parse().unwrap_or(0); }
+                    s.headers.push((n, v));
+                }
+            }
+            let mut body = vec![0u8; length];
+            reader.read_exact(&mut body).unwrap();
+            s.body = String::from_utf8_lossy(&body).into_owned();
+            let target = s.line.split(' ').take(2).collect::<Vec<_>>().join(" ");
+            let (status, reply) = answer(&target);
+            kept.lock().unwrap().push(s);
+            let text = format!("HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
+            let _ = stream.write_all(text.as_bytes());
+        }
+    });
+    Fake { base: format!("http://127.0.0.1:{port}/v1"), seen }
+}
+
+/// The happy server: two models, a chat completion.
+fn good() -> Fake {
+    fake(|target| match target {
+        "GET /v1/models" => (200, json!({"object": "list", "data": [{"id": "text-embedding-3"}, {"id": "qwen3-coder"}, {"id": "qwen3-coder"}]}).to_string()),
+        "POST /v1/chat/completions" => (200, json!({"choices": [{"message": {"role": "assistant", "content": "OK"}}]}).to_string()),
+        _ => (404, "{}".into()),
+    })
+}
+
+/// The steps outside the files, faked: a Keychain in memory, an OpenCode binary that is a path, no reload.
+#[derive(Default)]
+struct FakeHost {
+    saved: Mutex<Option<(String, Option<String>)>>,
+    generation: Option<Generation>,
+}
+impl Host for FakeHost {
+    fn save_endpoint(&self, base: &str, key: Option<&str>) -> Result<(), String> {
+        *self.saved.lock().unwrap() = Some((base.into(), key.map(str::to_owned)));
+        Ok(())
+    }
+    fn forget_endpoint(&self) -> Result<(), String> { *self.saved.lock().unwrap() = None; Ok(()) }
+    fn opencode(&self, env: &Env, _t3: Option<&Path>) -> Result<(PathBuf, Generation), String> {
+        Ok((env.home.join(".opencode/bin/opencode"), self.generation.unwrap_or(Generation::V2)))
+    }
+    fn reload(&self, _binary: &Path, _generation: Generation) -> Option<String> { None }
+}
+
+/// A home with T3 Code's settings (one Claude instance) and a data folder.
+fn home() -> (tempfile::TempDir, Env) {
+    let d = tempfile::tempdir().unwrap();
+    let home = d.path().join("home");
+    std::fs::create_dir_all(home.join(".t3/userdata")).unwrap();
+    std::fs::write(home.join(".t3/userdata/settings.json"), json!({"providerInstances": {"claudeAgent": {"driver": "claudeAgent"}}, "idleCompaction": "onReturn"}).to_string()).unwrap();
+    let env = Env { home, data: d.path().join("data") };
+    (d, env)
+}
+
+#[test]
+fn the_base_url_is_https_or_plain_http_on_this_mac() {
+    assert_eq!(validate_base_url("https://api.example.com/v1/").unwrap(), "https://api.example.com/v1");
+    assert_eq!(validate_base_url("  https://api.example.com/v1/models ").unwrap(), "https://api.example.com/v1", "a pasted /models is trimmed");
+    for local in ["http://localhost:8080/v1", "http://127.0.0.1:1234/v1", "http://[::1]:8000/v1", "http://127.1.2.3/v1", "http://gpu.localhost/v1"] {
+        assert!(validate_base_url(local).is_ok(), "{local}");
+    }
+    for (bad, why) in [
+        ("http://example.com/v1", "https"),
+        ("http://192.168.1.20:8080/v1", "https"),
+        ("http://localhost.example.com/v1", "https"),
+        ("https://user:pass@example.com/v1", "key field"),
+        ("https://example.com/v1?key=abc", "query"),
+        ("https://example.com/v1#x", "fragment"),
+        ("ftp://example.com/v1", "http"),
+        ("", "URL"),
+        ("not a url", "URL"),
+    ] {
+        let e = validate_base_url(bad).unwrap_err();
+        assert!(e.contains(why), "{bad}: {e}");
+    }
+}
+
+#[test]
+fn a_key_is_optional_and_checked() {
+    assert_eq!(key_of("  ").unwrap(), None);
+    assert_eq!(key_of(agent::provider::NO_KEY).unwrap(), None, "the Keychain's keyless marker is no key");
+    assert_eq!(key_of(&format!(" {KEY}\n")).unwrap().as_deref(), Some(KEY));
+    assert!(key_of("two words").is_err());
+}
+
+#[test]
+fn the_model_list_and_the_test_have_the_openai_shape() {
+    let server = good();
+    let models = list_models(&server.base, Some(KEY)).unwrap();
+    assert_eq!(models, ["text-embedding-3", "qwen3-coder"], "in the server's order, each once");
+    assert_eq!(test_pick(&models), Some("qwen3-coder"), "the test skips an embedding model");
+    test_model(&server.base, Some(KEY), "qwen3-coder").unwrap();
+    let seen = server.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    assert!(seen[0].line.starts_with("GET /v1/models "), "{}", seen[0].line);
+    assert_eq!(seen[0].header("authorization"), Some(format!("Bearer {KEY}").as_str()));
+    assert!(seen[1].line.starts_with("POST /v1/chat/completions "), "{}", seen[1].line);
+    assert_eq!(seen[1].header("authorization"), Some(format!("Bearer {KEY}").as_str()));
+    assert!(seen[1].header("content-type").is_some_and(|t| t.starts_with("application/json")));
+    let body: Value = serde_json::from_str(&seen[1].body).unwrap();
+    assert_eq!(body, test_body("qwen3-coder"));
+    assert_eq!(body["stream"], false);
+    assert_eq!(body["messages"][0]["role"], "user");
+    assert!(body["max_tokens"].as_u64().is_some_and(|n| n <= 16), "a tiny request");
+}
+
+#[test]
+fn a_keyless_server_gets_no_authorization() {
+    let server = good();
+    list_models(&server.base, None).unwrap();
+    test_model(&server.base, None, "qwen3-coder").unwrap();
+    assert!(server.seen.lock().unwrap().iter().all(|s| s.header("authorization").is_none()));
+}
+
+#[test]
+fn model_lists_in_other_shapes_are_read() {
+    assert_eq!(parse_models(r#"{"models":[{"name":"llama3"},{"name":"qwen"}]}"#).unwrap(), ["llama3", "qwen"]);
+    assert_eq!(parse_models(r#"["a","b","a"]"#).unwrap(), ["a", "b"]);
+    assert!(parse_models(r#"{"data":[]}"#).is_err());
+    assert!(parse_models("<html>").is_err());
+    let many = json!({"data": (0..400).map(|i| json!({"id": format!("m{i}")})).collect::<Vec<_>>()}).to_string();
+    assert_eq!(parse_models(&many).unwrap().len(), MAX_MODELS);
+}
+
+#[test]
+fn http_failures_map_to_heimdalls_failure_kinds() {
+    use agent::accounts::GoneReason;
+    let server = fake(|target| match target {
+        "GET /v1/models" => (401, json!({"error": {"message": format!("Incorrect API key provided: {KEY}")}}).to_string()),
+        _ => (404, "{}".into()),
+    });
+    let f = list_models(&server.base, Some(KEY)).unwrap_err();
+    assert_eq!(f.kind, Some(Fault::Gone(GoneReason::SignIn)));
+    assert!(f.is_account() && f.stops_connect());
+    assert!(!f.words.contains(KEY), "{}", f.words);
+
+    let host = "api.example.com";
+    let kind = |status: Option<u16>, text: &str| Failure::classify(status, text, Some(KEY), host).kind;
+    assert_eq!(kind(Some(402), r#"{"error":{"message":"Payment required"}}"#), Some(Fault::Gone(GoneReason::Billing)));
+    assert_eq!(kind(Some(402), "{}"), Some(Fault::Gone(GoneReason::Billing)), "a bare 402 is the payment too");
+    assert_eq!(kind(Some(429),r#"{"error":{"message":"Rate limit reached"}}"#), Some(Fault::Spent));
+    assert_eq!(kind(Some(503), "upstream unavailable"), Some(Fault::Down));
+    let refused = Failure::classify(Some(404), r#"{"error":{"message":"The model `x` does not exist"}}"#, Some(KEY), host);
+    assert_eq!(refused.kind, None, "one model refused marks nothing");
+    assert!(!refused.stops_connect());
+    assert_eq!(refused.words, "api.example.com: The model `x` does not exist");
+}
+
+#[test]
+fn an_unreachable_endpoint_is_never_an_account_failure() {
+    use agent::accounts::GoneReason;
+    let host = "api.example.com";
+    // DNS gone: the network.
+    let f = Failure::classify(None, "error sending request for url (https://api.example.com/v1/models): dns error: failed to lookup address information: nodename nor servname provided", Some(KEY), host);
+    assert_eq!(f.kind, Some(Fault::Offline));
+    assert!(!f.is_account());
+    // A sign-in word beside a drop is still the network (the 30 Nov rule).
+    let f = Failure::classify(None, "OAuth token refresh failed: getaddrinfo ENOTFOUND api.example.com", Some(KEY), host);
+    assert_ne!(f.kind, Some(Fault::Gone(GoneReason::SignIn)));
+    assert!(!f.is_account());
+    // A timeout: down, not the account.
+    let f = Failure::classify(None, "error sending request: operation timed out", Some(KEY), host);
+    assert_eq!(f.kind, Some(Fault::Down));
+    // Nothing listening on this Mac: a real refused connection.
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let f = list_models(&format!("http://127.0.0.1:{port}/v1"), Some(KEY)).unwrap_err();
+    assert_eq!(f.kind, Some(Fault::Down), "{f:?}");
+    assert!(!f.is_account() && f.stops_connect());
+}
+
+#[test]
+fn opencode_gets_one_provider_in_its_own_shape_and_keeps_the_rest() {
+    let models = vec!["qwen3-coder".to_string(), "org/model:tag".to_string()];
+    let old = json!({"model": "anthropic/claude", "permission": {"*": "allow"}, "mcp": {"heimdall": {"type": "local"}}, "provider": {"other": {"npm": "x"}}});
+    let v2 = with_provider(old.clone(), Generation::V2, "https://api.example.com/v1", &models, Some("{file:/k}"));
+    assert_eq!(v2["providers"][PROVIDER_ID], json!({"name": "Custom (api.example.com)", "package": "@opencode/ai/providers/openai-compatible",
+        "settings": {"baseURL": "https://api.example.com/v1", "apiKey": "{file:/k}"},
+        "models": {"qwen3-coder": {"name": "qwen3-coder"}, "org/model:tag": {"name": "org/model:tag"}}}));
+    for k in ["model", "permission", "mcp"] { assert_eq!(v2[k], old[k], "{k} kept"); }
+    assert_eq!(v2["provider"]["other"], json!({"npm": "x"}), "another provider kept");
+    let v1 = with_provider(v2.clone(), Generation::V1, "http://localhost:8080/v1", &models[..1], None);
+    assert_eq!(v1["provider"][PROVIDER_ID], json!({"npm": "@ai-sdk/openai-compatible", "name": "Custom (localhost)",
+        "options": {"baseURL": "http://localhost:8080/v1"}, "models": {"qwen3-coder": {"name": "qwen3-coder"}}}), "keyless: no apiKey");
+    assert!(v1.get("providers").is_none(), "the other shape's entry goes, and its empty section");
+    let gone = without_provider(v1);
+    assert!(gone["provider"].get(PROVIDER_ID).is_none());
+    assert_eq!(gone["provider"]["other"], json!({"npm": "x"}));
+}
+
+#[test]
+fn t3_codes_opencode_instance_is_turned_on_and_nothing_else_moves() {
+    let bin = Path::new("/Users/u/.opencode/bin/opencode");
+    let (v, id) = with_opencode_enabled(json!({"providerInstances": {"claudeAgent": {"driver": "claudeAgent", "enabled": true}}, "x": 1}), bin);
+    assert_eq!(id, T3_INSTANCE);
+    assert_eq!(v["providerInstances"]["opencode"], json!({"driver": "opencode", "enabled": true, "config": {"binaryPath": "/Users/u/.opencode/bin/opencode"}}));
+    assert_eq!(v["providerInstances"]["claudeAgent"], json!({"driver": "claudeAgent", "enabled": true}));
+    assert_eq!(v["x"], 1);
+    // One already there under its own id, off twice over, with a path that exists: on, its path kept.
+    let exists = std::env::current_exe().unwrap();
+    let (v, id) = with_opencode_enabled(json!({"providerInstances": {"oc_work": {"driver": "opencode", "enabled": false, "displayName": "OC", "config": {"enabled": false, "binaryPath": exists.display().to_string()}}}}), bin);
+    assert_eq!(id, "oc_work");
+    let i = &v["providerInstances"]["oc_work"];
+    assert_eq!((i["enabled"].clone(), i["config"]["enabled"].clone(), i["displayName"].clone()), (json!(true), json!(true), json!("OC")));
+    assert_eq!(i["config"]["binaryPath"], json!(exists.display().to_string()));
+    // A path that no longer exists is replaced.
+    let (v, _) = with_opencode_enabled(json!({"providerInstances": {"opencode": {"driver": "opencode", "config": {"binaryPath": "/gone/opencode"}}}}), bin);
+    assert_eq!(v["providerInstances"]["opencode"]["config"]["binaryPath"], json!(bin.display().to_string()));
+    // The id taken by another driver: a second id.
+    let (_, id) = with_opencode_enabled(json!({"providerInstances": {"opencode": {"driver": "acpRegistry"}}}), bin);
+    assert_eq!(id, "opencode_heimdall");
+}
+
+#[test]
+fn jsonc_is_read_without_its_comments_and_strings_stay() {
+    let text = "{\n  // the model\n  \"model\": \"a//b\", /* block, with } */\n  \"url\": \"http://x/*y*/\",\n  \"list\": [1, 2,],\n  \"s\": \"q\\\"//\",\n}\n";
+    let v: Value = serde_json::from_str(&strip_jsonc(text)).unwrap();
+    assert_eq!(v, json!({"model": "a//b", "url": "http://x/*y*/", "list": [1, 2], "s": "q\"//"}));
+}
+
+#[test]
+fn the_generation_is_read_from_the_version() {
+    assert_eq!(generation_of("2.4.4\n"), Some(Generation::V2));
+    assert_eq!(generation_of("opencode 1.18.31"), Some(Generation::V1));
+    assert_eq!(generation_of("v2.0.0"), Some(Generation::V2));
+    assert_eq!(generation_of("command not found"), None);
+}
+
+#[test]
+fn opencode_is_looked_for_in_t3s_path_first_then_the_usual_places() {
+    let home = Path::new("/Users/u");
+    let c = opencode_candidates(home, Some(Path::new("/custom/opencode")), Some("/usr/bin:/opt/homebrew/bin"));
+    assert_eq!(c[0], PathBuf::from("/custom/opencode"));
+    assert_eq!(c[1], home.join(".opencode/bin/opencode"));
+    assert!(c.contains(&PathBuf::from("/usr/bin/opencode")));
+    assert_eq!(c.iter().filter(|p| **p == PathBuf::from("/opt/homebrew/bin/opencode")).count(), 1, "PATH adds no duplicate");
+    assert!(opencode_candidates(home, Some(Path::new("relative/opencode")), None)[0] != PathBuf::from("relative/opencode"));
+}
+
+#[test]
+fn connect_writes_opencode_and_t3_and_the_key_is_in_no_log_or_settings_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let server = good();
+    let (_d, env) = home();
+    let host = FakeHost::default();
+    let done = connect(&env, &server.base, KEY, &host).unwrap();
+    assert_eq!(done.models, ["text-embedding-3", "qwen3-coder"]);
+    assert_eq!(done.instance, T3_INSTANCE);
+    assert_eq!(Connected::slug("qwen3-coder"), "heimdall-custom/qwen3-coder");
+    assert_eq!(host.saved.lock().unwrap().clone(), Some((server.base.clone(), Some(KEY.to_string()))), "the Keychain keeps the key");
+    // The key: in its own 0600 file, and nowhere else.
+    let key_file = opencode_dir(&env.home).join(KEY_FILE);
+    assert_eq!(std::fs::read_to_string(&key_file).unwrap(), KEY);
+    assert_eq!(std::fs::metadata(&key_file).unwrap().permissions().mode() & 0o777, 0o600);
+    let config = std::fs::read_to_string(opencode_config(&env.home)).unwrap();
+    let t3 = std::fs::read_to_string(t3_settings(&env.home)).unwrap();
+    for (what, text) in [("log", done.lines.join("\n")), ("OpenCode settings", config.clone()), ("T3 settings", t3.clone())] {
+        assert!(!text.contains(KEY), "the key is in the {what}: {text}");
+    }
+    let config: Value = serde_json::from_str(&config).unwrap();
+    assert_eq!(config["providers"][PROVIDER_ID]["settings"]["apiKey"], json!(format!("{{file:{}}}", key_file.display())));
+    let t3: Value = serde_json::from_str(&t3).unwrap();
+    assert_eq!(t3["providerInstances"]["opencode"]["enabled"], true);
+    assert_eq!(t3["idleCompaction"], "onReturn", "T3's other settings stay");
+    // Disconnect: the provider and the key file go; T3's instance stays on.
+    disconnect(&env, &host).unwrap();
+    assert!(!key_file.exists());
+    let config: Value = serde_json::from_str(&std::fs::read_to_string(opencode_config(&env.home)).unwrap()).unwrap();
+    assert!(config.get("providers").is_none_or(|p| p.get(PROVIDER_ID).is_none()));
+    assert_eq!(host.saved.lock().unwrap().clone(), None);
+}
+
+#[test]
+fn a_refused_key_stops_connect_with_nothing_written_and_no_key_in_the_words() {
+    let server = fake(|target| match target {
+        "GET /v1/models" => (200, json!({"data": [{"id": "m"}]}).to_string()),
+        "POST /v1/chat/completions" => (401, json!({"error": {"message": format!("invalid api key {KEY}")}}).to_string()),
+        _ => (404, "{}".into()),
+    });
+    let (_d, env) = home();
+    let host = FakeHost::default();
+    let before = std::fs::read_to_string(t3_settings(&env.home)).unwrap();
+    let e = connect(&env, &server.base, KEY, &host).unwrap_err();
+    assert!(!e.contains(KEY), "{e}");
+    assert!(e.contains("refused the key"), "{e}");
+    assert_eq!(host.saved.lock().unwrap().clone(), None, "nothing kept");
+    assert!(!opencode_dir(&env.home).join(KEY_FILE).exists());
+    assert!(!opencode_config(&env.home).exists());
+    assert_eq!(std::fs::read_to_string(t3_settings(&env.home)).unwrap(), before);
+}
+
+#[test]
+fn a_commented_opencode_file_is_backed_up_and_its_settings_kept() {
+    let server = good();
+    let (_d, env) = home();
+    let dir = opencode_dir(&env.home);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("opencode.jsonc"), "{\n  // mine\n  \"model\": \"anthropic/claude\",\n}\n").unwrap();
+    let done = connect(&env, &server.base, "", &FakeHost { generation: Some(Generation::V1), ..Default::default() }).unwrap();
+    assert!(done.lines.iter().any(|l| l.contains("backup")), "{:?}", done.lines);
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("opencode.jsonc")).unwrap()).unwrap();
+    assert_eq!(v["model"], "anthropic/claude");
+    assert!(v["provider"][PROVIDER_ID]["options"].get("apiKey").is_none(), "keyless");
+    let backups: Vec<_> = std::fs::read_dir(env.data.join("harness-backups")).unwrap().flatten().collect();
+    assert_eq!(backups.len(), 1);
+    assert!(std::fs::read_to_string(backups[0].path()).unwrap().contains("// mine"));
+}
+
+#[test]
+fn connect_needs_t3_code_set_up() {
+    let server = good();
+    let (_d, env) = home();
+    std::fs::remove_file(t3_settings(&env.home)).unwrap();
+    assert!(connect(&env, &server.base, KEY, &FakeHost::default()).unwrap_err().contains("T3 Code"));
+    assert!(server.seen.lock().unwrap().is_empty(), "nothing asked of the server");
+}
+
+#[test]
+fn scrub_takes_the_key_out() {
+    assert_eq!(scrub(&format!("bad key {KEY}!"), Some(KEY)), "bad key [key]!");
+    assert_eq!(scrub("abc", Some("ab")), "abc", "too short to be a key");
+    assert_eq!(scrub("abc", None), "abc");
+}
+
+#[test]
+fn only_the_t3_edition_routes_the_custom_provider() {
+    assert_eq!(routes(agent::provider::CUSTOM), crate::edition::RELAY_ONLY);
+    assert!(!routes(agent::provider::CUSTOM_ANTHROPIC));
+    assert!(!routes(agent::provider::ANTHROPIC));
+}

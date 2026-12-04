@@ -266,6 +266,25 @@ pub fn remove_utterance(db:&Connection,session:i64,id:&str)->Result<()> {
     }}
     Ok(())
 }
+/// A forgotten chunk (`forget.rs`), inside the forget's transaction: its tags, links, embeddings and ingestion row go,
+/// and the moments it belonged to are rebuilt from their other members (or removed when none is left).
+pub(crate) fn forget_chunk(db: &Connection, id: &str) -> Result<()> {
+    remove(db, id)?;
+    db.execute("DELETE FROM main.timeline_ingestion WHERE chunk_id=?1", [id])?;
+    Ok(())
+}
+/// A screen state that began before a forgotten range ends where the range begins (`forget.rs`): closed there, its
+/// representative and title (from its start) kept, its moments re-bucketed and rebuilt. Its embedding goes with the
+/// changed content hash.
+pub(crate) fn trim_screen_chunk(db: &Connection, id: &str, end_wall_ns: u64) -> Result<()> {
+    let mut c = load(db, id)?;
+    ensure!(c.kind == "screen" && c.start_wall_ns < end_wall_ns && end_wall_ns < c.end_wall_ns, "screen chunk {id} does not cross {end_wall_ns}");
+    c.end_ns = c.start_ns + (end_wall_ns - c.start_wall_ns);
+    c.end_wall_ns = end_wall_ns;
+    c.details["closed"] = json!(true);
+    put(db, &mut c)?;
+    moments(db, &c)
+}
 pub fn utterance(db: &Connection, session: i64, id: &str) -> Result<()> {
     project_utterance(db, session, id)?;
     let next:Option<String>=db.query_row("SELECT b.id FROM main.utterances a JOIN main.utterances b ON b.session=a.session AND b.source_id=a.source_id AND b.start_ns>=a.end_ns AND b.id<>a.id WHERE a.session=?1 AND a.id=?2 ORDER BY b.start_ns,b.id LIMIT 1",params![session,id],|r|r.get(0)).optional()?;
@@ -300,11 +319,15 @@ fn project_utterance(db: &Connection, session: i64, id: &str) -> Result<()> {
             .saturating_mul(1_000_000)
             .saturating_sub((end - start).max(0) as u64),
     );
-    // A final's wall_ms is arrival time. Prefer the capture anchor whenever one exists.
-    let anchor:Option<(i64,i64)>=db.query_row("SELECT wall_unix_ns,host_origin_ns FROM main.segments WHERE session=?1 AND host_origin_ns<=?2 ORDER BY host_origin_ns DESC LIMIT 1",params![session,start],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-    if let Some((wall, host)) = anchor {
-        c.start_wall_ns = (wall as u64).saturating_add(c.start_ns.saturating_sub(host as u64));
-        c.end_wall_ns = c.start_wall_ns + c.end_ns - c.start_ns;
+    // A final's wall_ms is the wall time its speech ended (the pipeline converts its end on the host clock when it
+    // finalizes, so a late batch keeps the time it was said). Only a row without one falls back to a clock pair: the
+    // capture anchor taken at launch ran 85 minutes early after the Mac slept, because the host clock stops in sleep
+    // (bug note 2026-12-01T15-22-26: Morgan's 14:59 line was searched for at 13:34).
+    if wall <= 0 {
+        if let Some(at) = wall_at(db, session, c.start_ns)? {
+            c.start_wall_ns = at;
+            c.end_wall_ns = c.start_wall_ns + c.end_ns - c.start_ns;
+        }
     }
     c.text = quote;
     c.link("utterance", id);
@@ -641,12 +664,24 @@ pub fn rename_speaker_tag(db: &Connection, from: &str, to: &str) -> Result<()> {
     Ok(())
 }
 fn anchor_wall(db: &Connection, c: &mut Chunk) -> Result<()> {
-    let anchor:Option<(i64,i64)>=db.query_row("SELECT wall_unix_ns,host_origin_ns FROM main.segments WHERE session=?1 AND host_origin_ns<=?2 ORDER BY host_origin_ns DESC LIMIT 1",params![c.session,c.start_ns as i64],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-    if let Some((wall, host)) = anchor {
-        c.start_wall_ns = (wall as u64).saturating_add(c.start_ns.saturating_sub(host as u64));
+    if let Some(at) = wall_at(db, c.session, c.start_ns)? {
+        c.start_wall_ns = at;
         c.end_wall_ns = c.start_wall_ns + c.end_ns - c.start_ns;
     }
     Ok(())
+}
+/// The wall time of host instant `host_ns` from the nearest clock pair taken at or before it: an audio capture
+/// segment's anchor or a screen video segment's start (a new one every minute while the screen records). The host
+/// clock (mach_absolute_time) stops while the Mac sleeps, so a pair from before a sleep puts everything after it early
+/// by the sleep's length; the nearest pair keeps that error to the stretch since it (bug note 2026-12-01T15-22-26).
+pub(crate) fn wall_at(db: &Connection, session: i64, host_ns: u64) -> Result<Option<u64>> {
+    let pair: Option<(i64, i64)> = db.query_row(
+        "SELECT wall,host FROM (SELECT * FROM (SELECT wall_unix_ns AS wall,host_origin_ns AS host FROM main.segments WHERE session=?1 AND host_origin_ns<=?2 ORDER BY host_origin_ns DESC LIMIT 1)
+         UNION ALL SELECT * FROM (SELECT wall_ns,start_ns FROM main.video_segments WHERE session=?1 AND start_ns<=?2 AND wall_ns>0 ORDER BY start_ns DESC LIMIT 1)) ORDER BY host DESC LIMIT 1",
+        params![session, host_ns as i64],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    ).optional()?;
+    Ok(pair.map(|(wall, host)| (wall as u64).saturating_add(host_ns.saturating_sub(host as u64))))
 }
 
 fn moments(db: &Connection, member: &Chunk) -> Result<()> {
@@ -1538,7 +1573,7 @@ pub fn embed_batch(
     limit: usize,
     gate: &mut impl FnMut() -> BackfillGate,
 ) -> Result<usize> {
-    embed_selected(root,provider,limit,None,&mut ||gate().allowed())
+    embed_selected(root,provider,limit,None,None,&mut ||gate().allowed())
 }
 /// Live work includes chunks overlapping the last hour and needs no AC/idle admission.
 /// `more` still gates both inference and publication (stop, free disk, cancellation).
@@ -1546,17 +1581,37 @@ pub fn embed_live(
     root:&Path, provider:&mut impl Embedder, limit:usize, now:u64,
     more:&mut impl FnMut()->bool,
 ) -> Result<usize> {
-    embed_selected(root,provider,limit,Some(live_since(now)),more)
+    embed_selected(root,provider,limit,Some(live_since(now)),Some(now),more)
 }
 /// Start of the live window at `now`: chunks overlapping the last hour. Inside it, chunks
 /// wait in `LiveBuffer` (`embedding::LIVE_BUFFER`) and embed together in one warm burst.
 pub fn live_since(now:u64)->u64 {now.saturating_sub(3_600_000_000_000)}
+/// Live screen pacing (`live_screen_condition`): a screen state is embedded live only once it stopped growing (closed,
+/// followed by a newer state of its display, or not extended for `SCREEN_SETTLE_NS`), and only the first state of one
+/// window (same display, app, window id and title) in each `SCREEN_PACE_NS` wall-clock bucket. Why: an open state is
+/// re-projected every 5 s (`recording::FLUSH_NS`) and each re-projection changes its content hash, so the live pass
+/// embedded the same frame and title again and again (17 Nov 12:00-13:00: 23.7 screen items a minute from one display,
+/// the embedding worker at up to 56% CPU). The others are not lost: the backlog pass (`embed_batch`, on AC after
+/// 300 s idle) has no pacing and embeds them.
+pub const SCREEN_PACE_NS: u64 = 30_000_000_000;
+/// An open screen state not extended for this long is no longer growing (a crash or the legacy frame path left it
+/// open); the recorder extends a live one every 5 s.
+pub const SCREEN_SETTLE_NS: u64 = 60_000_000_000;
+/// The live pass's screen rule, with ?9 the live pass's `now` (NULL: the backlog, no pacing). Speech, text, sound and
+/// moments are untouched. Range lookups use `timeline_source(session,source,start_ns,end_ns)`.
+fn live_screen_condition() -> String {
+    let (pace, settle) = (SCREEN_PACE_NS, SCREEN_SETTLE_NS);
+    let same_window = "json_extract(p.details,'$.context') IS json_extract(c.details,'$.context') AND json_extract(p.details,'$.window_title') IS json_extract(c.details,'$.window_title')";
+    format!("(?9 IS NULL OR c.kind<>'screen' OR ((json_extract(c.details,'$.closed')=1 OR c.end_wall_ns<=?9-{settle} OR EXISTS(SELECT 1 FROM main.timeline_chunks n WHERE n.session=c.session AND n.source=c.source AND n.kind='screen' AND n.start_ns>c.start_ns)) AND NOT EXISTS(SELECT 1 FROM main.timeline_chunks p WHERE p.session=c.session AND p.source=c.source AND p.start_ns<c.start_ns AND p.start_ns>=c.start_ns-{pace} AND p.kind='screen' AND p.start_wall_ns>=c.start_wall_ns-(c.start_wall_ns%{pace}) AND {same_window})))")
+}
 /// Rows `embed_selected` would pick: ?1 model id, ?2 version, ?4 `since` (NULL = all),
-/// ?5 dimensions, ?6 wall clock for retry backoff. ?3 is the caller's LIMIT.
+/// ?5 dimensions, ?6 wall clock for retry backoff, ?9 the live pass's `now` (NULL = backlog;
+/// `live_screen_condition`). ?3 is the caller's LIMIT.
 fn pending_condition() -> String {
     let member_reached = SPEAKER_CAPTURE_REACHED.replace("c.", "member.");
     let member_overlaps = SPEAKER_CAPTURE_OVERLAPS.replace("c.", "member.");
-    format!("(c.role<>'speaker_turn' OR ({SPEAKER_CAPTURE_REACHED} AND {SPEAKER_CAPTURE_OVERLAPS})) AND (c.kind<>'moment' OR NOT EXISTS(SELECT 1 FROM main.chunk_links l JOIN main.timeline_chunks member ON member.id=l.target WHERE l.chunk_id=c.id AND l.relation='member' AND member.role='speaker_turn' AND NOT ({member_reached} AND {member_overlaps}))) AND (?4 IS NULL OR c.end_wall_ns>=?4) AND (c.kind<>'other_audio' OR coalesce(json_array_length(json_extract(c.details,'$.sound_ranges_ns')),1)>0) AND NOT EXISTS(SELECT 1 FROM main.chunk_embeddings e WHERE e.chunk_id=c.id AND e.model_id=?1 AND e.model_version=?2 AND e.dimensions=?5 AND e.content_hash=c.content_hash) AND NOT EXISTS(SELECT 1 FROM main.chunk_embedding_errors e WHERE e.chunk_id=c.id AND e.model_id=?1 AND e.model_version=?2 AND e.content_hash=c.content_hash AND e.retry_wall_ns>?6 AND e.error NOT LIKE '%database is locked%' AND e.error NOT LIKE '%database table is locked%')")
+    let screen = live_screen_condition();
+    format!("{screen} AND (c.role<>'speaker_turn' OR ({SPEAKER_CAPTURE_REACHED} AND {SPEAKER_CAPTURE_OVERLAPS})) AND (c.kind<>'moment' OR NOT EXISTS(SELECT 1 FROM main.chunk_links l JOIN main.timeline_chunks member ON member.id=l.target WHERE l.chunk_id=c.id AND l.relation='member' AND member.role='speaker_turn' AND NOT ({member_reached} AND {member_overlaps}))) AND (?4 IS NULL OR c.end_wall_ns>=?4) AND (c.kind<>'other_audio' OR coalesce(json_array_length(json_extract(c.details,'$.sound_ranges_ns')),1)>0) AND NOT EXISTS(SELECT 1 FROM main.chunk_embeddings e WHERE e.chunk_id=c.id AND e.model_id=?1 AND e.model_version=?2 AND e.dimensions=?5 AND e.content_hash=c.content_hash) AND NOT EXISTS(SELECT 1 FROM main.chunk_embedding_errors e WHERE e.chunk_id=c.id AND e.model_id=?1 AND e.model_version=?2 AND e.content_hash=c.content_hash AND e.retry_wall_ns>?6 AND e.error NOT LIKE '%database is locked%' AND e.error NOT LIKE '%database table is locked%')")
 }
 /// Chunks one statement of a pending scan covers (`by_slices`).
 pub(crate) const SLICE: i64 = 512;
@@ -1589,7 +1644,7 @@ pub fn oldest_pending_live(root:&Path,model:&Model,now:u64)->Result<Option<u64>>
     let since=live_since(now);
     let mut oldest:Option<i64>=None;
     by_slices(&db,scan_floor(Some(since)),|lo,hi| {
-        let found:Option<i64>=db.prepare_cached(&sql)?.query_row(params![model.id,model.version,0i64,since as i64,model.dimensions as i64,crate::wall_ns() as i64,lo,hi],|r|r.get(0))?;
+        let found:Option<i64>=db.prepare_cached(&sql)?.query_row(params![model.id,model.version,0i64,since as i64,model.dimensions as i64,crate::wall_ns() as i64,lo,hi,now.min(i64::MAX as u64) as i64],|r|r.get(0))?;
         oldest=match (oldest,found) {(Some(a),Some(b))=>Some(a.min(b)),(a,b)=>a.or(b)};
         Ok(true)
     })?;
@@ -1653,7 +1708,7 @@ pub fn literal_words(query:&str)->Vec<String> {
 /// `limit` counts groups: one provider call each. A group is the first eligible row in
 /// order plus up to `batch_size-1` rows of the same kind from the next GROUP_WINDOW rows.
 fn embed_selected(
-    root:&Path, provider:&mut impl Embedder,limit:usize,since:Option<u64>,
+    root:&Path, provider:&mut impl Embedder,limit:usize,since:Option<u64>,live_now:Option<u64>,
     more:&mut impl FnMut()->bool,
 ) -> Result<usize> {
     ensure!(limit > 0 && limit <= 100, "embedding batch limit");
@@ -1684,7 +1739,7 @@ fn embed_selected(
     let mut rows:Vec<(String,String)>=vec![];
     by_slices(&db,scan_floor(since),|lo,hi| {
         let left=(want-rows.len()) as i64;
-        let slice=db.prepare_cached(&selection)?.query_map(params![model.id,model.version,left,since.map(|n|n as i64),model.dimensions as i64,crate::wall_ns() as i64,lo,hi],|r|Ok((r.get(0)?,r.get(1)?)))?.collect::<rusqlite::Result<Vec<(String,String)>>>()?;
+        let slice=db.prepare_cached(&selection)?.query_map(params![model.id,model.version,left,since.map(|n|n as i64),model.dimensions as i64,crate::wall_ns() as i64,lo,hi,live_now.map(|n|n.min(i64::MAX as u64) as i64)],|r|Ok((r.get(0)?,r.get(1)?)))?.collect::<rusqlite::Result<Vec<(String,String)>>>()?;
         rows.extend(slice);
         Ok(rows.len()<want)
     })?;
@@ -1807,11 +1862,19 @@ const RETRY_AFTER_NS: u64 = 300_000_000_000;
 /// stored a vector after it: the model works again, though the failed chunk waits its turn.
 pub fn embedding_error_status(root:&Path,model:&Model)->Result<Option<String>> {
     let db=store::read_index(root)?;
-    let mut stmt=db.prepare("SELECT e.error,max(e.retry_wall_ns) FROM chunk_embedding_errors e JOIN timeline_chunks c ON c.id=e.chunk_id AND c.content_hash=e.content_hash WHERE e.model_id=?1 AND e.model_version=?2 AND e.retry_wall_ns<?3 AND e.error NOT LIKE '%database is locked%' AND e.error NOT LIKE '%database table is locked%' AND e.error NOT LIKE 'audio chunk % has no captured samples for %' AND e.error NOT LIKE '%embedding paused%' GROUP BY e.error ORDER BY e.error")?;
-    let rows:Vec<(String,i64)>=stmt.query_map(params![model.id,model.version,RETIRED],|r|Ok((r.get(0)?,r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+    let mut stmt=db.prepare("SELECT e.error,max(e.retry_wall_ns),count(DISTINCT e.chunk_id) FROM chunk_embedding_errors e JOIN timeline_chunks c ON c.id=e.chunk_id AND c.content_hash=e.content_hash WHERE e.model_id=?1 AND e.model_version=?2 AND e.retry_wall_ns<?3 AND e.error NOT LIKE '%database is locked%' AND e.error NOT LIKE '%database table is locked%' AND e.error NOT LIKE 'audio chunk % has no captured samples for %' AND e.error NOT LIKE '%embedding paused%' GROUP BY e.error ORDER BY e.error")?;
+    let rows:Vec<(String,i64,i64)>=stmt.query_map(params![model.id,model.version,RETIRED],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
     let mut last_ok:Option<i64>=None;
-    for (error,retry) in rows {
+    // Bug note 2026-12-03T18-42-26 (3 Dec 17:59:55): one unreadable screenshot read as "Search indexing is failing"
+    // while every pass indexed with 0 failed. A screenshot that cannot be read is skipped and counted (logged once
+    // per new count), never health.
+    let unreadable:i64=rows.iter().filter(|(e,_,_)|failure_cause(e).0==UNREADABLE_SCREENSHOTS).map(|(_,_,n)|n).sum();
+    if SKIPPED_SCREENSHOTS.swap(unreadable,std::sync::atomic::Ordering::Relaxed)!=unreadable && unreadable>0 {
+        eprintln!("embedding index: {unreadable} screenshot chunk(s) cannot be read; skipped, retried later, search indexing goes on");
+    }
+    for (error,retry,_) in rows {
         let (why,model_wide)=failure_cause(&error);
+        if why==UNREADABLE_SCREENSHOTS {continue;}
         if model_wide {
             let last=match last_ok {Some(t)=>t,None=>{
                 let t=db.query_row("SELECT coalesce(max(created_wall_ns),0) FROM chunk_embeddings WHERE model_id=?1 AND model_version=?2",params![model.id,model.version],|r|r.get::<_,i64>(0))?;
@@ -1823,6 +1886,12 @@ pub fn embedding_error_status(root:&Path,model:&Model)->Result<Option<String>> {
     }
     Ok(None)
 }
+/// `failure_cause`'s words for a screenshot that cannot be read.
+const UNREADABLE_SCREENSHOTS:&str="some screenshots cannot be read";
+/// The unreadable screenshots `embedding_error_status` counted last (its log line names each new count once).
+static SKIPPED_SCREENSHOTS:std::sync::atomic::AtomicI64=std::sync::atomic::AtomicI64::new(0);
+/// How many screenshot chunks `embedding_error_status` last skipped as unreadable.
+pub fn skipped_screenshots()->i64 {SKIPPED_SCREENSHOTS.load(std::sync::atomic::Ordering::Relaxed)}
 /// The menu line for an indexing failure: one short plain sentence, never a chunk id,
 /// path or SQL text. `cause` is a stored error or a job error rendered with `{:#}`.
 /// A memory pause reads as a pause, not as a fault of the model.
@@ -1842,7 +1911,7 @@ fn failure_cause(cause:&str)->(&'static str,bool) {
         else if has(&["runtime assets unavailable"]) {("the search model is not installed",true)}
         else if has(&["start offline embedding worker"]) {("the search model could not start",true)}
         else if has(&["embedding worker","timed out","embeddinggemma","identity mismatch","geometry","nonfinite","zero embedding"]) {("the search model is not responding correctly",true)}
-        else if has(&["image","frame","video"]) {("some screenshots cannot be read",false)}
+        else if has(&["image","frame","video"]) {(UNREADABLE_SCREENSHOTS,false)}
         else if has(&["audio","pcm","block","sample"]) {("some recordings cannot be read",false)}
         else if has(&["sqlite","database","sql","query returned"]) {("the archive database returned an error",false)}
         else {("some items cannot be read",false)}

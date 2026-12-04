@@ -265,6 +265,9 @@ impl Island {
         if matches!(self.scene, Scene::Lip(super::Lip::Nudge { .. })) && self.wobble.is_none_or(|(id, _)| id != self.motion.id) && self.motion.id != 0 {
             self.wobble = Some((self.motion.id, self.motion.fx_at));
         }
+        // A card's long grant list scrolls within its well (bug note 2026-11-17T12-10-53).
+        let wells = self.layout.wells.clone();
+        self.model.clamp_well_scroll(&wells);
         // The pulled-down turn scrolls within its bodies.
         if self.layout.class == super::layout::Class::Reply {
             self.model.clamp_reply_scroll(self.layout.scroll_max, self.layout.scroll_at);
@@ -435,7 +438,10 @@ impl Island {
         match self.display.notch {
             Some((nw, nh)) if self.model.notch_opens() => {
                 // Inside the notch's rounded bottom corners.
-                vec![(Target::Token(super::Token::Reply), Rect::new(-nw / 2.0 + 8.0, 0.0, nw - 16.0, nh - 4.0))]
+                // A shallow notch (24 pt at a 14" Larger Text, Morgan item 3) still gets a tap's depth.
+                let tap = super::layout::MIN_TAP_H.min(nh);
+                let (h, inset) = if nh - 4.0 < tap { (tap, 8.0 + super::layout::TAP_CORNER_IN) } else { (nh - 4.0, 8.0) };
+                vec![(Target::Token(super::Token::Reply), Rect::new(-nw / 2.0 + inset, 0.0, nw - 2.0 * inset, h))]
             }
             _ => vec![],
         }

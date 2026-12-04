@@ -18,7 +18,8 @@
 //!   A pick that was never connected (no key, signed out) makes no call, as before; only T3 not connected counts as
 //!   unavailable and falls back.
 //! - A tool loop (Suggestions, deep search) never runs on T3 (`background_call::t3::NoToolsOnT3`): its chain has no T3
-//!   step. Only a pick on a cloud subscription or API (a T3 instance, the ChatGPT sign-in, OpenCode Go, the Anthropic
+//!   step. Heimdall T3 runs Suggestions on T3 as two calls (`suggester::t3`), so there it is no tool loop
+//!   (`background_model::tool_task`). Only a pick on a cloud subscription or API (a T3 instance, the ChatGPT sign-in, OpenCode Go, the Anthropic
 //!   API) falls back: the built-in engine, Custom (OpenAI- or Anthropic-compatible) and Own Engine may be on this Mac or
 //!   the private network, and a local choice never sends the plan or a transcript to the cloud (`falls_back`).
 //! - Deep search and the shared `background_model::endpoint`/`tool_endpoint` are not tasks: they stay on Background
@@ -78,12 +79,19 @@ fn norm(m: &BackgroundModel) -> BackgroundModel {
 /// The Claude accounts to try, in order: by `accounts::earliest_reset_first` when their quota is known (spent ones
 /// left out), the rest (no quota read for them) after, in T3's order.
 fn claude_order(w: &World) -> Vec<String> {
-    let Some(q) = &w.quota else { return w.claude.clone() };
+    // ---- night1130 accounts-routing ---- only accounts the user allowed, never one seen dead.
+    let claude: Vec<String> = w.claude.iter().filter(|i| accounts::routable(i, w.now_ms)).cloned().collect();
+    let Some(q) = &w.quota else { return claude };
     let ranked = accounts::earliest_reset_first(q, w.now_ms);
-    let mut out: Vec<String> = ranked.into_iter().filter(|i| w.claude.contains(i)).collect();
-    out.extend(w.claude.iter().filter(|i| !q.iter().any(|a| &a.instance == *i)).cloned());
+    let mut out: Vec<String> = ranked.into_iter().filter(|i| claude.contains(i)).collect();
+    out.extend(claude.iter().filter(|i| !q.iter().any(|a| &a.instance == *i)).cloned());
     out
 }
+// ---- night1130 accounts-routing ----
+/// Whether a call may go to `m`'s account: a T3 instance must be on the user's allowed list and not seen dead
+/// (`agent::accounts::routable`); any other backend is not an account choice.
+fn account_ok(m: &BackgroundModel, now_ms: u64) -> bool { t3(m).is_none_or(|i| accounts::routable(i, now_ms)) }
+// ---- end night1130 accounts-routing ----
 
 /// Whether the accounts' quota allows `m` (a T3 Claude instance or the Codex sign-in whose account is spent: no).
 fn quota_ok(m: &BackgroundModel, w: &World) -> bool {
@@ -109,11 +117,17 @@ pub fn chain(pick: &BackgroundModel, tools: bool, w: &World) -> Vec<Step> {
     if !tools {
         for i in claude_order(w) { out.push(Step { model: bm(format!("{}{i}", ui::T3_PROVIDER_PREFIX), claude_id.clone()), why: "another Claude Code account" }); }
     }
-    let codex = if w.shared.provider == agent::provider::CHATGPT { w.shared.id.clone() } else { CODEX_DEFAULT.to_owned() };
-    out.push(Step { model: bm(agent::provider::CHATGPT, codex), why: "Codex" });
-    if let Some(id) = &w.opencode { out.push(Step { model: bm(agent::provider::OPENCODE_GO, id.clone()), why: "OpenCode Go" }); }
-    if w.engine { out.push(Step { model: bm(ui::LOCAL_ENGINE, ""), why: "the local engine" }); }
-    if w.paid { out.push(Step { model: bm(agent::provider::ANTHROPIC, claude_id), why: "the Anthropic API key (paid)" }); }
+    // ---- public-t3 ---- nobody's Mac is sure to have a Claude account: the other agents T3 lists, each on its small model.
+    if crate::edition::PUBLIC && crate::edition::RELAY_ONLY && !tools { out.extend(other_agents(&crate::background_call::t3::instances())); }
+    // ---- t3native ---- Heimdall T3 has no ChatGPT sign-in, OpenCode Go, engine or API key (review F28): another
+    // Claude Code account is its only fallback, and a tool loop has none (Suggestions is none there: `tool_task`).
+    if !crate::edition::RELAY_ONLY {
+        let codex = if w.shared.provider == agent::provider::CHATGPT { w.shared.id.clone() } else { CODEX_DEFAULT.to_owned() };
+        out.push(Step { model: bm(agent::provider::CHATGPT, codex), why: "Codex" });
+        if let Some(id) = &w.opencode { out.push(Step { model: bm(agent::provider::OPENCODE_GO, id.clone()), why: "OpenCode Go" }); }
+        if w.engine { out.push(Step { model: bm(ui::LOCAL_ENGINE, ""), why: "the local engine" }); }
+        if w.paid { out.push(Step { model: bm(agent::provider::ANTHROPIC, claude_id), why: "the Anthropic API key (paid)" }); }
+    }
     // One step per backend: the pick's own place wins.
     let mut seen: Vec<BackgroundModel> = Vec::new();
     out.retain(|s| { let new = !seen.contains(&s.model); seen.push(s.model.clone()); new });
@@ -121,10 +135,19 @@ pub fn chain(pick: &BackgroundModel, tools: bool, w: &World) -> Vec<Step> {
     out
 }
 
+/// ---- public-t3 ---- A step on each T3 agent that is not Claude, on its small model (by the usual names) or its first.
+pub fn other_agents(instances: &[ui::T3Instance]) -> Vec<Step> {
+    let small = |id: &str| ["luna", "mini", "flash", "fast", "small"].iter().any(|w| id.contains(w));
+    instances.iter().filter(|i| !i.driver.to_ascii_lowercase().contains("claude")).filter_map(|i| {
+        let m = i.models.iter().find(|m| small(&m.id)).or(i.models.first())?;
+        Some(Step { model: bm(format!("{}{}", ui::T3_PROVIDER_PREFIX, i.instance), m.id.clone()), why: "another T3 Code agent" })
+    }).collect()
+}
+
 /// The first step that is configured (`endpoint` gives a credential) and usable (`usable`: no episode, quota left).
 pub fn choose(steps: &[Step], w: &World, endpoint: &dyn Fn(&BackgroundModel) -> Endpoint, usable: &dyn Fn(&str) -> bool) -> Option<(Step, Endpoint)> {
     steps.iter().find_map(|s| {
-        if !quota_ok(&s.model, w) { return None }
+        if !quota_ok(&s.model, w) || !account_ok(&s.model, w.now_ms) { return None }
         let e = endpoint(&s.model);
         (e.key.is_some() && usable(e.provider)).then(|| (s.clone(), e))
     })
@@ -141,6 +164,13 @@ pub type Sink = Arc<dyn Fn(Vec<(Task, String, String)>) + Send + Sync>;
 #[cfg(not(test))]
 mod state {
     use super::*;
+    // ---- night1130 accounts-routing ----
+    static NOTICE: std::sync::RwLock<Option<NoticeSink>> = std::sync::RwLock::new(None);
+    static TOLD: std::sync::Mutex<BTreeMap<Task, String>> = std::sync::Mutex::new(BTreeMap::new());
+    pub fn notice() -> Option<NoticeSink> { NOTICE.read().unwrap().clone() }
+    pub fn set_notice(s: NoticeSink) { *NOTICE.write().unwrap() = Some(s) }
+    pub fn told<T>(f: impl FnOnce(&mut BTreeMap<Task, String>) -> T) -> T { f(&mut TOLD.lock().unwrap()) }
+    // ---- end night1130 accounts-routing ----
     static ROUTES: std::sync::Mutex<Routes> = std::sync::Mutex::new(BTreeMap::new());
     static SINK: std::sync::RwLock<Option<Sink>> = std::sync::RwLock::new(None);
     static BOARD: std::sync::RwLock<Option<Arc<accounts::Board>>> = std::sync::RwLock::new(None);
@@ -154,6 +184,15 @@ mod state {
 #[cfg(test)]
 mod state {
     use super::*;
+    // ---- night1130 accounts-routing ----
+    thread_local! {
+        static NOTICE: std::cell::RefCell<Option<NoticeSink>> = const { std::cell::RefCell::new(None) };
+        static TOLD: std::cell::RefCell<BTreeMap<Task, String>> = const { std::cell::RefCell::new(BTreeMap::new()) };
+    }
+    pub fn notice() -> Option<NoticeSink> { NOTICE.with(|s| s.borrow().clone()) }
+    pub fn set_notice(s: NoticeSink) { NOTICE.with(|c| *c.borrow_mut() = Some(s)) }
+    pub fn told<T>(f: impl FnOnce(&mut BTreeMap<Task, String>) -> T) -> T { TOLD.with(|t| f(&mut t.borrow_mut())) }
+    // ---- end night1130 accounts-routing ----
     thread_local! {
         static ROUTES: std::cell::RefCell<Routes> = const { std::cell::RefCell::new(BTreeMap::new()) };
         static SINK: std::cell::RefCell<Option<Sink>> = const { std::cell::RefCell::new(None) };
@@ -168,6 +207,50 @@ mod state {
 
 /// The pipeline's `UiUpdate::BackgroundRoutes`.
 pub fn set_routes_sink(s: Sink) { state::set_sink(s) }
+
+// ---- night1130 accounts-routing ----
+/// Where a paused job's one notice goes: (notice id, text), the app's notice to the agent.
+pub type NoticeSink = Arc<dyn Fn(String, String) + Send + Sync>;
+pub fn set_notice_sink(s: NoticeSink) { state::set_notice(s) }
+/// The agent's one notice when an account is seen dead (`agent::accounts::set_gone_listener`; the user 12:00-12:02: never
+/// removed, never "remove it" asked of him; Heimdall skips it and says so once).
+pub fn gone_text(instance: &str, g: &accounts::Gone) -> String {
+    let name = ::t3::failover::account_name(instance);
+    format!(
+        "Heimdall skips {name} ({instance}) from now on: {} (\"{}\"). It stays in T3 Code and on {}'s allowed accounts; tasks, the crew, background jobs and the relay use the other allowed accounts, and Heimdall tries {name} again by itself about every {} minutes and uses it as soon as it answers. Tell {} once; nothing to remove.",
+        g.reason.said(), g.why, agent::identity::user(), accounts::GONE_RECHECK_MS / 60_000, agent::identity::user()
+    )
+}
+/// The task runs again (on its pick or elsewhere): a later pause is news again.
+fn told_clear(task: Option<Task>) {
+    if let Some(t) = task { state::told(|m| m.remove(&t)); }
+}
+/// Bug note 2026-11-30T07-13-55 (the user, 07:06: "if it's failing and we are not switching it, then it should be just
+/// stopped and you should be informed so we can make a decision on that"): `task` cannot run anywhere, so it pauses
+/// (no call) until its pick is back; the agent hears it once per pause, with why and what the user can do.
+fn tell_paused(task: Task, pick: &BackgroundModel, now_ms: u64) {
+    let (until, kind) = crate::background_gate::episode(&pick.provider, now_ms).map_or((None, "barred"), |(u, k)| (Some(u), k));
+    let account = t3(pick).map(str::to_owned);
+    let mark = format!("{}/{}:{kind}", pick.provider, pick.id);
+    if state::told(|m| m.get(&task) == Some(&mark)) { return }
+    state::told(|m| m.insert(task, mark));
+    let name = account.as_deref().map_or_else(|| pick.provider.clone(), ::t3::failover::account_name);
+    let gone = account.as_deref().and_then(accounts::gone_record);
+    let why = match (kind, &gone) {
+        (_, Some(g)) => format!("{name} cannot answer: {} ({})", g.reason.said(), g.why),
+        ("spent", _) => format!("{name} has spent its quota"),
+        _ if account.as_deref().is_some_and(|i| !accounts::allowed(i)) => format!("{name} is not on the accounts User allowed"),
+        _ => format!("{name} cannot answer"),
+    };
+    let next = until.filter(|u| *u != u64::MAX).map_or(String::new(), |u| format!(" It tries again at {} and runs as soon as that works.", clock(u)));
+    let text = format!(
+        "Background job {} is paused: {why}, and no other allowed account can run it.{next} {} can move it (settings background_model, item {}) or turn it off (settings background_task, item {}, false).",
+        task.title(), agent::identity::user(), task.key(), task.key()
+    );
+    eprintln!("Background tasks · {}: paused, the agent is told ({why})", task.title());
+    if let Some(sink) = state::notice() { sink(format!("background-paused:{}:{now_ms}", task.key()), text); }
+}
+// ---- end night1130 accounts-routing ----
 /// The accounts' quota reader (the personal edition's `Tools/subscription_quota.py`).
 pub fn set_quota_board(b: Arc<accounts::Board>) { state::set_board(b) }
 /// The same reader for the relay's account choice (`emergency::T3Cover::quotas`): one script run serves both.
@@ -242,11 +325,15 @@ pub fn route(task: Option<Task>, pick: BackgroundModel, tools: bool) -> Endpoint
     let own = resolve(&pick);
     let episode = crate::background_gate::episode(own.provider, now);
     let blocked = episode.map(|(until, _)| until);
-    if own.key.is_some() && blocked.is_none() && !(tools && on_t3) {
+    // ---- night1130 accounts-routing ---- a pick on an account the user did not allow, or one seen dead, moves like a
+    // spent one.
+    let barred = !account_ok(&pick, now);
+    if own.key.is_some() && blocked.is_none() && !barred && !(tools && on_t3) {
         if state::routes(|r| task.is_some_and(|t| r.contains_key(&t))) {
             eprintln!("Background tasks · {}: back on its pick, {}/{}", label(task), pick.provider, pick.id);
         }
         set_route(task, None);
+        told_clear(task);
         return own;
     }
     // A pick that was never connected (no key, signed out) is the user's to fix: no call, as before. T3 not connected is T3
@@ -259,6 +346,8 @@ pub fn route(task: Option<Task>, pick: BackgroundModel, tools: bool) -> Endpoint
     // The last quota reading as it is (free); a new one only when the choice depends on it (read at most every 20
     // minutes, on its own thread).
     w.quota = state::board().and_then(|b| b.cached());
+    // ---- night1130 accounts-routing ---- a read that failed on billing or sign-in marks that account.
+    if let Some(q) = &w.quota { accounts::gone_from_reading(q, now); }
     let mut steps = chain(&pick, tools, &w);
     let usable = |p: &str| crate::background_gate::usable(p, now);
     let mut chosen = choose(&steps, &w, &resolve, &usable);
@@ -270,11 +359,13 @@ pub fn route(task: Option<Task>, pick: BackgroundModel, tools: bool) -> Endpoint
         }
     }
     match chosen {
-        Some((step, e)) if step.model == pick => { set_route(task, None); e }
+        Some((step, e)) if step.model == pick => { set_route(task, None); told_clear(task); e }
         Some((step, e)) => {
+            told_clear(task);
             let already = state::routes(|r| task.and_then(|t| r.get(&t).map(|(_, m)| m.clone()))) == Some(step.model.clone());
             if !already {
                 let why = match blocked {
+                    _ if barred && t3(&pick).is_some_and(|i| !accounts::allowed(i)) => "is on an account User did not allow".into(),
                     Some(at) if episode.is_some_and(|(_, k)| k == "spent") => format!("has spent its quota until {}", clock(at)),
                     Some(at) => format!("is {} (next try {})", episode.map_or("down", |(_, k)| k), clock(at)),
                     None if tools && on_t3 => "is on T3, where a tool loop cannot run".into(),
@@ -292,10 +383,14 @@ pub fn route(task: Option<Task>, pick: BackgroundModel, tools: bool) -> Endpoint
             set_route(task, None);
             // Nowhere else to go: a pick that is only down (not spent) is tried again, as before the fallback; being
             // down matters only when there is somewhere else to go.
-            if own.key.is_some() && crate::background_gate::spent_until(own.provider, now).is_none() && !(tools && on_t3) {
+            if own.key.is_some() && !barred && crate::background_gate::spent_until(own.provider, now).is_none() && !(tools && on_t3) {
+                told_clear(task);
                 return own;
             }
             if had { eprintln!("Background tasks · {}: {}/{} cannot run and no other backend is usable; no call", label(task), pick.provider, pick.id); }
+            // ---- night1130 accounts-routing ---- bug note 2026-11-30T07-13-55: the job pauses (no call) and the agent
+            // hears it once, so the user decides: move it, or leave it off.
+            if let Some(task) = task { tell_paused(task, &pick, now); }
             Endpoint { key: None, ..own }
         }
     }

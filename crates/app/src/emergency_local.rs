@@ -80,12 +80,9 @@ fn weights_cached(hub: &Path, repo: &str, quant: &str) -> bool {
     })))
 }
 
-/// The Hugging Face cache Splash downloads into.
-pub fn hub() -> PathBuf {
-    if let Ok(h) = std::env::var("HF_HUB_CACHE") { return h.into() }
-    if let Ok(h) = std::env::var("HF_HOME") { return PathBuf::from(h).join("hub") }
-    PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache/huggingface/hub")
-}
+/// The hub the engine's weights live in: Heimdall's own `<data>/splash/hub` (`inference_engine::models::engine_hub`),
+/// where its pulls put them; never the shared Hugging Face cache.
+pub fn hub(data: &Path) -> PathBuf { crate::inference_engine::models::engine_hub(data) }
 
 /// The quant's files' size from Hugging Face's file list (one request, 5 s); `None` when it cannot be read.
 pub fn download_size(repo: &str, quant: &str) -> Option<u64> {
@@ -114,7 +111,7 @@ pub fn cards(engine: &Engine, reset_ms: Option<u64>, now_ms: u64) -> Vec<AgentNo
         kind: NoticeKind::Warning,
         action: Some(NoticeAction::Ask {
             request_id: format!("{CARD_PREFIX}{now_ms}"),
-            questions: vec![AskQuestion { id: "q1".into(), header: None, text, multi_select: false, allow_other: false, field: None,
+            questions: vec![AskQuestion { id: "q1".into(), header: None, text, multi_select: false, allow_other: false, context: None, field: None,
                 options: vec![AskOption { label: YES.into(), description: needs, grant: vec![] }, AskOption::label(NO)] }],
             expires_ms: now_ms + CARD_MS, countdown: false,
         }),
@@ -160,7 +157,7 @@ pub fn offer(tools: &Arc<crate::bridge::Tools>, reset_ms: Option<u64>) {
     let tools = Arc::downgrade(tools);
     std::thread::spawn(move || {
         let model = crate::settings::Settings::load(&data.join("settings.json")).map(|s| s.engine_model).unwrap_or_default();
-        let engine = engine(&data, &model, &hub(), &download_size);
+        let engine = engine(&data, &model, &hub(&data), &download_size);
         eprintln!("emergency: no relay can cover; offering the local engine ({engine:?})");
         let now = agent::now_ms();
         let shown = cards(&engine, reset_ms, now);
@@ -214,7 +211,7 @@ pub fn back_card(name: &str, now_ms: u64) -> AgentNotice {
         kind: NoticeKind::Info,
         action: Some(NoticeAction::Ask {
             request_id,
-            questions: vec![AskQuestion { id: "q1".into(), header: None, text, multi_select: false, allow_other: false, field: None,
+            questions: vec![AskQuestion { id: "q1".into(), header: None, text, multi_select: false, allow_other: false, context: None, field: None,
                 options: vec![AskOption::label(YES), AskOption::label(NO)] }],
             expires_ms: now_ms + CARD_MS,
             countdown: false,
@@ -286,6 +283,20 @@ mod tests {
         let Some(NoticeAction::Ask { questions, .. }) = &c[1].action else { panic!("{c:?}") };
         assert_eq!(questions[0].text, "Switch to the local model, Qwen3.8 27B?");
         assert_eq!(questions[0].options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(), [YES, NO]);
+    }
+
+    /// Night 28 Nov (lane F, model home): the weights are looked up in Heimdall's own hub, `<data>/splash/hub`, where
+    /// its pulls put them, not in ~/.cache/huggingface.
+    #[test]
+    fn the_weights_are_found_in_heimdalls_own_hub() {
+        let exe = tempfile::NamedTempFile::new().unwrap();
+        let data = data_with(exe.path());
+        assert_eq!(hub(data.path()), data.path().join("splash/hub"));
+        assert!(!hub(data.path()).to_string_lossy().contains(".cache/huggingface"));
+        let snap = hub(data.path()).join("models--unsloth--Qwen3.8-27B-GGUF/snapshots/abc");
+        std::fs::create_dir_all(&snap).unwrap();
+        std::fs::write(snap.join("Qwen3.8-27B-UD-Q4_K_M.gguf"), b"weights").unwrap();
+        assert!(matches!(engine(data.path(), "", &hub(data.path()), &none), Engine::Ready { .. }));
     }
 
     /// The engine without the model: the setup offer names the download, the memory and the disk.

@@ -58,7 +58,12 @@ no credential, no card).
   (`background_call::capped_effort`). Why: the user waits on it mid-conversation.
 - The background call's one-hour prompt cache and $0.50 run limit apply ([background-call.md](background-call.md)).
   At most `MAX_ROUNDS` (5) tool rounds and `MAX_SEARCHES` (2) searches; later searches are refused with a note.
-- Tools are read-only and never run on a T3 instance (`background_model::tool_task`):
+- On a T3 instance (the t3 edition; the personal edition keeps Suggestions off T3, `background_model::tool_task`) the
+  pass is two stateless T3 calls instead (`suggester::t3`): a plan naming at most two searches (or none, with the
+  answer), the searches run in Heimdall with the same code (`run_search`), then the answer in the same
+  `submit_suggestion` schema with their results. A plan that is not JSON, or names no search and gives no answer, is
+  one logged failure.
+- Tools are read-only:
   - `search_files`: Spotlight (`mdfind -onlyin`) under the user's home, at most 12 paths; Library caches, the Trash, `.git`,
     `node_modules`, `target` and Heimdall's data folder are left out (`keep_path`).
   - `search_timeline`: the archive's index, read-only, at most 8 hits.

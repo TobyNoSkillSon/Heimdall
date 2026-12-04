@@ -61,6 +61,11 @@ pub trait ToolHost: Send + Sync {
         anyhow::bail!("HOST_UNAVAILABLE: action channel is not attached; check the agent")
     }
 
+    /// `computer`: its answer, with the work screen's picture as image content for `open` and `see`.
+    async fn computer(&self, args: Value, action_id: &str, permit: &DeliveryPermit) -> Result<Value> {
+        Ok(text_result(self.action("computer", args, action_id, permit).await?))
+    }
+
     /// Enqueue speech; never wait for inference/playback. Return the speech job ID.
     fn speak(&self, text: &str, language: &str, permit: &DeliveryPermit) -> Result<u64>;
     /// `look`: bring `app` forward (if given) and return the display the user is on as image content.
@@ -77,6 +82,40 @@ struct Service {
     gate: Arc<DeliveryGate>,
     lifetime: Arc<DeliveryGate>,
     scope: Option<Scope>,
+    /// Cut results waiting behind a `more` cursor, oldest first (`cut`).
+    more: std::sync::Mutex<Cuts>,
+}
+/// The rest of results cut at `RESULT_CHARS` (MCP rebuild, 20 Nov: t3_thread_read reached 35.8k characters, plan_edit
+/// show 27.8k). Each cut keeps its remainder under a short cursor; the newest `MORE_KEPT` are kept.
+/// Cursors carry a random prefix per server (review 20 Nov: a restarted server must never answer an old cursor with
+/// another result) and stay readable until pushed out, so a retried `more` still works.
+pub struct Cuts { prefix: String, next: u64, kept: std::collections::VecDeque<(String, String)> }
+impl Default for Cuts {
+    fn default() -> Self { Cuts { prefix: uuid::Uuid::new_v4().simple().to_string()[..6].to_owned(), next: 0, kept: Default::default() } }
+}
+pub const MORE_KEPT: usize = 32;
+impl Cuts {
+    /// `text` cut to at most `max` characters at a line (or word) break; the rest is stored and the cut text ends with
+    /// the line naming its cursor. Unchanged when it fits.
+    pub fn cut(&mut self, text: &str, max: usize) -> String {
+        let total = text.chars().count();
+        if total <= max { return text.to_owned() }
+        let head_end = text.char_indices().nth(max).map_or(text.len(), |(i, _)| i);
+        let head = &text[..head_end];
+        let at = head.rfind('\n').filter(|&i| i * 2 >= head.len()).or_else(|| head.rfind(' ').filter(|&i| i * 2 >= head.len())).unwrap_or(head_end);
+        let (shown, rest) = (&text[..at], text[at..].trim_start_matches(['\n', ' ']));
+        self.next += 1;
+        let cursor = format!("m{}-{}", self.prefix, self.next);
+        self.kept.push_back((cursor.clone(), rest.to_owned()));
+        while self.kept.len() > MORE_KEPT { self.kept.pop_front(); }
+        format!("{shown}\n[Cut: showing {} of {total} characters. Read on with more {{\"cursor\":\"{cursor}\"}}.]", shown.chars().count())
+    }
+    /// The next part behind `cursor` (itself cut again when long), or an error saying the cursor is gone.
+    pub fn more(&mut self, cursor: &str, max: usize) -> Result<String> {
+        let rest = self.kept.iter().find(|(c, _)| c == cursor).map(|(_, r)| r.clone())
+            .ok_or_else(|| anyhow::anyhow!("CURSOR_UNKNOWN: no cut result under {cursor} (only the {MORE_KEPT} latest are kept, and none from before Heimdall restarted); call the tool again"))?;
+        Ok(self.cut(&rest, max))
+    }
 }
 /// A second server for one outside caller: the relay thread (docs/claude-relay.md, docs/emergency.md). It has its own
 /// port and token, serves `allow` of the host's tools plus `own`'s tools, and tells `own` about every call so it
@@ -93,10 +132,12 @@ pub enum Allow {
     All,
     /// Only these (none: only `own`'s, the end-only grant after a stand-down).
     Only(&'static [&'static str]),
+    /// The main server's tools this rule lets through (a private session's audience, `app::loki::host::loki_allows`).
+    Where(fn(&str) -> bool),
 }
 impl Allow {
     pub fn allows(&self, name: &str) -> bool {
-        match self { Self::All => true, Self::Only(names) => names.contains(&name) }
+        match self { Self::All => true, Self::Only(names) => names.contains(&name), Self::Where(f) => f(name) }
     }
 }
 #[async_trait]
@@ -144,6 +185,7 @@ impl McpServer {
             gate,
             lifetime: lifetime.clone(),
             scope,
+            more: Default::default(),
         });
         let router = Router::new()
             .route("/mcp", post(request))
@@ -249,7 +291,7 @@ fn resolve_handles(archive: &dyn TranscriptSearch, name: &str, args: &Value) -> 
     let mut fix = |v: &mut Value| if is_handle(v) { if let Some(id) = archive.resolve_handle(v.as_str().unwrap()) { *v = json!(id); } };
     // `get_mut`, never indexing: indexing a missing key would add it as null and fail validation.
     match name {
-        "screen_frames" => if let Some(v) = args.get_mut("chunk_id") { fix(v) },
+        "screen_frames" | "look" => if let Some(v) = args.get_mut("chunk_id") { fix(v) },
         "taste_note" => if let Some(lines) = args.get_mut("lines").and_then(Value::as_array_mut) { lines.iter_mut().for_each(&mut fix) },
         "island_notice" => if let Some(v) = args.get_mut("detail").and_then(|d| d.get_mut("archive_id")) { fix(v) },
         _ => {}
@@ -297,7 +339,15 @@ async fn dispatch(s: &Service, name: &str, args: &Value, action: &str, permit: &
                     }
                     result
                 }
+                // screen_frames merged into look (20 Nov): at or chunk_id reads the archive.
+                "look" if args.get("at").is_some() || args.get("chunk_id").is_some() => {
+                    let mut frames = args.clone();
+                    frames.as_object_mut().unwrap().remove("app");
+                    s.host.screen_frames(frames, &permit).await?
+                }
                 "look" => s.host.look(args["app"].as_str(), &permit).await?,
+                "computer" => s.host.computer(args.clone(), &action, tool_permit).await?,
+                "more" => text_result(s.more.lock().unwrap().more(args["cursor"].as_str().unwrap(), crate::mcp_contract::RESULT_CHARS)?),
                 _ => text_result(
                     s.host.action(name, args.clone(), &action, tool_permit).await?,
                 ),
@@ -305,7 +355,8 @@ async fn dispatch(s: &Service, name: &str, args: &Value, action: &str, permit: &
             // tool-output: every tool answers in plain lines, never raw JSON (plain.rs).
             let mut result = result;
             if !fit_notes.is_empty() { push_text(&mut result, &fit_notes.join(" ")) } // lane T fit
-            crate::plain::result_blocks(&mut result, name, &chrono::Local);
+            crate::plain::result_blocks(&mut result, if name == "look" && (args.get("at").is_some() || args.get("chunk_id").is_some()) { "screen_frames" } else { name }, &chrono::Local);
+            if name != "more" { cap_text(&mut result, &s.more); }
             // Every image leaves labelled from its own bytes (20 Oct: a JPEG labelled PNG
             // poisoned the conversation; `history`).
             crate::history::normalize_tool_images(&mut result);
@@ -342,13 +393,14 @@ async fn scoped_answer(s: &Service, p: &Value, id: &Value, permit: &DeliveryPerm
     let answer: Result<String> = match scope.own.call(name, &args, permit).await {
         Some(r) => r,
         // A host tool answers in full, its images included (the CLI writes them to files).
-        None if scope.allow.allows(name) && tools().as_array().unwrap().iter().any(|t| t["name"] == name) => {
+        None if scope.allow.allows(name) && crate::mcp_contract::known(name) => {
             let resolved = resolve_handles(&*s.archive, name, &args);
             let result = dispatch(s, name, &resolved, &action, permit).await.map_err(|e| e.to_string().chars().take(1024).collect::<String>());
             let text = result.as_ref().map(|v| v["content"].as_array().into_iter().flatten().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n")).map_err(Clone::clone);
             scope.own.record(name, &args, &text);
             return Ok(match result { Ok(v) => v, Err(e) => json!({"isError":true,"content":[{"type":"text","text":e}]}) });
         }
+        None if !crate::mcp_contract::known(name) => return Ok(json!({"isError":true,"content":[{"type":"text","text":crate::mcp_contract::unknown_tool(name)}]})),
         None => return Err((-32602, format!("{name} is not available to this agent"))),
     };
     let answer = answer.map_err(|e| e.to_string().chars().take(1024).collect::<String>());
@@ -357,6 +409,29 @@ async fn scoped_answer(s: &Service, p: &Value, id: &Value, permit: &DeliveryPerm
         Ok(text) => text_result(text),
         Err(e) => json!({"isError":true,"content":[{"type":"text","text":e}]}),
     })
+}
+/// Every text block of a result together kept under `RESULT_CHARS`: the text is joined, cut once, and the rest put
+/// behind a `more` cursor. Images are untouched (their own budget).
+fn cap_text(result: &mut Value, cuts: &std::sync::Mutex<Cuts>) {
+    let Some(content) = result["content"].as_array_mut() else { return };
+    let total: usize = content.iter().filter_map(|c| c["text"].as_str()).map(|t| t.chars().count()).sum();
+    if total <= crate::mcp_contract::RESULT_CHARS { return }
+    // With images, each text block labels the image beside it: cut only a block that is itself too long.
+    if content.iter().any(|c| !c["text"].is_string()) {
+        for c in content.iter_mut() {
+            if let Some(t) = c["text"].as_str().filter(|t| t.chars().count() > crate::mcp_contract::RESULT_CHARS).map(str::to_owned) {
+                c["text"] = json!(cuts.lock().unwrap().cut(&t, crate::mcp_contract::RESULT_CHARS));
+            }
+        }
+        return;
+    }
+    let joined = content.iter().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n");
+    let cut = cuts.lock().unwrap().cut(&joined, crate::mcp_contract::RESULT_CHARS);
+    let first = content.iter().position(|c| c["text"].is_string()).unwrap();
+    let mut i = 0;
+    content.retain(|c| { let keep = !c["text"].is_string() || i == first; i += 1; keep });
+    let first = content.iter().position(|c| c["text"].is_string()).unwrap();
+    content[first]["text"] = json!(cut);
 }
 fn push_text(result: &mut Value, text: &str) {
     result["content"].as_array_mut().unwrap().push(json!({"type":"text","text":text}));
@@ -445,7 +520,11 @@ async fn request(
     } else {
         let result: Result<Value, (i64, String)> = match method {
             "initialize" => {
-                if v["params"]["protocolVersion"] == PROTOCOL
+                // Night 1203: a client asking for another revision is answered with ours, as the MCP lifecycle says
+                // ("the server MUST respond with another protocol version it supports"); the client then goes on with
+                // ours or disconnects. An error here refused every Claude Code session: 2.1.333 asks for 2025-11-25,
+                // so its threads ran without Heimdall's tools ("failed to connect", -32602).
+                if v["params"]["protocolVersion"].is_string()
                     && v["params"]["capabilities"].is_object()
                     && v["params"]["clientInfo"]["name"].is_string()
                     && v["params"]["clientInfo"]["version"].is_string()
@@ -475,13 +554,8 @@ async fn request(
             "tools/call" => {
                 let p = &v["params"];
                 let name = p["name"].as_str().unwrap_or("");
-                if !tools()
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|t| t["name"] == name)
-                {
-                    Err((-32602, "Unknown tool; refresh tools/list".into()))
+                if !crate::mcp_contract::known(name) {
+                    Err((-32602, crate::mcp_contract::unknown_tool(name)))
                 } else if !p.is_object()
                     || p.as_object()
                         .unwrap()
@@ -581,6 +655,41 @@ mod delivery_tests {
         gate.store(true, std::sync::atomic::Ordering::Release);
         let frame = std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx)).await;
         assert!(frame.is_none());
+    }
+}
+
+#[cfg(test)]
+mod cut_tests {
+    use super::*;
+    /// MCP rebuild (20 Nov): a long result is cut at a line under the cap with a cursor; `more` reads on to the end;
+    /// a gone cursor says so; image labels stay beside their images.
+    #[test]
+    fn long_results_are_cut_and_read_on_with_more() {
+        let cuts = std::sync::Mutex::new(Cuts::default());
+        let text: String = (0..2000).map(|i| format!("line {i} żółw\n")).collect();
+        let mut r = json!({"content":[{"type":"text","text":text.clone()}]});
+        cap_text(&mut r, &cuts);
+        let first = r["content"][0]["text"].as_str().unwrap().to_owned();
+        let mut cursor = first.split('"').rev().nth(1).unwrap().to_owned();
+        assert!(first.chars().count() < crate::mcp_contract::RESULT_CHARS + 120 && cursor.starts_with('m') && cursor.ends_with("-1"), "{cursor}");
+        let mut read = first.split("\n[Cut:").next().unwrap().to_owned();
+        let one = cursor.clone();
+        loop {
+            let part = cuts.lock().unwrap().more(&cursor, crate::mcp_contract::RESULT_CHARS).unwrap();
+            match part.split_once("\n[Cut:") {
+                Some((body, tail)) => { read.push('\n'); read.push_str(body); cursor = tail.split('"').nth(3).unwrap().to_owned(); }
+                None => { read.push('\n'); read.push_str(&part); break }
+            }
+        }
+        assert_eq!(read.trim_end(), text.trim_end(), "nothing lost or repeated");
+        assert!(cuts.lock().unwrap().more(&one, 10).is_ok(), "a retried more still reads");
+        assert!(cuts.lock().unwrap().more("m000000-1", 10).unwrap_err().to_string().starts_with("CURSOR_UNKNOWN"));
+        assert_ne!(Cuts::default().prefix, Cuts::default().prefix, "another server, other cursors");
+        let mut with_image = json!({"content":[{"type":"text","text":"[h1] frame"},{"type":"image","data":"AAAA"},{"type":"text","text":text}]});
+        cap_text(&mut with_image, &cuts);
+        assert_eq!(with_image["content"][0]["text"], "[h1] frame");
+        assert_eq!(with_image["content"][1]["type"], "image");
+        assert!(with_image["content"][2]["text"].as_str().unwrap().contains("[Cut: showing"));
     }
 }
 

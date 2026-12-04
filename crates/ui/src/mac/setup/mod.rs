@@ -8,6 +8,9 @@
 //! page and state offscreen at real size.
 
 mod arsenal;
+// Camera and gaze (personal edition, night 1120): Setup's Camera step.
+#[cfg(not(feature = "public"))]
+mod camera;
 mod downloads;
 mod microphone;
 pub(crate) mod phrase;
@@ -31,9 +34,17 @@ use crate::model::*;
 use crate::speech_voice::SpeechVoiceState;
 use kit::{Dots, Pad};
 use pages::*;
+// ---- t3native ----
+pub(crate) use pages::HARNESS_PICK;
 
 #[cfg(feature = "lab")]
 pub(crate) use render::{demo_decider, render};
+// ---- t3native ----
+#[cfg(all(feature = "lab", feature = "t3native"))]
+pub(crate) use render::render_t3native;
+// ---- public-t3 ---- the relay-only public edition's Connect T3 Code in every state (`heimdall-ui-demo --public-t3`).
+#[cfg(all(feature = "lab", feature = "public", feature = "relay-only"))]
+pub(crate) use render::render_public_t3;
 
 /// `#win`: 800 × 680, resizable down to 640 × 520.
 pub(crate) const W: f64 = 800.0;
@@ -47,6 +58,10 @@ pub(crate) const PAGE_H: f64 = H - TITLEBAR - FOOTER;
 /// `.page`'s side padding, and the cards' `max-width`.
 pub(crate) const SIDE: f64 = 48.0;
 pub(crate) const CARD: f64 = 760.0;
+
+/// The Camera step's place among the extra pages (camera and gaze, night 1120).
+#[cfg(not(feature = "public"))]
+pub(crate) const CAMERA_EXTRA: usize = 100;
 
 /// A step another part of Heimdall adds after the built-in ones: its page (`PAGE_H` tall, the window's width; resized
 /// with the window).
@@ -236,9 +251,10 @@ pub(crate) fn leaving_arsenal(a: &ArsenalSetup, add: bool) -> ArsenalLeave {
     }
 }
 
-/// Arsenal's default: chosen when it is here or Homebrew can install it; Not now when Add would only open a page.
+/// Arsenal's default: Use it when it is already here (or on); otherwise Not now. Nothing is installed unless the user
+/// picks Add Arsenal (Morgan item 7, 3 Dec: Setup installed Arsenal before he knew what it was).
 pub(crate) fn arsenal_add_default(a: &ArsenalSetup) -> bool {
-    a.on || a.found.is_some() || a.brew
+    a.on || a.found.is_some()
 }
 
 /// Continue (titled Set Up) on Coding Agents while a harness still asks: set them all.
@@ -298,10 +314,25 @@ pub(crate) enum ReturnKey {
     Next,
 }
 
+// ---- t3native ----
+/// Heimdall T3's page order from the built-in one: Providers goes and Connect T3 Code comes third, after Welcome and
+/// Name (`SetupStep::T3NATIVE`); every other page keeps its place.
+pub(crate) fn t3native_flow<T>(pages: &mut Vec<(PageKind, T)>) {
+    pages.retain(|(k, _)| *k != PageKind::Builtin(SetupStep::Providers));
+    if let Some(i) = pages.iter().position(|(k, _)| *k == PageKind::Builtin(SetupStep::T3)) {
+        let t3 = pages.remove(i);
+        let at = pages.iter().position(|(k, _)| *k == PageKind::Builtin(SetupStep::Name)).map_or(0, |n| n + 1);
+        pages.insert(at, t3);
+    }
+}
+
 pub struct SetupWindow {
     pub window: Retained<NSWindow>,
     pages: Vec<(PageKind, Retained<NSView>)>,
     current: usize,
+    /// The personal edition's Camera step (camera and gaze, night 1120); `None` in the public edition's flow.
+    #[cfg(not(feature = "public"))]
+    camera: Option<camera::CameraPage>,
     welcome: WelcomePage,
     name: NamePage,
     brain: BrainPage,
@@ -363,6 +394,11 @@ pub struct SetupWindow {
     /// Welcome offers Let my agent set it up (the public edition's Setup; its command is the public app's).
     agent_offered: bool,
     pub(crate) t3: T3Setup,
+    // ---- t3native ---- The harness picked on Connect T3 Code (its command shows); `None`: `pages::harness_shown`'s.
+    pub(crate) harness_picked: Option<String>,
+    /// ---- public-t3 ---- Setup shows Connect T3 Code alone (`UiUpdate::ShowSetupUpdate`, an alpha.2 update): no Back,
+    /// no dots, and its Done closes Setup.
+    pub(crate) update_only: bool,
     back: Retained<Pad>,
     /// Coding Agents' Leave as Is, left of Set Up (Continue retitled) while a harness still asks.
     leave: Retained<Pad>,
@@ -443,16 +479,27 @@ impl SetupWindow {
             (PageKind::Builtin(SetupStep::Home), home_page.frame.view.clone()),
             (PageKind::Builtin(SetupStep::T3), t3_page.frame.view.clone()),
         ];
+        // ---- t3native ---- No Providers; Connect T3 Code third (`SetupStep::T3NATIVE`).
+        if crate::RELAY_ONLY { t3native_flow(&mut pages); }
         if harness_step {
             pages.push((PageKind::Builtin(SetupStep::Harnesses), harness_page.frame.view.clone()));
         }
         pages.push((PageKind::Builtin(SetupStep::Vella), vella_page.frame.view.clone()));
-        if harness_step {
+        // ---- public-t3 ---- Use it registered Arsenal with the built-in agent only, so the relay-only edition has no step.
+        if harness_step && !crate::RELAY_ONLY {
             pages.push((PageKind::Builtin(SetupStep::Arsenal), arsenal_page.frame.view.clone()));
         }
         for (i, extra) in extra_steps(target, mtm).into_iter().enumerate() {
             pages.push((PageKind::Extra(i), extra.view));
         }
+        // Camera and gaze (personal edition, night 1120): the Camera step, in the personal edition's flow only.
+        #[cfg(not(feature = "public"))]
+        let camera = (!harness_step).then(|| {
+            let page = camera::CameraPage::build(target, mtm);
+            page.sync(super::permissions::camera(), false);
+            pages.push((PageKind::Extra(CAMERA_EXTRA), page.frame.view.clone()));
+            page
+        });
         pages.push((PageKind::Builtin(SetupStep::Customise), custom.frame.view.clone()));
         // Getting ready is the last step: Start waits there until every row is green.
         if harness_step {
@@ -535,7 +582,11 @@ impl SetupWindow {
             prompt_up: false,
             voice_picked: false,
             agent_offered: harness_step,
+            #[cfg(not(feature = "public"))]
+            camera,
             t3: T3Setup::default(),
+            harness_picked: None,
+            update_only: false,
             back,
             leave,
             agent,
@@ -582,7 +633,8 @@ impl SetupWindow {
             arrive(&self.pages[self.current].1, self.current > from);
         }
         self.dots.set_current(self.current);
-        self.back.setHidden(self.current == 0);
+        self.back.setHidden(self.current == 0 || self.update_only);
+        self.dots.setHidden(self.update_only);
         if self.current() == PageKind::Builtin(SetupStep::Name) {
             self.window.makeFirstResponder(Some(&self.name.field));
         }
@@ -747,8 +799,14 @@ impl SetupWindow {
             PageKind::Builtin(SetupStep::Home) => leaving_home(&self.home).into_iter().collect(),
             PageKind::Builtin(SetupStep::Decider) => leaving_listening(&self.decider, self.decider_choice.as_deref()),
             PageKind::Builtin(SetupStep::Harnesses) => leaving_harnesses(&self.harnesses).into_iter().collect(),
+            // ---- t3native ---- Required: T3 Code connected and one harness written (Return too).
+            PageKind::Builtin(SetupStep::T3) if crate::RELAY_ONLY && !self.t3.may_continue() => return Advance::Stay,
             _ => vec![],
         };
+        // ---- public-t3 ---- the update's Setup is this one page: its Done closes it.
+        if self.update_only && self.current() == PageKind::Builtin(SetupStep::T3) {
+            return Advance::Close(tell);
+        }
         if self.current + 1 >= self.pages.len() {
             return Advance::Close(tell);
         }
@@ -775,6 +833,9 @@ impl SetupWindow {
         match self.current() {
             PageKind::Builtin(SetupStep::Welcome) => "Set Up".into(),
             PageKind::Builtin(SetupStep::Harnesses) if self.harnesses.pending() => "Set Up".into(),
+            // ---- public-t3 ---- the update's one page; and going on before an agent can answer says so.
+            PageKind::Builtin(SetupStep::T3) if self.update_only => if self.t3.t3native_continue() { "Done" } else { "Not Now" }.into(),
+            PageKind::Builtin(SetupStep::T3) if cfg!(feature = "public") && crate::RELAY_ONLY && !self.t3.t3native_continue() => "Continue Without Agent".into(),
             _ if last => {
                 let typed = self.custom.field.stringValue().to_string();
                 format!("Start {}", if typed.trim().is_empty() { self.identity.name.as_str() } else { typed.trim() })
@@ -799,7 +860,9 @@ impl SetupWindow {
         let choosing = self.current() == PageKind::Builtin(SetupStep::Harnesses) && self.harnesses.pending();
         let width = self.footer.frame().size.width;
         self.next.retitle(&self.primary_title(), PRIMARY_MIN);
-        self.next.setEnabled(self.current() != PageKind::Builtin(SetupStep::Models) || self.start_ready());
+        self.next.setEnabled((self.current() != PageKind::Builtin(SetupStep::Models) || self.start_ready())
+            // ---- t3native ---- Connect T3 Code is required.
+            && !(crate::RELAY_ONLY && self.current() == PageKind::Builtin(SetupStep::T3) && !self.t3.may_continue()));
         // Getting ready's phrase card stands in for Start.
         self.next.setHidden(self.current() == PageKind::Builtin(SetupStep::Models) && phrase::card_shown(&self.downloads, &self.readiness));
         let key = self.return_key();
@@ -987,9 +1050,32 @@ impl SetupWindow {
         (voice_chosen(&self.voice) != Some(preset.name.as_str())).then(|| crate::speech_voice::SpeechVoiceAction::SetPreset(preset.name.clone()))
     }
 
+    /// ---- public-t3 ---- Connect T3 Code alone (`on`), or the whole tour again (Setup closed, or opened from the menu).
+    pub fn set_update_only(&mut self, on: bool) {
+        self.update_only = on;
+        if on { self.go_to(SetupStep::T3) } else { self.go(self.current) }
+    }
+
     pub fn set_t3(&mut self, t3: &T3Setup) {
         self.t3 = t3.clone();
-        self.t3_page.sync(t3);
+        self.t3_page.sync(t3, self.harness_picked.as_deref());
+        // ---- t3native ---- Continue follows the connection and the written harnesses.
+        if crate::RELAY_ONLY { self.sync_buttons(); }
+    }
+
+    // ---- t3native ----
+    /// Connect T3 Code ▸ a harness row clicked (`index` in `T3Setup::harness_mcp`): its command shows.
+    pub(crate) fn pick_harness(&mut self, index: usize) {
+        let Some(id) = self.t3.harness_mcp.get(index).map(|h| h.id.clone()) else { return };
+        self.harness_picked = Some(id);
+        self.t3_page.sync(&self.t3, self.harness_picked.as_deref());
+    }
+
+    /// Connect T3 Code ▸ a harness's Write: it becomes the picked one, and what the click sends.
+    pub(crate) fn write_harness(&mut self, index: usize) -> Option<UiAction> {
+        let id = self.t3.harness_mcp.get(index).map(|h| h.id.clone())?;
+        self.pick_harness(index);
+        Some(UiAction::WriteHarnessMcp(id))
     }
 
     pub fn set_harnesses(&mut self, harnesses: &HarnessSetup) {
@@ -1085,6 +1171,22 @@ impl SetupWindow {
 
     fn vella_add(&self) -> bool {
         self.vella_choice.unwrap_or_else(|| vella_add_default(&self.vella))
+    }
+
+    /// The Camera step's tiles (camera and gaze, night 1120): Allow Camera asks macOS (or opens its pane after a
+    /// refusal); Not now leaves it. Neither turns the camera on.
+    #[cfg(not(feature = "public"))]
+    pub(crate) fn choose_camera(&mut self, allow: bool) {
+        let Some(page) = &self.camera else { return };
+        if !allow {
+            page.sync(super::permissions::camera(), true);
+            return;
+        }
+        super::permissions::request_camera(|_| {
+            super::with_state(|s| {
+                if let Some(page) = s.setup.as_ref().and_then(|w| w.camera.as_ref()) { page.sync(super::permissions::camera(), false) }
+            });
+        });
     }
 
     /// Vella's tiles: Add (true) or Not now. Only the choice; Continue acts on it (`leaving_vella`).
@@ -1417,7 +1519,7 @@ mod tests {
     fn wizard_arsenal_installs_only_on_continue_with_add_and_use_it_turns_it_on() {
         let found = ArsenalApp { path: "/Applications/Arsenal.app".into(), version: "1.0.2".into() };
         let missing = ArsenalSetup { found: None, brew: true, install: T3Install::Idle, on: false };
-        assert!(arsenal_add_default(&missing));
+        assert!(!arsenal_add_default(&missing), "Morgan item 7: not here, Not now until he picks Add");
         assert_eq!(leaving_arsenal(&missing, true), ArsenalLeave::Install);
         assert_eq!(leaving_arsenal(&missing, false), ArsenalLeave::Next(vec![]), "Not now does nothing");
         let no_brew = ArsenalSetup { brew: false, ..missing.clone() };
@@ -1699,5 +1801,72 @@ mod tests {
         assert_eq!(permission_text(PermissionState::Denied).0, "Denied");
         assert_eq!(permission_text(PermissionState::NotDetermined).0, "Not asked");
         assert_eq!(permission_text(PermissionState::Unconfirmed).0, "Ready");
+    }
+}
+
+// ---- t3native ----
+#[cfg(test)]
+mod t3native_tests {
+    use super::*;
+
+    fn row(id: &str, written: bool) -> HarnessMcpRow {
+        HarnessMcpRow { id: id.into(), label: id.into(), written, command: format!("{id} mcp add heimdall-t3") }
+    }
+
+    #[test]
+    fn t3native_order_has_t3_third_and_no_providers() {
+        let steps = SetupStep::T3NATIVE;
+        assert_eq!(&steps[..3], &[SetupStep::Welcome, SetupStep::Name, SetupStep::T3], "Connect T3 Code comes third");
+        assert!(!steps.contains(&SetupStep::Providers));
+        // Every other built-in step keeps its order.
+        let rest: Vec<_> = SetupStep::ALL.iter().copied().filter(|s| !matches!(s, SetupStep::Providers | SetupStep::T3)).collect();
+        let t3_rest: Vec<_> = steps.iter().copied().filter(|s| *s != SetupStep::T3).collect();
+        assert_eq!(rest, t3_rest);
+        assert_eq!(SetupStep::steps(), if crate::RELAY_ONLY { &SetupStep::T3NATIVE[..] } else { &SetupStep::ALL[..] });
+        // The window's flow, as `SetupWindow::build` lays it for the personal flow (no Coding Agents, Arsenal or
+        // Getting ready), with an extra page before Customise.
+        let personal = [SetupStep::Welcome, SetupStep::Name, SetupStep::Providers, SetupStep::Decider, SetupStep::Voice, SetupStep::Permissions,
+            SetupStep::Microphone, SetupStep::Home, SetupStep::T3, SetupStep::Vella];
+        let mut pages: Vec<(PageKind, ())> = personal.iter().map(|s| (PageKind::Builtin(*s), ())).collect();
+        pages.push((PageKind::Extra(0), ()));
+        pages.push((PageKind::Builtin(SetupStep::Customise), ()));
+        t3native_flow(&mut pages);
+        let kinds: Vec<PageKind> = pages.iter().map(|(k, _)| *k).collect();
+        assert_eq!(kinds[..3], [PageKind::Builtin(SetupStep::Welcome), PageKind::Builtin(SetupStep::Name), PageKind::Builtin(SetupStep::T3)]);
+        assert!(!kinds.contains(&PageKind::Builtin(SetupStep::Providers)));
+        assert_eq!(kinds.len(), personal.len() + 1, "only Providers left");
+        assert_eq!(kinds.last(), Some(&PageKind::Builtin(SetupStep::Customise)));
+        let builtin: Vec<SetupStep> = kinds.iter().filter_map(|k| match k { PageKind::Builtin(s) => Some(*s), _ => None }).collect();
+        let want: Vec<SetupStep> = SetupStep::T3NATIVE.iter().copied().filter(|s| builtin.contains(s)).collect();
+        assert_eq!(builtin, want, "the window's pages follow SetupStep::T3NATIVE");
+        assert_eq!(SetupStep::T3.title("Heimdall"), if crate::RELAY_ONLY { "Connect T3 Code" } else { "Setting up T3 Code" });
+    }
+
+    #[test]
+    fn continue_on_connect_t3_needs_the_connection_and_one_written_harness() {
+        let app = T3App { path: "/Applications/T3 Code.app".into(), name: "T3 Code".into(), version: "0.1.3".into(), supports_v2: true };
+        let rows = vec![row("claude", false), row("codex", false), row("grok", false)];
+        let mut t3 = T3Setup { found: Some(app.clone()), connect_allowed: false, harness_mcp: rows.clone(), ..Default::default() };
+        assert!(!t3.t3native_continue(), "not connected");
+        t3.connect_allowed = true;
+        assert!(!t3.t3native_continue(), "connected, nothing written");
+        t3.harness_mcp[1].written = true;
+        assert!(t3.t3native_continue(), "connected, Codex written");
+        t3.connect_allowed = false;
+        assert!(!t3.t3native_continue(), "written but not connected");
+        let old = T3Setup { found: Some(T3App { supports_v2: false, ..app }), connect_allowed: true, harness_mcp: vec![row("claude", true)], ..Default::default() };
+        assert!(!old.t3native_continue(), "a T3 Code too old to connect");
+        assert!(!T3Setup::default().t3native_continue());
+    }
+
+    #[test]
+    fn the_command_shown_is_the_picked_harness_else_the_first_unwritten() {
+        let rows = vec![row("claude", true), row("codex", false), row("grok", false)];
+        assert_eq!(pages::harness_shown(&rows, None), Some(1), "the first not written");
+        assert_eq!(pages::harness_shown(&rows, Some("grok")), Some(2));
+        assert_eq!(pages::harness_shown(&rows, Some("gone")), Some(1), "a pick no longer listed falls back");
+        let all = vec![row("claude", true), row("codex", true)];
+        assert_eq!(pages::harness_shown(&all, None), Some(0));
+        assert_eq!(pages::harness_shown(&[], None), None);
     }
 }

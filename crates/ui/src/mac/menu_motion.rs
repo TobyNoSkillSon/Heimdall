@@ -39,10 +39,12 @@ static UPDATE: OnceLock<Update> = OnceLock::new();
 
 struct Resize {
     window: Retained<NSWindow>,
-    from: NSRect,
-    to: NSRect,
+    course: Course,
+    /// The course before this run-loop turn's first change (`retarget`); cleared by each step.
+    turn: Option<Course>,
+    /// The rows' base progress when `turn` was taken.
+    turn_base: f64,
     offset: NSPoint,
-    start: Instant,
     completion: Option<Retained<AnyObject>>,
     /// Completions of requests that retargeted this resize: run with the last step.
     more: Vec<Retained<AnyObject>>,
@@ -93,11 +95,76 @@ pub(crate) fn ease(t: f64) -> f64 {
     1.0 - (1.0 - t).powi(3)
 }
 
-/// The frame `t` of the way from `a` to `b`, on whole points so rows never sit between pixels.
+/// The frame `t` of the way from `a` to `b`, by its edges: an edge the two share stays exactly where it is (a menu
+/// hanging from the menu bar keeps its top on every step), a moving edge steps on whole points from where it is going
+/// so rows never sit between pixels. (Bug note 2026-11-27T16-02-43: origin and height were rounded apart, so a top edge on a half point
+/// stepped half a point up at the first frame and back at the last, the whole menu with it.)
 pub(crate) fn between(a: NSRect, b: NSRect, t: f64) -> NSRect {
-    let mix = |x: f64, y: f64| (x + (y - x) * t).round();
-    NSRect::new(NSPoint::new(mix(a.origin.x, b.origin.x), mix(a.origin.y, b.origin.y)), NSSize::new(mix(a.size.width, b.size.width), mix(a.size.height, b.size.height)))
+    // On whole points from the target edge, so the last step lands on it without a sub-point step back.
+    let edge = |x: f64, y: f64| if (x - y).abs() < 1e-9 { x } else { y + ((x - y) * (1.0 - t)).round() };
+    let left = edge(a.origin.x, b.origin.x);
+    let right = edge(a.origin.x + a.size.width, b.origin.x + b.size.width);
+    let bottom = edge(a.origin.y, b.origin.y);
+    let top = edge(a.origin.y + a.size.height, b.origin.y + b.size.height);
+    // The far ends: exactly the target, whatever the rounding on the way.
+    if t >= 1.0 { return b }
+    if t <= 0.0 { return a }
+    NSRect::new(NSPoint::new(left, bottom), NSSize::new(right - left, top - bottom))
 }
+
+// ---- menu-jump (bug note 2026-11-27T16-02-43) ----
+/// Where one resize goes: from `from` to `to`, its ease started at `start`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Course {
+    pub from: NSRect,
+    pub to: NSRect,
+    pub start: Instant,
+}
+
+impl Course {
+    /// The window's frame at `now`, and whether the course has ended there.
+    pub(crate) fn at(&self, now: Instant) -> (NSRect, bool) {
+        let t = now.saturating_duration_since(self.start).as_secs_f64() / DURATION_S;
+        if t >= 1.0 { (self.to, true) } else { (between(self.from, self.to, ease(t)), false) }
+    }
+}
+
+/// A resize under way meets a new request from AppKit for `target` with the window at `current`, `turn` holding the
+/// course as it stood before this run-loop turn's first change. AppKit asks once per row it shows or hides, and every
+/// unbatched menu sync shows a folded section's rows and hides them again within one turn: each of those restarted the
+/// ease from wherever the window stood (a running open slowed, sped up and slowed again). Now a request for the target
+/// already set changes nothing, and one that comes back within the turn to the target the turn began with puts the
+/// course back as it was.
+pub(crate) fn retarget(course: &mut Course, turn: &mut Option<Course>, current: NSRect, target: NSRect, now: Instant) -> Retarget {
+    if close(course.to, target) { return Retarget::Same }
+    if let Some(before) = *turn {
+        if close(before.to, target) {
+            *course = before;
+            *turn = None;
+            return Retarget::Restored;
+        }
+    } else {
+        *turn = Some(*course);
+    }
+    *course = Course { from: current, to: target, start: now };
+    Retarget::New
+}
+
+/// What a request did to a resize under way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Retarget {
+    /// The target it already had: nothing changed.
+    Same,
+    /// A new course from where the window stands.
+    New,
+    /// Back to the course the turn began with.
+    Restored,
+}
+
+fn close(a: NSRect, b: NSRect) -> bool {
+    (a.origin.x - b.origin.x).abs() < 0.5 && (a.origin.y - b.origin.y).abs() < 0.5 && (a.size.width - b.size.width).abs() < 0.5 && (a.size.height - b.size.height).abs() < 0.5
+}
+// ---- /menu-jump ----
 
 #[cfg(test)]
 fn same(a: NSRect, b: NSRect) -> bool {
@@ -105,11 +172,66 @@ fn same(a: NSRect, b: NSRect) -> bool {
 }
 
 fn original(window: &NSWindow, frame: NSRect, offset: NSPoint, completion: Option<&AnyObject>) {
-    if let Some(old) = UPDATE.get() {
-        let block = completion.map_or(std::ptr::null_mut(), |c| c as *const AnyObject as *mut AnyObject);
-        unsafe { old(window, sel!(updateWindowFrameTo:offset:animated:completion:), frame, offset, Bool::NO, block) };
+    step(&Step { window, offset, completion }, frame);
+}
+
+// ---- menu-jump 2 (bug note 2026-12-03T22-02-09) ----
+/// One step of a resize as the window shows it: AppKit's own unanimated update to `frame`, then the menu's content laid
+/// out for that frame.
+///
+/// "it's still jumping like a motherfucker". Archive footage of 22:00:30–22:01:50 (5 fps): at rest
+/// the menu sits right, but every frame caught inside a header press shows the whole content, tiles included, moved
+/// with the window's bottom edge: down by the height grown so far on an open (an empty band over the tiles), up on a
+/// fold (the tiles cut off), then back at the end. AppKit's `-[NSPopupMenuWindow updateWindowFrameTo:offset:animated:
+/// completion:]` (macOS 27.0.1, disassembled) sets the window frame and lays the content out
+/// (`-[NSContextMenuImpl windowDidChangeFrameTo:focusedItem:]` → `_layoutSubtreeAfterWindowFrameChange`, which sets the
+/// root and scroll views' frames from the window's content rect) only for one presentation type. A pop-up menu (the
+/// 31 Oct lab harness, `popUpMenuPositioningItem`) is that type, so its frame-by-frame check passed; the status item's
+/// menu is not, so between AppKit's own layouts its content kept its frame in the window's bottom-up coordinates and
+/// rode on the moving bottom edge, under rows placed as if it held still. Each step now lays it out itself.
+pub(crate) trait Stepped {
+    /// AppKit's own unanimated update to `frame` (which may leave the content where it was).
+    fn update(&self, frame: NSRect);
+    /// The menu's content laid out for the window's frame now.
+    fn lay_out(&self);
+}
+
+pub(crate) fn step(w: &impl Stepped, frame: NSRect) {
+    w.update(frame);
+    w.lay_out();
+}
+
+struct Step<'a> {
+    window: &'a NSWindow,
+    offset: NSPoint,
+    completion: Option<&'a AnyObject>,
+}
+
+impl Stepped for Step<'_> {
+    fn update(&self, frame: NSRect) {
+        if let Some(old) = UPDATE.get() {
+            let block = self.completion.map_or(std::ptr::null_mut(), |c| c as *const AnyObject as *mut AnyObject);
+            unsafe { old(self.window, sel!(updateWindowFrameTo:offset:animated:completion:), frame, self.offset, Bool::NO, block) };
+        }
+    }
+
+    fn lay_out(&self) {
+        lay_out_content(self.window);
     }
 }
+
+/// The menu window's content laid out for its frame, as AppKit's own update does for a pop-up menu (see `step`). A
+/// macOS without these methods is left as it is.
+fn lay_out_content(window: &NSWindow) {
+    if !window.isVisible() || !objc2_foundation::NSObjectProtocol::respondsToSelector(window, sel!(associatedImpl)) { return }
+    let imp: Option<Retained<AnyObject>> = unsafe { msg_send![window, associatedImpl] };
+    let Some(imp) = imp else { return };
+    let lays_out: bool = unsafe { msg_send![&*imp, respondsToSelector: sel!(_layoutSubtreeAfterWindowFrameChange)] };
+    if lays_out {
+        unsafe { let _: () = msg_send![&*imp, _layoutSubtreeAfterWindowFrameChange]; }
+    }
+}
+// ---- /menu-jump 2 ----
 
 /// Ends a resize under way on `window` where it stands, its completion run (a new one starts from there).
 fn settle(window: &NSWindow) -> Option<NSRect> {
@@ -153,15 +275,25 @@ unsafe extern "C-unwind" fn update(this: &NSWindow, cmd: Sel, frame: NSRect, off
     let retargeted = RESIZES.with(|r| {
         let mut r = r.borrow_mut();
         let x = r.iter_mut().find(|x| std::ptr::eq(&*x.window, this))?;
-        x.from = from;
-        x.to = frame;
         x.offset = offset;
-        x.start = Instant::now();
         if let Some(c) = completion.clone() { x.more.push(c); }
-        // A new change on a resize under way: the rows go on from where they stand (`will_change` read them so).
-        // A later request without a new change (a live row update): the rows go on from where they are, not from the
-        // start again (code review, 31 Oct).
-        if before.is_none() { if let Some(rows) = x.rows.as_mut() { rows.base = rows.reached.get(); } }
+        if before.is_some() {
+            // A new change: its own course from where the window stands.
+            x.course = Course { from, to: frame, start: Instant::now() };
+            x.turn = None;
+        } else {
+            let fresh = x.turn.is_none();
+            match retarget(&mut x.course, &mut x.turn, from, frame, Instant::now()) {
+                Retarget::Same => {}
+                // A later request without a new change (a live row update): the rows go on from where they are, not
+                // from the start again (code review, 31 Oct).
+                Retarget::New => if let Some(rows) = x.rows.as_mut() {
+                    if fresh { x.turn_base = rows.base; }
+                    rows.base = rows.reached.get();
+                },
+                Retarget::Restored => if let Some(rows) = x.rows.as_mut() { rows.base = x.turn_base; },
+            }
+        }
         if let Some(before) = before.clone() {
             if let Some(old) = x.rows.take() { old.clear(); }
             let rows = Rows::new(before);
@@ -185,21 +317,21 @@ unsafe extern "C-unwind" fn update(this: &NSWindow, cmd: Sel, frame: NSRect, off
     }
     let rows = before.map(Rows::new);
     if let Some(rows) = &rows { rows.shared().0.place(0.0); }
-    RESIZES.with(|r| r.borrow_mut().push(Resize { window: objc2::Message::retain(this), from, to: frame, offset, start: Instant::now(), completion, more: vec![], link, rows }));
+    RESIZES.with(|r| r.borrow_mut().push(Resize { window: objc2::Message::retain(this), course: Course { from, to: frame, start: Instant::now() }, turn: None, turn_base: 0.0, offset, completion, more: vec![], link, rows }));
 }
 
 fn tick(link: &AnyObject) {
     let step = RESIZES.with(|r| {
         let mut r = r.borrow_mut();
         let i = r.iter().position(|x| std::ptr::eq(&*x.link, link))?;
-        let t = r[i].start.elapsed().as_secs_f64() / DURATION_S;
+        let (frame, ended) = r[i].course.at(Instant::now());
         // A menu closed mid-resize (Escape, a click outside) ends where it was going, at once.
-        if t >= 1.0 || !r[i].window.isVisible() {
+        if ended || !r[i].window.isVisible() {
             let done = r.remove(i);
-            return Some((done.window.clone(), done.to, done.offset, Some(done.completion), Some(done.link), done.more, done.rows, None));
+            return Some((done.window.clone(), done.course.to, done.offset, Some(done.completion), Some(done.link), done.more, done.rows, None));
         }
         let x = &mut r[i];
-        let frame = between(x.from, x.to, ease(t));
+        x.turn = None;
         let p = progress(x, frame.size.height);
         Some((x.window.clone(), frame, x.offset, None, None, vec![], None, x.rows.as_ref().map(|rows| rows.shared().0).map(|h| (h, p))))
     });
@@ -253,8 +385,9 @@ fn watch_commits() {
 /// The rows' progress through a resize: the window's own, from the height it stands at (whole points), so the last rows
 /// sit exactly on its bottom edge; a resize retargeted without a new change goes on from the progress already reached.
 fn progress(x: &Resize, height: f64) -> f64 {
-    let dh = x.to.size.height - x.from.size.height;
-    let raw = if dh.abs() >= 0.5 { (height - x.from.size.height) / dh } else { ease(x.start.elapsed().as_secs_f64() / DURATION_S) };
+    let c = &x.course;
+    let dh = c.to.size.height - c.from.size.height;
+    let raw = if dh.abs() >= 0.5 { (height - c.from.size.height) / dh } else { ease(c.start.elapsed().as_secs_f64() / DURATION_S) };
     let base = x.rows.as_ref().map_or(0.0, |r| r.base);
     base + (1.0 - base) * raw.clamp(0.0, 1.0)
 }
@@ -724,4 +857,165 @@ mod tests {
         // Row 7 shows at 24 + 48 * 0.25 = 36; 8 and 9 under it, from the picture's 48 down.
         assert_eq!(plan.rows[3].shift, -36.0);
         assert_eq!(plan.tail, Some(BandAt { from: 48.0, top: 60.0, shown: 48.0 }));
-    }}
+    }
+
+    // ---- menu-jump (bug note 2026-11-27T16-02-43) ----
+    /// A frame by its top edge (y up, as AppKit's screen coordinates) and height.
+    fn hung(top: f64, height: f64) -> NSRect {
+        NSRect::new(NSPoint::new(1204.0, top - height), NSSize::new(312.0, height))
+    }
+
+    fn top(r: NSRect) -> f64 { r.origin.y + r.size.height }
+
+    /// The whole menu moved up and down as its sections opened. A menu hangs from the menu bar: in
+    /// every step of an open, a fold and the switches between them its top edge stays exactly where it is, on a whole
+    /// point or a half one (a 2x display places windows on half points; rounding origin and height apart stepped such a
+    /// top half a point at the first frame and back at the last).
+    #[test]
+    fn the_top_edge_never_moves_through_a_resize() {
+        for fixed in [1080.0, 1079.5, 1083.25] {
+            for (h0, h1) in [(646.0, 753.0), (753.0, 646.0), (702.0, 787.5), (787.5, 702.0), (729.0, 729.0)] {
+                let (a, b) = (hung(fixed, h0), hung(fixed, h1));
+                let mut last = h0;
+                for i in 0..=48 {
+                    let f = between(a, b, ease(i as f64 / 48.0));
+                    assert_eq!(top(f), fixed, "top {fixed} {h0}->{h1} step {i}: {f:?}");
+                    assert_eq!((f.origin.x, f.size.width), (1204.0, 312.0), "the width and left edge hold");
+                    // The bottom edge moves one way only.
+                    assert!((f.size.height - last) * (h1 - h0) >= 0.0, "{h0}->{h1} step {i}: {} after {last}", f.size.height);
+                    last = f.size.height;
+                }
+                assert_eq!(between(a, b, 1.0), b);
+            }
+        }
+    }
+
+    /// The scripted sequence of size requests a header press and the updates around it make (one request per row
+    /// AppKit shows or hides, a refresh showing a folded section's row and hiding it again, the same target asked again on
+    /// later turns), stepped at 120 Hz: the course is never restarted by a request that changes nothing, an up-and-down
+    /// within one turn leaves it as it was, and the top edge holds at every step.
+    #[test]
+    fn requests_that_change_nothing_never_restart_a_running_resize() {
+        let t0 = Instant::now();
+        let ms = |m: f64| t0 + std::time::Duration::from_secs_f64(m / 1000.0);
+        let fixed = 1079.5;
+        let (f0, f1) = (hung(fixed, 646.0), hung(fixed, 753.0));
+        let mut course = Course { from: f0, to: f1, start: t0 };
+        let mut turn = None;
+        let mut frames = vec![];
+        let mut window = f0;
+        for step in 0..30 {
+            let now = ms(step as f64 * 8.33);
+            // Each step of the display link begins a new turn.
+            turn = None;
+            let (frame, _) = course.at(now);
+            window = frame;
+            frames.push(frame);
+            match step {
+                // The same target asked again (the rows a sync touched, nothing net changed).
+                3 | 4 => assert_eq!(retarget(&mut course, &mut turn, window, f1, now), Retarget::Same),
+                // A refresh shows Talk to Loki in the folded Agent section, then folds it again: 24 pt up and back.
+                6 => {
+                    assert_eq!(retarget(&mut course, &mut turn, window, hung(fixed, 777.0), now), Retarget::New);
+                    assert_eq!(retarget(&mut course, &mut turn, window, f1, now), Retarget::Restored);
+                    assert_eq!((course.from, course.start), (f0, t0), "the course as it was before the turn");
+                }
+                _ => {}
+            }
+        }
+        // The heights are the ease of one uninterrupted course, and the top never moved.
+        for (i, f) in frames.iter().enumerate() {
+            assert_eq!(top(*f), fixed, "step {i}");
+            let plain = Course { from: f0, to: f1, start: t0 }.at(ms(i as f64 * 8.33)).0;
+            assert_eq!(f.size.height, plain.size.height, "step {i}: restarted");
+        }
+        assert_eq!(window, f1, "ends on the target");
+        // A real new target mid-way (a second press) starts from where the window stands, and still holds the top.
+        let mut c = Course { from: f0, to: f1, start: t0 };
+        let mut turn = None;
+        let mid = c.at(ms(50.0)).0;
+        let f2 = hung(fixed, 600.0);
+        assert_eq!(retarget(&mut c, &mut turn, mid, f2, ms(50.0)), Retarget::New);
+        for i in 0..30 { assert_eq!(top(c.at(ms(50.0 + i as f64 * 8.33)).0), fixed); }
+        assert_eq!(c.at(ms(300.0)), (f2, true));
+    }
+    // ---- /menu-jump ----
+
+    // ---- menu-jump 2 (bug note 2026-12-03T22-02-09) ----
+    /// A status item's menu window as AppKit treats it (disassembled, macOS 27.0.1): its unanimated update moves the
+    /// window's edges and leaves the content view's frame alone, in the window's bottom-up coordinates, until the menu
+    /// lays it out (`_layoutSubtreeAfterWindowFrameChange`: the content's frame from the window's).
+    struct StatusMenu {
+        window: std::cell::Cell<NSRect>,
+        /// The content's frame in the window, bottom-up (y from the window's bottom edge).
+        content: std::cell::Cell<NSRect>,
+        lays_out: bool,
+    }
+
+    impl StatusMenu {
+        fn new(frame: NSRect, lays_out: bool) -> StatusMenu {
+            StatusMenu { window: frame.into(), content: NSRect::new(NSPoint::new(0.0, 0.0), frame.size).into(), lays_out }
+        }
+        /// How far the content's top edge stands below the window's top edge (points; negative: above it, cut off).
+        fn content_drop(&self) -> f64 {
+            let c = self.content.get();
+            self.window.get().size.height - (c.origin.y + c.size.height)
+        }
+    }
+
+    impl Stepped for StatusMenu {
+        fn update(&self, frame: NSRect) { self.window.set(frame) }
+        fn lay_out(&self) {
+            if self.lays_out { self.content.set(NSRect::new(NSPoint::new(0.0, 0.0), self.window.get().size)) }
+        }
+    }
+
+    /// "it's still jumping". The menu's frame and its content's place recorded at every 120 Hz step
+    /// of its first placement, an Agent section opening (+148 pt, measured from the footage), a fold, and a press
+    /// during a motion: the content's top stays on the window's top edge in every frame, so nothing above the
+    /// pressed header moves. Without the menu's own layout each step (as AppKit leaves a status item's menu), the content
+    /// rides on the bottom edge: down by the height grown on an open, up on a fold, as the footage showed (22:01:12.4,
+    /// tiles 118 pt low mid-open; 22:01:13.6, tiles cut off mid-fold).
+    #[test]
+    fn the_menus_content_holds_its_top_through_open_fill_and_toggles() {
+        let t0 = Instant::now();
+        let at = |ms: f64| t0 + std::time::Duration::from_secs_f64(ms / 1000.0);
+        let top_edge = 1094.5;
+        let (folded, open) = (hung(top_edge, 660.0), hung(top_edge, 808.0));
+        // Each course: from, to, and when a second press retargets it (ms after its start), to where.
+        let presses: [(NSRect, NSRect, Option<(f64, NSRect)>); 4] =
+            [(folded, open, None), (open, folded, None), (folded, open, Some((60.0, folded))), (folded, hung(top_edge, 760.0), None)];
+        for lays_out in [true, false] {
+            let menu = StatusMenu::new(folded, lays_out);
+            // Opening: the first placement at its size, then filling (rows added as the app's state arrives).
+            step(&menu, folded);
+            assert_eq!(menu.content_drop(), 0.0, "first frame");
+            let mut worst: f64 = 0.0;
+            for (from, to, second) in presses {
+                step(&menu, from);
+                let mut course = Course { from, to, start: t0 };
+                for i in 0..=36 {
+                    let now = at(i as f64 * 8.33);
+                    if let Some((when, target)) = second {
+                        if (i as f64 * 8.33 - when).abs() < 4.2 {
+                            let mut turn = None;
+                            retarget(&mut course, &mut turn, menu.window.get(), target, now);
+                        }
+                    }
+                    let (frame, _) = course.at(now);
+                    step(&menu, frame);
+                    assert_eq!(top(menu.window.get()), top_edge, "the window's top edge holds");
+                    if lays_out {
+                        assert_eq!(menu.content_drop(), 0.0, "{from:?} -> {to:?} step {i}: content moved off the top edge");
+                    }
+                    worst = worst.max(menu.content_drop().abs());
+                }
+            }
+            if !lays_out {
+                // The jump the footage showed, reproduced: the content moved by most of a section's height mid-press.
+                assert!(worst > 100.0, "without the layout the content rides on the bottom edge: worst {worst}");
+            }
+        }
+    }
+    // ---- /menu-jump 2 ----
+}

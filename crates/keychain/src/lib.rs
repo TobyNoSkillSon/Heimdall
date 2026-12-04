@@ -10,6 +10,8 @@
 //!    install) uses the Keychain. Tests (`cfg(test)`, and any cargo test harness in a `deps` folder) get a private
 //!    in-memory store; lab, replay and `--data-dir` runs call `isolate`; `HEIMDALL_SECRET_STORE` (`memory` or an
 //!    absolute folder) isolates any process but the installed app, which ignores it. Every other binary gets `Error::Off` at once and nothing is asked.
+//!    A public copy run from elsewhere offers at launch to move itself into Applications (crates/app/src/relocate.rs,
+//!    Morgan item 9), and its refusal names where keys are kept.
 //! 2. No prompt. The installed app turns Keychain user interaction off for the whole process (the legacy file
 //!    keychain's switch) and skips items that need authentication (`kSecUseAuthenticationUISkip`): a read that would
 //!    show a dialog fails with errSecInteractionNotAllowed instead.
@@ -669,7 +671,9 @@ pub fn kind() -> Kind {
     store().kind()
 }
 
-/// The installed app's bundle: Heimdall.app (personal) or Heimdall Alpha.app (public, `scripts/bundle.sh`).
+/// The installed app's bundle: Heimdall.app (personal, and the t3 edition since the rename of 4 Dec, which keeps its
+/// own app ID and Keychain item names) or Heimdall Alpha.app (public); `scripts/bundle.sh`. The t3 build before the
+/// rename ran from Heimdall T3.app; a rollback to it goes back there (lab/rename-1204/runbook.md).
 pub const APP_BUNDLE: &str = if cfg!(feature = "public") { "Heimdall Alpha.app" } else { "Heimdall.app" };
 
 /// Whether this process is the installed app (by its path; see `installed_at`).
@@ -705,8 +709,23 @@ pub fn choose(exe: Option<&Path>, home: Option<&Path>, env: Option<&str>) -> (Ki
         Some(e) if installed_at(e, home) => (Kind::Keychain, String::new()),
         // cargo's test harnesses (target/<profile>/deps/<crate>-<hash>): every crate's tests, not only this one's.
         Some(e) if e.parent().and_then(Path::file_name).is_some_and(|n| n == "deps") => (Kind::Memory, String::new()),
-        Some(e) => (Kind::Off, format!("{} is not the installed Heimdall", e.display())),
+        Some(e) => (Kind::Off, off_reason(e)),
         None => (Kind::Off, "its own path is unknown".into()),
+    }
+}
+
+/// Why a copy gets no Keychain. An app bundle run from anywhere else (a build's `dist` folder, Downloads) is told
+/// where it would get one (Morgan item 9, 3 Dec: a public build run from its dist folder met only Keychain errors; the
+/// app offers to move itself there at launch). The rule itself is unchanged.
+fn off_reason(exe: &Path) -> String {
+    let bundle = exe.ancestors().nth(3).filter(|p| p.extension().is_some_and(|x| x == "app"));
+    match bundle.and_then(Path::parent) {
+        Some(folder) => format!(
+            "{} is not the installed Heimdall: it runs from {}, and keys are kept only by {APP_BUNDLE} in /Applications or ~/Applications",
+            exe.display(),
+            folder.display()
+        ),
+        None => format!("{} is not the installed Heimdall", exe.display()),
     }
 }
 
@@ -722,6 +741,92 @@ fn automatic() -> Store {
         (Kind::Files, dir) => Store::files(dir),
         (_, reason) => Store::off(reason),
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// ---- t3native ---- The switchover's one handover of the installed Heimdall's items ("I want
+// everything to be copied over").
+
+/// Reads an item another app saved (the installed Heimdall's), with the Keychain's own dialog allowed: macOS asks the user
+/// once whether Heimdall T3 may use it (his login password, then Allow or Always Allow). Every other read in Heimdall
+/// keeps prompts off (rule 2); this one is the switchover's, run by hand once, and only by the installed Heimdall T3
+/// (rule 1: a build or lab binary is refused here and nothing is asked). It must run before this process touches its
+/// own store: that turns prompts off for the process for good, and then this refuses too. The account itself, else
+/// its newest generation (`generation`), found by one attribute-only listing that opens no item.
+pub fn read_other_app(service: &str, account: &str) -> Result<Option<Vec<u8>>, Error> {
+    if !installed_app() {
+        return Err(Error::Off { service: service.into(), reason: format!("only the installed {APP_BUNDLE} may ask for another app's item") });
+    }
+    other_app::read(service, account)
+}
+/// Whether an item exists (the account itself or a generation of it), by the same attribute-only listing: no item is
+/// opened, so no dialog shows and this process's prompts stay as they are. The handover's `--missing` run asks this of
+/// Heimdall T3's own names first, so macOS asks the user only for the items Heimdall T3 does not hold yet. Only the
+/// installed Heimdall T3 (rule 1).
+pub fn listed_unprompted(service: &str, account: &str) -> Result<bool, Error> {
+    if !installed_app() {
+        return Err(Error::Off { service: service.into(), reason: format!("only the installed {APP_BUNDLE} lists items this way") });
+    }
+    other_app::listed(service, account)
+}
+#[cfg(target_os = "macos")]
+mod other_app {
+    use super::{mac, Error, ITEM_NOT_FOUND};
+    use security_framework::item::{ItemClass, ItemSearchOptions, Limit, SearchResult};
+    fn refused(s: &str, e: security_framework::base::Error) -> Error {
+        Error::Refused { service: s.into(), code: e.code() }
+    }
+    pub(super) fn read(s: &str, a: &str) -> Result<Option<Vec<u8>>, Error> {
+        if mac::prompts_off() {
+            return Err(Error::Off { service: s.into(), reason: "this process already turned Keychain prompts off".into() });
+        }
+        let Some(accounts) = accounts(s)? else { return Ok(None) };
+        for account in super::newest_first(&accounts, a) {
+            let found = ItemSearchOptions::new().class(ItemClass::generic_password()).service(s).account(&account).load_data(true).search();
+            match found {
+                Ok(items) => if let Some(bytes) = items.into_iter().find_map(|i| match i { SearchResult::Data(b) => Some(b), _ => None }) { return Ok(Some(bytes)); },
+                Err(e) if e.code() == ITEM_NOT_FOUND => {}
+                Err(e) => return Err(refused(s, e)),
+            }
+        }
+        Ok(None)
+    }
+    /// The accounts under `s`, by one attribute-only listing that opens no item; `None` when there is none.
+    fn accounts(s: &str) -> Result<Option<Vec<String>>, Error> {
+        let listed = ItemSearchOptions::new().class(ItemClass::generic_password()).service(s).load_attributes(true).limit(Limit::All).search();
+        match listed {
+            Ok(items) => Ok(Some(items.iter().filter_map(|i| i.simplify_dict()?.remove("acct")).collect())),
+            Err(e) if e.code() == ITEM_NOT_FOUND => Ok(None),
+            Err(e) => Err(refused(s, e)),
+        }
+    }
+    pub(super) fn listed(s: &str, a: &str) -> Result<bool, Error> {
+        Ok(accounts(s)?.is_some_and(|accounts| !super::newest_first(&accounts, a).is_empty()))
+    }
+}
+#[cfg(not(target_os = "macos"))]
+mod other_app {
+    use super::Error;
+    pub(super) fn read(s: &str, _: &str) -> Result<Option<Vec<u8>>, Error> {
+        Err(Error::Off { service: s.into(), reason: "no Keychain on this system".into() })
+    }
+    pub(super) fn listed(s: &str, _: &str) -> Result<bool, Error> {
+        Err(Error::Off { service: s.into(), reason: "no Keychain on this system".into() })
+    }
+}
+/// The accounts of `account` among `listed`, newest generation first, the account itself last (a later generation exists
+/// only because a newer build saved it there).
+pub fn newest_first(listed: &[String], account: &str) -> Vec<String> {
+    let prefix = format!("{account}#");
+    let mut later: Vec<(u32, String)> = listed.iter().filter_map(|x| {
+        let n: u32 = x.strip_prefix(&prefix)?.parse().ok()?;
+        (n >= 2 && generation(account, n) == *x).then(|| (n, x.clone()))
+    }).collect();
+    later.sort_by(|x, y| y.0.cmp(&x.0));
+    later.dedup();
+    let mut out: Vec<String> = later.into_iter().map(|(_, x)| x).collect();
+    if listed.iter().any(|x| x == account) { out.push(account.to_owned()); }
+    out
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -837,6 +942,10 @@ mod mac {
     /// Prompts are off for this process. Then a protected item answers errSecInteractionNotAllowed (a refusal the
     /// feature reports), which is better than skipping it: a skipped item reads as missing, and T3 would pair again.
     static PROMPTS_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    /// Whether this process has turned Keychain prompts off (its own store is in use).
+    pub(super) fn prompts_off() -> bool {
+        PROMPTS_OFF.load(std::sync::atomic::Ordering::Acquire)
+    }
     fn skip() -> bool {
         !PROMPTS_OFF.load(std::sync::atomic::Ordering::Acquire)
     }

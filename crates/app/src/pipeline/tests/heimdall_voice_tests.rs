@@ -247,7 +247,7 @@ fn an_answer_from_an_older_reply_is_dropped() {
     assert!(a.barge.is_some(), "waiting for the answer");
     a.tools.interrupt();
     speech.cancelled(SAID);
-    a.barge_voice(id, Ok(heimdall_voice::Scores { user: Some(0.9), heimdall: None })).unwrap();
+    a.barge_voice(id, Ok(heimdall_voice::Scores { user: Some(0.9), heimdall: None, room: None })).unwrap();
     assert!(a.barge.is_none() && barges(&a).is_empty(), "nothing judged");
 }
 
@@ -255,7 +255,7 @@ fn an_answer_from_an_older_reply_is_dropped() {
 #[test]
 fn the_user_verdict_rule() {
     use heimdall_voice::{user_verdict, Scores, Who};
-    let s = |u: Option<f32>, h: Option<f32>| Scores { user: u, heimdall: h.map(|c| ("v".to_string(), c)) };
+    let s = |u: Option<f32>, h: Option<f32>| Scores { user: u, heimdall: h.map(|c| ("v".to_string(), c)), room: None };
     assert_eq!(user_verdict(&s(Some(heimdall_voice::USER_MIN), None)), Who::User);
     assert_eq!(user_verdict(&s(Some(heimdall_voice::USER_MIN - 0.01), None)), Who::Unsure);
     assert_eq!(user_verdict(&s(Some(0.9), Some(heimdall_voice::HEIMDALL_MIN))), Who::Heimdall, "its own voice never stops it");
@@ -476,7 +476,7 @@ fn archived_talk_overs_stop_no_later_and_others_never() {
     let stop_at = |w: &[(f32, f32)], min: f32| {
         let mut streak = 0;
         w.iter().position(|(u, h)| {
-            let s = Scores { user: Some(*u), heimdall: Some(("v".into(), *h)) };
+            let s = Scores { user: Some(*u), heimdall: Some(("v".into(), *h)), room: None };
             streak = if user_verdict_at(&s, min) == Who::User { streak + 1 } else { 0 };
             streak >= USER_WINDOWS
         })

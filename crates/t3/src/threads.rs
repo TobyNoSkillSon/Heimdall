@@ -13,6 +13,12 @@ const BUDGET: usize = crate::orchestrator::RESULT_BYTES;
 const PAGE_CHARS: u64 = 4000;
 /// Characters of an activity item's first line in `view: activity`.
 const ACTIVITY_CHARS: usize = 160;
+/// Characters of one message in a `t3_thread_read` and of one reply in `crew_status` (MCP audit (i): short results
+/// by default, the rest on request).
+pub(crate) const MESSAGE_CHARS: usize = 4000;
+/// `t3_thread_list`'s rows when no limit is given, and its most.
+const LIST_DEFAULT: usize = 10;
+const LIST_MAX: usize = 50;
 pub(crate) const ACTIVE: [&str; 5] = ["preparing", "queued", "starting", "running", "waiting"];
 
 /// The questions and approvals T3 counts on a thread (a list row or read shell) that can still wait on the user. A question
@@ -22,6 +28,108 @@ pub(crate) const ACTIVE: [&str; 5] = ["preparing", "queued", "starting", "runnin
 pub fn live_requests(t: &Value) -> u64 {
     if ACTIVE.contains(&t["status"].as_str().unwrap_or("")) { t["pendingRequestCount"].as_u64().unwrap_or(0) } else { 0 }
 }
+// ---- bug notes 2026-11-21T20-08-01, 2026-11-20T18-17-04, 2026-11-20T17-56-51: its own work is no wait on the user ----
+/// Whether T3's "waiting" is the thread's own business, not a wait on the user. T3 Code 0.1.11 says "waiting" in two cases
+/// only (its `threadStatus` and `writeFinalRunEvents`): no run is active and background work holds completion (sub-agents,
+/// delegated tasks, an awaited command), or the active run is a finished turn still being finalised. A question or
+/// approval never sets it: that is a pending runtime request, counted in `pendingRequestCount` (live read, 22 Nov: the
+/// Heimdall app thread, latest run completed, five delegated lanes pending, no request, "waiting"). So with no request
+/// counted it is no wait. Only where T3 reports its background work (`pendingBackgroundTasks`, also empty): older rows
+/// keep the older rule.
+pub fn waits_on_own_work(t: &Value) -> bool {
+    t["status"] == "waiting" && t["pendingRequestCount"].as_u64().unwrap_or(0) == 0 && t["pendingBackgroundTasks"].is_array()
+}
+/// A thread (`t3_thread_read` shell or `t3_thread_list` row) that waits only on its own business gets the status
+/// Heimdall's readers were written for; T3's own word stays in `t3Status`. A read shell with no active run: its latest
+/// run's state, "completed" (a finished turn whose own work still runs: `Workers` holds it, the island stays running,
+/// `task_status` says what it waits on). With an active run (being finalised): "running", so nothing reports it early.
+/// A list row says nothing of requests (a background sub-agent can still ask), so it reads "running" without a count
+/// (`count_unknown`) and whoever must know reads the shell or the cards.
+pub fn settle_own_work(t: &mut Value, runs: &[Value]) {
+    if !waits_on_own_work(t) {
+        return;
+    }
+    let shell = t.get("pendingRequestCount").is_some() && t.get("activeRunId").is_some();
+    let status = if !shell || t["activeRunId"].is_string() {
+        "running".to_owned()
+    } else {
+        t["latestRunId"].as_str().and_then(|l| runs.iter().find(|r| r["runId"] == l)).and_then(|r| r["status"].as_str())
+            .filter(|s| matches!(*s, "completed" | "failed" | "interrupted" | "cancelled"))
+            .unwrap_or("completed").to_owned()
+    };
+    t["t3Status"] = json!("waiting");
+    t["status"] = json!(status);
+}
+/// `settle_own_work` on a T3 result: a read's thread (with its `recentRuns`), a list's rows, a wait's threads.
+pub fn settle_result(tool: &str, r: &mut Value) {
+    if !matches!(tool, "t3_thread_read" | "t3_thread_list" | "t3_thread_wait") {
+        return;
+    }
+    let runs: Vec<Value> = r["recentRuns"].as_array().cloned().unwrap_or_default();
+    if r.get("thread").is_some_and(Value::is_object) {
+        settle_own_work(&mut r["thread"], &runs);
+    }
+    for key in ["threads", "results"] {
+        if let Some(rows) = r.get_mut(key).and_then(Value::as_array_mut) {
+            for row in rows.iter_mut().filter(|x| x.is_object()) {
+                if row.get("thread").is_some_and(Value::is_object) { settle_own_work(&mut row["thread"], &[]) } else { settle_own_work(row, &[]) }
+            }
+        }
+    }
+}
+/// The work of its own that holds a thread T3 calls "waiting", in words: live, whatever the shown status says (review
+/// 22 Nov S5). "completed" is for showing only; a close, an archive, a move or a restart reads this, because
+/// Heimdall's own child records miss work started before it followed and awaited background tasks.
+pub fn holds_work(t: &Value) -> Option<String> {
+    let waiting = t["t3Status"] == "waiting" || t["status"] == "waiting";
+    let tasks = t["pendingBackgroundTasks"].as_array().filter(|tasks| waiting && !tasks.is_empty())?;
+    let names: Vec<&str> = tasks.iter().filter_map(|x| x["description"].as_str()).map(str::trim).filter(|d| !d.is_empty()).take(3).collect();
+    let kinds = own_work_words(t).unwrap_or_else(|| format!("waiting on {} background task{}", tasks.len(), if tasks.len() == 1 { "" } else { "s" }));
+    Some(if names.is_empty() { kinds } else { format!("{kinds}: {}", names.join("; ")) })
+}
+/// What a thread waiting on its own work waits on, in words ("waiting on 2 sub-agents and 1 background task"), for the
+/// lines the agent reads; None for any other thread.
+pub fn own_work_words(t: &Value) -> Option<String> {
+    if t["t3Status"] != "waiting" && !waits_on_own_work(t) {
+        return None;
+    }
+    let tasks = t["pendingBackgroundTasks"].as_array().cloned().unwrap_or_default();
+    let agents = tasks.iter().filter(|x| x["kind"] == "subagent").count();
+    let other = tasks.len() - agents;
+    let n = |k: usize, w: &str| format!("{k} {w}{}", if k == 1 { "" } else { "s" });
+    if tasks.is_empty() {
+        return None;
+    }
+    Some(match (agents, other) {
+        (a, 0) => format!("waiting on {}", n(a, "sub-agent")),
+        (0, o) => format!("waiting on {}", n(o, "background task")),
+        (a, o) => format!("waiting on {} and {}", n(a, "sub-agent"), n(o, "background task")),
+    })
+}
+/// The link that opens a thread in the T3 Code app (bug note 2026-11-20T17-56-51: a click on "waits on you" opens the
+/// exact thread, whose pending question or approval T3 shows in its composer): `t3code://threads/<environment>/<thread>`,
+/// each id escaped whole (`promptLinkAppPath`, T3 Code 0.1.11). T3 writes `link` one of two ways (`threadLinkFor`): for
+/// itself Markdown around `t3-thread://v2/<environment>/<thread>`, the ids as they are (a delegated task's holds `%3A`
+/// of its own, so `%` is escaped too); for other MCP clients the hosted `https://app.t3.codes/threads/…`, the ids
+/// already escaped, which would open a browser. None without an environment.
+pub fn app_link(t: &Value) -> Option<String> {
+    const HOSTED: &str = "https://app.t3.codes/threads/";
+    const OWN: &str = "t3-thread://v2/";
+    let raw = t["link"].as_str()?;
+    let (at, prefix) = match raw.find(OWN) { Some(at) => (at, OWN), None => (raw.find(HOSTED)?, HOSTED) };
+    let rest = &raw[at + prefix.len()..];
+    let end = rest.find([')', '>', ' ', '\n']).unwrap_or(rest.len());
+    let mut parts = rest[..end].split('/').filter(|p| !p.is_empty());
+    let (env, thread) = (parts.next()?, parts.next()?);
+    let hosted = prefix == HOSTED;
+    let ok = |s: &str| s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '%') || (!hosted && matches!(c, ':' | '.')));
+    if !ok(env) || !ok(thread) || parts.next().is_some() {
+        return None;
+    }
+    let seg = |s: &str| if hosted { s.to_owned() } else { s.replace('%', "%25").replace(':', "%3A").replace('.', "%2E") };
+    Some(format!("t3code://threads/{}/{}", seg(env), seg(thread)))
+}
+// ---- end own work ----
 /// Bug note 2026-11-06T11-57-54: whether a thread row says nothing about its requests although it may hold one. T3's
 /// `t3_thread_list` rows carry no `pendingRequestCount` (live key list, 6 Nov: only `t3_thread_read`'s shell has it),
 /// and a run waiting on an approval still reads "running"; so a live row without the count must be read to know.
@@ -84,7 +192,31 @@ pub fn followed_run(t: &Value, runs: &[Value], recorded: Option<(&str, &str)>, s
 /// Whether a thread reads as waiting on a question or approval: T3 says "waiting", or counts a request while its run is
 /// live. The observer's wake, the labels and the islands use this one rule (bug note 2026-11-01T00-15-42).
 pub fn asks(t: &Value) -> bool {
-    t["status"] == "waiting" || live_requests(t) > 0
+    (t["status"] == "waiting" && !waits_on_own_work(t)) || live_requests(t) > 0
+}
+
+/// `text`'s first `max` characters and whether anything was cut. A cut within the last eighth backs off to a
+/// whitespace, so a preview does not end mid-word.
+pub(crate) fn first_chars(text: &str, max: usize) -> (&str, bool) {
+    let Some((end, _)) = text.char_indices().nth(max) else { return (text, false) };
+    let kept = &text[..end];
+    let floor = kept.char_indices().nth(max - max / 8).map_or(0, |(i, _)| i);
+    match kept.rfind(char::is_whitespace).filter(|&i| i >= floor && i > 0) {
+        Some(i) => (&text[..i], true),
+        None => (kept, true),
+    }
+}
+/// `4000` as "4,000".
+pub(crate) fn thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// The last items of one view of a thread, oldest first, with the thread's state and recent runs.
@@ -133,9 +265,27 @@ impl Workers {
         }
     }
 
+    /// One message's text, trimmed, up to `max` characters; a longer one ends with the line that names T3's
+    /// continuation (its itemId and UTF-16 textOffset into the untrimmed text).
+    pub(crate) async fn capped(&self, thread: &str, item: Value, max: usize) -> Result<String> {
+        let (text, whole) = self.whole_text(thread, item.clone(), max * 4).await?;
+        let start = text.len() - text.trim_start().len();
+        let (kept, cut) = first_chars(&text[start..], max);
+        if !cut && whole {
+            return Ok(kept.trim().to_owned());
+        }
+        let offset = text[..start + kept.len()].encode_utf16().count();
+        Ok(format!(
+            "{}\n… cut at {} characters; read on: t3_thread_read {{threadId: \"{thread}\", itemId: \"{}\", view: \"messages\", textOffset: {offset}}}",
+            kept.trim_end(),
+            thousands(max),
+            item["itemId"].as_str().unwrap_or("")
+        ))
+    }
+
     /// `t3_thread_list`: every project's threads, active ones first, then the most recently updated; one line each.
     pub(super) async fn thread_list(&self, a: &Value) -> Result<String> {
-        let limit = a["limit"].as_u64().unwrap_or(10).clamp(1, 50) as usize;
+        let limit = a["limit"].as_u64().map_or(LIST_DEFAULT, |n| (n as usize).clamp(1, LIST_MAX));
         let query = a["query"].as_str();
         let mut projects = vec![];
         let mut cursor = Value::Null;
@@ -158,7 +308,8 @@ impl Workers {
         let mut rows: Vec<(Value, String)> = vec![];
         for (project, name) in &projects {
             let mut active = json!({"projectId":project,"statuses":ACTIVE,"limit":50,"includeSubagents":false});
-            let mut recent = json!({"projectId":project,"limit":limit,"includeSubagents":false});
+            // Up to the most, so the end can say how many there are.
+            let mut recent = json!({"projectId":project,"limit":LIST_MAX,"includeSubagents":false});
             if let Some(q) = query {
                 active["titleContains"] = json!(q);
                 recent["titleContains"] = json!(q);
@@ -204,7 +355,7 @@ impl Workers {
         }
         let mut out = format!("{} thread{}, active first:\n{}", rows.len(), if rows.len() == 1 { "" } else { "s" }, lines.join("\n"));
         if total > rows.len() {
-            out.push_str(&format!("\n{} more; raise limit or filter with query.", total - rows.len()));
+            out.push_str(&format!("\nshowing {} of {total}; pass limit (up to {LIST_MAX}) or query to narrow.", rows.len()));
         }
         Ok(out)
     }
@@ -239,7 +390,7 @@ impl Workers {
         let out = if view == "activity" {
             self.activity(thread, last.unwrap_or(10)).await?
         } else {
-            self.messages(thread, last.unwrap_or(3), budget).await?
+            self.messages(thread, last.unwrap_or(1), budget).await?
         };
         if !details {
             return Ok(out);
@@ -248,8 +399,8 @@ impl Workers {
         Ok(format!("{out}\n{}", details_lines(&l.thread, &l.runs)))
     }
 
-    /// The thread's state line and its last `n` messages, whole, oldest first. Whole messages fit `budget` newest
-    /// first; the newest is cut only when it alone is larger, with the call that continues it.
+    /// The thread's state line and its last `n` messages, oldest first, each up to `MESSAGE_CHARS` with the call that
+    /// continues it. They fit `budget` newest first; the newest is cut shorter only when it alone is larger.
     async fn messages(&self, thread: &str, n: usize, budget: usize) -> Result<String> {
         let l = self.latest(thread, "messages", n, PAGE_CHARS).await?;
         let head = self.header(thread, &l.thread)?;
@@ -262,25 +413,16 @@ impl Workers {
         for (i, item) in l.items.iter().rev().enumerate() {
             let label = label(item);
             let room = budget.saturating_sub(used + label.len() + 4);
-            let (text, whole) = self.whole_text(thread, item.clone(), room).await?;
-            if whole && text.trim().len() <= room {
-                used += label.len() + text.trim().len() + 4;
-                parts.push(format!("{label}:\n{}", text.trim()));
+            let text = self.capped(thread, item.clone(), MESSAGE_CHARS).await?;
+            if text.len() <= room {
+                used += label.len() + text.len() + 4;
+                parts.push(format!("{label}:\n{text}"));
                 continue;
             }
             if i == 0 {
-                // The newest message alone is past the budget: what fits, and where it continues (T3's own UTF-16
-                // offset into the untrimmed text).
-                let mut cut = room.saturating_sub(300).min(text.len());
-                while !text.is_char_boundary(cut) {
-                    cut -= 1;
-                }
-                let offset = text[..cut].encode_utf16().count();
-                let id = item["itemId"].as_str().unwrap_or("");
-                parts.push(format!(
-                    "{label}:\n{}\nMore: t3_thread_read {{threadId: \"{thread}\", itemId: \"{id}\", view: \"messages\", textOffset: {offset}}}",
-                    &text[..cut]
-                ));
+                // The newest message alone is past the budget (a share of several threads): what surely fits.
+                let chars = (room.saturating_sub(300) / 4).max(1);
+                parts.push(format!("{label}:\n{}", self.capped(thread, item.clone(), chars).await?));
                 omitted = l.items.len() - 1;
             } else {
                 omitted = l.items.len() - i;
@@ -333,7 +475,8 @@ impl Workers {
 
     /// `'Title' · running · updated 2 min ago · model [thread id]`, plus a waiting question or approval.
     pub(crate) fn header(&self, id: &str, t: &Value) -> Result<String> {
-        let mut out = format!("'{}' · {}", title(t), t["status"].as_str().unwrap_or("idle"));
+        let state = own_work_words(t).unwrap_or_else(|| t["status"].as_str().unwrap_or("idle").to_owned());
+        let mut out = format!("'{}' · {state}", title(t));
         if let Some(ago) = t["updatedAt"].as_str().and_then(|u| text::ago(u, crate::now_ms())) {
             out.push_str(&format!(" · updated {ago}"));
         }
@@ -363,7 +506,8 @@ fn title(t: &Value) -> String {
 }
 fn list_line(t: &Value, now: u64) -> String {
     let status = t["status"].as_str().unwrap_or("idle");
-    let state = if status == "waiting" { "waiting for an answer or approval" } else { status };
+    let own = own_work_words(t);
+    let state = match own.as_deref() { Some(w) => w, None if status == "waiting" => "waiting for an answer or approval", None => status };
     let mut line = format!("'{}' · {state}", title(t));
     if let Some(ago) = t["updatedAt"].as_str().and_then(|u| text::ago(u, now)) {
         line.push_str(&format!(" · {ago}"));
@@ -448,7 +592,8 @@ pub fn compact(tool: &str, args: &Value, r: &Value) -> Option<String> {
         "t3_thread_read" => {
             let t = &r["thread"];
             let id = t["threadId"].as_str().or(args["threadId"].as_str()).unwrap_or("?");
-            let mut out = format!("'{}' · {} [thread {id}]", title(t), t["status"].as_str().unwrap_or("idle"));
+            let state = own_work_words(t).unwrap_or_else(|| t["status"].as_str().unwrap_or("idle").to_owned());
+            let mut out = format!("'{}' · {state} [thread {id}]", title(t));
             if asks(t) {
                 out.push_str(" · waits on a question or approval");
             }
@@ -528,6 +673,15 @@ pub fn compact(tool: &str, args: &Value, r: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// MCP audit (f), (i): a cut keeps whole characters and backs off to a space only near its end.
+    #[test]
+    fn first_chars_cuts_on_characters_and_near_words() {
+        assert_eq!(first_chars("żółw", 10), ("żółw", false));
+        assert_eq!(first_chars("żółw", 2), ("żó", true));
+        assert_eq!(first_chars("aaaa bbbb cccc dddd", 16), ("aaaa bbbb cccc", true));
+        assert_eq!(first_chars("onetwothree four", 8), ("onetwoth", true), "no space in the last eighth");
+        assert_eq!((thousands(4000), thousands(800), thousands(1_234_567)), ("4,000".into(), "800".into(), "1,234,567".into()));
+    }
     /// Bug note 2026-11-04T22-25-15: the setup-wizard task's run 7, queued by T3 and cancelled before it started.
     #[test]
     fn a_run_cancelled_before_it_started_is_not_the_threads_state() {
@@ -578,6 +732,80 @@ mod tests {
         // While a run is active it decides.
         let during = json!({"status":"cancelled","latestRunId":"r7","activeRunId":"r8"});
         assert_eq!(followed_run(&during, &runs, Some(("r7", "running")), &mine), (Some("r8".into()), "running".into()));
+    }
+    /// Bug notes 2026-11-21T20-08-01, 2026-11-20T18-17-04, 2026-11-20T17-56-51: the live read of 22 Nov 00:40 (the Heimdall
+    /// app thread, its turn completed, five delegated lanes pending, no request) said "waiting"; it is no wait on the user.
+    #[test]
+    fn a_thread_waiting_on_its_own_work_does_not_wait_on_owner() {
+        let lanes: Vec<Value> = (0..5).map(|i| json!({"taskId":format!("turn-item:delegated-task:{i}"),"kind":"subagent","description":format!("lane {i}"),"childThreadId":format!("thread:delegated-task:{i}")})).collect();
+        let run = json!({"runId":"run:381","ordinal":381,"status":"completed","startedAt":"2026-11-21T23:36:40.844Z","completedAt":"2026-11-21T23:38:49.805Z"});
+        let raw = json!({"thread":{"threadId":"mcp:ede7035a","title":"Prepare the public Heimdall build [heimdall:a4]","status":"waiting","latestRunId":"run:381","activeRunId":null,
+            "pendingRequestCount":0,"blockedOnThreadWait":false,"pendingBackgroundTasks":lanes,"updatedAt":"2026-11-21T23:38:49.805Z"},"recentRuns":[run],"items":[]});
+        let mut r = raw.clone();
+        settle_result("t3_thread_read", &mut r);
+        let t = &r["thread"];
+        assert_eq!((t["status"].as_str(), t["t3Status"].as_str()), (Some("completed"), Some("waiting")), "a read shell: its finished run");
+        assert!(!asks(t) && live_requests(t) == 0);
+        assert_eq!(current_run(t, r["recentRuns"].as_array().unwrap()).1, "completed");
+        assert_eq!(own_work_words(t).as_deref(), Some("waiting on 5 sub-agents"));
+        // Even unsettled (a reader that skipped the client), `asks` no longer takes it for a question.
+        assert!(waits_on_own_work(&raw["thread"]) && !asks(&raw["thread"]));
+        // A list row (no count, no active run): live, count unknown, so a reader that must know reads the shell.
+        let mut list = json!({"threads":[{"threadId":"mcp:ede7035a","title":"Prepare [heimdall:a4]","status":"waiting","blockedOnThreadWait":false,
+            "pendingBackgroundTasks":[{"kind":"subagent"},{"kind":"command"}]}]});
+        settle_result("t3_thread_list", &mut list);
+        let row = &list["threads"][0];
+        assert_eq!(row["status"], "running");
+        assert!(!asks(row) && count_unknown(row));
+        assert_eq!(list_line(row, 0), "'Prepare' · waiting on 1 sub-agent and 1 background task");
+        // A finished turn still being finalised (active run "waiting", no work left): running, no question.
+        let mut closing = json!({"thread":{"status":"waiting","activeRunId":"r2","latestRunId":"r2","pendingRequestCount":0,"pendingBackgroundTasks":[]}});
+        assert!(!asks(&closing["thread"]));
+        settle_result("t3_thread_read", &mut closing);
+        assert_eq!(closing["thread"]["status"], "running");
+        assert_eq!(own_work_words(&closing["thread"]), None);
+        // A real request stays a wait: counted, or "waiting" with no own work at all.
+        for t in [json!({"status":"waiting","activeRunId":"r","pendingRequestCount":1,"pendingBackgroundTasks":[{"kind":"subagent"}]}),
+                  json!({"status":"waiting","activeRunId":"r","pendingRequestCount":1}),
+                  json!({"status":"waiting"})] {
+            let mut r = json!({"thread": t});
+            settle_result("t3_thread_read", &mut r);
+            assert_eq!(r["thread"]["status"], "waiting", "{r}");
+            assert!(asks(&r["thread"]));
+            assert_eq!(own_work_words(&r["thread"]), None);
+        }
+        let waiting = json!({"status":"waiting","title":"Ask"});
+        assert_eq!(list_line(&waiting, 0), "'Ask' · waiting for an answer or approval");
+        // Other tools' results are left alone.
+        let mut send = raw.clone();
+        settle_result("t3_thread_send", &mut send);
+        assert_eq!(send, raw);
+    }
+    /// Review 22 Nov S5: settled to "completed" for showing, still live to a close, an archive and a move.
+    #[test]
+    fn a_settled_waiting_thread_still_holds_its_work() {
+        let mut r = json!({"thread":{"status":"waiting","activeRunId":null,"latestRunId":"r1","pendingRequestCount":0,
+            "pendingBackgroundTasks":[{"kind":"command","description":"cargo build"}]},"recentRuns":[{"runId":"r1","status":"completed"}]});
+        settle_result("t3_thread_read", &mut r);
+        assert_eq!(r["thread"]["status"], "completed");
+        assert_eq!(holds_work(&r["thread"]).as_deref(), Some("waiting on 1 background task: cargo build"));
+        r["thread"]["pendingBackgroundTasks"] = json!([]);
+        assert_eq!(holds_work(&r["thread"]), None, "finalising holds nothing");
+        assert_eq!(holds_work(&json!({"status":"completed","pendingBackgroundTasks":[{"kind":"command"}]})), None, "only where T3 says waiting");
+    }
+    /// Bug note 2026-11-20T17-56-51: the live `link` of 22 Nov becomes the app's own thread link.
+    #[test]
+    fn a_threads_t3_link_opens_it_in_the_app() {
+        let t = json!({"link":"[Prepare the public Heimdall build heimdall:a40e](t3-thread://v2/b19c81dc-57a8-44d1-b9c1-7aaf0a03cd8d/mcp:ede7035a-98ec-4a9d-b30a-3693ffa5115a)"});
+        assert_eq!(app_link(&t).as_deref(), Some("t3code://threads/b19c81dc-57a8-44d1-b9c1-7aaf0a03cd8d/mcp%3Aede7035a-98ec-4a9d-b30a-3693ffa5115a"));
+        let child = json!({"link":"<t3-thread://v2/env-1/thread:delegated-task:command%3Amcp%3A55e2>"});
+        assert_eq!(app_link(&child).as_deref(), Some("t3code://threads/env-1/thread%3Adelegated-task%3Acommand%253Amcp%253A55e2"), "the id's own %3A survives T3's one decode");
+        // What T3 gives an MCP client other than itself: the hosted link, its ids escaped already.
+        let hosted = json!({"link":"https://app.t3.codes/threads/env-1/thread%3Adelegated-task%3Acommand%253Amcp%253A55e2"});
+        assert_eq!(app_link(&hosted), app_link(&child));
+        for bad in [json!({}), json!({"link":"https://example.com"}), json!({"link":"t3-thread://v2/env"}), json!({"link":"t3-thread://v2/e/t/x"}), json!({"link":"t3-thread://v2/e;rm/t"}), json!({"link":"https://app.t3.codes.evil/threads/e/t"})] {
+            assert_eq!(app_link(&bad), None, "{bad}");
+        }
     }
     #[test]
     fn compact_thread_read_drops_runs_and_metadata() {

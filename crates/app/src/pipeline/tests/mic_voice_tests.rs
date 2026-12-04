@@ -164,7 +164,7 @@ fn over_the_echo_his_kept_words_are_judged_by_their_own_voice() {
 fn whole_utterance_verdicts() {
     use heimdall_voice::{mic_verdict, MicVoice, Scores};
     let v = |user: Option<f32>, heimdall: Option<f32>, reliable: bool, audible: bool| {
-        mic_verdict(&Scores { user, heimdall: heimdall.map(|c| ("drama3".to_string(), c)) }, reliable, audible)
+        mic_verdict(&Scores { user, heimdall: heimdall.map(|c| ("drama3".to_string(), c)), room: None }, reliable, audible)
     };
     let s = |user: Option<f32>, heimdall: Option<f32>| v(user, heimdall, true, false);
     assert_eq!(s(Some(0.78), Some(0.2)), MicVoice::Owner);
@@ -198,6 +198,8 @@ fn misfits_start_a_microphones_set_and_never_replace_his_print() {
     for _ in 0..3 {
         assert!(u.add(unit(0), 1));
     }
+    // His print has identified him (pub1204: before that, the floor and `USER_RESTART` do not apply).
+    assert!(u.identify(1));
     assert!(!u.misfit(unit(0), 2, "Shure MV7i") && u.embeddings.len() == 3, "a held line never joins");
     for i in 1..5 {
         assert!(!u.misfit(near(i), 3, "MacBook Pro Microphone"), "different voices never start a set");
@@ -241,6 +243,7 @@ fn held_lines_need_his_floor_and_age_one_by_one() {
     for _ in 0..3 {
         assert!(u.add(unit(0), 1));
     }
+    assert!(u.identify(1), "his print has identified him (pub1204)");
     // A guest: the same voice five times, unlike his (0.20, inside lane I's measured playback and stranger scores).
     for n in 0..2 * heimdall_voice::USER_RESTART as u64 {
         assert!(!u.misfit(toward(0.20, 7), 10 + n, "Shure MV7i"), "a voice below the floor never starts a set");
@@ -258,6 +261,7 @@ fn held_lines_need_his_floor_and_age_one_by_one() {
     for _ in 0..3 {
         assert!(u2.add(unit(0), 1));
     }
+    assert!(u2.identify(1));
     for k in 0..heimdall_voice::USER_RESTART as u64 {
         assert!(!u2.misfit(toward(0.40, 9), 1 + 2 * k * day, "Studio Display Microphone"), "held on day {}", 2 * k);
     }
@@ -268,6 +272,7 @@ fn held_lines_need_his_floor_and_age_one_by_one() {
     for _ in 0..3 {
         assert!(u3.add(unit(0), 1));
     }
+    assert!(u3.identify(1));
     assert!(!u3.misfit(toward(0.40, 9), 5, "Studio Display Microphone"));
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(heimdall_voice::USER_FILE);
@@ -435,7 +440,7 @@ fn a_quiet_voice_unlike_his_while_an_app_talks_is_not_his() {
 #[test]
 fn app_audible_verdicts() {
     use heimdall_voice::{app_audible_verdict as v, MicVoice::*, Scores};
-    let s = |u: f32| Scores { user: Some(u), heimdall: None };
+    let s = |u: f32| Scores { user: Some(u), heimdall: None, room: None };
     let long = heimdall_voice::MIC_RELIABLE_NS;
     assert_eq!(v(Unverified, Some(&s(0.2)), true, 0, 0.004), Unknown, "quiet and unlike him while an app talks");
     assert_eq!(v(Unverified, Some(&s(0.2)), true, long, 0.05), Unknown, "long enough to tell");
@@ -458,4 +463,172 @@ fn his_verified_voice_echoed_by_an_app_stays_his() {
     turn(&mut a, &mic, 10 * S, line, Detect::Final, 0, Some(0.97), S / 2, |_| {});
     assert_eq!(mic_row(&a, 10 * S), "User");
     assert!(records(&a, "mic_playback").is_empty());
+}
+
+// The spoken unlock for hand actions was removed on 23 Nov (the user: an on switch means on); its tests went with it.
+// ---- end hands ----
+
+/// Review 23 Nov (persona agents): in persona mode only his own lines reach the persona. Another voice on his
+/// microphone, playback from the Mac's own output, Heimdall's own voice coming back, an app's and a call's own audio all
+/// stay out of it. (A line of his with no verdict reaches him since night 26 Nov: the test below.)
+#[cfg(not(feature = "public"))]
+#[test]
+fn only_his_own_lines_reach_a_persona() {
+    let store = crate::persona::tests::store();
+    let (c, f) = crate::persona::tests::conductor_with(store.path());
+    let (_t, mut a, mic) = rig(false);
+    a.hooks.persona = Some(c.clone());
+    c.start("Marlowe").unwrap();
+    // His voice print: to the persona.
+    a.hooks.mic_voice.push_back((Some(0.81), Some(0.12)));
+    turn(&mut a, &mic, 10 * S, "what is the meaning of suffering", Detect::Final, 0, Some(0.0), 2 * S, |_| {});
+    crate::persona::tests::wait_for(|| f.asked.lock().unwrap().len() == 1);
+    // Another voice on his microphone.
+    a.hooks.mic_voice.push_back((Some(0.31), Some(0.12)));
+    turn(&mut a, &mic, 30 * S, "tell me about the dragon of chaos", Detect::Final, 0, Some(0.0), 2 * S, |_| {});
+    // Heimdall's own voice coming back through the speakers.
+    a.hooks.mic_voice.push_back((Some(0.2), Some(0.71)));
+    turn(&mut a, &mic, 50 * S, "the build finished and every test passed", Detect::Final, 0, Some(0.0), 2 * S, |_| {});
+    // Playback: the browser's narrator heard on his microphone; and the browser's own audio.
+    let app = browser(&mut a);
+    app_says(&mut a, &app, NARRATOR, 90 * S);
+    let heard: Vec<&str> = NARRATOR.split_whitespace().collect();
+    turn(&mut a, &mic, 93 * S, &heard[10..34].join(" "), Detect::Final, 0, Some(0.0), S / 2, |_| {});
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert_eq!(f.asked.lock().unwrap().clone(), ["what is the meaning of suffering"]);
+    assert!(c.active().is_some(), "none of them ended the mode");
+    // The call's own audio never reaches him; a live call line (here: right after the user talked to others) ends the mode,
+    // with Heimdall's short line saying so.
+    let call = a.sources.iter().find(|(_, s)| crate::context_policy::is_call(s)).map(|(id, _)| id.clone()).unwrap();
+    a.tools.speech_policy.owner_talked_to_others(119 * S);
+    app_says(&mut a, &call, "so what do you think about the meaning of life", 120 * S);
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert_eq!(f.asked.lock().unwrap().len(), 1);
+    assert!(c.active().is_none());
+    assert_eq!(f.lines.lock().unwrap().clone(), ["A call started, so Jordan has gone; I'm back."]);
+    c.start("Marlowe").unwrap();
+    // His verified voice naming Heimdall brings Heimdall back; the persona never hears it.
+    a.hooks.mic_voice.push_back((Some(0.8), Some(0.1)));
+    turn(&mut a, &mic, 150 * S, "okay back to Heimdall", Detect::Final, 0, Some(0.0), 2 * S, |_| {});
+    assert!(c.active().is_none());
+    assert_eq!(f.asked.lock().unwrap().len(), 1);
+}
+
+/// Bug notes 2026-11-25T07-26-34 and 2026-11-24T14-02-18: in persona mode a line of his with no voice verdict (the
+/// encoder late, a capture gap) went on to the decider, which woke the agent ("trigger d1; model said send 0.91"), and
+/// the persona never heard it. "By code, you should be able to switch to Peter". Every line of his
+/// is the persona's; the decider never sees it.
+#[cfg(not(feature = "public"))]
+#[test]
+fn his_unverified_line_in_persona_mode_reaches_the_persona_not_the_decider() {
+    let store = crate::persona::tests::store();
+    let (c, f) = crate::persona::tests::conductor_with(store.path());
+    let (_t, mut a, mic) = rig(false);
+    a.hooks.persona = Some(c.clone());
+    c.start("Marlowe").unwrap();
+    // No verdict: no voice check answer queued, d1 would say send 0.91.
+    turn(&mut a, &mic, 10 * S, "winning by itself is easy so you have to be sneaky to win", Detect::Final, 0, Some(0.91), 2 * S, |_| {});
+    crate::persona::tests::wait_for(|| f.asked.lock().unwrap().len() == 1);
+    assert_eq!(f.asked.lock().unwrap()[0], "winning by itself is easy so you have to be sneaky to win");
+    assert!(outcomes(&a).is_empty(), "the decider saw it: {:?}", outcomes(&a));
+    assert!(records(&a, "agent_wake").is_empty());
+    assert!(c.active().is_some(), "the mode lasts");
+    c.shutdown();
+}
+
+/// "I really don't want the decider to do this." In persona mode nothing wakes the agent but his
+/// return: a call guest he listens to who names Heimdall or says "send it" (which wakes it outside persona mode,
+/// `a_listened_guest_counts_like_owner`) stays context. (A named guest's call line ends the mode first, at its relabel
+/// (sources.rs `call_line`); here the relabelled final is handed on as relabel does, minus that step, so the hold
+/// itself is what is checked.)
+#[cfg(not(feature = "public"))]
+#[test]
+fn nothing_wakes_the_agent_in_persona_mode() {
+    let store = crate::persona::tests::store();
+    let (c, _f) = crate::persona::tests::conductor_with(store.path());
+    let (_t, mut a, _mic) = rig(false);
+    a.hooks.persona = Some(c.clone());
+    let mut enrolled = EnrollmentStore::default();
+    enrolled.enroll("Alex", speakers::embedding::Embedding::new(vec![1.; speakers::embedding::DIMENSION]).unwrap()).unwrap();
+    enrolled.save(&a.data.join("speakers.json")).unwrap();
+    a.send_speakers();
+    let call = a.sources.iter().find(|(_, s)| crate::context_policy::is_call(s)).map(|(id, _)| id.clone()).unwrap();
+    let line = |a: &mut Pipeline, text: &str, at: u64| {
+        let words = timed(text, at);
+        let end = words.last().unwrap().end_ns;
+        a.audio.insert(call.clone(), AudioRing { start: at - S, samples: vec![0.01; ((end + S - at + S) / 62500) as usize].into() });
+        a.listen(ListenEvent::SpeechStart { source: call.clone(), host_time_ns: at }).unwrap();
+        a.listen(ListenEvent::FinalUtterance { source: call.clone(), text: text.into(), words, start_ns: at, end_ns: end, forced: false, end_of_turn_probability: 0.9 }).unwrap();
+        let (session, origin) = (a.discord[&call].session, a.discord[&call].origin);
+        a.speaker_names.insert(TrackId { source: call.clone(), session, speaker: 1 }, "Alex".into());
+        let (from, to) = ((at - origin) as f64 / 1e9 - 0.5, (end - origin) as f64 / 1e9 + 0.5);
+        a.discord.get_mut(&call).unwrap().segments = vec![speakers::diar::SpeakerSegment { start_time: from.max(0.), end_time: to, speaker: 1 }];
+        let id = *a.awaiting_speaker.keys().next().expect("the call line waits for its speaker");
+        let mut final_ = a.awaiting_speaker.remove(&id).unwrap();
+        final_.observation.speaker = "Alex".into();
+        final_.turn.role = decide::Role::Other("Alex".into());
+        a.hooks.send_choices.push_back(decide::send::Choice::Send);
+        a.give_to_agent(final_).unwrap();
+    };
+    c.start("Marlowe").unwrap();
+    a.set_listening("Alex", true, "menu").unwrap();
+    line(&mut a, "I think Heimdall should check the server logs.", 20 * S);
+    line(&mut a, "Write down the server name and send it.", 40 * S);
+    assert!(c.active().is_some(), "the mode lasts");
+    // Both decided as context, neither with a trigger (outside persona mode: `send` by name, then by "send it").
+    let decided = outcomes(&a);
+    assert!(decided.len() == 2 && decided.iter().all(|(o, t)| o != "send" && t.is_none()), "{decided:?}");
+    assert!(records(&a, "agent_wake").is_empty());
+    c.shutdown();
+}
+
+/// "the decider should also work, because when I was talking to them I don't think the decider
+/// worked, so I was just sitting in silence hoping it was sent to them". A turn that reaches the persona gets the same
+/// acknowledgement as a wake to Heimdall: the wake sound and the island's send arrow; with Agent off (dry run) neither.
+#[cfg(not(feature = "public"))]
+#[test]
+fn a_persona_turn_gets_the_wake_sound_and_the_send_arrow() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for agent_on in [true, false] {
+        let store = crate::persona::tests::store();
+        let (c, f) = crate::persona::tests::conductor_with(store.path());
+        let (_t, mut a, mic) = rig(agent_on);
+        a.hooks.persona = Some(c.clone());
+        let played = std::sync::Arc::new(AtomicUsize::new(0));
+        let count = played.clone();
+        a.tools.speech_policy.set_player(std::sync::Arc::new(move || { count.fetch_add(1, Ordering::SeqCst); }));
+        c.start("Marlowe").unwrap();
+        a.hooks.ui.lock().unwrap().clear();
+        a.hooks.mic_voice.push_back((Some(0.81), Some(0.12)));
+        turn(&mut a, &mic, 10 * S, "what is the meaning of suffering", Detect::Final, 0, Some(0.0), 2 * S, |_| {});
+        crate::persona::tests::wait_for(|| f.asked.lock().unwrap().len() == 1);
+        let arrows = a.hooks.ui.lock().unwrap().iter().filter(|u| matches!(u, ui::UiUpdate::AgentSent)).count();
+        assert_eq!((played.load(Ordering::SeqCst), arrows), if agent_on { (1, 1) } else { (0, 0) }, "agent on: {agent_on}");
+        c.shutdown();
+    }
+}
+
+/// The notch's persona panel: what the user types there goes to the persona, acknowledged as a spoken turn is; its Back
+/// ends the mode.
+#[cfg(not(feature = "public"))]
+#[test]
+fn the_notch_panel_types_to_the_persona_and_back_ends_the_mode() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let store = crate::persona::tests::store();
+    let (c, f) = crate::persona::tests::conductor_with(store.path());
+    let (_t, mut a, _mic) = rig(true);
+    a.hooks.persona = Some(c.clone());
+    let played = std::sync::Arc::new(AtomicUsize::new(0));
+    let count = played.clone();
+    a.tools.speech_policy.set_player(std::sync::Arc::new(move || { count.fetch_add(1, Ordering::SeqCst); }));
+    c.start("Marlowe").unwrap();
+    a.action(ui::UiAction::PersonaTyped("and what of responsibility".into())).unwrap();
+    crate::persona::tests::wait_for(|| f.asked.lock().unwrap().len() == 1);
+    assert_eq!(f.asked.lock().unwrap()[0], "and what of responsibility");
+    assert_eq!(played.load(Ordering::SeqCst), 1, "the wake sound for his typed turn");
+    let view = c.view().expect("the mode lasts");
+    assert_eq!(view.turns[0], ("owner".to_string(), "and what of responsibility".to_string()));
+    a.action(ui::UiAction::PersonaEnd).unwrap();
+    assert!(c.active().is_none(), "Back ended the mode");
+    assert!(c.view().is_none());
 }

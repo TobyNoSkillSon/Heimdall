@@ -94,3 +94,31 @@ fn folders_this_app_exported_are_dropped_by_the_next_app_but_a_hand_set_folder_s
     assert_eq!(std::env::var_os("HEIMDALL_DATA").as_deref(), Some(std::ffi::OsStr::new("/tmp/lab-data")));
     std::env::remove_var("HEIMDALL_DATA");
 }
+
+// ---- t3native ----
+/// Review 20 Nov: Setup's Home step on a fresh Heimdall T3 keeps its files in its own folder, never `~/.heimdall`.
+#[test]
+fn keeping_a_fresh_heimdall_t3_home_keeps_its_files_where_they_are() {
+    let user = tempfile::tempdir().unwrap();
+    let t3 = env(user.path(), heimdall_home::T3_ID);
+    let loc = resolve_in(&t3);
+    assert_eq!(loc.source, Source::Fresh);
+    keep_in(&t3, &loc).unwrap();
+    let after = resolve_in(&t3);
+    assert_eq!((after.data, after.source), (user.path().join(heimdall_home::T3_DATA), Source::Pointer));
+    let public = env(user.path(), PUBLIC_ID);
+    keep_in(&public, &resolve_in(&public)).unwrap();
+    assert_eq!(resolve_in(&public).data, user.path().join(heimdall_home::DIR), "the public edition as before");
+}
+
+/// Bug 24 Nov 11:43: a Heimdall restarted from a Claude Code agent's shell inherited `CLAUDE_CONFIG_DIR` (the second
+/// account) and the session's markers; they are dropped at start, and the user's own variables stay.
+#[test]
+fn an_agent_sessions_account_and_markers_are_dropped_at_start() {
+    let keys = |ks: &[&str]| { let mut v = super::agent_session_keys(ks.iter().map(|s| s.to_string())); v.sort(); v };
+    assert_eq!(keys(&["HOME", "PATH", "CLAUDE_CONFIG_DIR", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_PID", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "HEIMDALL_DATA"]),
+        ["ANTHROPIC_DEFAULT_HAIKU_MODEL", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CONFIG_DIR", "CLAUDE_PID"]);
+    // No agent session: only the account pin goes.
+    assert_eq!(keys(&["HOME", "CLAUDE_CONFIG_DIR", "ANTHROPIC_DEFAULT_HAIKU_MODEL"]), ["CLAUDE_CONFIG_DIR"]);
+    assert!(keys(&["HOME", "PATH"]).is_empty());
+}

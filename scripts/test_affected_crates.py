@@ -75,5 +75,30 @@ class Selection(unittest.TestCase):
             a.ROOT = root
 
 
+class T3nativeStep(unittest.TestCase):
+    """---- t3native ---- round 3 (F34): `check.sh --change` runs the Heimdall T3 edition step whenever the change reaches
+    a crate it builds, and its crate lists never drift from the crates that have a `t3native` feature."""
+
+    @staticmethod
+    def lists():
+        import re
+        text = (a.ROOT / "scripts/check.sh").read_text()
+        array = re.search(r"^T3NATIVE=\((.*)\)$", text, re.M).group(1)
+        crates = re.search(r"^T3NATIVE_CRATES='(.*)'$", text, re.M).group(1)
+        return set(re.findall(r"-p (\S+)", array)), set(crates.split("|"))
+
+    def test_the_lists_are_the_crates_with_a_t3native_feature(self):
+        featured = {p["name"] for p in BY_DIR.values() if "t3native" in p.get("features", {})}
+        array, crates = self.lists()
+        self.assertEqual(array, featured)
+        self.assertEqual(crates, featured)
+
+    def test_a_change_below_the_app_reaches_the_t3_step(self):
+        _, crates = self.lists()
+        for f in ["crates/capture/src/lib.rs", "crates/listen/src/lib.rs", "crates/speak/src/lib.rs", "crates/archive/src/forget.rs",
+                  "crates/screen/src/lib.rs", "crates/journal/src/screen.rs"]:
+            self.assertTrue(pick(f) & crates, f)
+
+
 if __name__ == "__main__":
     unittest.main()

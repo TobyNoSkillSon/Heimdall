@@ -120,6 +120,6 @@ async fn every_call_on_the_relay_s_server_is_one_line_in_tools_log() {
     assert!(lines[0].contains("password: [redacted]") && !text.contains("hunter22hunter"), "{}", lines[0]);
     assert!(lines[1].contains("  emergency_status  ok  ") && lines[1].ends_with("->  Emergency mode on: quota."), "{}", lines[1]);
     assert!(lines[2].contains("  speak  ERROR  ") && lines[2].contains("INVALID_ARGUMENT"), "{}", lines[2]);
-    assert!(lines[3].contains("  no_such_tool  ERROR  ") && lines[3].contains("not available to this agent") && lines[3].chars().count() < 1_000, "{}", lines[3]);
+    assert!(lines[3].contains("  no_such_tool  ERROR  ") && lines[3].contains("unknown tool no_such_tool") && lines[3].chars().count() < 1_000, "{}", lines[3]);
     scoped.shutdown().await;
 }

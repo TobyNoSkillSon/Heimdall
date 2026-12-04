@@ -1,11 +1,19 @@
 #!/bin/bash
 # Build/sign only. Never installs, launches, resets TCC or requests permission.
 #
-#   scripts/bundle.sh [--edition public|personal|both] [--probe]
+#   scripts/bundle.sh [--edition public|personal|both|t3] [--probe] [--legacy-agent]
 #
 # Editions (docs/editions.md): public, the default, is the clean build for other people: dist/public/Heimdall.app,
 # Phonon S as its only voice, no Drama 3, Supertonic, Jarvis or the user's tuned Smart Turn, and no Python.
 # personal is the user's install, built by the night pass (scripts/check.sh): dist/Heimdall.app, as before.
+# ---- t3native ---- t3 is the user's daily Heimdall (app feature `t3native`; named Heimdall T3 until the rename of 4 Dec):
+# dist/t3/Heimdall.app, name Heimdall, ID dev.heimdall.t3app (unchanged: his permissions and Keychain items follow it), the
+# personal edition's voice and models with no Pi runtime and no Splash engine; `--edition t3 --test-fixture` builds it
+# ad-hoc signed with no models into dist/t3-fixture/ (a lab build; never installed by this script).
+# ---- public-t3 (t3pub/edition, 28 Nov) ---- From 0.2 the public edition is relay-only (app features `public` +
+# `relay-only`, docs/editions.md): its agent is the T3 Code relay thread, so its bundle carries no Node/Pi runtime, no
+# Splash engine and no inference-engine.json, and Info.plist says `HeimdallAgent` = `relay`. `--legacy-agent` builds
+# the alpha.2 shape (built-in Pi agent, `HeimdallAgent` = `builtin`) for a comparison or a rollback build.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -30,8 +38,8 @@ signing_identity() {
   security find-identity -v -p codesigning | grep -qiF "$id" || { echo "Signing identity $id is not a valid code-signing identity on this Mac; bundle unchanged." >&2; return 1; }
   printf '%s' "$id"
 }
-MODE="" EDITION="" STAGE="" FIXTURE="" ADHOC=""
-usage() { echo 'Usage: scripts/bundle.sh [--edition public|personal|both] [--probe] | --test-fixture | --adhoc' >&2; exit 1; }
+MODE="" EDITION="" STAGE="" FIXTURE="" ADHOC="" LEGACY_AGENT=""
+usage() { echo 'Usage: scripts/bundle.sh [--edition public|personal|both|t3] [--probe] [--legacy-agent] | [--edition t3] --test-fixture | --adhoc' >&2; exit 1; }
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --probe) MODE=--probe; shift ;;
@@ -44,11 +52,17 @@ while [[ $# -gt 0 ]]; do
     # developer email is in the signature. macOS treats it as unsigned: right-click > Open the first time, and
     # permissions may need granting again after an update.
     --adhoc) ADHOC=1; shift ;;
+    # ---- public-t3 ---- the public edition with its old built-in agent (alpha.2's shape), not relay-only.
+    --legacy-agent) LEGACY_AGENT=1; shift ;;
     *) usage ;;
   esac
 done
-if [[ -n "$FIXTURE" ]]; then
-  [[ -z "$MODE" && "${EDITION:-public}" == public ]] || { echo '--test-fixture builds the public edition only.' >&2; exit 1; }
+if [[ -n "$FIXTURE" && "$EDITION" == t3 ]]; then
+  # ---- t3native ---- Heimdall T3's lab fixture: ad-hoc signed, no models, no certificate.
+  [[ -z "$MODE" ]] || usage
+  PERSONAL_IDENTITY=- PUBLIC_IDENTITY=-
+elif [[ -n "$FIXTURE" ]]; then
+  [[ -z "$MODE" && "${EDITION:-public}" == public ]] || { echo '--test-fixture builds the public edition (or t3) only.' >&2; exit 1; }
   EDITION=public PERSONAL_IDENTITY=- PUBLIC_IDENTITY=-
 elif [[ -n "$ADHOC" ]]; then
   [[ -z "$MODE" && "${EDITION:-public}" == public ]] || { echo '--adhoc builds the public edition only.' >&2; exit 1; }
@@ -63,7 +77,16 @@ VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
 [[ -n "$VERSION" ]] || { echo 'No workspace version in Cargo.toml.' >&2; exit 1; }
 # The capture probe replaces the user's app for a TCC test (docs/capture.md): personal unless asked otherwise.
 [[ -n "$EDITION" ]] || { [[ "$MODE" == --probe ]] && EDITION=personal || EDITION=public; }
-case "$EDITION" in public) EDITIONS=(public) ;; personal) EDITIONS=(personal) ;; both) EDITIONS=(personal public) ;; *) usage ;; esac
+case "$EDITION" in public) EDITIONS=(public) ;; personal) EDITIONS=(personal) ;; both) EDITIONS=(personal public) ;; t3) EDITIONS=(t3) ;; *) usage ;; esac
+# ---- t3native ---- Heimdall T3 alone: no Pi runtime and no Splash engine are built or bundled.
+T3_ONLY=""; [[ "${EDITIONS[*]}" == t3 ]] && T3_ONLY=1
+# ---- public-t3 ---- Which editions have the relay-only agent (no Pi runtime, no Splash): t3 always, public unless
+# --legacy-agent. NO_BUILTIN: every edition of this call is relay-only, so neither is even built.
+relay_only() { [[ "$1" == t3 || ( "$1" == public && -z "$LEGACY_AGENT" ) ]]; }
+NO_BUILTIN=1; for e in "${EDITIONS[@]}"; do relay_only "$e" || NO_BUILTIN=""; done
+[[ "$MODE" != --probe || -n "$T3_ONLY" ]] || NO_BUILTIN=""
+PUBLIC_FEATURES=app/public PUBLIC_CLI_FEATURES=heimdall-emergency/public
+[[ -n "$LEGACY_AGENT" ]] || PUBLIC_FEATURES=app/public,app/relay-only PUBLIC_CLI_FEATURES=heimdall-emergency/public,heimdall-emergency/relay-only
 if [[ -n "$(git status --porcelain -- crates/ui)" ]]; then
   echo "UI worker has uncommitted changes; candidate build deferred." >&2
   exit 1
@@ -74,32 +97,47 @@ SOURCE_COMMIT="$(git rev-parse HEAD)"
 # test build): separate calls resolved features per call and recompiled agent, archive and emergency (cleanup 14 Nov).
 # The public app binary follows with its feature (crates/app/src/edition.rs). Each app binary is copied out at once:
 # both build to the same path. Splash builds alone: its serde_json preserve_order must not reach Heimdall's JSON.
-SHIPPED=(-p speakers --bin heimdall-speakers-worker -p agent --bin heimdall-agent-runtime -p heimdall-archive --bin heimdall-clip
-  -p heimdall-emergency --bin heimdall-emergency -p heimdall-update --bin heimdall-install-tool)   # install-tool: docs/updates.md
-[[ -n "$FIXTURE" ]] || SHIPPED+=(-p app --bin heimdall)
+SHIPPED=(-p speakers --bin heimdall-speakers-worker -p heimdall-archive --bin heimdall-clip
+  -p heimdall-update --bin heimdall-install-tool)   # install-tool: docs/updates.md
+# ---- t3native ---- Heimdall T3 builds its CLI once, with its feature (below; review 20 Nov, F32).
+[[ -n "$T3_ONLY" ]] || SHIPPED+=(-p heimdall-emergency --bin heimdall-emergency)
+[[ -n "$NO_BUILTIN" ]] || SHIPPED+=(-p agent --bin heimdall-agent-runtime)
+[[ -n "$FIXTURE" || -n "$T3_ONLY" ]] || SHIPPED+=(-p app --bin heimdall)
 [[ "$MODE" != --probe ]] || SHIPPED+=(-p capture --bin heimdall-capture-probe)
 # Floating Islands (scripts/bundle_islands.sh packages what this call builds).
 SHIPPED+=(-p islands --bin FloatingIslands --bin islands); export ISLANDS_BIN="$CARGO_TARGET_DIR/release"
 cargo build --release "${SHIPPED[@]}"
-cargo build --release -p splash --bin heimdall-splash
+[[ -n "$NO_BUILTIN" ]] || cargo build --release -p splash --bin heimdall-splash
 mkdir -p dist
 [[ -e dist/.gitignore ]] || printf '*\n' > dist/.gitignore
 BINARIES="$(mktemp -d "$PWD/dist/.heimdall-binaries.XXXXXX")"
 trap 'rm -rf "$BINARIES"' EXIT
-[[ -n "$FIXTURE" ]] || cp "$CARGO_TARGET_DIR/release/heimdall" "$BINARIES/heimdall-personal"
-# Approval grants are the personal edition's (docs/harness-autonomy.md): each edition's CLI says which it is.
-cp "$CARGO_TARGET_DIR/release/heimdall-emergency" "$BINARIES/heimdall-emergency-personal"
+[[ -n "$FIXTURE" || -n "$T3_ONLY" ]] || cp "$CARGO_TARGET_DIR/release/heimdall" "$BINARIES/heimdall-personal"
+# Each edition's CLI is built with its own features (approval grants are on in both since 4 Dec; docs/harness-autonomy.md).
+[[ -n "$T3_ONLY" ]] || cp "$CARGO_TARGET_DIR/release/heimdall-emergency" "$BINARIES/heimdall-emergency-personal"
+# ---- t3native ---- Heimdall T3's app and CLI, each with its feature (its MCP server is `heimdall_t3`).
+if [[ -n "$T3_ONLY" ]]; then
+  cargo build --release -p app --bin heimdall --features app/t3native
+  cp "$CARGO_TARGET_DIR/release/heimdall" "$BINARIES/heimdall-t3"
+  cargo build --release -p heimdall-emergency --bin heimdall-emergency --features heimdall-emergency/t3native
+  cp "$CARGO_TARGET_DIR/release/heimdall-emergency" "$BINARIES/heimdall-emergency-t3"
+fi
 if [[ " ${EDITIONS[*]} " == *" public "* && "$MODE" != --probe ]]; then
-  cargo build --release -p app --bin heimdall --no-default-features --features app/public
+  cargo build --release -p app --bin heimdall --no-default-features --features "$PUBLIC_FEATURES"
   cp "$CARGO_TARGET_DIR/release/heimdall" "$BINARIES/heimdall-public"
-  cargo build --release -p heimdall-emergency --bin heimdall-emergency --features heimdall-emergency/public
+  cargo build --release -p heimdall-emergency --bin heimdall-emergency --features "$PUBLIC_CLI_FEATURES"
   cp "$CARGO_TARGET_DIR/release/heimdall-emergency" "$BINARIES/heimdall-emergency-public"
 fi
 [[ -z "$(git status --porcelain -- crates/ui)" && "$(git rev-parse HEAD)" == "$SOURCE_COMMIT" ]] && git diff --quiet -- crates scripts islands skills docs Cargo.toml Cargo.lock && git diff --cached --quiet -- crates scripts islands skills docs Cargo.toml Cargo.lock || { echo "Source changed during build; candidate deferred." >&2; exit 1; }
 bundle_edition() {
 EDITION=$1
 # The personal app keeps its ID, name and permission grants; the public one has its own (docs/editions.md).
-if [[ "$EDITION" == public ]]; then
+if [[ "$EDITION" == t3 ]]; then
+  # ---- t3native ---- the t3 edition: its own ID and helper IDs; named plain Heimdall and bundled as Heimdall.app since
+  # the rename (pub1204/rename). It is installed at ~/Applications/Heimdall.app once the retired personal app has left
+  # that place (lab/rename-1204/runbook.md); it never replaces a bundle with another app ID (below).
+  APP="$PWD/dist/$([[ -n "$FIXTURE" ]] && echo t3-fixture || echo t3)/Heimdall.app" BUNDLE_ID=dev.heimdall.t3app APP_NAME="Heimdall" IDENTITY="$PERSONAL_IDENTITY" HELPER_ID=dev.heimdall.t3app
+elif [[ "$EDITION" == public ]]; then
   APP="$PWD/dist/$([[ -n "$FIXTURE" ]] && echo test-fixture || echo public)/Heimdall Alpha.app" BUNDLE_ID=com.tobynoskillson.heimdall APP_NAME="Heimdall Alpha" IDENTITY="$PUBLIC_IDENTITY" HELPER_ID=com.tobynoskillson.heimdall
 else
   APP="$PWD/dist/Heimdall.app" BUNDLE_ID=dev.heimdall.app APP_NAME=Heimdall IDENTITY="$PERSONAL_IDENTITY" HELPER_ID=dev.heimdall
@@ -131,7 +169,8 @@ else
     cp docs/emergency.md "$BUNDLE/Contents/Resources/emergency.md"
   fi
   # The built-in engine (docs/inference-engine.md): heimdall-splash and Splash's native engine with its notices.
-  scripts/bundle_splash.sh "$BUNDLE" "$IDENTITY" "$CARGO_TARGET_DIR/release/heimdall-splash" "$HELPER_ID"
+  # ---- t3native ---- none in Heimdall T3, nor in the relay-only public edition (public-t3).
+  relay_only "$EDITION" || scripts/bundle_splash.sh "$BUNDLE" "$IDENTITY" "$CARGO_TARGET_DIR/release/heimdall-splash" "$HELPER_ID"
   # The in-app updater's install tool (docs/updates.md), public edition only: the personal app installs through the
   # night pass.
   if [[ "$EDITION" == public ]]; then
@@ -154,19 +193,28 @@ cat > "$BUNDLE/Contents/Info.plist" <<'PLIST'
 <key>CFBundleShortVersionString</key><string>VERSION</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>HeimdallEdition</key><string>EDITION</string>
+<key>HeimdallAgent</key><string>AGENT_KIND</string>
 <key>LSMinimumSystemVersion</key><string>14.4</string>
 <key>LSUIElement</key><true/>
 <key>NSMicrophoneUsageDescription</key><string>Heimdall listens to your microphones and keeps a local audio archive.</string>
 <key>NSAudioCaptureUsageDescription</key><string>Heimdall listens to each app's audio separately for local transcription and archiving.</string>
 <key>NSScreenCaptureUsageDescription</key><string>Heimdall keeps a short, local screen buffer to attach the view you refer to in voice commands.</string>
 <key>NSAccessibilityUsageDescription</key><string>Heimdall reads Discord names and speaking indicators to help identify voices.</string>
+<key>NSCameraUsageDescription</key><string>Heimdall records your camera and where you look, only while Seeing and its camera switch are on, into your local archive.</string>
 </dict></plist>
 PLIST
 sed -i '' -e "s/<string>EDITION<\/string>/<string>$EDITION<\/string>/" -e "s/<string>BUNDLE_ID<\/string>/<string>$BUNDLE_ID<\/string>/" \
-  -e "s/<string>APP_NAME<\/string>/<string>$APP_NAME<\/string>/" -e "s/<string>VERSION<\/string>/<string>$VERSION<\/string>/" "$BUNDLE/Contents/Info.plist"
+  -e "s/<string>APP_NAME<\/string>/<string>$APP_NAME<\/string>/" -e "s/<string>VERSION<\/string>/<string>$VERSION<\/string>/" \
+  -e "s/<string>AGENT_KIND<\/string>/<string>$(relay_only "$EDITION" && echo relay || echo builtin)<\/string>/" "$BUNDLE/Contents/Info.plist"
+# Camera and gaze (night 1120; docs/personal/gaze.md): the personal edition only; the public edition has no camera.
+[[ "$EDITION" == public ]] && /usr/libexec/PlistBuddy -c 'Delete :NSCameraUsageDescription' "$BUNDLE/Contents/Info.plist"
+# ---- hands (n1122/gestures) ---- The hand bar's third dial asks Music or Spotify for its position (Apple Events); macOS
+# refuses that silently without this string. Heimdall T3 only.
+[[ "$EDITION" == t3 ]] && /usr/libexec/PlistBuddy -c 'Add :NSAppleEventsUsageDescription string Heimdall moves the playing track in Music or Spotify when you slide the hand bar.' "$BUNDLE/Contents/Info.plist"
+# ---- end hands ----
 [[ -z "$FIXTURE" ]] || /usr/libexec/PlistBuddy -c 'Add :HeimdallTestFixture string ad-hoc signed, no models; not a release' "$BUNDLE/Contents/Info.plist"
 # The app icon, the white helmet on a graphite tile (Finder, Spotlight, alerts; masters in assets/icon/). Rendered by `heimdall-ui-demo --offscreen <dir> --icns <file>`.
-cp crates/app/config/inference-engine.json "$BUNDLE/Contents/Resources/inference-engine.json"
+relay_only "$EDITION" || cp crates/app/config/inference-engine.json "$BUNDLE/Contents/Resources/inference-engine.json"
 cp crates/ui/assets/Heimdall.icns "$BUNDLE/Contents/Resources/Heimdall.icns"
 # Heimdall's docs as committed at this build's source (docs/README.md indexes them), so the installed agent reads its own
 # build's: docs/ with the crate READMEs and islands/ docs beside it at their repository paths
@@ -228,6 +276,8 @@ PYCODE
   # The agent runtime ships complete (crates/agent/src/bin/heimdall-agent-runtime.rs): pinned Node and Pi, read-only
   # at run time. Built once into target/agent-runtime from the committed pins; rebuilt offline when Heimdall's own
   # runtime files change. Signed, sealed and verified here, before the models go in.
+  # ---- t3native ---- Heimdall T3 has no built-in agent: no runtime (its agent is the T3 relay thread).
+  if ! relay_only "$EDITION"; then
   RUNTIME_TOOL="$CARGO_TARGET_DIR/release/heimdall-agent-runtime"
   RUNTIME="$BUNDLE/Contents/Resources/agent-runtime"
   AGENT_RUNTIME="$("$RUNTIME_TOOL" build "$PWD/target/agent-runtime")"
@@ -259,12 +309,13 @@ PYDISCLAIM
     "$RUNTIME_TOOL" verify "$RUNTIME" || { echo "agent runtime verify failed twice; kept dist/.verify-failed" >&2; rm -rf dist/.verify-failed; cp -cR "$BUNDLE" dist/.verify-failed; exit 1; }
   fi
   rm -rf dist/.verify-failed   # an earlier build's evidence clone pins a whole bundle (19 GB)
+  fi   # ---- end t3native (no runtime) ----
   if [[ -n "$FIXTURE" ]]; then
     # NO MODELS: the fixture carries an empty manifest. Listening, the decider, speakers, memory search and the voice
     # cannot run; a release needs scripts/bundle_models.py's pinned assets.
     mkdir -p "$BUNDLE/Contents/Resources/models" && printf '[]\n' > "$BUNDLE/Contents/Resources/models/manifest.json"
   else
-    python3 -B scripts/bundle_models.py --edition "$EDITION" "$BUNDLE/Contents/Resources/models"
+    python3 -B scripts/bundle_models.py --edition "$EDITION" "$BUNDLE/Contents/Resources/models"   # t3native: t3 = the personal models, its own Drama 3 weights path
   fi
   cp crates/night/third-party/* "$BUNDLE/Contents/Resources/licenses/"
   sign_macho "$BUNDLE/Contents/Resources/models" > "$STAGE/signed-models"
@@ -284,9 +335,11 @@ PYMANIFEST
   # Floating Islands (night 1022): the helper app and the islands CLI from crates/islands, signed inner-first here,
   # before the outer bundle below.
   scripts/bundle_islands.sh "$BUNDLE" "$IDENTITY" "$BUNDLE_ID"
+  # The work screen's helper (docs/workscreen.md), signed inner-first like the islands.
+  scripts/bundle_workscreen.sh "$BUNDLE" "$IDENTITY" "$BUNDLE_ID"
   printf '%s\n' "$SOURCE_COMMIT" > "$BUNDLE/Contents/Resources/source-commit.txt"
   # The public edition carries no Python and nothing of the user's: refuse the bundle otherwise.
-  if [[ "$EDITION" == public ]]; then python3 scripts/check_public_bundle.py --source-root "$PWD" "$BUNDLE"; fi
+  if [[ "$EDITION" == public ]]; then python3 scripts/check_public_bundle.py --source-root "$PWD" ${LEGACY_AGENT:+--legacy-agent} "$BUNDLE"; fi
 fi
 plutil -lint "$BUNDLE/Contents/Info.plist"
 codesign --force --sign "$IDENTITY" --identifier "$BUNDLE_ID" "$BUNDLE"
@@ -297,7 +350,19 @@ sed -n 's/^designated => //p' "$STAGE/new-requirement" > "$STAGE/new-dr"
 [[ -s "$STAGE/new-dr" || -n "$FIXTURE" || -n "$ADHOC" ]] || { echo 'No designated requirement; bundle unchanged.' >&2; exit 1; }
 INSTALLED="$HOME/Applications/Heimdall.app"
 # Only the personal build replaces the installed app; the public one has its own ID and never checks against it.
-if [[ "$EDITION" == personal && -d "$INSTALLED" ]]; then
+# ---- rename ---- the installed app it is checked against is the one with its own app ID: since the rename
+# ~/Applications/Heimdall.app may be the t3 edition (dev.heimdall.t3app), and before it the t3 app was Heimdall T3.app.
+installed_id() { plutil -extract CFBundleIdentifier raw "$1/Contents/Info.plist" 2>/dev/null || true; }
+if [[ "$EDITION" == t3 && -z "$FIXTURE" ]]; then
+  for t3_installed in "$HOME/Applications/Heimdall.app" "$HOME/Applications/Heimdall T3.app"; do
+    [[ -d "$t3_installed" && "$(installed_id "$t3_installed")" == "$BUNDLE_ID" ]] || continue
+    codesign -d -r- "$t3_installed" > "$STAGE/installed-requirement" 2>&1
+    sed -n 's/^designated => //p' "$STAGE/installed-requirement" > "$STAGE/installed-dr"
+    cmp -s "$STAGE/installed-dr" "$STAGE/new-dr" || { echo "Installed designated requirement ($t3_installed) differs; candidate deferred (his permissions would go)." >&2; exit 1; }
+    break
+  done
+fi
+if [[ "$EDITION" == personal && -d "$INSTALLED" && "$(installed_id "$INSTALLED")" == "$BUNDLE_ID" ]]; then
   codesign -d -r- "$INSTALLED" > "$STAGE/installed-requirement" 2>&1
   sed -n 's/^designated => //p' "$STAGE/installed-requirement" > "$STAGE/installed-dr"
   cmp -s "$STAGE/installed-dr" "$STAGE/new-dr" || { echo "Installed designated requirement differs; candidate deferred." >&2; exit 1; }

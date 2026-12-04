@@ -3,7 +3,7 @@
 //!   FLOATING_ISLANDS_DIR=<lab dir> FloatingIslands --render <out dir>
 //! With FLOATING_ISLANDS_RENDER_EXISTING=1 the lab folder's own islands are drawn as they are (one PNG per island);
 //! FLOATING_ISLANDS_RENDER_OPEN="key,…" opens those plan rows first (else the first waiting proposal), Day
-//! Timeline rows keyed `tl:<start>`, Settled's `settled:all` and `proof:<key>`, and a proposal's `why:<id>`.
+//! Timeline rows keyed `tl:<start>`, Crew rows `crew:<name>`, Settled's `settled:all` and `proof:<key>`, and a proposal's `why:<id>`.
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -84,7 +84,12 @@ impl Render {
     pub fn image(&self, rect: Rect) -> Option<draw::Image> {
         let b = Bitmap::new((rect.w * SCALE) as usize, (rect.h * SCALE) as usize)?;
         b.scale(SCALE, SCALE);
-        b.vertical_gradient(&rgb(0x2B2E35, 1.0).CGColor(), &rgb(0x1A1C21, 1.0).CGColor(), rect.h);
+        // FLOATING_ISLANDS_RENDER_BACKDROP=light: a light desktop behind, to check the hairline and edges on it.
+        if std::env::var("FLOATING_ISLANDS_RENDER_BACKDROP").as_deref() == Ok("light") {
+            b.vertical_gradient(&rgb(0xF2F3F5, 1.0).CGColor(), &rgb(0xD9DCE1, 1.0).CGColor(), rect.h);
+        } else {
+            b.vertical_gradient(&rgb(0x2B2E35, 1.0).CGColor(), &rgb(0x1A1C21, 1.0).CGColor(), rect.h);
+        }
         // What is on screen: while every island is hidden, only those back for news.
         let mut cs: Vec<_> = app().all().into_iter().filter(|c| app().on_screen(&c.id) || c.leaving()).collect();
         cs.sort_by_key(|c| c.panel.level());
@@ -244,7 +249,8 @@ pub fn run(out: &str) {
         {"id": "s4", "title": "Arsenal: Klein and readiness fixes merged", "at": day(1, 21), "kind": "shipped"},
         {"id": "s5", "title": "Settled shows the week's finished work", "at": day(0, 0), "kind": "decided"},
         {"id": "s6", "title": "Old pass", "when": "Today"}]});
-    put("job-q", jobj! {"title": "iPhone build", "state": "waiting", "stage": "Your answer", "attention": "question", "icon": "iphone"});
+    put("job-q", jobj! {"title": "iPhone build", "state": "waiting", "stage": "Your answer", "attention": "question", "icon": "iphone",
+        "t3link": "t3code://threads/env-1/mcp%3Aab12"});
     put("job-bell", jobj! {"title": "Decider data", "state": "waiting", "stage": "Your test", "attention": "waiting"});
     put("job-run", jobj! {"title": "Arsenal site", "state": "running", "stage": "Building", "icon": "globe"});
 
@@ -521,6 +527,18 @@ fn files() -> Vec<(String, Json)> {
 
 /// The folder's islands as they are, each alone, once their arrival has settled; then the whole layout.
 fn existing(r: Rc<Render>) {
+    if let Ok(id) = std::env::var("FLOATING_ISLANDS_RENDER_SEQ") {
+        super::open_seq::run(r.clone(), id);
+        let r2 = r.clone();
+        let end = 2.0 + std::env::var("FLOATING_ISLANDS_RENDER_SEQ_EVENTS").unwrap_or_default().split(',').filter_map(|e| e.split_once('@').and_then(|(_, t)| t.parse::<f64>().ok())).fold(0.0, f64::max) + 2.4;
+        sys::after(end, move || {
+            for l in r2.log.borrow().iter().filter(|l| !l.contains("/seq/frame-")) {
+                println!("{l}");
+            }
+            std::process::exit(0);
+        });
+        return;
+    }
     sys::after(1.0, || {
         for c in app().all() {
             let i = c.island();
@@ -530,9 +548,9 @@ fn existing(r: Rc<Render>) {
                     for it in i.plan_items().into_iter().filter(|p| keys.split(',').any(|k| k == p.key)) {
                         c.lab_perform(Control::Disclose { key: it.key });
                     }
-                    // Settled's own keys ("settled:all": today's every row), a proposal's why ("why:<id>"), a proof
+                    // Settled's and Scheduled's own keys ("settled:all", "scheduled:all": every row), a proposal's why ("why:<id>"), a proof
                     // shown under its row ("proof:<key>").
-                    for k in keys.split(',').filter(|k| ["settled:", "why:", "proof:"].iter().any(|p| k.starts_with(p))) {
+                    for k in keys.split(',').filter(|k| ["settled:", "scheduled:", "why:", "proof:"].iter().any(|p| k.starts_with(p))) {
                         c.lab_perform(Control::Disclose { key: k.into() });
                     }
                     // "no:<proposal id>": its No clicked (the lab folder's responses), drawn answered.
@@ -545,7 +563,7 @@ fn existing(r: Rc<Render>) {
             }
             if i.expanded() && super::island::has_timeline(&i) {
                 // Day Timeline rows open by their key (`tl:<start>`), from the same variable.
-                for key in std::env::var("FLOATING_ISLANDS_RENDER_OPEN").unwrap_or_default().split(',').filter(|k| k.starts_with("tl:")) {
+                for key in std::env::var("FLOATING_ISLANDS_RENDER_OPEN").unwrap_or_default().split(',').filter(|k| k.starts_with("tl:") || k.starts_with("crew:")) {
                     c.lab_perform(Control::Disclose { key: key.into() });
                 }
             }
@@ -562,6 +580,29 @@ fn existing(r: Rc<Render>) {
             r1.sheet(&format!("work-{id}"), &[id.as_str()], None, &[2.0, 2.25, 2.45, 2.65, 2.85, 3.3, 4.2], None);
         }
     });
+    // FLOATING_ISLANDS_RENDER_CHANGE=<viewer island>: its file is rewritten under it (a line added, saved by rename) and
+    // the viewer drawn once it has read the new version by itself, with no mark to click (`<id>-reloaded.png`). Bug note
+    // 2026-12-01T12-45-20, `model::viewer_refresh`.
+    if let Ok(id) = std::env::var("FLOATING_ISLANDS_RENDER_CHANGE") {
+        let r2 = r.clone();
+        sys::after(2.6, move || {
+            let Some(c) = app().ctl(&id) else { println!("render: no island {id}"); return };
+            let Some(path) = c.island().path().map(|p| PathBuf::from(crate::model::island::viewer_path(&p))) else { println!("render: {id} has no file"); return };
+            let before = c.file_viewer().and_then(|v| v.text_prefix(60));
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            let tmp = path.with_extension("render-tmp");
+            let changed = text.replacen("</body>", "<p class=\"new\">A newer version was written while the viewer was open.</p></body>", 1);
+            let _ = std::fs::write(&tmp, if changed == text { format!("A newer version was written while the viewer was open.\n\n{text}") } else { changed });
+            let _ = std::fs::rename(&tmp, &path);
+            c.viewer_file_changed();
+            println!("render: {id} changed, stale after the change: {}", c.file_viewer().is_some_and(|v| v.is_stale()));
+            sys::after(2.0, move || {
+                r2.shot(&format!("{id}-reloaded"), Some(&[id.as_str()]), None);
+                let now = app().ctl(&id).and_then(|c| c.file_viewer()).and_then(|v| v.text_prefix(60));
+                println!("render: {id} text before {before:?}, after the change {now:?}");
+            });
+        });
+    }
     // FLOATING_ISLANDS_RENDER_CLICK=<island>: click its first picture (code, not events) and draw the viewer growing
     // out of it, its motion frozen (FI_LAB_SCRUB) and drawn every 16 ms for 0.64 s (`viewer-open/frame-NNN.png`,
     // cropped to FLOATING_ISLANDS_RENDER_CROP "x,y,w,h" in screen points, y up, else the whole screen), a contact

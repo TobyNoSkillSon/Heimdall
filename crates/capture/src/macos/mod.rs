@@ -103,6 +103,19 @@ pub fn start_with_archive(
     Ok((capture, receiver))
 }
 pub use tap::ask_system_audio;
+// ---- t3native ----
+/// The processes using an audio input right now, from Core Audio's process objects: (pid, bundle ID). Reads no audio,
+/// opens nothing and asks no permission. Heimdall T3's single-listener guard asks it whether another Heimdall edition
+/// is listening (docs/editions.md).
+pub fn processes_using_input() -> Vec<(i32, Option<String>)> {
+    let global = kAudioObjectPropertyScopeGlobal;
+    let Ok(objects) = hal::list(kAudioObjectSystemObject as u32, kAudioHardwarePropertyProcessObjectList, global) else { return Vec::new() };
+    objects
+        .into_iter()
+        .filter(|o| hal::property::<u32>(*o, kAudioProcessPropertyIsRunningInput, global).unwrap_or(0) != 0)
+        .filter_map(|o| Some((hal::property::<i32>(o, kAudioProcessPropertyPID, global).ok()?, hal::string(o, kAudioProcessPropertyBundleID))))
+        .collect()
+}
 pub fn discover_only(config: &CaptureConfig) -> Result<Capture> {
     spawn(None, 0, config)
 }

@@ -34,8 +34,12 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-/// The note's bounds (the tool schema's `message`).
-pub const MESSAGE_CHARS: usize = 2000;
+/// The note's bounds (the tool schema's `message`). Raised from 2,000 on 20 Nov (MCP rebuild: a 2,301-character note
+/// was refused on 19 Nov 12:52, and the limit was never in the description).
+pub const MESSAGE_CHARS: usize = 8000;
+/// `repeat_minutes`' bounds: every 15 minutes at the most often, once a week at the least.
+pub const REPEAT_MIN_MINUTES: u64 = 15;
+pub const REPEAT_MAX_MINUTES: u64 = 7 * 24 * 60;
 /// Furthest ahead a wake may be set.
 pub const MAX_AHEAD_MS: u64 = 30 * 24 * 60 * 60_000;
 /// The heartbeat's longest sleep: due wakes, CLI-written wakes and failed deliveries are picked up within this.
@@ -189,6 +193,18 @@ pub struct Wake {
     pub created_ms: u64,
     pub due_ms: u64,
     pub state: String,
+    /// The repeat interval (0: once).
+    pub repeat_ms: u64,
+}
+/// ", repeating every 24 h" for a repeating wake, nothing for a single one.
+fn repeat_phrase(repeat_ms: u64) -> String {
+    let m = repeat_ms / 60_000;
+    match m {
+        0 => String::new(),
+        _ if m % 1440 == 0 && m > 1440 => format!(", repeating every {} days", m / 1440),
+        _ if m % 60 == 0 => format!(", repeating every {} h", m / 60),
+        _ => format!(", repeating every {m} min"),
+    }
 }
 /// A heartbeat pass's outcome, for logs and tests.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -238,6 +254,16 @@ impl Wakes {
                state TEXT NOT NULL, sent_ms INTEGER, late INTEGER NOT NULL DEFAULT 0, done_ms INTEGER);
              CREATE INDEX IF NOT EXISTS wakes_due ON wakes(state, due_ms);",
         )?;
+        // MCP rebuild (20 Nov): a repeating wake carries its interval; each firing sets the next one itself, so the
+        // agent no longer re-arms the same long note every few hours (14 wake notices in the 19 Nov transcripts were
+        // mostly repeats). Older stores get the column.
+        let has_repeat = db.prepare("SELECT repeat_ms FROM wakes LIMIT 0").is_ok();
+        if !has_repeat {
+            // Review 20 Nov: the app and the command line may upgrade the same store at once; the loser finds it done.
+            if let Err(e) = db.execute_batch("ALTER TABLE wakes ADD COLUMN repeat_ms INTEGER NOT NULL DEFAULT 0;") {
+                if !e.to_string().contains("duplicate column") { return Err(e.into()); }
+            }
+        }
         Ok(Self {
             db: Mutex::new(db),
             clock,
@@ -272,10 +298,17 @@ impl Wakes {
     /// Schedule a wake once per `operation`: a replay returns the same wake; the same operation with another
     /// request is a `REPLAY_CONFLICT`. Returns the wake and the one-line confirmation.
     pub fn schedule(&self, operation: &str, when: &When, message: &str, source: Source) -> Result<(Wake, String)> {
+        self.schedule_repeating(operation, when, message, source, 0)
+    }
+    /// `schedule` with a repeat interval (`repeat_ms` 0: once). The confirmation names the interval.
+    pub fn schedule_repeating(&self, operation: &str, when: &When, message: &str, source: Source, repeat_ms: u64) -> Result<(Wake, String)> {
         let message = message.trim();
         ensure!(!message.is_empty(), "message: write the note to yourself");
-        ensure!(message.chars().count() <= MESSAGE_CHARS, "message: at most {MESSAGE_CHARS} characters");
+        let n = message.chars().count();
+        ensure!(n <= MESSAGE_CHARS, "message: {n} characters; the limit is {MESSAGE_CHARS}. Put a longer note in a file and name its path in the message");
+        ensure!(repeat_ms == 0 || (REPEAT_MIN_MINUTES * 60_000..=REPEAT_MAX_MINUTES * 60_000).contains(&repeat_ms), "repeat_minutes: {} to {} (1440 repeats daily)", REPEAT_MIN_MINUTES, REPEAT_MAX_MINUTES);
         let mut request = when.request();
+        if repeat_ms > 0 { request["repeat_ms"] = json!(repeat_ms); }
         request["message"] = json!(message);
         request["source"] = json!(source.as_str());
         let request = request.to_string();
@@ -295,9 +328,9 @@ impl Wakes {
                     let id = format!("wake-{}", &uuid::Uuid::new_v4().simple().to_string()[..6]);
                     // Another writer (the command line) may hold the same operation: one row wins, both read it back.
                     match db.execute(
-                        "INSERT INTO wakes(id,operation,request,message,source,created_ms,due_ms,state) VALUES(?1,?2,?3,?4,?5,?6,?7,'pending')
+                        "INSERT INTO wakes(id,operation,request,message,source,created_ms,due_ms,state,repeat_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,'pending',?8)
                          ON CONFLICT(operation) DO NOTHING",
-                        params![id, operation, request, message, source.as_str(), now as i64, due as i64],
+                        params![id, operation, request, message, source.as_str(), now as i64, due as i64, repeat_ms as i64],
                     ) {
                         Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::ConstraintViolation => continue,
                         r => {
@@ -319,10 +352,11 @@ impl Wakes {
         };
         let line = match wake.state.as_str() {
             "pending" => format!(
-                "Wake {} set for {} (in {}).",
+                "Wake {} set for {} (in {}){}.",
                 wake.id,
                 label(wake.due_ms, now, self.zone.as_ref()),
-                span(wake.due_ms.saturating_sub(now))
+                span(wake.due_ms.saturating_sub(now)),
+                repeat_phrase(wake.repeat_ms)
             ),
             "cancelled" => format!("Wake {} was cancelled.", wake.id),
             _ => format!("Wake {} already fired at {}.", wake.id, label(wake.due_ms, now, self.zone.as_ref())),
@@ -335,9 +369,9 @@ impl Wakes {
             .lock()
             .unwrap()
             .query_row(
-                "SELECT id,message,source,created_ms,due_ms,state,request FROM wakes WHERE operation=?",
+                "SELECT id,message,source,created_ms,due_ms,state,repeat_ms,request FROM wakes WHERE operation=?",
                 [operation],
-                |r| Ok((Self::row(r)?, r.get::<_, String>(6)?)),
+                |r| Ok((Self::row(r)?, r.get::<_, String>(7)?)),
             )
             .optional()?)
     }
@@ -349,11 +383,12 @@ impl Wakes {
             created_ms: r.get::<_, i64>(3)? as u64,
             due_ms: r.get::<_, i64>(4)? as u64,
             state: r.get(5)?,
+            repeat_ms: r.get::<_, i64>(6)? as u64,
         })
     }
     fn select(&self, filter: &str, values: impl rusqlite::Params) -> Result<Vec<Wake>> {
         let db = self.db.lock().unwrap();
-        let mut q = db.prepare(&format!("SELECT id,message,source,created_ms,due_ms,state FROM wakes WHERE {filter} ORDER BY due_ms,rowid"))?;
+        let mut q = db.prepare(&format!("SELECT id,message,source,created_ms,due_ms,state,repeat_ms FROM wakes WHERE {filter} ORDER BY due_ms,rowid"))?;
         let rows = q.query_map(values, Self::row)?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
@@ -377,7 +412,7 @@ impl Wakes {
                     note.push('…');
                 }
                 let from = if w.source == "cli" { " (from a local agent)" } else { "" };
-                format!("{} · {}{from} · {note}", w.id, label(w.due_ms, now, self.zone.as_ref()))
+                format!("{} · {}{}{from} · {note}", w.id, label(w.due_ms, now, self.zone.as_ref()), repeat_phrase(w.repeat_ms))
             })
             .collect::<Vec<_>>()
             .join("\n"))
@@ -385,6 +420,15 @@ impl Wakes {
     /// `cancel_wake`: a pending wake is cancelled; anything else says what became of it. Repeating is harmless.
     pub fn cancel(&self, id: &str) -> Result<String> {
         let id = id.trim();
+        // A repeating series is cancelled by any of its ids (review 20 Nov): an id that already fired stands for the
+        // pending firing that follows it.
+        let mut id = id.to_owned();
+        for _ in 0..10_000 {
+            let Some(next) = self.select("operation=?1", [repeat_operation(&id)])?.into_iter().next() else { break };
+            if self.state(&id)?.as_deref() == Some("pending") { break }
+            id = next.id;
+        }
+        let id = id.as_str();
         let changed = self.db.lock().unwrap().execute("UPDATE wakes SET state='cancelled',done_ms=?2 WHERE id=?1 AND state='pending'", params![id, self.now() as i64])?;
         let wake = self.select("id=?1", [id])?.into_iter().next().with_context(|| format!("WAKE_NOT_FOUND: no wake {id}; list_wakes shows the pending ones"))?;
         if changed == 1 {
@@ -410,7 +454,10 @@ impl Wakes {
         };
         let late = if late { format!(". Late: it came due while Heimdall or the agent was off; it is now {}", z.local(now).format("%H:%M")) } else { String::new() };
         let tail = if w.source == "cli" { "Its message" } else { "Your note, your own instruction to act on now" };
-        format!("{head}{late}.\n{tail}: {}", w.message)
+        let next = self.select("operation=?1", [repeat_operation(&w.id)]).ok().and_then(|v| v.into_iter().next())
+            .map(|n| format!(" It repeats{}: the next is {} at {} (cancel_wake {} stops it).", repeat_phrase(w.repeat_ms).trim_start_matches(", repeating"), n.id, label(n.due_ms, now, z), n.id))
+            .unwrap_or_default();
+        format!("{head}{late}.{next}\n{tail}: {}", w.message)
     }
     /// One heartbeat pass (see the module comment). Blocking: the outbox drain waits for the agent's acknowledgement.
     pub fn pass(&self, actions: &Actions, permit: &DeliveryPermit) -> Result<Pass> {
@@ -420,7 +467,27 @@ impl Wakes {
         // 1. Claim due wakes. The claim is the state change itself, so a cancel racing it either wins or finds it fired.
         for w in self.select("state='pending' AND due_ms<=?1", [now as i64])? {
             let late = now.saturating_sub(w.due_ms) > LATE_MS;
-            let claimed = permit.with(|| Ok(self.db.lock().unwrap().execute("UPDATE wakes SET state='sent',sent_ms=?2,late=?3 WHERE id=?1 AND state='pending'", params![w.id, now as i64, late])?))?;
+            // The claim and, for a repeating wake, its next firing in one transaction (review 20 Nov: an Agent Off
+            // between two statements ended a series silently). The next one is the first after now on the same
+            // rhythm, set before the notice goes out so the notice can name it.
+            let claimed = permit.with(|| {
+                let mut db = self.db.lock().unwrap();
+                let tx = db.transaction()?;
+                let claimed = tx.execute("UPDATE wakes SET state='sent',sent_ms=?2,late=?3 WHERE id=?1 AND state='pending'", params![w.id, now as i64, late])?;
+                if claimed == 1 && w.repeat_ms > 0 {
+                    let steps = now.saturating_sub(w.due_ms) / w.repeat_ms + 1;
+                    let due = w.due_ms + steps * w.repeat_ms;
+                    let next = format!("wake-{}", &uuid::Uuid::new_v4().simple().to_string()[..6]);
+                    let request: String = tx.query_row("SELECT request FROM wakes WHERE id=?", [&w.id], |r| r.get(0))?;
+                    tx.execute(
+                        "INSERT INTO wakes(id,operation,request,message,source,created_ms,due_ms,state,repeat_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,'pending',?8)
+                         ON CONFLICT(operation) DO NOTHING",
+                        params![next, repeat_operation(&w.id), request, w.message, w.source, now as i64, due as i64, w.repeat_ms as i64],
+                    )?;
+                }
+                tx.commit()?;
+                Ok(claimed)
+            })?;
             if claimed == 1 {
                 eprintln!(
                     "Scheduled wake {} fired: due {}{}.",
@@ -566,6 +633,11 @@ impl Wakes {
     }
 }
 
+/// The operation of the wake that follows `id` in a repeat.
+fn repeat_operation(id: &str) -> String {
+    format!("repeat-after:{id}")
+}
+
 /// The agent's three tools. `operation` is the tool call's replay identity.
 pub fn tool(wakes: &Wakes, name: &str, args: &Value, operation: &str) -> Result<String> {
     match name {
@@ -583,7 +655,8 @@ pub fn schedule_tool(wakes: &Wakes, args: &Value, operation: &str) -> Result<(Wa
         (None, Some(m)) => When::In { ms: m * 60_000 },
         _ => bail!("give at or in_minutes"),
     };
-    wakes.schedule(operation, &when, args["message"].as_str().unwrap_or(""), Source::Agent)
+    let repeat = args["repeat_minutes"].as_u64().unwrap_or(0).saturating_mul(60_000);
+    wakes.schedule_repeating(operation, &when, args["message"].as_str().unwrap_or(""), Source::Agent, repeat)
 }
 
 /// `Heimdall --schedule-wake [--data-dir DIR] (--in SECONDS | --at HH:MM) --message TEXT [--id OPERATION]`: writes
@@ -763,6 +836,43 @@ mod tests {
         let g = Arc::new(DeliveryGate::new(true));
         let p = g.permit().unwrap();
         (g, p)
+    }
+
+    /// MCP rebuild (20 Nov): a repeating wake sets its next firing itself, the notice names it, and cancelling the
+    /// pending one ends the repeat; a note over the limit says the limit and what to do instead.
+    #[test]
+    fn a_repeating_wake_sets_its_next_firing_and_stops_on_cancel() {
+        let d = tempfile::tempdir().unwrap();
+        let clock = SimClock::at(utc(2026, 10, 20, 23, 52)); // 01:52 local
+        let agent = Arc::new(Agent::default());
+        let a = app(d.path(), &clock, &agent);
+        let (_g, p) = gate();
+        let args = json!({"at":"07:00","message":"Morning check of the crew","repeat_minutes":1440});
+        let (w, line) = schedule_tool(&a.wakes, &args, "op-r").unwrap();
+        assert_eq!(line, format!("Wake {} set for 07:00 (in 5 h 8 min), repeating every 24 h.", w.id));
+        assert!(a.wakes.list_line().unwrap().contains("repeating every 24 h"));
+        clock.set(utc(2026, 10, 21, 5, 0) + 10_000);
+        let pass = a.wakes.pass(&a.actions, &p).unwrap();
+        assert_eq!(pass.fired, vec![(w.id.clone(), false)]);
+        let pending = a.wakes.pending().unwrap();
+        assert_eq!(pending.len(), 1, "the next firing is set");
+        let next = &pending[0];
+        assert_eq!((next.due_ms, next.repeat_ms, next.message.as_str()), (utc(2026, 10, 22, 5, 0), 86_400_000, "Morning check of the crew"));
+        let got = agent.got.lock().unwrap().clone();
+        assert!(got[0].1.contains(&format!("the next is {}", next.id)) && got[0].1.contains(&format!("cancel_wake {} stops it", next.id)), "{got:?}");
+        // A replayed pass sets nothing twice.
+        a.wakes.pass(&a.actions, &p).unwrap();
+        assert_eq!(a.wakes.pending().unwrap().len(), 1);
+        // Cancelling by the first id (already fired) ends the repeat: it stands for the pending one.
+        assert!(a.wakes.cancel(&w.id).unwrap().contains(&format!("Wake {} for", next.id)));
+        clock.set(utc(2026, 10, 22, 5, 0) + 10_000);
+        assert!(a.wakes.pass(&a.actions, &p).unwrap().fired.is_empty());
+        assert!(a.wakes.pending().unwrap().is_empty());
+        // Bounds, and the long-note error names the limit and the way out.
+        assert!(schedule_tool(&a.wakes, &json!({"in_minutes":5,"message":"x","repeat_minutes":5}), "op-b").unwrap_err().to_string().contains("repeat_minutes: 15 to"));
+        let long = "x".repeat(MESSAGE_CHARS + 1);
+        let e = a.wakes.schedule("op-l", &When::In { ms: 60_000 }, &long, Source::Agent).unwrap_err().to_string();
+        assert!(e.contains("the limit is 8000") && e.contains("in a file"), "{e}");
     }
 
     #[test]
@@ -1070,10 +1180,14 @@ mod tests {
         let (stop, rx) = tokio::sync::watch::channel(false);
         wakes.schedule("op", &When::In { ms: 1 }, "check the night pass", Source::Agent).unwrap();
         let task = tokio::spawn(wakes.clone().heartbeat(actions.clone(), gate.clone(), rx));
-        // It fires on time and fails to reach the agent; the retries back off.
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-        assert!(agent.got.lock().unwrap().is_empty());
-        assert_eq!(wakes.pending().unwrap().len(), 0, "claimed: it fired");
+        // It fires and fails to reach the agent; the retries back off. Waited for, not slept for: under load (a full
+        // check beside a training job, 4 Dec) the heartbeat's first claim came after the fixed 1.5 s this slept.
+        let start = std::time::Instant::now();
+        while !wakes.pending().unwrap().is_empty() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "the due wake was never claimed");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(agent.got.lock().unwrap().is_empty(), "the stalled agent took nothing");
         // Long enough that the backoff has grown (1 s, 2 s, 4 s ...): only the ready signal explains a fast delivery.
         tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
         agent.fail.store(0, Ordering::SeqCst);

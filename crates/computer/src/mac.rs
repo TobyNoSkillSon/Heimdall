@@ -27,6 +27,9 @@ struct CGSize {
 unsafe extern "C" {
     fn AXIsProcessTrusted() -> bool;
     fn AXUIElementCreateApplication(pid: i32) -> CF;
+    fn AXUIElementCreateSystemWide() -> CF;
+    fn AXUIElementGetPid(element: CF, pid: *mut i32) -> i32;
+    fn AXUIElementIsAttributeSettable(element: CF, key: CF, settable: *mut u8) -> i32;
     fn AXUIElementCopyAttributeValue(element: CF, key: CF, value: *mut CF) -> i32;
     fn AXUIElementCopyMultipleAttributeValues(element: CF, keys: CF, options: u32, values: *mut CF) -> i32;
     fn AXUIElementSetAttributeValue(element: CF, key: CF, value: CF) -> i32;
@@ -43,6 +46,7 @@ unsafe extern "C" {
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     static kCFBooleanTrue: CF;
+    static kCFBooleanFalse: CF;
     static kCFTypeArrayCallBacks: c_void;
     fn CFRelease(value: CF);
     fn CFRetain(value: CF) -> CF;
@@ -178,6 +182,8 @@ pub struct Mac {
     /// of one call can tell the same element from a new one (review 10 Nov: a fresh handle per read let the focused
     /// field skip its window's check and made every menu look newly opened).
     by_hash: RefCell<std::collections::HashMap<usize, Vec<usize>>>,
+    /// Switches this call turned on that go off again when it ends (electron.rs), by pid.
+    web_undo: RefCell<Vec<(i32, Vec<&'static str>)>>,
 }
 
 impl Default for Mac {
@@ -191,7 +197,7 @@ impl Mac {
         let names: Vec<Owned> = ATTRS.iter().map(|a| cfstr(a)).collect();
         let raw: Vec<CF> = names.iter().map(|n| n.0).collect();
         let keys = Owned(unsafe { CFArrayCreate(std::ptr::null(), raw.as_ptr(), raw.len() as isize, &kCFTypeArrayCallBacks) });
-        Mac { elements: RefCell::new(vec![]), keys, apps: RefCell::new(vec![]), by_hash: RefCell::new(Default::default()) }
+        Mac { elements: RefCell::new(vec![]), keys, apps: RefCell::new(vec![]), by_hash: RefCell::new(Default::default()), web_undo: RefCell::new(vec![]) }
     }
     /// Keeps `element` (borrowed: retained here) and returns its handle.
     fn keep(&self, element: CF) -> usize {
@@ -295,6 +301,87 @@ impl Mac {
     }
 }
 
+// ---- Electron and Chromium trees (bug note 2026-11-14T09-06-04; logic in electron.rs) ----
+
+/// Web-area search budget for `ready`: enough to reach Discord's or a browser's web area, cheap on a native window.
+const READY_NODES: usize = 400;
+const READY_DEPTH: usize = 30;
+
+/// An app's bundle id and the names in its `Contents/Frameworks`.
+fn bundle(pid: i32) -> (String, Vec<String>) {
+    let (id, path) = objc2::rc::autoreleasepool(|_| {
+        use objc2_app_kit::NSRunningApplication;
+        let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid);
+        let id = app.as_ref().and_then(|a| a.bundleIdentifier()).map(|b| b.to_string()).unwrap_or_default();
+        let path = app.as_ref().and_then(|a| a.bundleURL()).and_then(|u| u.path()).map(|p| p.to_string());
+        (id, path)
+    });
+    (id, path.map(|p| frameworks(&p)).unwrap_or_default())
+}
+fn frameworks(bundle_path: &str) -> Vec<String> {
+    std::fs::read_dir(std::path::Path::new(bundle_path).join("Contents/Frameworks"))
+        .map(|d| d.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect())
+        .unwrap_or_default()
+}
+
+impl Mac {
+    /// Switches an Electron or Chromium app's tree on before a walk; native apps are left alone.
+    fn prepare_web(&self, pid: i32) {
+        let (id, frameworks) = bundle(pid);
+        let kind = crate::electron::kind(&id, &frameworks);
+        let out = crate::electron::prepare(self, crate::electron::cache(), pid, &id, kind);
+        if !out.undo.is_empty() {
+            self.web_undo.borrow_mut().push((pid, out.undo));
+        }
+    }
+    fn app_ref(&self, pid: i32) -> Option<CF> {
+        self.element(self.app_element(pid).ok()?).ok()
+    }
+}
+impl Drop for Mac {
+    fn drop(&mut self) {
+        for (pid, undo) in self.web_undo.take() {
+            crate::electron::finish(self, pid, &undo);
+        }
+    }
+}
+impl crate::electron::Switches for Mac {
+    fn get(&self, pid: i32, name: &str) -> Option<bool> {
+        copy_attr(self.app_ref(pid)?, name).and_then(|v| boolean(v.0))
+    }
+    fn set(&self, pid: i32, name: &str, on: bool) -> bool {
+        let Some(app) = self.app_ref(pid) else { return false };
+        let k = cfstr(name);
+        unsafe { AXUIElementSetAttributeValue(app, k.0, if on { kCFBooleanTrue } else { kCFBooleanFalse }) == 0 }
+    }
+    fn ready(&self, pid: i32) -> bool {
+        fn children(element: CF) -> Option<Owned> {
+            copy_attr(element, "AXChildren").filter(|c| unsafe { CFGetTypeID(c.0) == CFArrayGetTypeID() && CFArrayGetCount(c.0) > 0 })
+        }
+        fn go(element: CF, depth: usize, seen: &mut usize) -> bool {
+            if depth > READY_DEPTH || *seen >= READY_NODES {
+                return false;
+            }
+            *seen += 1;
+            let role = copy_attr(element, "AXRole").and_then(|v| string(v.0)).unwrap_or_default();
+            if role == "AXMenuBar" || role == "AXExtrasMenuBar" {
+                return false;
+            }
+            let Some(kids) = children(element) else { return false };
+            if role == "AXWebArea" {
+                return true;
+            }
+            (0..unsafe { CFArrayGetCount(kids.0) }).any(|i| go(unsafe { CFArrayGetValueAtIndex(kids.0, i) }, depth + 1, seen))
+        }
+        let Some(app) = self.app_ref(pid) else { return false };
+        let mut seen = 0;
+        go(app, 0, &mut seen)
+    }
+    fn sleep(&self, d: Duration) {
+        std::thread::sleep(d);
+    }
+}
+
 impl Backend for Mac {
     fn trusted(&self) -> bool {
         trusted()
@@ -320,22 +407,31 @@ impl Backend for Mac {
     fn snapshot(&self, pid: i32) -> Result<Snapshot> {
         let h = self.app_element(pid)?;
         let app = self.element(h)?;
-        // Chromium and Electron apps (Discord, Slack, browsers) build their web content's tree only when asked; this is
-        // the switch Electron documents for assistive apps. The first read after it can be thin, so wait once.
-        let manual = cfstr("AXManualAccessibility");
-        let mut was: CF = std::ptr::null();
-        let had = unsafe { AXUIElementCopyAttributeValue(app, manual.0, &mut was) } == 0 && boolean(was).unwrap_or(false);
-        if !was.is_null() {
-            unsafe { CFRelease(was) };
-        }
-        if !had && unsafe { AXUIElementSetAttributeValue(app, manual.0, kCFBooleanTrue) } == 0 {
-            std::thread::sleep(Duration::from_millis(400));
-        }
+        // Electron and Chromium apps build their web content's tree only when asked (electron.rs).
+        self.prepare_web(pid);
         let mut budget = (0usize, Instant::now() + WALK_TIME, false);
-        match self.walk(app, 0, &mut budget) {
-            Some(root) => Ok(Snapshot { root, truncated: budget.2 }),
-            None => bail!("AX_FAILED: process {pid} did not answer Accessibility (it may be busy or not support it); try once more"),
+        let Some(mut root) = self.walk(app, 0, &mut budget) else {
+            bail!("AX_FAILED: process {pid} did not answer Accessibility (it may be busy or not support it); try once more")
+        };
+        // An app's windows on another Space (a full-screen app on its own Space, as Discord was at 09:06 on 14 Nov) are
+        // not among its children, so a find saw only its menu bar. Asking for its main and focused window hands them
+        // over; walk any not already read.
+        for key in ["AXMainWindow", "AXFocusedWindow"] {
+            let k = cfstr(key);
+            let mut v: CF = std::ptr::null();
+            if unsafe { AXUIElementCopyAttributeValue(app, k.0, &mut v) } != 0 || v.is_null() {
+                continue;
+            }
+            let window = Owned(v);
+            let handle = self.keep(window.0);
+            if root.children.iter().any(|c| c.handle == handle) {
+                continue;
+            }
+            if let Some(node) = self.walk(window.0, 1, &mut budget) {
+                root.children.push(node);
+            }
         }
+        Ok(Snapshot { root, truncated: budget.2 })
     }
     fn actions(&self, handle: usize) -> Vec<String> {
         let Ok(el) = self.element(handle) else { return vec![] };
@@ -384,12 +480,17 @@ impl Backend for Mac {
     }
     fn focused(&self, pid: i32) -> Option<Node> {
         let app = self.element(self.app_element(pid).ok()?).ok()?;
-        let k = cfstr("AXFocusedUIElement");
-        let mut v: CF = std::ptr::null();
-        if unsafe { AXUIElementCopyAttributeValue(app, k.0, &mut v) } != 0 || v.is_null() {
-            return None;
-        }
-        let v = Owned(v);
+        // Electron sometimes answers the focus only system-wide; that answer counts only when it is this app's.
+        let v = copy_attr(app, "AXFocusedUIElement").or_else(|| {
+            let system = Owned(unsafe { AXUIElementCreateSystemWide() });
+            if system.0.is_null() {
+                return None;
+            }
+            unsafe { AXUIElementSetMessagingTimeout(system.0, MESSAGE_TIMEOUT_S) };
+            let e = copy_attr(system.0, "AXFocusedUIElement")?;
+            let mut owner = 0;
+            (unsafe { AXUIElementGetPid(e.0, &mut owner) } == 0 && owner == pid).then_some(e)
+        })?;
         let (mut node, _) = self.read(v.0)?;
         node.handle = self.keep(v.0);
         Some(node)
@@ -413,5 +514,240 @@ impl Backend for Mac {
     }
     fn settle(&self, millis: u64) {
         std::thread::sleep(Duration::from_millis(millis));
+    }
+    fn press_return(&self, pid: i32) -> Result<()> {
+        use crate::caret::Caret;
+        crate::caret::MacCaret::default().press_return(crate::caret::Post::Pid(pid))
+    }
+}
+
+// ---- the focused field for a paste at the caret (caret.rs) ----
+
+/// Chromium-family browsers by bundle id prefix (Electron apps are found by their framework).
+const CHROMIUM: [&str; 10] = [
+    "com.google.chrome", "org.chromium.", "com.citrolabs.ego", "com.brave.browser", "com.microsoft.edgemac",
+    "com.vivaldi.", "com.operasoftware.", "company.thebrowser.", "com.thebrowser.", "ru.yandex.desktop.yandex-browser",
+];
+
+/// What has keyboard focus, through Accessibility, for one write at the caret. Keeps the focused element (retained)
+/// to read it back after the paste. A Chromium switch it turned on (`AXManualAccessibility`, `AXEnhancedUserInterface`,
+/// each only when it read off before) is turned off again when the write ends (review 17 Nov).
+#[derive(Default)]
+pub struct MacField {
+    element: Option<Owned>,
+    /// App elements and the switches this write turned on, turned off again on drop.
+    switched: Vec<(Owned, &'static str)>,
+    /// A read-back took near its message timeout: the app is busy (no second paste then).
+    slow: bool,
+    /// The frontmost app at the focus check (its focused window's title goes in the log).
+    front_pid: i32,
+}
+impl Drop for MacField {
+    fn drop(&mut self) {
+        for (app, name) in &self.switched {
+            let k = cfstr(name);
+            unsafe { AXUIElementSetAttributeValue(app.0, k.0, kCFBooleanFalse) };
+        }
+    }
+}
+/// The whole focus check's budget: a hung app never holds the write lock for long (review 17 Nov).
+const FOCUS_BUDGET: Duration = Duration::from_secs(2);
+/// A read-back this slow means the app is busy.
+const SLOW_READ: Duration = Duration::from_millis(400);
+fn app_info(pid: i32) -> crate::caret::App {
+    objc2::rc::autoreleasepool(|_| {
+        use objc2_app_kit::NSRunningApplication;
+        let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid);
+        crate::caret::App {
+            pid,
+            name: app.as_ref().and_then(|a| a.localizedName()).map(|n| n.to_string()).unwrap_or_default(),
+            bundle_id: app.as_ref().and_then(|a| a.bundleIdentifier()).map(|b| b.to_string()).unwrap_or_default(),
+        }
+    })
+}
+fn frontmost() -> (crate::caret::App, Option<String>) {
+    objc2::rc::autoreleasepool(|_| {
+        use objc2_app_kit::NSWorkspace;
+        let Some(a) = NSWorkspace::sharedWorkspace().frontmostApplication() else { return (Default::default(), None) };
+        let path = a.bundleURL().and_then(|u| u.path()).map(|p| p.to_string());
+        (
+            crate::caret::App {
+                pid: a.processIdentifier(),
+                name: a.localizedName().map(|n| n.to_string()).unwrap_or_default(),
+                bundle_id: a.bundleIdentifier().map(|b| b.to_string()).unwrap_or_default(),
+            },
+            path,
+        )
+    })
+}
+/// A Chromium browser or an Electron app: its web contents' tree exists only when an assistive app asks for it.
+fn chromium(bundle_id: &str, path: Option<&str>) -> bool {
+    let id = bundle_id.to_ascii_lowercase();
+    CHROMIUM.iter().any(|p| id.starts_with(p))
+        || path.is_some_and(|p| std::path::Path::new(p).join("Contents/Frameworks/Electron Framework.framework").exists())
+        || crate::electron::kind(bundle_id, &[]) != crate::electron::Kind::Native
+}
+fn copy_attr(element: CF, name: &str) -> Option<Owned> {
+    let k = cfstr(name);
+    let mut v: CF = std::ptr::null();
+    (unsafe { AXUIElementCopyAttributeValue(element, k.0, &mut v) } == 0 && !v.is_null()).then(|| Owned(v))
+}
+fn settable(element: CF, name: &str) -> bool {
+    let k = cfstr(name);
+    let mut b = 0u8;
+    unsafe { AXUIElementIsAttributeSettable(element, k.0, &mut b) == 0 && b != 0 }
+}
+impl MacField {
+    /// The focused element system-wide, else the frontmost app's own (Electron sometimes answers only the latter).
+    fn focused_element(front: i32) -> Option<Owned> {
+        let system = Owned(unsafe { AXUIElementCreateSystemWide() });
+        if !system.0.is_null() {
+            unsafe { AXUIElementSetMessagingTimeout(system.0, MESSAGE_TIMEOUT_S) };
+            if let Some(e) = copy_attr(system.0, "AXFocusedUIElement") {
+                return Some(e);
+            }
+        }
+        let app = Owned(unsafe { AXUIElementCreateApplication(front) });
+        if app.0.is_null() {
+            return None;
+        }
+        unsafe { AXUIElementSetMessagingTimeout(app.0, MESSAGE_TIMEOUT_S) };
+        copy_attr(app.0, "AXFocusedUIElement")
+    }
+    fn describe(element: CF) -> crate::caret::Focused {
+        unsafe { AXUIElementSetMessagingTimeout(element, MESSAGE_TIMEOUT_S) };
+        let mut pid = 0;
+        unsafe { AXUIElementGetPid(element, &mut pid) };
+        let text = |name: &str| copy_attr(element, name).and_then(|v| string(v.0)).unwrap_or_default();
+        let role = text("AXRole");
+        // No role: the app did not answer (or the element is gone); ask nothing more of it.
+        if role.is_empty() {
+            return crate::caret::Focused { owner: app_info(pid), ..Default::default() };
+        }
+        let subrole = text("AXSubrole");
+        let editable_ancestor = copy_attr(element, "AXEditableAncestor").is_some();
+        let editable = crate::caret::editable(&role, &subrole, settable(element, "AXValue"), editable_ancestor);
+        crate::caret::Focused { owner: app_info(pid), value: Self::value(element, &subrole), role, subrole, editable }
+    }
+    /// A field's text; never a password field's.
+    fn value(element: CF, subrole: &str) -> Option<String> {
+        if subrole == "AXSecureTextField" {
+            return None;
+        }
+        copy_attr(element, "AXValue").and_then(|v| string(v.0))
+    }
+}
+impl crate::caret::Field for MacField {
+    fn focus(&mut self) -> crate::caret::Focus {
+        let deadline = Instant::now() + FOCUS_BUDGET;
+        let (front, path) = frontmost();
+        self.front_pid = front.pid;
+        let web = chromium(&front.bundle_id, path.as_deref());
+        let app = Owned(unsafe { AXUIElementCreateApplication(front.pid) });
+        // Turns `name` on when it reads off; remembered to turn off again. Some(true) when it is on now.
+        let mut switch_on = |name: &'static str| -> bool {
+            if app.0.is_null() {
+                return false;
+            }
+            if copy_attr(app.0, name).and_then(|v| boolean(v.0)).unwrap_or(false) {
+                return true;
+            }
+            let k = cfstr(name);
+            let ok = unsafe { AXUIElementSetAttributeValue(app.0, k.0, kCFBooleanTrue) } == 0;
+            if ok {
+                self.switched.push((Owned(unsafe { CFRetain(app.0) }), name));
+            }
+            ok
+        };
+        if !app.0.is_null() {
+            unsafe { AXUIElementSetMessagingTimeout(app.0, MESSAGE_TIMEOUT_S) };
+        }
+        let manual = web && switch_on("AXManualAccessibility");
+        let look = || Self::focused_element(front.pid).map(|e| { let f = Self::describe(e.0); (e, f) });
+        let editable = |found: &Option<(Owned, crate::caret::Focused)>| found.as_ref().is_some_and(|(_, f)| f.editable);
+        let mut found = look();
+        // A tree switched on just now is built over the next moments: look again a few times, within the budget.
+        let mut tries = 0;
+        while web && tries < 4 && !editable(&found) && Instant::now() + Duration::from_millis(100) < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+            found = look();
+            tries += 1;
+        }
+        // Older Chromium answers only the enhanced switch (VoiceOver's); on for this write, off again afterwards.
+        if web && !manual && !editable(&found) && Instant::now() < deadline && switch_on("AXEnhancedUserInterface") {
+            for _ in 0..4 {
+                if Instant::now() + Duration::from_millis(100) >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                found = look();
+                if editable(&found) {
+                    break;
+                }
+            }
+        }
+        let unanswered = Instant::now() >= deadline && found.as_ref().is_none_or(|(_, f)| f.role.is_empty());
+        // The element itself is kept to read back after the paste.
+        let found = found.map(|(e, f)| {
+            self.element = Some(e);
+            f
+        });
+        crate::caret::Focus { front, element: found, unanswered }
+    }
+    fn value_now(&mut self) -> Option<String> {
+        let e = self.element.as_ref()?;
+        let k = cfstr("AXSubrole");
+        let mut v: CF = std::ptr::null();
+        let subrole = if unsafe { AXUIElementCopyAttributeValue(e.0, k.0, &mut v) } == 0 && !v.is_null() {
+            let v = Owned(v);
+            string(v.0).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let started = Instant::now();
+        let value = Self::value(e.0, &subrole);
+        self.slow |= started.elapsed() >= SLOW_READ;
+        value
+    }
+    fn slow(&self) -> bool {
+        self.slow
+    }
+    fn still_focused(&mut self) -> bool {
+        let Some(e) = self.element.as_ref() else { return false };
+        let (front, _) = frontmost();
+        Self::focused_element(front.pid).is_some_and(|now| unsafe { CFEqual(now.0, e.0) })
+    }
+    fn trusted(&self) -> bool {
+        trusted()
+    }
+    fn prefer_hid(&self) -> bool {
+        std::env::var("HEIMDALL_CARET_POST").is_ok_and(|v| v.eq_ignore_ascii_case("hid"))
+    }
+    fn window_title(&mut self) -> Option<String> {
+        if self.front_pid <= 0 {
+            return None;
+        }
+        let app = Owned(unsafe { AXUIElementCreateApplication(self.front_pid) });
+        if app.0.is_null() {
+            return None;
+        }
+        unsafe { AXUIElementSetMessagingTimeout(app.0, MESSAGE_TIMEOUT_S) };
+        let window = copy_attr(app.0, "AXFocusedWindow")?;
+        unsafe { AXUIElementSetMessagingTimeout(window.0, MESSAGE_TIMEOUT_S) };
+        copy_attr(window.0, "AXTitle").and_then(|t| string(t.0))
+    }
+    fn selected_text_settable(&mut self) -> bool {
+        self.element.as_ref().is_some_and(|e| settable(e.0, "AXSelectedText"))
+    }
+    fn set_selected_text(&mut self, text: &str) -> Result<()> {
+        let Some(e) = self.element.as_ref() else { bail!("no focused element") };
+        let (k, v) = (cfstr("AXSelectedText"), cfstr(text));
+        if v.0.is_null() {
+            bail!("the text could not be made a CFString");
+        }
+        match unsafe { AXUIElementSetAttributeValue(e.0, k.0, v.0) } {
+            0 => Ok(()),
+            code => bail!("AXSelectedText set refused ({code})"),
+        }
     }
 }

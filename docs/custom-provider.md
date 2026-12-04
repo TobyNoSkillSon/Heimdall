@@ -1,0 +1,89 @@
+# The Custom provider: any OpenAI-compatible endpoint
+
+One Custom provider takes any server that speaks the OpenAI chat-completions API: a hosted gateway, a self-hosted
+model, or a local server on this Mac. You paste its base URL and, if it needs one, its API key. Its models then serve
+the main agent and the background tasks alike.
+
+Read this when: you add or change the Custom provider, debug a custom endpoint that does not show up, or want to know
+where its key goes.
+Code: `crates/app/src/custom_opencode.rs` (the relay-only app: Heimdall T3 and the public edition from 0.2), `crates/agent/src/provider.rs` (`CUSTOM`, the Keychain),
+`crates/emergency-cli/src/harness.rs` (OpenCode's MCP entry), `crates/ui/src/mac/t3native_menu.rs` (the menu row).
+
+## How each edition runs it
+
+| Edition | Main agent | Background tasks |
+|---|---|---|
+| Heimdall T3 (`t3native`) and the public edition from 0.2 (`public` + `relay-only`) | OpenCode in T3 Code: pick `heimdall-custom/<model>` in Agent and Model | OpenCode in T3 Code: pick it in Background Tasks ▸ Model |
+| Personal, public as alpha.2 (Pi) | Pi, directly ([models.md](models.md), `openai-compatible`) | `background_call`, directly ([background-call.md](background-call.md)) |
+
+In the relay-only app (`custom_opencode::ROUTED`) the agent is a T3 Code thread and the background jobs are short T3 threads, so the endpoint reaches
+both through OpenCode, which T3 Code runs as one of its providers. Nothing in OpenCode or T3 Code has to be set by hand.
+
+## Connect (the relay-only app)
+
+Agent and Model ▸ Custom Provider… opens the connect panel: the base URL (for example `https://api.example.com/v1` or
+`http://localhost:8080/v1`) and an optional key. Connect then:
+
+1. Checks the URL: `https://`, or plain `http://` only for this Mac (`localhost`, `127.0.0.0/8`, `::1`). A URL with a
+   user, password, query or fragment is refused, so it can never carry a secret.
+2. Lists the models: `GET <base>/models`, the key as a bearer token. At most 250 are kept.
+3. Tests: one chat completion (`POST <base>/chat/completions`, a few tokens, no stream) on the first listed model that
+   is not an embedding, speech or image model. If the key is refused, the account has a problem, or the server is
+   unreachable or down, Connect stops and nothing is written. If only that one model refuses, Connect goes on and
+   logs it.
+4. Keeps the URL and key in the login Keychain (provider `openai-compatible`), the same way as every provider key.
+5. Finds OpenCode. It looks in T3's configured path first, then `~/.opencode/bin`, Homebrew, `~/.local/bin` and
+   `PATH`. If OpenCode is missing, Heimdall runs OpenCode's own installer (`https://opencode.ai/install`,
+   `--no-modify-path`), which installs it to `~/.opencode/bin/opencode`. `opencode --version` gives its generation.
+6. Writes the key to `~/.config/opencode/heimdall-custom-key` (mode 0600), and adds one provider, `heimdall-custom`, to
+   `~/.config/opencode/opencode.json[c]`, keeping everything else in the file. The provider's key is read from that
+   file (`{file:…}`); the settings file never holds the key. If the settings file has comments, it is backed up to
+   `<data>/harness-backups` first, then written back as plain JSON.
+   - OpenCode 2: `providers.heimdall-custom` with `package: "@opencode/ai/providers/openai-compatible"` and
+     `settings: {baseURL, apiKey}`.
+   - OpenCode 1: `provider.heimdall-custom` with `npm: "@ai-sdk/openai-compatible"` and `options: {baseURL, apiKey}`.
+     OpenCode 2 also reads this shape.
+7. Turns on T3 Code's OpenCode instance in `~/.t3/userdata/settings.json` (`providerInstances.opencode`,
+   `enabled: true`, `config.binaryPath`), leaving every other instance and setting alone. T3 Code reloads that file by
+   itself, and leaves OpenCode off until something turns it on.
+8. On OpenCode 2, runs `opencode reload`, so a running server reads the new provider.
+
+T3 Code then lists the models as `heimdall-custom/<model>` under OpenCode. They appear in Agent and Model and in
+Background Tasks ▸ Model like any other T3 model. Connecting never switches either one by itself.
+
+A relay running on OpenCode needs Heimdall's MCP entry in OpenCode's settings. OpenCode is one of the harnesses Setup's
+Connect T3 Code step writes (`harness::MCP_HARNESSES`), and the relay writes it before it moves there. OpenCode's MCP
+sessions do not name their T3 thread, so the relay binds with a one-time token, as it does on Codex and Grok.
+
+Disconnect removes the provider from OpenCode's settings, deletes the key file and clears the Keychain items. T3's
+OpenCode instance stays on.
+
+## Failures
+
+Failures use Heimdall's background failure kinds (`background_gate::Fault`):
+
+| What happened | Kind | Panel says |
+|---|---|---|
+| DNS failure, offline, no route to the host | `Offline` | Can't reach the host: check the network |
+| Refused or reset connection, timeout, 5xx | `Down` | The host did not answer, or is down or busy |
+| 401, or the key named as invalid | `Gone(SignIn)` | The host refused the key |
+| 402, or billing words | `Gone(Billing)` | The account's payment or plan needs attention |
+| 429, quota or rate-limit words | `Spent` | Out of quota or rate-limited |
+| Another 4xx (a model that does not exist) | none | The server's own message |
+
+A network drop (`agent::net::is_network_drop`) is never an account failure, whatever else its text says.
+
+## The key
+
+The key exists in two places: the Keychain, and the 0600 file OpenCode reads. It never appears in a log line, an
+error, OpenCode's settings or T3's settings. If a server echoes the key back in an error, Heimdall replaces it with
+`[key]` before showing or logging the message. The tests in `custom_opencode_tests.rs` check each of these.
+
+## Not covered yet
+
+- Setup has no Custom tile in Heimdall T3 (its steps have no Providers page). The menu row is the way in until the
+  Setup redo.
+- OpenCode 1 has no `opencode reload`. A server T3 already runs picks up a changed model list only after T3 restarts
+  that instance.
+- Background calls send T3 an effort option. OpenCode models may list no efforts, and whether T3 ignores the option
+  there is untested.

@@ -43,7 +43,18 @@ impl Original {
 }
 /// One choice on the recovery card.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub enum Pick { Route(Route), Local { model: String }, Wait }
+pub enum Pick {
+    Route(Route), Local { model: String }, Wait,
+    /// ---- t3native ---- An outage card's own (`emergency_outage.rs`): sign in to an account again, the next choices,
+    /// a new check, and the end of a sign-in.
+    #[cfg(feature = "relay-only")] SignIn(Route),
+    #[cfg(feature = "relay-only")] More,
+    #[cfg(feature = "relay-only")] Recheck,
+    #[cfg(feature = "relay-only")] Cancel,
+    /// A move that waits for live work: stop that work, or back to the choices.
+    #[cfg(feature = "relay-only")] Force,
+    #[cfg(feature = "relay-only")] Others,
+}
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Choice { pub label: String, pub description: Option<String>, pub pick: Pick }
 /// The open recovery card: its id, when the search starts by itself, its choices, and the search order.
@@ -106,8 +117,7 @@ pub fn choices(order: &[Harness], failed_driver: Option<&str>, quotas: &Quotas, 
         let note = if l.ready { "on this Mac".to_owned() } else { l.download_bytes.map_or_else(|| "downloads first".to_owned(), |b| format!("{} download first", crate::emergency_local::size_text(b))) };
         out.push(Choice { label: bounded(&format!("Local · {}", l.label)), description: Some(note), pick: Pick::Local { model: l.model } });
     }
-    let wait = format!("Wait for {}", original.label());
-    out.push(Choice { label: bounded(&wait), description: back_ms.map(|t| format!("back at {}", clock(t))), pick: Pick::Wait });
+    out.push(Choice { label: wait_label(original), description: back_ms.map(|t| format!("back at {}", clock(t))), pick: Pick::Wait });
     out
 }
 fn bounded_description(s: &str) -> String { s.chars().take(agent::mcp_contract::DESCRIPTION_CHARS).collect() }
@@ -121,7 +131,7 @@ pub fn card(request_id: &str, why: &str, choices: &[Choice], until_ms: u64) -> A
         kind: NoticeKind::Warning,
         action: Some(NoticeAction::Ask {
             request_id: request_id.into(),
-            questions: vec![AskQuestion { id: "q1".into(), header: None, text: question, multi_select: false, allow_other: false, field: None,
+            questions: vec![AskQuestion { id: "q1".into(), header: None, text: question, multi_select: false, allow_other: false, context: None, field: None,
                 options: choices.iter().map(|c| AskOption { label: c.label.clone(), description: c.description.clone(), grant: vec![] }).collect() }],
             expires_ms: until_ms,
             countdown: true,
@@ -130,6 +140,24 @@ pub fn card(request_id: &str, why: &str, choices: &[Choice], until_ms: u64) -> A
         expires_ms: None,
         detail: None,
     }
+}
+/// "Wait for Claude · Opus 5.5".
+pub fn wait_label(original: &Original) -> String { bounded(&format!("Wait for {}", original.label())) }
+/// ---- t3native ---- A label cut to what a card's option holds.
+#[cfg(feature = "relay-only")]
+pub fn short_label(s: &str) -> String { bounded(s) }
+/// ---- t3native ---- A recovery card with no countdown: it stays until it is answered or replaced. `context`: its
+/// one quiet line (what to do).
+#[cfg(feature = "relay-only")]
+pub fn standing_card(request_id: &str, text: &str, context: Option<&str>, choices: &[Choice], until_ms: u64) -> AgentNotice {
+    let mut c = card(request_id, text, choices, until_ms);
+    c.text = bounded_question(text);
+    if let Some(NoticeAction::Ask { questions, countdown, .. }) = c.action.as_mut() {
+        *countdown = false;
+        questions[0].text = c.text.clone();
+        questions[0].context = context.map(|x| x.chars().take(agent::mcp_contract::CONTEXT_CHARS).collect());
+    }
+    c
 }
 fn bounded_question(s: &str) -> String { s.chars().take(agent::mcp_contract::QUESTION_CHARS).collect() }
 /// The return question's two answers.
@@ -144,7 +172,7 @@ pub fn return_card(request_id: &str, original: &Original, current: &Route, now_m
         kind: NoticeKind::Info,
         action: Some(NoticeAction::Ask {
             request_id: request_id.into(),
-            questions: vec![AskQuestion { id: "q1".into(), header: None, text: question, multi_select: false, allow_other: false, field: None,
+            questions: vec![AskQuestion { id: "q1".into(), header: None, text: question, multi_select: false, allow_other: false, context: None, field: None,
                 options: vec![AskOption::label(&back_label(original)), AskOption::label(&stay_label(current))] }],
             expires_ms: now_ms + RETURN_MS,
             countdown: false,
@@ -192,6 +220,12 @@ pub fn card_notice(original: &Original, quota: bool, back: Option<&str>, any_rou
 /// What Heimdall says once a switch took over: "Switched to Opus 5.5 on Claude code 2."
 pub fn switched_line(r: &Route) -> String { format!("Switched to {}.", spoken_route(r)) }
 
+/// ---- composer (bug note 2026-11-28T05-33-41) ---- The island's notice once the relay moved in place: T3 keeps a model
+/// picked in its own window per thread (a held pick waits for the next message typed there, `composerDraftStore` in
+/// T3's web client), no T3 API reads or clears it, so that window can go on showing the old model and a message typed
+/// there would hand the thread back to it.
+pub fn composer_may_lag(r: &Route) -> String { format!("Now on {} · T3's picker may still show the old model", r.label()) }
+
 /// What Heimdall says aloud with the return card.
 pub fn return_line(original: &Original) -> String {
     format!("{} works again. Do you want to go back to it, or stay where we are?", match original {
@@ -204,6 +238,13 @@ pub fn return_line(original: &Original) -> String {
 mod tests {
     use super::*;
     use agent::routing::{Quota, Window};
+
+    /// Bug note 2026-11-28T05-33-41: the relay moved, T3's window may still show the model picked there before.
+    #[test]
+    fn the_composer_notice_names_where_the_relay_now_runs() {
+        let r = Route::from(&h("claudeAgent_2", "Claude code 2", "claude-fable-5-2"));
+        assert_eq!(composer_may_lag(&r), "Now on Claude code 2 · Fable 5.2 · T3's picker may still show the old model");
+    }
 
     fn h(instance: &str, name: &str, model: &str) -> Harness { Harness { instance: instance.into(), driver: "claudeAgent".into(), name: name.into(), model: model.into() } }
 

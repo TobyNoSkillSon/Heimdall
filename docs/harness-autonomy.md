@@ -92,6 +92,29 @@ A harness that is not installed is skipped.
 - Codex, OpenCode and Grok are checked against their config files only (`harness_autonomy_tests.rs`); no live
   session of theirs is tested.
 
+## Heimdall's MCP server in every harness
+
+Every harness T3 runs reaches Heimdall through one stdio MCP server, the bundled `heimdall-emergency [--data-dir D]
+mcp` ("the only tool that the new thread would need to connect to, make sure that he has access to, is
+the Heimdall MCP"). The same pass writes it, with the installed CLI's path, so a moved or updated app fixes itself at
+the next start. `--data-dir` is left out when the data folder is Heimdall's default, as `heimdall-emergency mcp install`
+does. A lab build, a test or a CLI run outside the bundle writes no MCP entry (`Setup::mcp` is None).
+
+| Harness | Entry |
+|---|---|
+| Claude Code, every `.claude.json` (`$HOME/.claude.json`, each `$HOME/.claude-*`, a T3 instance's `homePath`) | `mcpServers.heimdall = {"type":"stdio","command":"<cli>","args":[…,"mcp"],"env":{}}`, the `mcp install` entry |
+| Codex (`config.toml`) | `[mcp_servers.heimdall]` `command = "<cli>"`, `args = [ …, "mcp"]`, `env_vars = ["T3CODE_THREAD_ID"]` (Codex gives stdio servers a cleaned environment; the server needs T3's thread id); `enabled = true` only over an `enabled = false` |
+| Grok (`config.toml`) | `[mcp_servers.heimdall]` `command = "<cli>"`, `args = [ …, "mcp"]`, `enabled = true` (the shape `grok mcp add` writes) |
+| OpenCode (`opencode.json`) | `mcp.heimdall = {"type":"local","command":["<cli>", …,"mcp"],"enabled":true}` |
+
+- Only Heimdall's entry is touched; every other server, an entry's other keys (`startup_timeout_sec`) and its
+  sub-tables (`[mcp_servers.heimdall.env]`) stay. A file is written only when the entry differs; TOML layout (a
+  multi-line `args`, a trailing comma, a comment) is not a difference, which matters for `~/.claude.json`, which
+  Claude rewrites all the time. The entry is set on the file as it is at the moment of writing.
+- Drift reads `Heimdall's MCP entry missing` or `… old`; Setup's step shows such a harness as "Asks first".
+- A Codex or Grok entry written as an inline table under `[mcp_servers]` or as dotted keys is left alone with an error
+  line: a second definition would break the whole file.
+
 Why both hooks: Claude's `bypassPermissions` still asks for a critical-path `rm` and for any command its parser cannot
 trace (here-documents, `cd` then `rm`, `$VAR/*`, `bash -c`). Under T3 that becomes a card nobody can click; the
 `PermissionRequest` hook answers it first.
@@ -130,8 +153,30 @@ answer the hooks give is logged in `<data>/logs/approvals.log`.
 A `mv` of something outside the allowed areas into a temporary folder or `$HOME/.Trash` counts as a delete, and so
 does deleting, later in the same line, what such a `mv` moved. Moving it into the home folder passes.
 
-The personal edition adds a few narrow exceptions and click-granted deletes of its own (`grants.rs`;
-`grants::ENABLED` is false in the public edition, and `heimdall-emergency grants status` prints `grants: off`).
+The personal edition adds a few narrow exceptions of its own. Click-granted deletes (`grants.rs`) are in every edition
+since 4 Dec (`heimdall-emergency grants status` prints `grants: on`); the public `ask` schema leaves out the transcript
+prune's grant, which checks copies in one user's own archive.
+One clicked option grants at most 64 exact paths (`grants::MAX_PATHS`): up to 8 drawn whole, the rest as batches of
+siblings in one narrow folder (`grants::grant_batch`). An `ask` option may name that folder (`grant.folder`) and give
+the paths as names inside it; the folder is never a home, top-level or protected folder (`grants::batch_folder`), every
+path must lie right inside it, and the grant still covers exactly the listed paths, once each, for 30 minutes. The
+card shows the count and size, the folder once and the names under it, scrolling inside the option's well.
+
+### A launch agent on a card (bug note 2026-11-30T15-01-46)
+
+The user clicked "Remove it" on a card about Agon's idle Ghidra launch agent and the deny list still refused the bootout:
+no grant could name one. An option's `grant.launchAgent {label, plist, thread?}` now does, exactly (`grants::LaunchAgent`):
+
+- one of the user's own launch agents: a launchd label (letters, digits, `.`, `-`, `_`) and its plist right inside
+  `~/Library/LaunchAgents`. `/Library/LaunchAgents`, launch daemons and a plist under `grant.delete` are refused before
+  the card is shown, and the refusal names this grant;
+- his click allows exactly `launchctl bootout gui/<uid>/<label>` (the uid written out, never `$(id -u)`) and one plain
+  `rm` of the plist's absolute path, once each, within 30 minutes; any other `launchctl` change (`unload`, `disable`,
+  `bootstrap`, `kickstart`, another label, domain or uid) and any write into the folder stay refused;
+- only for the session the card was for: `thread`, the T3 thread that will remove it (a worker's), or the relay's own
+  when omitted, and their `delegate_task` children (`Ledger::launch_agents_only_for`, from `T3CODE_THREAD_ID`). The
+  thread is signed into the grant;
+- the card draws the label and the plist beside a gear.
 
 ## Write commands the gate can judge
 
@@ -175,8 +220,9 @@ cargo test -p app harness_autonomy
 ```
 
 - `crates/emergency-cli/src/deny.rs`: the deny list and the gate's reading of shell lines.
-- `crates/emergency-cli/src/approvals.rs`: both hooks' answers.
-- `crates/emergency-cli/src/harness.rs`: each harness's settings and drift.
+- `crates/emergency-cli/src/approvals.rs`: both hooks' answers, a launch agent's grant included.
+- `crates/emergency-cli/src/harness.rs`: each harness's settings and drift; Heimdall's MCP entry per harness (fresh,
+  an old path, already right and never rewritten, other servers kept, an inline entry left alone, none wanted).
 - `crates/app/src/harness_autonomy_tests.rs`: a fresh profile on an isolated home with fake Claude Code, T3, Codex,
   OpenCode and Grok configs. Leave as Is and no choice touch no byte; Set Up sets all five and backs each file up; the
   next start finds nothing; an update's drift is restored; a lab build never writes.

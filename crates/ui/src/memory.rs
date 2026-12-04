@@ -90,6 +90,9 @@ fn classify(path: &str, own_exe: &str) -> (&'static str, &'static str) {
         ("Islands", "rectangle.on.rectangle")
     } else if name.contains("speakers") {
         ("Speakers", "person.2")
+    // ---- t3native ---- Heimdall T3 runs no built-in engine or Pi agent: no lines for them (anything left is Other).
+    } else if crate::RELAY_ONLY && (path.contains("/splash/") || path.contains("/agent-runtime/")) {
+        ("Other", "ellipsis.circle")
     } else if path.contains("/splash/") {
         // The built-in engine (Agent ▸ Model ▸ Local), a child of Heimdall's.
         ("Local Model", "cpu")
@@ -164,8 +167,9 @@ fn footprint(pid: u32) -> Option<u64> {
     (code == 0).then_some(info.ri_phys_footprint)
 }
 
+/// A process's executable path, or empty when it cannot be read (the app's swap guard reads it too).
 #[cfg(target_os = "macos")]
-fn path(pid: u32) -> String {
+pub fn path(pid: u32) -> String {
     let mut buffer = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
     let n = unsafe { libc::proc_pidpath(pid as i32, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
     if n <= 0 { return String::new(); }
@@ -232,12 +236,19 @@ mod tests {
         let report = MemoryReport::of_tree(100, EXE, &processes);
         assert_eq!(report.total, GB + 4 * MB + 2 * MB + 500 * MB + 20 * GB + 300 * MB + 18 * GB);
         assert_eq!(report.parts[0].label, "Drama 3");
-        assert_eq!(report.parts[1].label, "Local Model");
         let find = |l: &str| report.parts.iter().find(|p| p.label == l).map(|p| p.bytes);
         assert_eq!(find("Drama 3"), Some(20 * GB));
-        assert_eq!(find("Other"), Some(502 * MB));
-        assert_eq!(find("Agent"), Some(300 * MB));
         assert_eq!(find(CORE_LABEL), Some(GB + 4 * MB));
+        if crate::RELAY_ONLY {
+            // ---- t3native ---- No engine or Pi lines: what such a process holds is counted under Other.
+            assert_eq!(find("Local Model"), None);
+            assert_eq!(find("Agent"), None);
+            assert_eq!(find("Other"), Some(502 * MB + 300 * MB + 18 * GB));
+        } else {
+            assert_eq!(report.parts[1].label, "Local Model");
+            assert_eq!(find("Other"), Some(502 * MB));
+            assert_eq!(find("Agent"), Some(300 * MB));
+        }
     }
 
     #[test]

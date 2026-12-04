@@ -180,6 +180,7 @@
     mod menu_settings;
     mod engine_models; // Agent ▸ Model ▸ the engine's precisions, 28 Oct
     mod settings_tool; // the agent's settings tool, 26 Oct
+    mod settings_persist; // every applied setting saved (24 Nov: Phonon lost on restart)
     mod commands;
     mod calls_and_agent;
     mod sources;

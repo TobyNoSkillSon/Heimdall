@@ -138,7 +138,7 @@ pub(crate) async fn look(tools: &Tools, app: Option<&str>, permit: &agent::deliv
     }
     let app = app.map(str::to_owned);
     let work = permit.clone();
-    let (png, w, h, index, switched) = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, u32, u32, usize, Option<Duration>)> {
+    let (png, w, h, index, switched, display_id, frame_ns) = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, u32, u32, usize, Option<Duration>, u32, u64)> {
         let switched = match &app {
             Some(app) => Some(ui::drawing::bring_forward(app).map_err(|e| anyhow::anyhow!("APP_UNAVAILABLE: {e}"))?),
             None => None,
@@ -163,13 +163,23 @@ pub(crate) async fn look(tools: &Tools, app: Option<&str>, permit: &agent::deliv
         let (w, h) = (display.width.round().max(1.0) as u32, display.height.round().max(1.0) as u32);
         let small = ui::drawing::resize_rgb(&rgb, frame.width, frame.height, (w, h)).map_err(anyhow::Error::msg)?;
         let png = ui::drawing::encode_png(w, h, &small).map_err(anyhow::Error::msg)?;
-        Ok((png, w, h, display.index, switched))
+        Ok((png, w, h, display.index, switched, display.id, capture::host_now_ns()))
     })
     .await??;
     permit.check()?;
+    // Camera and gaze (personal edition, night 1120): the attention ring where the user was looking; none without gaze.
+    #[cfg(all(feature = "camera", not(feature = "public")))]
+    let (png, attention) = match tools.archive_session.lock().unwrap().clone().map(|s| crate::archive::store_root(&s)).and_then(|root| crate::gaze_tools::mark_screenshot(&root, display_id, frame_ns, &png)) {
+        Some((marked, a)) => (marked, Some(a)),
+        None => (png, None),
+    };
+    #[cfg(not(all(feature = "camera", not(feature = "public"))))]
+    let (attention, _) = (None::<Value>, (display_id, frame_ns));
     if let Some(j) = journal(tools) {
         if let Ok(id) = j.image(&png, "image/png") {
-            let _ = j.event("agent_look", "agent", &[], capture::host_now_ns(), json!({"image_id":id,"display":index,"width":w,"height":h,"switched_ms":switched.map(|d| d.as_millis() as u64)}));
+            let mut payload = json!({"image_id":id,"display":index,"width":w,"height":h,"switched_ms":switched.map(|d| d.as_millis() as u64)});
+            if let Some(a) = attention { payload["attention"] = a; }
+            let _ = j.event("agent_look", "agent", &[], capture::host_now_ns(), payload);
         }
     }
     let block = crate::bridge::context_attachment(png)?.block()?;

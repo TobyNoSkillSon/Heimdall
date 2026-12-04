@@ -8,6 +8,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+/// Loki's switching lines, by utterance id (`Index::unkeep`): the newest few, never recorded again.
+static UNKEPT: Mutex<std::collections::VecDeque<String>> = Mutex::new(std::collections::VecDeque::new());
+
 /// The session's final transcript projection (`utterances` in the archive store) and its journal.
 /// Both hand their writes to the store's writer (heimdall_archive::live): a write waits for its commit at most
 /// `live::COMMIT_WAIT` while the writer keeps up, and none is dropped. Every write job reads what it depends on inside
@@ -72,6 +75,15 @@ impl Index {
         notes: &[String],
         decision: &Value,
     ) -> Result<()> {
+        // Loki's switching line is kept as text nowhere (`unkeep`).
+        if UNKEPT.lock().unwrap().iter().any(|i| i == &o.id) { return Ok(()); }
+        // Loki's private mode (loki/mod.rs): while Loki is on air the user's lines (and Loki's own heard back) go to his
+        // archive; a line of app audio or a call's guest stays in the main one (`seal::private_source`).
+        #[cfg(not(feature = "public"))]
+        if heimdall_archive::seal::diverts(&self.root) && heimdall_archive::seal::private_source(source_id) {
+            let data = self.root.parent().map(Path::to_path_buf).unwrap_or_default();
+            return crate::loki::private_index(&data, |i| i.record(o, source_id, start, end, words, notes, decision));
+        }
         ensure!(
             self.guard.allows(1024 * 1024),
             "transcript archive stopped below free-space floor"
@@ -123,6 +135,24 @@ impl Index {
         })?;
         Ok(())
     }
+    /// Loki's switching line ("switch to Loki", "back to Heimdall"): kept as text in neither transcript. Its row (a
+    /// pending record written before the switch was decided) and its search chunks go; later records of it are skipped.
+    #[cfg_attr(feature = "public", allow(dead_code))]
+    pub fn unkeep(&self, id: &str, skip_later: bool) -> Result<()> {
+        if skip_later {
+            let mut unkept = UNKEPT.lock().unwrap();
+            unkept.push_back(id.to_owned());
+            while unkept.len() > 64 { unkept.pop_front(); }
+        }
+        let (session, id) = (self.session, id.to_owned());
+        self.queue.write(move |db| {
+            heimdall_archive::timeline::transaction(db, || {
+                db.execute("DELETE FROM utterances WHERE session=?1 AND id=?2", params![session, id])?;
+                heimdall_archive::timeline::remove_utterance(db, session, &id)
+            })
+        })?;
+        Ok(())
+    }
     /// Preserve each version in evidence; publish the latest per-speaker rows through
     /// the existing transcript/timeline projection. Never changes action ownership.
     /// False when the final is not archived. Queued behind a held lock, the final is assumed archived: it is
@@ -148,8 +178,8 @@ impl Index {
         let seen = found.clone();
         let job = move |db: &Connection| {
             heimdall_archive::timeline::transaction(db, || {
-                let row:Option<(i64,String,String,String)>=db.query_row("SELECT wall_ms,source,notes,decision FROM utterances WHERE session=?1 AND id=?2",params![session,id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
-                let Some((wall,label,notes,decision))=row else {return Ok(())};
+                let row:Option<(i64,i64,String,String,String)>=db.query_row("SELECT wall_ms,end_ns,source,notes,decision FROM utterances WHERE session=?1 AND id=?2",params![session,id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?;
+                let Some((wall,parent_end,label,notes,decision))=row else {return Ok(())};
                 seen.store(true, std::sync::atomic::Ordering::Release);
                 let language: String = db.query_row("SELECT value FROM chunk_tags WHERE chunk_id=?1 AND key='language'", [format!("{session}:text:utterance:{id}")], |r| r.get(0)).optional()?.unwrap_or_default();
                 let mut decision:Value=serde_json::from_str(&decision)?;decision["transcript_revision"]=json!(revision);
@@ -170,7 +200,7 @@ impl Index {
                 for (i,run) in runs.iter().enumerate() {
                     let Some(first)=run.words.first() else {continue};let end=run.words.iter().map(|w|w.end_ns).max().unwrap();
                     let child=if i==0 {id.clone()}else{format!("{id}:speech:{i}")};
-                    db.execute("INSERT OR REPLACE INTO utterances(session,id,wall_ms,source_id,source,speaker,start_ns,end_ns,text,words,notes,decision) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",params![session,child,wall,source,label,run.speaker,first.start_ns as i64,end as i64,run.text(),serde_json::to_string(&run.words)?,if i==0 {notes.as_str()}else{"[]"},decision])?;
+                    db.execute("INSERT OR REPLACE INTO utterances(session,id,wall_ms,source_id,source,speaker,start_ns,end_ns,text,words,notes,decision) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",params![session,child,run_wall_ms(wall,parent_end,end),source,label,run.speaker,first.start_ns as i64,end as i64,run.text(),serde_json::to_string(&run.words)?,if i==0 {notes.as_str()}else{"[]"},decision])?;
                     heimdall_archive::timeline::utterance(db,session,&child)?;
                     heimdall_archive::timeline::utterance_language(db,session,&child,&language)?;
                 }
@@ -317,6 +347,18 @@ fn set_decision(db: &Connection, session: i64, id: &str, decision: &Value) -> Re
         heimdall_archive::timeline::utterance(db,session,&projection)?;
     }
     Ok(())
+}
+/// The wall time a speaker run of a split final ended, from the parent row's end on both clocks (review 1202 #1). The
+/// timeline trusts `wall_ms` as the end of what a row says (sleep-clock fix, bug note 2026-12-01T15-22-26), so a run
+/// that copied its parent's would land at the parent's end: a 0-3 s run of a 20 s final at 17-20 s, runs reversed.
+/// A parent without a wall time (0) keeps none, and the timeline falls back to its clock pair.
+fn run_wall_ms(parent_wall_ms: i64, parent_end_ns: i64, run_end_ns: u64) -> i64 {
+    if parent_wall_ms <= 0 {
+        return parent_wall_ms;
+    }
+    let back_ns = parent_end_ns.saturating_sub(run_end_ns as i64);
+    // Rounded to the millisecond, so a revision of a revision keeps the same offset.
+    parent_wall_ms - (back_ns + back_ns.signum() * 500_000) / 1_000_000
 }
 impl Drop for Index {
     fn drop(&mut self) {
@@ -499,7 +541,58 @@ pub(crate) fn install_search_cancellation(db: &Connection, cancellation: Arc<Sea
 }
 #[async_trait]
 impl agent::mcp::TranscriptSearch for ArchiveSearch {
+    /// `scope` (loki/archive.rs): this session's own archive by default, the other one or both when asked; hits from
+    /// the other side are labelled with it, and `both` gives each side's next cursor.
     async fn timeline(&self, mut query:Value, permit:&agent::delivery::DeliveryPermit)->Result<Value>{
+        let scope=query.as_object_mut().and_then(|o|o.remove("scope")).and_then(|v|v.as_str().map(str::to_owned));
+        #[cfg(not(feature = "public"))]
+        {
+            use crate::loki::archive::{origin_of, remember_origin, roots, Side};
+            // A cursor or handle from another archive's page goes back to that archive without `scope`.
+            let scope=scope.or_else(||origin_of(&query).map(|s|s.label().to_owned()));
+            let roots=roots(&self.root,scope.as_deref())?;
+            if !(roots.len()==1 && roots[0].1==self.root) {
+                let own=crate::loki::archive::roots(&self.root,None)?[0].0;
+                let name=|side:Side| if side==Side::Loki {"Loki"} else {"Heimdall"};
+                let mut pages=vec![];
+                for (side,root) in roots {
+                    if !heimdall_archive::store::exists(&root) {continue;}
+                    let mut page=ArchiveSearch{root,embeddings:self.embeddings.clone()}.timeline_at(query.clone(),permit).await?;
+                    for h in page["hits"].as_array_mut().into_iter().flatten() {
+                        if side!=own { h["label"]=json!(format!("{}'s archive · {}",name(side),h["label"].as_str().unwrap_or(""))); }
+                        h["archive"]=json!(side.label());
+                    }
+                    remember_origin(&page,side);
+                    pages.push((side,page));
+                }
+                // One archive: its page as it is, its paging (`next_cursor`, `anchor`) kept.
+                if pages.len()==1 { return Ok(pages.pop().unwrap().1); }
+                // Both: the hits of each, and each side's own paging (`heimdall_next_cursor`, `loki_anchor`, ...): a
+                // cursor goes back to its own archive by itself.
+                let mut out=json!({"hits":[]});let mut hits=vec![];
+                for (side,mut page) in pages {
+                    hits.extend(page["hits"].as_array_mut().map(std::mem::take).unwrap_or_default());
+                    for k in ["search_mode","notice"] { if page.get(k).is_some() { out[k]=page[k].clone(); } }
+                    for k in ["next_cursor","anchor"] { if !page[k].is_null() { out[format!("{}_{k}",side.label())]=page[k].clone(); } }
+                }
+                out["hits"]=json!(hits);
+                if out["search_mode"].is_null() { out["search_mode"]=json!("literal"); }
+                return Ok(out);
+            }
+        }
+        #[cfg(feature = "public")]
+        let _=&scope;
+        self.timeline_at(query,permit).await
+    }
+    fn resolve_handle(&self, handle: &str) -> Option<String> {
+        timeline_pages().resolve(handle).ok()
+    }
+    async fn chunks(&self, query: Value, permit: &agent::delivery::DeliveryPermit) -> Result<Value> {
+        self.chunks_at(query, permit).await
+    }
+}
+impl ArchiveSearch {
+    async fn timeline_at(&self, mut query:Value, permit:&agent::delivery::DeliveryPermit)->Result<Value>{
         if query.get("vector").is_some() {
             // 100 candidates: merging the rows of one moment frees slots for the next distinct moments. With the
             // reranker on, enough more that about `rerank::candidates()` of them have words.
@@ -509,7 +602,7 @@ impl agent::mcp::TranscriptSearch for ArchiveSearch {
             for key in ["kinds","tags"] { if let Some(v)=query.get(key) { legacy[key]=v.clone(); } }
             if let Some(v)=query.get("query") { legacy["text"]=v.clone(); }
             for (key,field) in [("start","start_wall_ns"),("end","end_wall_ns")] { if let Some(v)=query[key].as_str(){legacy[field]=json!(agent::mcp_contract::wall_ns(v)?);} }
-            let ranked=match self.chunks(legacy,permit).await {
+            let ranked=match self.chunks_at(legacy,permit).await {
                 Ok(ranked)=>ranked,
                 // Meaning search paused for memory (14 Nov VM run, 8 GiB Mac): the same archive by its words instead,
                 // and the answer says so.
@@ -526,10 +619,7 @@ impl agent::mcp::TranscriptSearch for ArchiveSearch {
         }
         crate::mcp_timeline::search(self.root.clone(), timeline_pages(),query,permit).await
     }
-    fn resolve_handle(&self, handle: &str) -> Option<String> {
-        timeline_pages().resolve(handle).ok()
-    }
-    async fn chunks(&self, query: Value, permit: &agent::delivery::DeliveryPermit) -> Result<Value> {
+    async fn chunks_at(&self, query: Value, permit: &agent::delivery::DeliveryPermit) -> Result<Value> {
         permit.check()?;
         let mut query: heimdall_archive::timeline::Search = serde_json::from_value(query)?;
         let embeddings=self.embeddings.clone();
@@ -654,6 +744,38 @@ mod live_lock_tests {
     }
     fn kinds(index: &Index) -> Result<Vec<String>> {
         Ok(index.evidence.records()?.into_iter().map(|r| r.kind).filter(|k| k != "timeline_settings").collect())
+    }
+
+    /// Review 1202 #1: a final split into speaker runs. Each run's row and timeline chunk end at the wall time its own
+    /// words ended, in speaking order, not at the parent's end (which put the first run at the end, runs reversed).
+    #[test]
+    fn split_runs_keep_their_own_wall_times_in_order() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::create_dir_all(dir.path().join("archive"))?;
+        let index = Index::open(&dir.path().join("archive/session-split"), 0, Arc::new(Mutex::new(None)))?;
+        // Five words from 1.0 s, the last ends 2.45 s; the final ends 2.5 s, said at wall 1_000_000 ms.
+        let all = words("hey heimdall open the notes", 1_000_000_000);
+        let o = agent::protocol::Observation { id: "s:1".into(), timestamp_ms: 1_000_000, source: "Mic".into(), speaker: "User".into(), language: "en".into(), text: "hey heimdall open the notes".into() };
+        index.record(&o, "mic", 1_000_000_000, 2_500_000_000, &all, &[], &json!({"status":"sent"}))?;
+        let runs = vec![
+            crate::pipeline::speech_split::Run { speaker: "User".into(), track: None, words: all[..2].to_vec() },
+            crate::pipeline::speech_split::Run { speaker: "Anna".into(), track: None, words: all[2..].to_vec() },
+        ];
+        assert!(index.revise_transcript("s:1", "mic", 1, &all, &runs, false)?);
+        let walls: Vec<i64> = index.utterances_between(0, u64::MAX / 2)?.iter().map(|r| r["wall_ms"].as_i64().unwrap()).collect();
+        // The user's run ends 1.55 s (0.95 s before the final's end), Anna's 2.45 s (0.05 s before).
+        assert_eq!(walls, [999_050, 999_950]);
+        let chunks: Vec<(String, i64, i64)> = index.db.prepare("SELECT id,start_wall_ns,end_wall_ns FROM timeline_chunks WHERE kind='text' AND role='utterance' ORDER BY start_wall_ns")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+        assert_eq!(chunks.len(), 2, "{chunks:?}");
+        assert!(chunks[0].0.ends_with(":s:1") && chunks[1].0.ends_with(":s:1:speech:1"), "speaking order kept: {chunks:?}");
+        assert_eq!((chunks[0].1, chunks[0].2), (999_050_000_000 - 550_000_000, 999_050_000_000), "User 1.0-1.55 s");
+        assert_eq!((chunks[1].1, chunks[1].2), (999_950_000_000 - 850_000_000, 999_950_000_000), "Anna 1.6-2.45 s");
+        // A second revision of the same final keeps the same times.
+        assert!(index.revise_transcript("s:1", "mic", 2, &all, &runs, false)?);
+        let again: Vec<i64> = index.utterances_between(0, u64::MAX / 2)?.iter().map(|r| r["wall_ms"].as_i64().unwrap()).collect();
+        assert_eq!(again, walls);
+        Ok(())
     }
 
     #[test]

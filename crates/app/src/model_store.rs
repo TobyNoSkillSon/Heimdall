@@ -238,6 +238,19 @@ pub fn mirror(value: Option<String>) -> Option<String> {
 }
 
 impl Options {
+    /// Morgan item 8 (3 Dec): every download is HTTPS, redirects included. Only a test mirror the VM names
+    /// (`MIRROR_ENV`) may be plain HTTP, and every file is still checked against its SHA-256.
+    pub fn https_only(&self) -> bool {
+        self.origin.is_none()
+    }
+    /// The URL a file is fetched from, refused when it is not HTTPS (`https_only`).
+    fn checked_url(&self, url: &str) -> std::result::Result<String, String> {
+        let u = self.url(url);
+        if self.https_only() && !u.starts_with("https://") {
+            return Err(format!("Refused {u}: downloads are HTTPS only"));
+        }
+        Ok(u)
+    }
     fn url(&self, url: &str) -> String {
         match &self.origin {
             Some(origin) => match url.split_once("://").and_then(|(_, rest)| rest.split_once('/')) {
@@ -338,7 +351,8 @@ fn attempt(client: &reqwest::blocking::Client, file: &FileRow, part: &Path, targ
         have = 0;
     }
     if have < file.bytes {
-        let mut request = client.get(options.url(&file.url)).timeout(options.request_timeout);
+        let url = options.checked_url(&file.url).map_err(Attempt::Stop)?;
+        let mut request = client.get(url).timeout(options.request_timeout);
         if have > 0 {
             request = request.header(reqwest::header::RANGE, format!("bytes={have}-"));
         }
@@ -582,7 +596,8 @@ impl Downloads {
             self.inner.lock().unwrap().running = false;
             return;
         };
-        let client = reqwest::blocking::Client::builder().connect_timeout(Duration::from_secs(30)).timeout(self.options.request_timeout).build();
+        // HTTPS only, a redirect to plain HTTP included (Morgan item 8); a test mirror may be HTTP.
+        let client = reqwest::blocking::Client::builder().connect_timeout(Duration::from_secs(30)).timeout(self.options.request_timeout).https_only(self.options.https_only()).build();
         loop {
             let next = {
                 let mut inner = self.inner.lock().unwrap();

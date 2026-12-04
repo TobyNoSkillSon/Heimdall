@@ -129,14 +129,18 @@ const HELP: &str = "heimdall-ui-demo: Heimdall's UI with fake data, offscreen un
   --drop-live [secs]    the real drop target over the notch for real drags (default 60 s); drops printed only
   --drawing-over-menu <other|own> [secs]   live: drawing mode over an open menu (default 3 s); each change printed
   --islands-display <dir>   Islands Display ▸: following, locked to a display, locked to one not connected
+  --camera <dir>            Camera ▸ and the gaze marker (personal edition)
   --streams <dir>       Show Islands on Streams: the island windows' sharing, and a stand-in captured by screencapture
   --submenus-left <dir> LIVE: the real menu on screen ~1 s per scenario, submenus opened left (no events)
   --menu-sections-live <dir>  LIVE: the whole menu a few seconds, sections opened and folded by code, each change on real frames
   --menu-live <dir>     LIVE: the real menu on screen a few seconds: a row's expansion frame by frame, in-menu clicks keep it open
   --agent <dir>         the Agent window and the island's questions, in process
+  --grants <dir>        the question card's grant well for batches of deletes, in process
   --chrome <dir>        the menu's chrome and transcript naming, in process
   --menu-rows <dir>     the menu's rows under synthetic pointer events, and models added while it is open
   --claude-relay <dir>  Background Tasks paused in emergency mode and Agent ▸ Model ▸ Claude Code subscription, with checks
+  --t3native <dir>      Heimdall T3 (built with ui/t3native): its menu, Agent and Model, Background Tasks ▸ Model, Setup's Connect T3 Code
+  --public-t3 <dir>     the relay-only public edition (ui/public,ui/relay-only): Connect T3 Code in every state, no agent account, the update's one page
   --model-choice <dir>  Agent ▸ Model: click then Confirm, the relay's T3 models, Add Provider ▸ Local Splash Engine, and the click audit (only deliberate exits close a menu)
   --engine-models <dir> Engine ▸ the quick-pick and Add Model: every Splash model and precision, download, trash
   --engine-section <dir> Engine section in every state, the Engine tile, This Mac in Agent ▸ Model, folding sections
@@ -211,6 +215,9 @@ fn main() {
             "--island-loops" => finish(ui::render_island_loops(&dir(&mut args, "--island-loops"))),
             "--drawing" => finish(ui::render_drawing(&dir(&mut args, "--drawing"))),
             "--drop" => finish(ui::render_drop(&dir(&mut args, "--drop"))),
+            #[cfg(not(feature = "public"))]
+            "--gaze-windows" => finish(ui::check_gaze_windows(&dir(&mut args, "--gaze-windows"))),
+            "--drop-links" => finish(ui::check_drop_links(&dir(&mut args, "--drop-links"))),
             "--drop-live" => {
                 let secs = match args.next() {
                     None => 60.0,
@@ -235,13 +242,22 @@ fn main() {
             }
             "--streams" => finish(ui::render_streams(&dir(&mut args, "--streams"))),
             "--islands-display" => finish(ui::render_islands_display(&dir(&mut args, "--islands-display"))),
+            #[cfg(not(feature = "public"))]
+            "--camera" => finish(ui::render_camera(&dir(&mut args, "--camera"))),
             "--menu-live" => finish(ui::render_menu_live(&dir(&mut args, "--menu-live"))),
             "--menu-sections-live" => finish(ui::render_menu_sections_live(&dir(&mut args, "--menu-sections-live"))),
             "--submenus-left" => finish(ui::render_submenus_left(&dir(&mut args, "--submenus-left"))),
             "--agent" => finish(ui::render_agent(&dir(&mut args, "--agent"))),
+            "--grants" => finish(ui::render_grants(&dir(&mut args, "--grants"))),
             "--chrome" => finish(ui::render_chrome(&dir(&mut args, "--chrome"))),
             "--menu-rows" => finish(ui::render_menu_rows(&dir(&mut args, "--menu-rows"))),
             "--claude-relay" => finish(ui::render_claude_relay(&dir(&mut args, "--claude-relay"))),
+            // ---- t3native ----
+            #[cfg(feature = "t3native")]
+            "--t3native" => finish(ui::render_t3native(&dir(&mut args, "--t3native"))),
+            // ---- public-t3 ----
+            #[cfg(all(feature = "public", feature = "relay-only"))]
+            "--public-t3" => finish(ui::render_public_t3(&dir(&mut args, "--public-t3"))),
             "--model-choice" => finish(ui::render_model_choice(&dir(&mut args, "--model-choice"))),
             "--background-picker" => finish(ui::render_background_picker(&dir(&mut args, "--background-picker"))),
             "--relay-account" => finish(ui::render_relay_account(&dir(&mut args, "--relay-account"))),

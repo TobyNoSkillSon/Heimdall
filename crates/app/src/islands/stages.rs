@@ -625,6 +625,20 @@ pub fn key_stage(stage: &str) -> &str {
     match stage { "Reading" | "Checking" | "Editing" | "Committing" | "Building" | "Starting" => "Preparing", s => s }
 }
 
+/// How Heimdall's task preamble starts (`crates/agent/prompt/worker.md`, put above every brief by
+/// `t3::Workers::with_preamble`, then a `---` rule, then the brief).
+pub const PREAMBLE: &str = "# Heimdall task";
+
+/// The brief in a task's first message: after the preamble's rule when the message starts with Heimdall's preamble
+/// (`None` when it was cut before the rule), else the whole message.
+pub fn brief_of(text: &str) -> Option<String> {
+    let t = text.trim();
+    if t.is_empty() { return None }
+    if !t.starts_with(PREAMBLE) { return Some(t.to_owned()) }
+    let (_, b) = t.split_once("\n---\n")?;
+    Some(b.trim().to_owned()).filter(|b| !b.is_empty())
+}
+
 /// Lines kept for the island agent's `recent`.
 pub const RECENT: usize = 12;
 /// Characters of the user's brief the island agent gets.
@@ -702,10 +716,11 @@ impl Reducer {
             }
             Sig::Owner => {
                 let t = text.trim();
-                // Heimdall's task message carries its harness preamble first: the brief is what follows the rule.
-                let brief = t.rsplit_once("\n---\n").map_or(t, |(_, b)| b).trim();
-                if self.brief.is_none() { self.brief = Some(brief.chars().take(BRIEF_CHARS).collect()) }
-                else { self.owner = Some(t.chars().take(400).collect()) }
+                if self.brief.is_some() { self.owner = Some(t.chars().take(400).collect()) }
+                // Heimdall's task message carries its preamble first: the brief is what follows the rule. A message cut
+                // before the rule gives no brief (islands audit, 17 Nov: in 34% of calls the "goal" was the preamble);
+                // the binding reads that message whole.
+                else if let Some(b) = brief_of(t) { self.brief = Some(b.chars().take(BRIEF_CHARS).collect()) }
             }
             _ => {}
         }
@@ -836,6 +851,15 @@ impl Reducer {
         }
     }
 
+    /// The brief this thread was given (`brief_of`), once read.
+    pub fn brief(&self) -> Option<&str> { self.brief.as_deref() }
+
+    /// A brief read before this run (an earlier run of the thread, or its first message read whole): a message that
+    /// starts this run is then the user's or Heimdall's follow-up, not the brief.
+    pub fn carry_brief(&mut self, brief: &str) {
+        if self.brief.is_none() && !brief.trim().is_empty() { self.brief = Some(brief.chars().take(BRIEF_CHARS).collect()) }
+    }
+
     /// The latest picture the run named (not checked: the caller copies the first real one).
     pub fn pictures(&self) -> &[String] { &self.pictures }
 
@@ -894,12 +918,14 @@ pub fn passed_counts(out: &str) -> Vec<u64> {
     v
 }
 
-/// "3 of 8" in a sentence: a measurable share (at most 1000 of anything).
+/// "3 of 8" in a sentence: a measurable share (at most 1000 of anything). A full count ("13 of 13 helpers done") is a
+/// tally, never a bar: bug note 2026-11-22T23-51-34, back on 24 Nov 01:54, where such a sentence at 20:17:59 put 100%
+/// on a job that ran on for hours (a running job is never 100%; a done one shows no bar).
 fn n_of_m(s: &str) -> Option<(f64, f64)> {
     let w: Vec<&str> = s.split_whitespace().collect();
     w.windows(3).find_map(|x| {
         let (a, b) = (x[0].trim_matches(|c: char| !c.is_ascii_digit()).parse::<f64>().ok()?, x[2].trim_matches(|c: char| !c.is_ascii_digit()).parse::<f64>().ok()?);
-        (x[1] == "of" && x[0].chars().all(|c| c.is_ascii_digit()) && b > 0.0 && b <= 1000.0 && a <= b).then_some((a, b))
+        (x[1] == "of" && x[0].chars().all(|c| c.is_ascii_digit()) && b > 0.0 && b <= 1000.0 && a < b).then_some((a, b))
     })
 }
 
@@ -1057,25 +1083,21 @@ impl Signals {
         h
     }
 
-    /// The band part code writes on a bound island (`"code": true`): helper rows (names only; `agent` is the island
-    /// agent's short names, used only while their count matches code's rows; the now/done state is always code's)
-    /// while a helper works or one finished within `HELPERS_LINGER`, and the stage segments with their lengths.
-    pub fn band(&self, shown: Shown, state: &str, agent: Option<&Value>) -> Value {
+    /// The band part code writes on a bound island (`"code": true`): helper rows and the stage segments with their
+    /// lengths. The rows are `helpers::band_rows` of `helpers` (every helper of the job, its state read from the thread:
+    /// islands audit, 17 Nov); `agent` is the island writer's short names by helper id, never by position. Without
+    /// helper records (no list was read yet), the titles the reducer saw stand in: the open ones working, the rest
+    /// unknown (they closed, but nothing says how). `working` and `counts` are code's counts of every helper.
+    pub fn band(&self, shown: Shown, state: &str, agent: Option<&Value>, helpers: &[super::helpers::Helper]) -> Value {
         let segs: Vec<Value> = self.segments(shown, state).into_iter().map(|(a, b, n)| json!({"title": n, "secs": (b - a).round().max(0.0)})).collect();
+        let named;
+        let hs: &[super::helpers::Helper] = if helpers.is_empty() { named = super::helpers::from_names(&self.subs_open, &self.subs_names); &named } else { helpers };
+        // The stand-in rows show only while one is open or one closed within the linger (an unknown name never ends).
         let lingering = self.subs_closed_at.is_some_and(|t| self.now - t < HELPERS_LINGER);
-        let mut rows: Vec<Value> = Vec::new();
-        if shown != Shown::Ended && (!self.subs_open.is_empty() || lingering) {
-            // Code's rows: the working ones first, then the finished ones, newest first; their state is always code's.
-            let mut r: Vec<(String, &str)> = self.subs_open.iter().map(|t| (helper_name(t), "now")).collect();
-            r.extend(self.subs_names.iter().rev().filter(|t| !self.subs_open.contains(t)).map(|t| (helper_name(t), "done")));
-            r.truncate(4);
-            // The island agent's short names, in the same order, only while its list matches code's in count.
-            let agent_names: Vec<String> = agent.and_then(Value::as_array).into_iter().flatten()
-                .filter_map(|h| h["title"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(str::to_owned)).take(4).collect();
-            let named = agent_names.len() == r.len();
-            rows = r.into_iter().enumerate().map(|(i, (t, st))| json!({"title": if named { agent_names[i].clone() } else { t }, "state": st})).collect();
-        }
-        json!({"type": "band", "code": true, "state": state, "segments": segs, "helpers": rows})
+        let stand_in_over = helpers.is_empty() && self.subs_open.is_empty() && !lingering;
+        let rows: Vec<Value> = if shown == Shown::Ended || stand_in_over { Vec::new() } else { super::helpers::band_rows(hs, self.now, HELPERS_LINGER, agent) };
+        let working = hs.iter().filter(|h| h.state.open()).count();
+        json!({"type": "band", "code": true, "state": state, "segments": segs, "helpers": rows, "working": working, "counts": super::helpers::counts(hs)})
     }
 
     /// The stage list the island agent reads (`history`): [stage, minutes].

@@ -4,7 +4,7 @@ use std::{path::PathBuf, process::Command};
 fn checkpoint_frontend_and_first_chunk_match_nemo() {
     let models = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../models/speakers");
     if !models.join("ami-480.wav").is_file() {
-        eprintln!("skipped: pinned public AMI crop missing");
+        eprintln!("skipped: speaker test data missing; fetch it with `python3 crates/speakers/scripts/fetch_models.py --test-data`");
         return;
     }
     let dir = std::env::temp_dir().join(format!("heimdall-parity-{}", std::process::id()));

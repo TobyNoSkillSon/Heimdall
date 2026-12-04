@@ -12,12 +12,13 @@ use serde_json::Value;
 use super::file::{IslandFile, Paths};
 use super::Json;
 
-/// The zoom range for content that can sit smaller than its frame (text, PDF, web pages).
+/// The zoom range for content that can sit smaller than its frame (text, PDF, web pages): half to 8× (the user, 24 Nov
+/// 00:51: pinch "as much as I want"; it was 4×, and WebKit's own pinch stopped a page at 3×).
 pub const MIN: f64 = 0.5;
-pub const MAX: f64 = 4.0;
+pub const MAX: f64 = 8.0;
 
 /// ⌘+ / ⌘− walk these, as a browser does.
-pub const STEPS: [f64; 14] = [0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0];
+pub const STEPS: [f64; 17] = [0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0];
 
 /// How many files the memory keeps (the least recently zoomed go first).
 pub const KEEP: usize = 200;
@@ -107,6 +108,27 @@ pub fn user_zoom(effective: f64, fit: f64, r: Range) -> f64 {
     r.clamp(effective / fit)
 }
 
+/// One trackpad magnify event's step (`delta`: NSEvent's magnification, about ±0.01–0.1 a frame): the zoom times
+/// `1 + delta`, as AppKit's own scroll views do, within the range. Junk or no change keeps `z`.
+pub fn pinch_step(z: f64, delta: f64, r: Range) -> f64 {
+    if !delta.is_finite() || !z.is_finite() || z <= 0.0 {
+        return z;
+    }
+    r.clamp(z * (1.0 + delta.max(-0.9)))
+}
+
+/// The point to hand WKWebView's `setMagnification:centeredAtPoint:` so the page point under `(x, y)` (view points)
+/// stays under it when the magnification changes by `ratio`. WebKit (`WebPage::scalePageInViewCoordinates`) puts the
+/// new scroll at `(scroll − point) × ratio`; keeping the point under the fingers wants `(scroll + at) × ratio − at`,
+/// so the point is `at × (1/ratio − 1)`. Passing the fingers' point itself zoomed about the page's top-left.
+pub fn webkit_center(x: f64, y: f64, ratio: f64) -> (f64, f64) {
+    if !ratio.is_finite() || ratio <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let k = 1.0 / ratio - 1.0;
+    (x * k, y * k)
+}
+
 /// The width text lays out at, in its own points, at magnification `m`: its natural width, or wider when zoomed out
 /// so it still fills the viewport (zoomed in, the lines keep their breaks and the view pans, as on a map).
 pub fn layout_width(natural: f64, viewport: f64, m: f64) -> f64 {
@@ -156,6 +178,96 @@ pub fn picture_fit(nat_w: f64, nat_h: f64, view_w: f64, view_h: f64) -> PictureF
 pub fn picture_range(whole: f64) -> Range {
     let min = if whole.is_finite() { whole.clamp(PICTURE_FLOOR, 1.0) } else { 1.0 };
     Range { min, max: MAX }
+}
+
+// MARK: Pictures past their fit ("zoom in on those islands ... like in the browser")
+//
+// A big picture (a character sheet) fits the viewer smaller than its own pixels, so 4× its fit was barely 2× its
+// pixels. A picture zooms in to 16× its own pixels and at least 16× its fit (`PICTURE_OVER`; 
+// "as much as I want"), with its 100 % (one picture pixel on one screen pixel) a stop for ⌘+ / ⌘− and the
+// double-click.
+
+/// How far past its own pixels, and past its fit, a picture zooms (16×).
+pub const PICTURE_OVER: f64 = 16.0;
+/// The most a picture's zoom ever reaches, however big the picture is next to its fit.
+pub const PICTURE_CEIL: f64 = 512.0;
+/// ⌘+ / ⌘− past 8×, for pictures that zoom that far.
+pub const HIGH_STEPS: [f64; 13] = [10.0, 12.0, 16.0, 24.0, 32.0, 48.0, 64.0, 96.0, 128.0, 192.0, 256.0, 384.0, 512.0];
+
+/// The zoom at which a picture `px_w` pixels wide, shown `shown_w` points wide at its fit, draws one picture pixel on
+/// one screen pixel (`backing`: the display's pixels per point). 1 when anything is unknown.
+pub fn picture_native(px_w: f64, backing: f64, shown_w: f64) -> f64 {
+    let ok = |v: f64| v.is_finite() && v > 0.0;
+    if !(ok(px_w) && ok(backing) && ok(shown_w)) {
+        return 1.0;
+    }
+    (px_w / backing / shown_w).clamp(PICTURE_FLOOR, PICTURE_CEIL)
+}
+
+/// A picture's zoom range: out to the whole picture (`whole`), in to 16× its fit or 16× its own pixels, whichever is
+/// more (never past `PICTURE_CEIL`).
+pub fn picture_range_native(whole: f64, native: f64) -> Range {
+    let base = picture_range(whole);
+    let native = if native.is_finite() && native > 0.0 { native } else { 1.0 };
+    Range { max: (PICTURE_OVER * native).clamp(PICTURE_OVER, PICTURE_CEIL), ..base }
+}
+
+/// The stops ⌘+ / ⌘− walk for a picture: the browser steps, the high steps, and its 100 % (`native`).
+pub fn picture_steps(native: f64) -> Vec<f64> {
+    let mut v: Vec<f64> = STEPS.iter().chain(HIGH_STEPS.iter()).copied().collect();
+    if native.is_finite() && native > 0.0 {
+        // Its 100 % replaces a step within 10 % of it (no two stops a tap apart).
+        v.retain(|s| (s / native - 1.0).abs() > 0.1);
+        v.push(native);
+    }
+    v.sort_by(|a, b| a.total_cmp(b));
+    v
+}
+
+/// The next stop of `steps` above `z` (the top of the range at most).
+pub fn step_in_on(steps: &[f64], z: f64, r: Range) -> f64 {
+    let z = r.clamp(z);
+    steps.iter().copied().find(|s| *s > z + EPS && *s <= r.max + EPS).unwrap_or(r.max)
+}
+
+/// The next stop of `steps` below `z` (the bottom of the range at least).
+pub fn step_out_on(steps: &[f64], z: f64, r: Range) -> f64 {
+    let z = r.clamp(z);
+    steps.iter().rev().copied().find(|s| *s < z - EPS && *s >= r.min - EPS).unwrap_or(r.min)
+}
+
+/// The zoom after a key, on `steps`.
+pub fn apply_on(steps: &[f64], z: f64, key: Key, r: Range) -> f64 {
+    match key {
+        Key::In => step_in_on(steps, z, r),
+        Key::Out => step_out_on(steps, z, r),
+        Key::Reset => 1.0,
+    }
+}
+
+/// Double-click on a picture whose 100 % is `native`: at its fit, in to its 100 % (2× when that is within a quarter of
+/// the fit, as a small picture's is); zoomed either way, back to the fit.
+pub fn picture_double_click(z: f64, native: f64) -> f64 {
+    if !same(z, 1.0) {
+        return 1.0;
+    }
+    if native.is_finite() && native > 1.25 {
+        native
+    } else {
+        2.0
+    }
+}
+
+/// Where the view's origin goes when it zooms from `m0` to `m1` about `at` (a point of the view, in the units the
+/// origin is in, at `m0`): the document point under `at` stays under it. `origin` and the result are in document
+/// points (what a scroll view's clip bounds origin is).
+pub fn anchored_origin(origin: (f64, f64), at: (f64, f64), m0: f64, m1: f64) -> (f64, f64) {
+    if !(m0.is_finite() && m1.is_finite()) || m0 <= 0.0 || m1 <= 0.0 {
+        return origin;
+    }
+    // The document point under `at`: origin + at / m0. It must be origin' + at / m1.
+    let k = 1.0 / m0 - 1.0 / m1;
+    (origin.0 + at.0 * k, origin.1 + at.1 * k)
 }
 
 /// The content size a picture of `nat_w` × `nat_h` points asks for within `max_w` × `max_h`: its width (never more

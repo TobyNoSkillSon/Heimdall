@@ -39,6 +39,23 @@ fn lines(observation: &agent::protocol::Observation) -> Vec<(&str, &str)> {
 }
 
 impl Pipeline {
+    // ---- night1203 persona-listen ---- (bug note 2026-12-02T14-16-47)
+    /// The speaker labels on the open, active calls' tracks now, against which `listen_to`'s spoken name is matched
+    /// (`SpeechPolicy::listen_change_among`); with no call open, the named voices in `speakers.json` (a guest in the
+    /// room).
+    pub(crate) fn call_speakers(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.speaker_names.iter()
+            .filter(|(t, _)| self.discord.get(&t.source).is_some_and(|d| d.active && d.session == t.session))
+            .map(|(_, n)| n.clone())
+            .collect();
+        if v.is_empty() {
+            v = self.load_store().map(|s| s.names.keys().cloned().collect()).unwrap_or_default();
+        }
+        v.sort();
+        v.dedup();
+        v
+    }
+    // ---- end night1203 persona-listen ----
     /// Turns listening on or off for the named voice `speaker` (the Speakers switch, or `listen_to` once its
     /// authority is checked). `by`: "menu" or "agent", for the evidence. Returns one line for the agent.
     pub(crate) fn set_listening(&mut self, speaker: &str, on: bool, by: &str) -> Result<String> {
@@ -158,10 +175,11 @@ impl Pipeline {
         }
         let Some(at) = policy.voice_open_since(source) else { return };
         let Some(d) = self.discord.get(source) else {
-            policy.voice_attributed(source, at, CallVoiceWho::MayInterrupt(NO_TRACKER.into()));
+            // No tracker: nobody identified, so not the listened guest (night 1130).
+            policy.voice_attributed(source, at, CallVoiceWho::Bystander(NO_TRACKER.into()));
             return;
         };
-        // A tracker still loading, or a session that began after the voice: wait (`PENDING_MAX` cuts if this lasts).
+        // A tracker still loading, or a session that began after the voice: wait (no verdict never cuts, night 1130).
         if !d.active || d.loading || d.origin > at {
             policy.voice_attributed(source, at, CallVoiceWho::Pending);
             return;

@@ -5,6 +5,10 @@ pub mod chunks;
 pub mod clip;
 pub mod compact;
 pub mod export;
+pub mod forget;
+pub mod gaze;
+pub mod image_text;
+pub mod input;
 pub mod embedding;
 pub mod legacy;
 pub mod live;
@@ -17,12 +21,15 @@ pub mod snapshot;
 pub mod timeline;
 pub mod vector_index;
 pub mod rerank;
+pub mod seal;
 pub mod store;
 pub mod video;
 pub use snapshot::View;
 mod opus;
 use anyhow::{Result, ensure};
 pub use records::{Journal, Record};
+/// The compressor the archive packs with, for other stores of the app (the islands journal's payloads).
+pub use zstd;
 /// Evidence kind of one spoken bug note: the note, its trigger and the context
 /// window snapshot (transcript, decisions, commands, screen and audio references).
 pub const BUG_NOTE_KIND: &str = "bug_note";

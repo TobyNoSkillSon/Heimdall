@@ -15,6 +15,8 @@ impl AgentRuntime {
         ui: Option<ui::Ui>,
     ) -> Result<Self> {
         if let Some(u)=ui{u.send(ui::UiUpdate::AgentWindow(ui::AgentWindowUpdate::State(ui::AgentWindowState{state:if settings.dry_run{ui::AgentRunState::Off}else{ui::AgentRunState::Starting},can_send:false,can_stop:false,can_reload:!settings.dry_run,problem:None,unresolved:vec![],queued:0,reviews:vec![],reload:None})));}
+        // ---- t3native ---- Heimdall T3's record: the journal its readers and the relay's context lines use.
+        if crate::edition::RELAY_ONLY { if let Err(e)=crate::record::open(&data){eprintln!("Journal: not opened: {e:#}");} }
         let runtime_gate=tools.agent_enabled.clone();
         let (tx, mut rx) = mpsc::unbounded_channel();
         *tools.agent_commands.lock().unwrap() = Some(tx.clone());
@@ -48,6 +50,9 @@ impl AgentRuntime {
             #[cfg(test)]TEST_HARNESS.with(|p|*p.borrow_mut()=test_harness);
             let rt=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
             rt.block_on(async move{
+                // Fix round 30 Nov (install check 18:14): `attach` above runs before this runtime exists, so its T3
+                // runtime handle was empty and persona threads answered "T3 Code is not connected yet".
+                tools.mcp_actions.runtime_started(tokio::runtime::Handle::current());
                 let (watch_stop, watch_rx) = tokio::sync::watch::channel(false);
                 tools.watcher_running.store(true, Ordering::Release);
                 // Scheduled wakes and the delivery heartbeat (agent::wakes, selfwake night 21 Oct), beside the watcher.
@@ -75,6 +80,17 @@ impl AgentRuntime {
                     }
                 };
                 let mut emergency_task=emergency_run();
+                // Loki, Heimdall's private mode (loki/app.rs): his own scoped tools and thread, beside the relay's. Never
+                // in a lab run (no T3).
+                #[cfg(not(feature = "public"))]
+                let mut loki_task = (!tools.mcp_actions.lab()).then(|| tokio::spawn(crate::loki::app::serve(tools.clone(), workers.client.clone(), data.clone(), watch_rx.clone())));
+                // At the stop (beside the watcher's): Loki's server and lane end with the stop signal and are waited
+                // for, so this runtime's server is gone before the next one writes its grant; at most
+                // `lane::STOP_WAIT` (Heimdall's restart or quit never waits on Loki), then the task is dropped.
+                macro_rules! loki_stop {() => {{
+                    #[cfg(not(feature = "public"))]
+                    if let Some(t)=loki_task.take(){crate::loki::app::stop_within(t,crate::loki::lane::STOP_WAIT).await;}
+                }}}
                 tools.emergency.configure(relay_options(&settings));
                 // Claude Code subscription's models and accounts, for the menu and the settings tool before the menu first opens.
                 // A lab run has no T3 to ask (`McpActions::lab`).
@@ -82,13 +98,16 @@ impl AgentRuntime {
                     tools.relay_catalog.connect(workers.client.clone(),tokio::runtime::Handle::current());
                     tools.refresh_relay_catalog();
                 }
+                // ---- t3native ---- the harness engine's pass over the relay and crew threads (never in a lab run).
+                #[cfg(all(feature = "relay-only", not(test)))]
+                if !tools.mcp_actions.lab() { crate::harness_t3n::spawn_live(&data, workers.clone(), tools.emergency.clone(), ui, watch_rx.clone()); }
                 let mut detector=agent::emergency::Detector::default();
                 let mut watcher = Some(tokio::spawn(workers.clone().watch(tools.agent_enabled.clone(), watch_rx)));
                 let mut connections = tokio::task::JoinSet::new();
                 let result=async{
                     let diagnostics = heimdall_archive::records::Writer::open(&session)?;
                     let mut stale_receipts=settle_stale_reload(&data,&session,&tools.agent_enabled);
-                    let mut settings=settings;let gate=tools.agent_enabled.clone();
+                    let mut settings=edition_settings(settings);let gate=tools.agent_enabled.clone();
                     let mut server=if settings.dry_run{None}else{Some(agent::mcp::McpServer::start(tools.clone(),Arc::new(ArchiveSearch{root:data.join("archive"),embeddings:tools.embeddings.clone()}),gate.clone()).await?)};
                     let engine=agent::supervision::EngineProbe::new(agent::runtime::BASE_URL)?;
                     let mut budget=agent::supervision::RestartBudget::load(&data)?;
@@ -371,7 +390,7 @@ impl AgentRuntime {
                                             for late in take_fresh_late(&mut held_late,capture::host_now_ns()){instruction.push('\n');instruction.push_str(&late.caption);images.extend(late.images);}
                                             // The user's speech closes the question card he was answering, now (bridge/questions.rs).
                                             for line in tools.voice_closes(pending_through){instruction.push('\n');instruction.push_str(&line);}
-                                            // His words make a line still waiting for him stale: dropped unheard, and the wake says so (bridge/hold.rs).
+                                            // His words make a line still waiting for him stale: dropped unsaid, shown as text, and the wake says so (bridge/hold.rs).
                                             if pending_through.is_some()&&pending_speaker==agent::Speaker::Owner{if let Some(line)=tools.drop_held_speech(){instruction.push('\n');instruction.push_str(&line);}}
                                             // The instant acknowledgement already said for these words (pipeline/ack.rs): the agent knows, and doesn't repeat it.
                                             if pending_speaker==agent::Speaker::Owner{if let Some(line)=tools.take_ack_line(pending_through){instruction.push('\n');instruction.push_str(&line);}}
@@ -503,7 +522,7 @@ impl AgentRuntime {
                                     }
                                     Some(Command::Thinking(s))=>{
                                         let level=agent_thinking(&s,agent::runtime::Runtime::installed().ok().as_ref().map(|r|r.root.as_path()));
-                                        settings=s;
+                                        settings=edition_settings(s);
                                         if let Adapter::Pi(pi)=&mut b.harness.inner {
                                             let now=pi.set_thinking(level).await?;
                                             b.harness.journal.event("agent_thinking","agent:pi",&[],capture::host_now_ns(),json!({"requested":level,"running":now}))?;
@@ -517,7 +536,7 @@ impl AgentRuntime {
                                     // was refused by its permit and lost (review 27 Oct).
                                     Some(Command::Restart(s)) if !s.dry_run && !settings.dry_run && !gate.load(Ordering::Acquire) => {
                                         b.harness.journal.event("agent_restart","agent:pi",&[],capture::host_now_ns(),json!({"state":"saved","for":"next_start"}))?;
-                                        settings=s;reload=None;retry=None;
+                                        settings=edition_settings(s);reload=None;retry=None;
                                     }
                                     Some(Command::Restart(s)) if output_open && crucial_work(&b,&gate,std::time::Duration::ZERO)==Some(true) => {
                                         b.harness.journal.event("agent_restart_wait","agent:pi",&[],capture::host_now_ns(),json!({"state":"waiting","for":"compaction"}))?;
@@ -527,7 +546,7 @@ impl AgentRuntime {
                                         let startup_permit=if s.dry_run { None } else { Some(gate.permit()?) };
                                         if let Some(server)=server.take(){server.shutdown().await;}let _=b.shutdown().await;
                                         generation=gate.generation();reload=None;retry=None;failures=0;
-                                        settings=s;
+                                        settings=edition_settings(s);
                                         tools.emergency.configure(relay_options(&settings));
                                         tools.emergency.model(settings.selected_api_model().cloned());detector=Default::default();
                                         if settings.dry_run{start=None;carried=None;}
@@ -539,7 +558,7 @@ impl AgentRuntime {
                                         started!();
                                     }
                                     Some(Command::Scoped{..})=>unreachable!("nested action scope"),
-                                    Some(Command::Shutdown)|None=>{watch_stop.send_replace(true);if let Some(watcher)=watcher.take(){let _=watcher.await;}if let Some(h)=heartbeat.take(){let _=h.await;}tools.watcher_running.store(false,Ordering::Release);if let Some(server)=server.take(){server.shutdown().await;}let _=b.shutdown().await;return Ok::<bool,anyhow::Error>(true);},
+                                    Some(Command::Shutdown)|None=>{watch_stop.send_replace(true);if let Some(watcher)=watcher.take(){let _=watcher.await;}if let Some(h)=heartbeat.take(){let _=h.await;}loki_stop!();tools.watcher_running.store(false,Ordering::Release);if let Some(server)=server.take(){server.shutdown().await;}let _=b.shutdown().await;return Ok::<bool,anyhow::Error>(true);},
                                 }},
                                 _=tokio::time::sleep_until(retry.unwrap_or_else(tokio::time::Instant::now)),if retry.is_some()&&gate.load(Ordering::Acquire)&&stopping.is_none()=>{
                                     retry=None;let _=b.shutdown().await;
@@ -554,7 +573,8 @@ impl AgentRuntime {
                                 event=b.next(),if output_open=>{
                                     let Some(event)=event? else{output_open=false;anyhow::bail!("Pi exited");};
                                     crate::latency::agent_event(&event); // Latency map (lab/latency).
-                                    if !settings.dry_run { if let Some(cause)=crate::emergency::signal(&mut detector,&event,&tools.emergency) { emergency!(cause); } }
+                                    // ---- t3native ---- no Pi to fail in Heimdall T3: no failure detector.
+                                    if !settings.dry_run&&!crate::edition::RELAY_ONLY { if let Some(cause)=crate::emergency::signal(&mut detector,&event,&tools.emergency) { emergency!(cause); } }
                                     if let Event::Other(value)=&event {
                                         if let Some(model)=settings.selected_api_model() {
                                             // The extension names key, size and usage-limit failures; a later answer clears them.
@@ -585,6 +605,11 @@ impl AgentRuntime {
                                                 Err(_)=>{}
                                             }
                                         }
+                                        // ---- downgrade (bug note 2026-11-14T17-22-39): the provider served another model ----
+                                        if value["type"]=="message_end" && stopping.is_none() && !b.holding_turns() {
+                                            if let Adapter::Pi(pi)=&b.harness.inner { super::downgrade::pi_message(&tools,&value["message"],pi.session_path()); }
+                                        }
+                                        // ---- end downgrade ----
                                         // A spent plan limit or the five-hour window past 80% (runtime/quota.mjs): logged, said once.
                                         if value["type"]=="heimdall_quota" {tools.quota_notice(value);}
                                         // A reply that ends while Agent off waits is not shown or said: Off stopped the turn.
@@ -638,7 +663,7 @@ impl AgentRuntime {
                                     fallback.ready=Some(out.unwrap_or_else(|e|compaction_fallback::Outcome::Failed{tried:vec![format!("the summary stopped: {e}")]}));
                                 }
                                 _=tick.tick(),if !settings.dry_run&&gate.load(Ordering::Acquire)&&stopping.is_none()=>{
-                                    if let Some(cause)=detector.tick(b.awaiting_answer()&&!b.holding_turns(),agent::now_ms()) { emergency!(cause); }
+                                    if !crate::edition::RELAY_ONLY { if let Some(cause)=detector.tick(b.awaiting_answer()&&!b.holding_turns(),agent::now_ms()) { emergency!(cause); } }
                                     // The controller ended (a panic, a closed inbox) while the agent is on: a new one.
                                     if emergency_task.is_finished(){eprintln!("emergency: the controller had stopped; started again");emergency_task=emergency_run();}
                                     // A hold the relay no longer has (it ended while this Bridge was being held) lifts here, and a
@@ -647,7 +672,11 @@ impl AgentRuntime {
                                     else if !b.holding_turns()&&tools.emergency.holding(){b.hold_turns(Some(tools.emergency.relay())).await?;}
                                     b.set_hold_compacts(tools.emergency.reason()==agent::emergency::Reason::Chosen);
                                     let readiness_permit=gate.permit()?;
-                                    if settings.selected_api_model().is_some() && fixture_executable().is_none() {
+                                    // ---- t3native ---- Heimdall T3 checks no provider or engine: the relay is ready when T3 is.
+                                    // Only while the relay holds the turns: otherwise a send would find no agent (review 20 Nov:
+                                    // the status flapped between ready and waiting).
+                                    if crate::edition::RELAY_ONLY { if b.holding_turns() { b.engine_ready(); } }
+                                    else if settings.selected_api_model().is_some() && fixture_executable().is_none() {
                                         // An unreachable provider is retried once a minute; a missing or rejected key waits
                                         // for Connect (ProviderKeyChanged), never in a loop.
                                         let unreachable=settings.selected_api_model().and_then(|m|m.provider_info()).map(agent::provider::unreachable_message);
@@ -783,6 +812,7 @@ impl AgentRuntime {
                 watch_stop.send_replace(true);
                 if let Some(watcher)=watcher.take(){let _ = watcher.await;}
                 if let Some(h)=heartbeat.take(){let _ = h.await;}
+                loki_stop!();
                 tools.watcher_running.store(false, Ordering::Release);
                 connections.abort_all();
                 while connections.join_next().await.is_some() {}
@@ -910,6 +940,10 @@ pub(super) struct LateImage { pub(super) captured_ns:u64, pub(super) caption:Str
 pub(super) fn take_fresh_late(held:&mut Vec<LateImage>,now_ns:u64)->Vec<LateImage>{
     std::mem::take(held).into_iter().filter(|l|now_ns.saturating_sub(l.captured_ns)<=crate::pipeline::ATTACHMENT_TTL_NS).collect()
 }
+// ---- t3native ----
+/// Settings the agent thread takes: Heimdall T3's fixed choices applied (relay always on, no engine), so no menu path can
+/// switch its agent to a built-in one (`Settings::t3native_normalize`).
+fn edition_settings(mut s:Settings)->Settings{ if crate::edition::RELAY_ONLY { s.t3native_normalize(); } s }
 /// How the relay picks its harness, from the settings (docs/claude-relay.md).
 fn relay_options(s:&Settings)->crate::emergency::Options{
     crate::emergency::Options{order:if s.relay_order.is_empty(){agent::emergency::default_order()}else{s.relay_order.clone()},skip_relay:s.relay_skip,relay_model:s.agent_relay_model.clone(),relay_account:s.agent_relay_account.clone()}

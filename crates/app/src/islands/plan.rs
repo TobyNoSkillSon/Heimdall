@@ -111,21 +111,38 @@ pub fn find(root: &Root, reference: &str) -> Result<Found> {
 
 // "no item" names the closest items and their ids (proposal 6: 11 such failures in two weeks, each followed by a show
 // or a guess).
-/// The three items whose titles share the most words with `reference`, as "'Title' (id)", or where to look.
+/// The three items whose titles share the most words with `reference`, as "'Title' (id)". When no title shares a
+/// word, the three nearest by spelling (shared letter trigrams), open items before finished ones (night 1120: a miss
+/// said only "plan_edit show lists what is there" and the agent guessed again).
 fn closest(all: &[Found], reference: &str) -> String {
     let words = |s: &str| s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= 3 && !["and", "the", "for", "with", "from", "into", "then", "plus", "this", "that"].contains(w)).map(str::to_owned).collect::<std::collections::HashSet<_>>();
     let want = words(reference);
-    let mut scored: Vec<(usize, bool, String)> = all.iter().filter_map(|f| {
+    let mut scored: Vec<(usize, bool, f64, String)> = all.iter().filter_map(|f| {
         let title = f.item.get("title").and_then(Value::as_str).unwrap_or("");
         let shared = words(title).intersection(&want).count();
         let id = f.item.get("id").and_then(Value::as_str).unwrap_or("");
         let done = f.item.get("state").and_then(Value::as_str) == Some("done") || f.item.get("done").and_then(Value::as_bool) == Some(true);
-        (shared > 0 && !title.is_empty()).then(|| (shared, done, if id.is_empty() { format!("'{title}'") } else { format!("'{title}' ({id})") }))
+        (!title.is_empty()).then(|| (shared, done, spelling_likeness(title, reference), if id.is_empty() { format!("'{title}'") } else { format!("'{title}' ({id})") }))
     }).collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-    scored.dedup_by(|a, b| a.2 == b.2);
-    if scored.is_empty() { return "plan_edit show lists what is there, with ids".into() }
-    format!("closest: {}; pass the id or the exact title", scored.iter().take(3).map(|x| x.2.as_str()).collect::<Vec<_>>().join(", "))
+    let by_words = scored.iter().any(|x| x.0 > 0);
+    // Word overlap first (as before), then open before finished, then spelling; always three when there are three.
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(b.2.total_cmp(&a.2)));
+    let mut seen = std::collections::HashSet::new();
+    scored.retain(|x| seen.insert(x.3.clone()));
+    if scored.is_empty() { return "the plan lists are empty; plan_edit show lists what is there, with ids".into() }
+    let names = scored.iter().take(3).map(|x| x.3.as_str()).collect::<Vec<_>>().join(", ");
+    if by_words { format!("closest: {names}; pass the id or the exact title") } else { format!("no title shares a word; nearest by spelling: {names}; pass the id or the exact title") }
+}
+
+/// How alike two titles are spelled, 0..1: the Dice overlap of their letter trigrams (case and punctuation ignored).
+fn spelling_likeness(a: &str, b: &str) -> f64 {
+    let grams = |s: &str| {
+        let t: Vec<char> = format!("  {} ", s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")).chars().collect();
+        t.windows(3).map(|w| w.iter().collect::<String>()).collect::<std::collections::HashSet<_>>()
+    };
+    let (x, y) = (grams(a), grams(b));
+    if x.is_empty() || y.is_empty() { return 0.0 }
+    2.0 * x.intersection(&y).count() as f64 / (x.len() + y.len()) as f64
 }
 // ---- end lane T ----
 
@@ -171,6 +188,16 @@ pub fn reopen_goal(root: &Root, id: &str, now: i64) -> Result<Option<String>> {
 pub fn set_ongoing(root: &Root, id: &str, ongoing: bool, now: i64) -> Result<Option<String>> {
     with_goal(root, id, now, |g| {
         if ongoing { g.insert("ongoing".into(), json!(true)); } else { g.remove("ongoing"); }
+        Ok(g.get("title").and_then(Value::as_str).unwrap_or(id).to_owned())
+    })
+}
+
+/// A goal's status line (`now`: where it stands, one line) and its `about` (what it is, one line), as Heimdall sets them
+/// (`plan_edit` move; 15 Nov: "at most one line of where it stands"). An empty status clears it. Returns its title.
+pub fn set_goal_lines(root: &Root, id: &str, status: Option<&str>, about: Option<&str>, now: i64) -> Result<Option<String>> {
+    with_goal(root, id, now, |g| {
+        if let Some(t) = status { g.insert("now".into(), json!(crate::goals::ops::cap(t, crate::goals::ops::NOW_CHARS))); }
+        if let Some(t) = about.filter(|t| !t.is_empty()) { g.insert("about".into(), json!(crate::goals::ops::cap(t, crate::goals::ops::ABOUT_CHARS))); }
         Ok(g.get("title").and_then(Value::as_str).unwrap_or(id).to_owned())
     })
 }
@@ -447,6 +474,15 @@ pub fn approve(root: &Root, list: &str, id: &str, action: &str) -> Result<Option
 /// The user ticked (`done`) or unticked (`undo`) an item. Returns its title. On Goals: a ticked ask is answered and
 /// leaves; a ticked task is done and marked his (`ticked`: the shadow never moves it back), unticked it is in hand
 /// again.
+/// Review 19 Nov (S9): who ticked an item by the user's own click (`ticked_by`), so a clean-up never takes it soon after.
+pub const TICKED_BY_USER: &str = "user";
+/// The user's own tick (a click on the island): as `tick`, and a ticked item outside Goals is stamped `ticked_by` and
+/// `ticked_at` (Unix seconds) (review 19 Nov, S9).
+pub fn tick_by_user(root: &Root, list: &str, id: &str, done: bool, now: i64) -> Result<Option<String>> {
+    if canonical(list) == "goals" || !done { return tick(root, list, id, done) }
+    let changed = change_item(root, list, id, json!({"done": true, "ticked_by": TICKED_BY_USER, "ticked_at": now}).as_object().unwrap())?;
+    Ok(changed.map(|i| i.get("title").and_then(Value::as_str).unwrap_or(id).to_string()))
+}
 pub fn tick(root: &Root, list: &str, id: &str, done: bool) -> Result<Option<String>> {
     if canonical(list) == "goals" { return tick_goals(root, id, done) }
     let changed = change_item(root, list, id, json!({"done": done}).as_object().unwrap())?;

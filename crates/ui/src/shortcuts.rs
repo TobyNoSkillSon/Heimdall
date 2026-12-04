@@ -81,6 +81,17 @@ impl Shortcut {
         }
     }
 
+    /// The row as the menu shows it: the assistant's own name in place of Heimdall's ("Wake Kuzia", "Message Kuzia";
+    /// Morgan item 4, 3 Dec).
+    pub fn shown_title(self) -> String {
+        crate::identity::named(self.title())
+    }
+
+    /// `shown_title` for a given name (pure, for tests).
+    pub fn title_for(self, name: &str) -> String {
+        crate::identity::Identity { name: name.into(), ..crate::identity::Identity::default() }.named(self.title())
+    }
+
     /// The row's SF Symbol (the notch shows the same glyphs for Listening, Seeing and Islands).
     pub fn symbol(self) -> &'static str {
         match self {
@@ -192,6 +203,15 @@ pub fn defaults() -> Vec<(Shortcut, Keys)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Morgan item 4 (3 Dec): renamed Kuzia, the menu says "Wake Kuzia" and "Message Kuzia", never Heimdall.
+    #[test]
+    fn wake_and_message_rows_use_the_assistants_name() {
+        assert_eq!(Shortcut::Wake.title_for("Kuzia"), "Wake Kuzia");
+        assert_eq!(Shortcut::Chat.title_for("Kuzia"), "Message Kuzia");
+        assert_eq!(Shortcut::Listening.title_for("Kuzia"), "Listening");
+        assert_eq!(Shortcut::Wake.title_for("Heimdall"), "Wake Heimdall");
+    }
 
     #[test]
     fn the_seven_shortcuts_are_owners_and_each_is_distinct() {

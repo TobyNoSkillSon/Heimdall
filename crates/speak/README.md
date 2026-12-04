@@ -93,6 +93,46 @@ fails if any speak source opens an input or a voice-processing unit.
 - Voice speed is applied after synthesis by `stretch`; stored bank lines are kept at natural speed and stretched on
   playback. The setting and its default: [settings.md](../../docs/settings.md).
 
+## Quoted voices (personal edition)
+
+The personal edition's own voice can say a quoted span in another reference voice. Compiled out of the public edition
+(the `speak/public` feature, `scripts/check_public_split.py`); details, the store's voices and how a voice is made:
+`docs/personal/quoted-voices.md`.
+
+The interface, for the agent and for any caller (a persona mode included): the speak text itself. A span wrapped in
+`<voice name="NAME" mood="MOOD">…</voice>` is said with that voice's reference; `mood` is optional. Nothing else is
+needed: queue the text as usual (`SpeechQueue::speak`, the `speak` tool), one tag per span, as many spans as you like.
+
+```text
+As he put it. <voice name="someone" mood="intense">Stand up straight. [pause] Do it now.</voice> Then I went on.
+```
+
+- A span is its own sentences: text before it and its last words are closed with a full stop when they are not
+  (`quoted_voices::voice_breaks`). Write whole sentences inside.
+- Drama 3's delivery tags (`[laughs]`, `[sighs]`, `[pause]`, `<whisper>` …) work inside a span.
+- Names and moods are matched as slugs (`Jane Doe` finds `doe`; the last word of a name finds a folder).
+  An unknown mood is the voice's `calm`, else its first mood. An unknown name, a voice without a current codes cache,
+  or the Python worker (which has no voices) says the span in the usual voice; each problem is logged once per run
+  (`voice_unknown`, `voice_no_codes`, `voice_mood_missing`).
+- The island, the phone, the journal and every lighter voice see the plain words: the tags never show and are never
+  read out. The word check runs on each sentence as always. The voice bank and acks (`Service::render`) stay in the
+  usual voice: their voice tags are dropped.
+- `Service::set_voice_store(<data>/voices)` (the app sets it) and `Service::voice_summary()` (the list the `speak`
+  tool shows; `agent::quoted_voices` reads the same store for the tool description).
+- Store layout: `<data>/voices/<name>/<mood>.wav` (10-30 s, one clean speaker), `<mood>.txt` (its exact transcript),
+  `<mood>.codes.safetensors` (codec codes, made by `drama3/encode_reference.py` with the Drama runtime's Python;
+  stamped with the SHA-256 of the wav and txt, so an edited clip is never used with stale codes).
+- Engine: the request's `voices` list (per sentence: null or `{key, transcript, codes}`) makes the Rust worker swap its
+  reference and cached system prefix before that sentence (`Engine::set_voice`, `drama-engine` `jarvis.rs`); a batch
+  never mixes voices; the usual reference is back after every request, except a request wholly in one voice (a
+  persona's answer, stretch by stretch): the client marks it `hold` with that voice's other moods in `prepare`, the
+  worker keeps the voice after it and builds the other moods' prefixes while it plays, and the next request in another
+  voice swaps back first (23 Nov). Each swap is a `voice` event with `swap_ms` (`prepared: true` for the ahead ones).
+- The queue (`SpeechQueue`) starts a job's synthesis as soon as the job before it is synthesized, while that one still
+  plays, so a reply queued in stretches has no gap at the joins (`the_next_job_is_synthesized_while_the_last_one_plays`).
+- Checks: `cargo test -p speak --lib -- quoted voice_tag`, the `drama-engine` test `serve_voices`, and
+  `crates/drama-engine/examples/drama-voice-swap.rs` (opt-in, loads the model) for swap latency and offline takes.
+
 ## GPU failure recovery
 
 - Every command buffer is checked before readback; a failure returns `gpu_recovery::GpuError`, and ORT's string

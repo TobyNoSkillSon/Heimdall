@@ -96,6 +96,18 @@ impl Cursor {
 /// not continue from the last one taken (Pi branched back: review 31 Oct).
 pub fn read_new(shadow: &mut Shadow, cur: &mut Cursor, data: &Path, now: i64) -> anyhow::Result<usize> {
     use std::os::unix::fs::MetadataExt;
+    // ---- t3native ---- Heimdall T3 has no Pi session: the entries come from its own record.
+    if crate::edition::RELAY_ONLY {
+        let (entries, next) = crate::record::read("goals", cur.offset);
+        if next < cur.offset { *cur = Cursor::default(); return Ok(0) }
+        if entries.is_empty() { cur.offset = next; return Ok(0) }
+        // Round 3 review (sol S3): a failed ingest takes nothing, so the record gives the same lines again.
+        let n = shadow.ingest(&entries, now, None).inspect_err(|_| crate::record::reset("goals"))?;
+        shadow.fresh = false;
+        cur.offset = next;
+        cur.save(&shadow.dir);
+        return Ok(n);
+    }
     let path = crate::pi_session::session_path(data);
     let meta = match std::fs::metadata(&path) { Ok(m) => m, Err(_) => return Ok(0) };
     let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as i64);

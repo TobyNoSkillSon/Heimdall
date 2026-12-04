@@ -203,35 +203,25 @@ pub fn add(file: &mut Map<String, Value>, entries: &[Entry]) -> Vec<String> {
     out
 }
 
-/// The entries a turn's ops make, against the Goals file before and after: each task newly done (its title, its goal,
-/// the time of its quote's line) and each kept `decided` op.
-pub fn entries(before: &Map<String, Value>, after: &Map<String, Value>, outcomes: &[crate::goals::ops::Outcome], lines: &Evidence, now: i64) -> Vec<Entry> {
+/// The entries a turn's ops make: each kept `progress` done op (finished work under a goal: its own title, the time of
+/// its quote's line, the proof on that line) and each kept `decided` op. Since 15 Nov no task is written under the goal
+/// ("a task finishing adds no step"), so a row's `task` is a stable id made from its goal and title, which keeps the
+/// same work from settling twice. A task already done before (`before`, an old step history) is never settled again.
+pub fn entries(before: &Map<String, Value>, _after: &Map<String, Value>, outcomes: &[crate::goals::ops::Outcome], lines: &Evidence, now: i64) -> Vec<Entry> {
     let kept: Vec<&Op> = outcomes.iter().filter(|o| o.kept).map(|o| &o.op).collect();
-    // The op that moved each task (its reason names the task: "t-… done"), whatever title it gave.
-    let mover = |id: &str| outcomes.iter().find(|o| o.kept && o.op.op == "progress" && o.reason == format!("{id} done")).map(|o| &o.op);
-    let done_ids = |f: &Map<String, Value>| -> Vec<String> {
-        f.get("goals").and_then(Value::as_array).into_iter().flatten()
-            .flat_map(|g| g["tasks"].as_array().cloned().unwrap_or_default())
-            .filter(|t| t["state"] == "done").filter_map(|t| t["id"].as_str().map(str::to_owned)).collect()
-    };
-    let was = done_ids(before);
-    let mut out = Vec::new();
-    for g in after.get("goals").and_then(Value::as_array).into_iter().flatten() {
-        let gid = g["id"].as_str().unwrap_or("");
-        for t in g["tasks"].as_array().into_iter().flatten().filter(|t| t["state"] == "done") {
-            let id = t["id"].as_str().unwrap_or("");
-            if id.is_empty() || was.iter().any(|w| w == id) { continue }
-            let title = t["title"].as_str().unwrap_or("");
-            // The op that did it: its quote and its line's time.
-            let quote = mover(id).map(|o| o.quote.clone()).unwrap_or_default();
-            // Settled's rows wrap to two lines: the op's own title, uncut up to `TITLE_CHARS` (Goals cuts at 40).
-            let title = mover(id).map(|o| o.title.trim()).filter(|t| !t.is_empty() && t.chars().count() <= TITLE_CHARS).unwrap_or(title);
-            let at = t["at"].as_i64().or_else(|| when(&quote, lines)).unwrap_or(now);
-            // Its proof is on the line it came from, read by code; a task the user ticked is his own word.
-            let proof = line_of(&quote, lines).and_then(|l| crate::goals::proof::near(l, &quote, at))
-                .or_else(|| (t["ticked"] == true).then(|| crate::goals::proof::quote(&format!("ticked done by {}", crate::islands::files::user()), at)));
-            out.push(Entry { title: title.into(), kind: "shipped", goal: gid.into(), task: id.into(), at, quote, proof });
-        }
+    let old_done = |goal: &str, title: &str| before.get("goals").and_then(Value::as_array).into_iter().flatten()
+        .filter(|g| g["id"] == goal).flat_map(|g| g["tasks"].as_array().cloned().unwrap_or_default())
+        .any(|t| t["state"] == "done" && t["title"].as_str().is_some_and(|x| same(x, title)));
+    let mut out: Vec<Entry> = Vec::new();
+    let goal_of = |id: &str| before.get("goals").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_object).find(|g| g["id"] == id);
+    for o in kept.iter().filter(|o| o.op == "progress" && o.state == "done") {
+        // An old step named by id (its history): its title.
+        let named = if o.title.trim().is_empty() { goal_of(&o.goal).and_then(|g| crate::goals::ops::task_title(g, &o.task)).unwrap_or_default() } else { o.title.clone() };
+        let title = crate::goals::ops::cap(&named, TITLE_CHARS);
+        if title.is_empty() || old_done(&o.goal, &title) || out.iter().any(|e| e.goal == o.goal && same(&e.title, &title)) { continue }
+        let at = when(&o.quote, lines).unwrap_or(now).min(now);
+        let proof = line_of(&o.quote, lines).and_then(|l| crate::goals::proof::near(l, &o.quote, at));
+        out.push(Entry { title: title.clone(), kind: "shipped", goal: o.goal.clone(), task: work_id(&o.goal, &title), at, quote: o.quote.clone(), proof });
     }
     for o in kept.iter().filter(|o| o.op == "decided") {
         let at = when(&o.quote, lines).unwrap_or(now);
@@ -240,6 +230,13 @@ pub fn entries(before: &Map<String, Value>, after: &Map<String, Value>, outcomes
                          proof: Some(crate::goals::proof::quote(&o.quote, at)) });
     }
     out
+}
+
+/// A stable id for a piece of finished work (`w-` and 8 hex of its goal and normalised title): Settled's same-task check.
+pub fn work_id(goal: &str, title: &str) -> String {
+    let mut h: u32 = 0x811c_9dc5;
+    for b in goal.bytes().chain([0]).chain(normalise(title).bytes()) { h = (h ^ b as u32).wrapping_mul(0x0100_0193) }
+    format!("w-{h:08x}")
 }
 
 /// Writes `entries` into `islands/settled.json` (the caller holds the folder lock). Returns the reasons (see `add`).

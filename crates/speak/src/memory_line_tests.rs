@@ -483,3 +483,34 @@ fn the_folder_drops_an_ask_from_a_process_that_has_exited() -> Result<()> {
     assert!(writer_alive(std::process::id(), process_start(std::process::id())));
     Ok(())
 }
+
+/// Voice-drop sweep 19 Nov, class "memory, own worker": 16 Nov 11:53 (cancel deadline missed) and 21:26 (after an
+/// interruption) the reload was held "Not enough room under 105 GB (92.3 GB in use)" in the same millisecond as the
+/// kill, while the killed worker still held his ~26 GB: out 17 min 52 s and 2 min 11 s. While his own stopped worker
+/// is leaving, that reading starts no hold, and the first reading after it has exited is fresh.
+#[test]
+fn his_own_stopped_worker_still_leaving_never_holds_his_reload() {
+    let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // 92 GB in use while the worker exits, 66 GB once it has gone.
+    let mut g = Gate::new(Box::new(Fake(vec![Ok(sample(92, 0)), Ok(sample(92, 0)), Ok(sample(66, 0))], reads.clone())));
+    let t = Instant::now();
+    for ms in [0, 900] {
+        assert_eq!(g.tick_exiting(false, true, QUIET_NOW, t + Duration::from_millis(ms)), Action::Stay, "{ms} ms");
+    }
+    assert_eq!(g.policy.held(), None, "no hold on his own memory");
+    assert_eq!(g.policy.hold_for(), RETURN_HOLD, "and no doubling");
+    // Gone 950 ms after the kill: within the second, but the reading is taken afresh. 66 + 24 fits: he loads.
+    assert_eq!(g.tick_exiting(false, false, QUIET_NOW, t + Duration::from_millis(950)), Action::Stay);
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 3, "every reading while he left was dropped");
+    assert_eq!(g.policy.held(), None);
+    // A declared need is still a hold while he leaves: 92 - 24 + 40 + 24 passes 105.
+    let mut p = Policy::default();
+    assert_eq!(p.decide_exiting(&sample(92, 40), false, true, QUIET_NOW, t), Action::Hold);
+    // The same 92 GB without a worker leaving is a hold, as before.
+    let mut p = Policy::default();
+    assert_eq!(p.decide_exiting(&sample(92, 0), false, false, QUIET_NOW, t), Action::Hold);
+    // A hold already under way, and a give-way while resident, go on while a worker leaves.
+    assert_eq!(p.decide_exiting(&sample(92, 0), false, true, QUIET_NOW, t + Duration::from_secs(1)), Action::Hold);
+    let mut p = Policy::default();
+    assert!(matches!(p.decide_exiting(&sample(106, 0), true, true, QUIET_NOW, t), Action::GiveWay(_)));
+}

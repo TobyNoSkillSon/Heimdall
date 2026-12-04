@@ -143,11 +143,10 @@ pub fn job_has_graphic(i: &Island) -> bool {
     i.parts().iter().any(|q| j::str(q.get("type")) != Some("band")) || !i.facts().is_empty() || i.image().is_some()
 }
 
-/// The stage band shows on a job island while it has nothing else to show, or when the user opened its details (`details`,
-/// a click on the bottom row).
-pub fn job_shows_band(i: &Island) -> bool {
-    // A done island has no disclosure, so an opened band does not outlive the run (review, 4 Nov).
-    !job_has_graphic(i) || (i.state() != "done" && i.raw.get("details").and_then(Value::as_bool) == Some(true))
+
+/// The island carries the run's band part (Heimdall's code writes it on a thread's job island).
+pub fn has_band(i: &Island) -> bool {
+    i.parts().iter().any(|q| j::str(q.get("type")) == Some("band"))
 }
 
 /// What an open island shows, in order. A job island: the agent's summary, steps, key values and image, its own
@@ -164,15 +163,17 @@ pub fn body_parts(i: &Island) -> Vec<Json> {
         if crate::model::onesys::job_goal(i).is_some() {
             p.push(part("goalchip"));
         }
-        // The one telling graphic leads (4 Nov: job islands should look better than a bare stage bar); the stage band goes behind the bottom
-        // row's disclosure once there is something to show, and stays as the body while there is nothing else.
-        let shown = job_shows_band(i);
+        // The one telling graphic leads (4 Nov: job islands should look better than a bare stage bar); the run's steps
+        // follow it, done or not (islands redesign, 22 Nov: the steps are the card, so the bottom row's show/hide of 4 Nov
+        // is gone).
+        let band = has_band(i);
         for mut q in i.parts() {
             if j::str(q.get("type")) == Some("band") {
-                if !shown {
-                    continue;
-                }
                 q.insert("nohelpers".into(), Value::Bool(true));
+            }
+            // The question or command is the waiting step's second line on the steps card (climb round 1).
+            if band && j::str(q.get("type")) == Some("text") && j::boolean(q.get("t3q")) == Some(true) {
+                continue;
             }
             p.push(q);
         }
@@ -198,7 +199,8 @@ pub fn body_parts(i: &Island) -> Vec<Json> {
     if !job && !custom {
         p.push(part("status"));
     }
-    if let Some(s) = i.summary() {
+    // A job card says its summary once, as the card's first line in its state's colour (`steps::build`, night1130).
+    if let Some(s) = i.summary().filter(|_| !(job && has_band(i))) {
         let mut o = part("text");
         o.insert("value".into(), Value::from(s));
         p.push(o);
@@ -433,6 +435,8 @@ pub fn build_body(
     let parts = resolve_html(body_parts(island), width, scale, &mut body.pending_html);
     let w = width;
     let quiet = crate::model::onesys::silent_since(island, time::now()).filter(|_| crate::model::onesys::sent(island).is_some());
+    // The run's step list keeps five rows, three under the island agent's graphic (islands redesign, 22 Nov).
+    let max_rows = super::steps::max_rows(parts.iter().any(|q| !matches!(j::str(q.get("type")), Some("band" | "jobfact" | "goalchip"))));
     let mut i = 0;
     while i < parts.len() {
         if y > 0.0 {
@@ -697,9 +701,9 @@ pub fn build_body(
                     holder.setFrame(cgr(Rect::new(0.0, 0.0, w, 1.0)));
                     holder.setOpacity(0.55);
                     root.addSublayer(&holder);
-                    y = build_band(p, &holder, y - 2.0, w, scale);
+                    y = super::steps::build(island, p, &holder, y - 2.0, w, scale, born, max_rows, &mut body);
                 } else {
-                    y = build_band(p, &root, y, w, scale);
+                    y = super::steps::build(island, p, &root, y, w, scale, born, max_rows, &mut body);
                 }
             }
             "sent" => {
@@ -770,6 +774,11 @@ pub fn build_body(
             "todo" => {
                 y = super::lists::build_plan(island, &root, y, w, scale, open_items, &mut body, cal);
             }
+            "crew" => match crate::model::crew::Crew::parse(p) {
+                Some(c) => y = super::crew::build(&c, crate::model::time::now(), cal, &root, y, w, scale, open_items, &mut body),
+                None if y > 0.0 => y -= PART_GAP,
+                None => {}
+            },
             "timeline" => match crate::model::timeline::Timeline::parse(p) {
                 Some(t) => y = build_timeline(&t, &root, y, w, scale, cal, open_items, &mut body),
                 None if y > 0.0 => y -= PART_GAP,
@@ -848,66 +857,81 @@ fn job_fact(island: &Island, p: &Json, root: &CALayer, y: f64, w: f64, scale: f6
         root.addSublayer(&t);
     };
     let elapsed = move || started.map(|s| band_len(time::now() - s)).unwrap_or_default();
+    // With the run's steps on the card (islands redesign, 22 Nov), its meta row carries the clock and the length.
+    let band = has_band(island);
     match state.as_str() {
         "done" => {
             if let Some(t) = j::str(p.get("target")).map(str::to_owned) {
                 let (c, cw) = super::marks::chip("doc.richtext", "This report", &f, &white(1.0), &white(1.0), &super::marks::chip_fill(), h, 10.0, w * 0.6, scale);
-                c.setBorderColor(Some(&cg(&rgb(0x0A84FF, 0.6))));
+                // Neutral (climb round 1): blue is the question's colour, and green already says where it lands.
+                c.setBorderColor(Some(&cg(&white(0.22))));
                 c.setBorderWidth(1.0);
                 c.setPosition(pt(0.0, y));
                 root.addSublayer(&c);
                 body.regions.push(HitRegion { rect: Rect::new(0.0, y, cw, h), control: Control::Open { target: t, from: Some(Rect::new(0.0, y, cw, h)), image: None } });
-                let r = text1("lands in Settled", &f, &rgb(0x30D158, 1.0), w - cw - 10.0, scale);
+                // Where it lands, quietly (climb round 4): the green check on the mark already says done.
+                let r = text1("\u{2192} Settled", &f, &white(0.45), w - cw - 10.0, scale);
                 r.setPosition(pt(w - r.bounds().size.width, mid - r.bounds().size.height / 2.0));
                 root.addSublayer(&r);
                 return y + h;
+            }
+            if band {
+                // Nothing to add under the finished steps: the gap before this row goes too.
+                return y - 6.0;
             }
             if let (Some(s), Some(e)) = (started, ended) {
                 left(&format!("took {}", band_len(e - s)), white(0.5), Some("checkmark"), &mut left_x);
             }
             return y + h;
         }
-        "waiting" => left("waits on you", orange(), Some("hand.raised"), &mut left_x),
+        // Bug note 2026-11-20T17-56-51: the orange stays, with a bell; a click opens the thread in T3 at its question or
+        // approval (`t3link`, set only while the wait is real).
+        // On the steps card the waiting or failed step says it (and a waiting one opens the thread): no second row.
+        "waiting" if band => return y - 6.0,
+        // A failure's line says why and what next (island-style.md); the red step already says that it failed.
+        "failed" if band => return y - 6.0,
+        "waiting" => {
+            left("waits on you", orange(), Some("bell.fill"), &mut left_x);
+            if let Some(link) = island.raw.get("t3link").and_then(Value::as_str).filter(|l| crate::model::island::t3_thread_link(l)) {
+                let tw = 17.0 + text_width("waits on you", &f) + 6.0;
+                body.regions.push(HitRegion { rect: Rect::new(0.0, y, tw, h), control: Control::Open { target: link.to_owned(), from: None, image: None } });
+            }
+        }
         "failed" => left("failed", red(), Some("xmark"), &mut left_x),
         _ => match (quiet, island.summary()) {
             (Some(u), _) => left(&format!("not heard from in {}", onesys::minutes(time::now() - u)), white(0.62), Some("clock"), &mut left_x),
             // The one-line state (4 Nov): the agent's now line, white, beside the clock; a long one steps down a size.
+            // On the steps card the now line is the running step's second line (climb round 1).
+            (None, Some(_)) if band => return y - 6.0,
             (None, Some(s)) => {
-                let clock = if started.is_some() { text_width(&elapsed(), &f).max(CLOCK_MIN) } else { 0.0 };
-                let room = w - clock - if job_has_graphic(island) && state != "done" { CHEVRON_W } else { 0.0 } - 12.0;
+                let clock = if started.is_some() && !band { text_width(&elapsed(), &f).max(CLOCK_MIN) + 12.0 } else { 0.0 };
+                let room = w - clock;
+                // An old line (ten minutes or more) is what was, not what is: dimmed, with its age (islands audit, 17 Nov).
+                let old = onesys::line_age(island, time::now());
+                let s = match old { Some(a) => format!("{s} \u{b7} {}", onesys::minutes(a)), None => s };
+                let tint = if old.is_some() { white(0.5) } else { white(0.86) };
                 let font = [13.0, 12.0].into_iter().map(|z| system(z, Weight::Regular)).find(|ft| text_width(&s, ft) <= room).unwrap_or_else(|| system(12.0, Weight::Regular));
-                let t = text1(&s, &font, &white(0.86), room, scale);
+                let t = text1(&s, &font, &tint, room, scale);
                 t.setPosition(pt(0.0, mid - t.bounds().size.height / 2.0));
                 root.addSublayer(&t);
             }
             (None, None) => left(&onesys::fact_line(onesys::helpers_working(island)), white(0.5), Some("clock"), &mut left_x),
         },
     }
-    // With a graphic, the stage band sits behind this row: a click shows or hides it, the small chevron says which.
-    let disclose = job_has_graphic(island) && state != "done";
-    let right = if disclose { CHEVRON_W } else { 0.0 };
-    if disclose {
-        let open = island.raw.get("details").and_then(Value::as_bool) == Some(true);
-        let c = symbol_layer(if open { "chevron.up" } else { "chevron.down" }, 9.0, &[white(0.38)], Weight::Semibold, scale);
-        c.setPosition(pt(w - CHEVRON_W / 2.0 + 2.0, mid));
-        root.addSublayer(&c);
-        body.regions.push(HitRegion { rect: Rect::new(0.0, y, w, h), control: Control::Details });
-    }
-    if started.is_some() {
+    if started.is_some() && !band {
         let t = text_layer(&elapsed(), &f, &white(0.7), CLOCK_W, 1, Align::Right, false, scale);
         let th = t.bounds().size.height;
         t.setBounds(cgr(Rect::new(0.0, 0.0, CLOCK_W, th)));
-        t.setPosition(pt(w - CLOCK_W - right, mid - th / 2.0));
+        t.setPosition(pt(w - CLOCK_W, mid - th / 2.0));
         root.addSublayer(&t);
         body.clock = Some((t, Box::new(elapsed)));
     }
     y + h
 }
 
-/// The bottom row's clock box, the least room the now line leaves the clock, and the disclosure's width.
+/// The bottom row's clock box and the least room the now line leaves the clock.
 const CLOCK_W: f64 = 64.0;
 const CLOCK_MIN: f64 = 40.0;
-const CHEVRON_W: f64 = 16.0;
 
 /// A day timeline's colour per kind: Apple's dark-mode system colours.
 pub fn timeline_color(kind: &str) -> Retained<NSColor> {
@@ -1114,7 +1138,7 @@ fn keyed(y: f64, width: f64, h: f64) -> Retained<CALayer> {
     let l = layer();
     l.setAnchorPoint(pt(0.0, 0.0));
     l.setFrame(cgr(Rect::new(0.0, y, width, h)));
-    set_bg(&l, &black());
+    set_bg(&l, &island_fill());
     l
 }
 
@@ -1164,20 +1188,19 @@ pub fn capitalized(s: &str) -> String {
 pub(crate) mod tests {
     use super::*;
 
-    /// 4 Nov: a job island with a graphic folds its stage band behind the bottom row; without one, the band is the body.
+    /// 22 Nov (islands redesign): the run's steps show under the island agent's graphic, done or not; no fold.
     #[test]
-    fn a_job_islands_band_folds_behind_its_graphic() {
+    fn a_job_islands_steps_follow_its_graphic() {
         let band = crate::jobj! {"type": "band", "code": true, "segments": [{"title": "Reading", "secs": 60.0}]};
         let html = crate::jobj! {"type": "html", "html": "<span class=\"big\">8.5</span>", "islandAgent": true};
         let types = |o: Json| body_parts(&Island::new("j", o)).iter().map(|p| j::str(p.get("type")).unwrap_or("").to_owned()).collect::<Vec<_>>();
-        let base = |parts: Vec<Json>, details: bool| crate::jobj! {"title": "Night pass", "state": "running", "sent": "Merge the night's branches", "summary": "Merging the call-state fix",
-            "parts": parts.into_iter().map(Value::Object).collect::<Vec<_>>(), "details": details};
-        assert_eq!(types(base(vec![band.clone()], false)), ["band", "jobfact"]);
-        assert_eq!(types(base(vec![html.clone(), band.clone()], false)), ["html", "jobfact"]);
-        assert_eq!(types(base(vec![html.clone(), band.clone()], true)), ["html", "band", "jobfact"]);
-        let mut done = base(vec![html, band], true);
+        let base = |parts: Vec<Json>| crate::jobj! {"title": "Night pass", "state": "running", "sent": "Merge the night's branches", "summary": "Merging the call-state fix",
+            "parts": parts.into_iter().map(Value::Object).collect::<Vec<_>>()};
+        assert_eq!(types(base(vec![band.clone()])), ["band", "jobfact"]);
+        assert_eq!(types(base(vec![html.clone(), band.clone()])), ["html", "band", "jobfact"]);
+        let mut done = base(vec![html, band]);
         done.insert("state".into(), Value::from("done"));
-        assert_eq!(types(done), ["html", "jobfact"]);
+        assert_eq!(types(done), ["html", "band", "jobfact"]);
     }
 
     /// Bounds of -1e308 and 1e308 overflow `hi - lo` to infinity, which used to put the knob at NaN.
@@ -1202,6 +1225,25 @@ pub(crate) mod tests {
         assert_eq!(slider_value(0.0, 1.0, f64::NAN), 0.0);
         assert_eq!(slider_bounds(Some(3.0), Some(1.0)), (3.0, 3.0));
         assert_eq!(slider_bounds(Some(f64::NEG_INFINITY), Some(f64::NAN)), (0.0, 1.0));
+    }
+
+    /// Bug note 2026-11-20T17-56-51: a click on "waits on you" opens the thread in T3; without a link nothing opens.
+    #[test]
+    fn waits_on_you_opens_its_thread_in_t3() {
+        let link = "t3code://threads/env-1/mcp%3Aab12";
+        let html = crate::jobj! {"type": "html", "html": "<b>Install it now?</b>"};
+        for with_link in [true, false] {
+            let mut o = crate::jobj! {"title": "iPhone build", "state": "waiting", "sent": "Build it", "parts": [Value::Object(html.clone())]};
+            if with_link { o.insert("t3link".into(), Value::from(link)); }
+            let (island, root, mut body) = (Island::new("j", o), layer(), Body::empty());
+            job_fact(&island, &crate::jobj! {"type": "jobfact"}, &root, 0.0, 340.0, 2.0, None, None, &mut body);
+            let hit = |x: f64| body.regions.iter().find(|r| r.rect.contains(crate::model::geometry::Point { x, y: 11.0 })).map(|r| r.control.clone());
+            match hit(30.0) {
+                Some(Control::Open { target, .. }) => assert!(with_link && target == link, "{target}"),
+                other => assert!(!with_link && other.is_none(), "link {with_link}"),
+            }
+            assert!(hit(300.0).is_none(), "the rest of the row shows nothing more (no fold since 22 Nov)");
+        }
     }
 
     #[test]
@@ -1240,6 +1282,15 @@ pub(crate) mod tests {
             let i = Island::new("s", crate::jobj! {"title": "T", "state": state, "summary": "s"});
             assert_eq!(types(&i), ["text", "footer"], "{state}");
         }
+    }
+
+    #[test]
+    fn band_helper_marks_are_grey_but_for_a_failure() {
+        assert_eq!(band_mark("done"), ("checkmark", MarkTone::Grey));
+        assert_eq!(band_mark("stopped"), ("stop.fill", MarkTone::Grey));
+        assert_eq!(band_mark("replaced"), ("arrow.triangle.2.circlepath", MarkTone::Grey));
+        assert_eq!(band_mark("unknown"), ("questionmark", MarkTone::Grey));
+        assert_eq!(band_mark("failed"), ("xmark", MarkTone::Red));
     }
 
     #[test]
@@ -1292,108 +1343,21 @@ pub(crate) mod tests {
     }
 }
 
-/// The band (round 3 of the island design, Heimdall's code writes it as a `band` part on a thread's job island): helper
-/// rows (a lit white dot for one working now, a dim tick for a finished one, names only), then the stage ribbon, one
-/// segment per stage, widths by time with a floor wide enough for each name. Neutral: past segments a dim
-/// grey, named under them; the current one the label white with a soft glow, named with its length; orange only while
-/// the user must answer (`state: waiting`), red when failed, a pause a hollow outline; a done ribbon dims and ends in a
-/// green check. Native layers, so it stays crisp; nothing moves at rest.
-pub fn build_band(p: &Json, root: &CALayer, y0: f64, w: f64, scale: f64) -> f64 {
-    let state = j::str(p.get("state")).unwrap_or("running");
-    let done = state == "done";
-    let mut y = y0;
-    // A job island sent to do something counts its helpers on its fact line instead.
-    let helpers: Vec<&Json> = if j::boolean(p.get("nohelpers")) == Some(true) { vec![] } else { j::objs(p.get("helpers")).unwrap_or_default().into_iter().take(4).collect() };
-    let lit = ink();
-    for h in &helpers {
-        let title = str_of(h.get("title")).unwrap_or_default();
-        let cy = y + 13.0;
-        if j::str(h.get("state")) == Some("now") {
-            let dot = boxed(4.0, cy - 4.0, 8.0, 8.0, &lit, 4.0);
-            glow_layer(&dot, &lit);
-            root.addSublayer(&dot);
-            let t = text1(&title, &system(14.0, Weight::Semibold), &ink(), w - 24.0, scale);
-            t.setPosition(pt(22.0, cy - t.bounds().size.height / 2.0));
-            root.addSublayer(&t);
-        } else {
-            let tick = sym("checkmark", 10.0, &[white(0.4)], scale);
-            tick.setPosition(pt(8.0, cy));
-            root.addSublayer(&tick);
-            let t = text1(&title, &system(13.0, Weight::Regular), &white(0.4), w - 24.0, scale);
-            t.setPosition(pt(22.0, cy - t.bounds().size.height / 2.0));
-            root.addSublayer(&t);
-        }
-        y += 26.0;
+/// How a band helper row that is not lit is marked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkTone { Grey, Red }
+
+/// The SF Symbol and tone of a band helper row by its state (Heimdall's `islands::helpers::State::mark`): `done` a
+/// tick, `failed` a red cross, `stopped` a stop square, `replaced` a swap, anything else (`unknown`, a word this app does
+/// not know yet) a question mark. Grey for all but a failure.
+pub fn band_mark(state: &str) -> (&'static str, MarkTone) {
+    match state {
+        "done" => ("checkmark", MarkTone::Grey),
+        "failed" => ("xmark", MarkTone::Red),
+        "stopped" => ("stop.fill", MarkTone::Grey),
+        "replaced" => ("arrow.triangle.2.circlepath", MarkTone::Grey),
+        _ => ("questionmark", MarkTone::Grey),
     }
-    if !helpers.is_empty() {
-        y += 8.0;
-    }
-    let segs = band_segments(j::objs(p.get("segments")).unwrap_or_default().into_iter()
-        .map(|o| (str_of(o.get("title")).unwrap_or_default(), num_of(o.get("secs")).unwrap_or(0.0).max(0.0))).collect());
-    let named = band_named(&segs);
-    if segs.is_empty() {
-        return if helpers.is_empty() { y0 } else { y - 8.0 };
-    }
-    let (rib_h, gap) = (6.0, 3.0);
-    let (f_cur, f_len, f_past) = (system(12.0, Weight::Semibold), system(11.0, Weight::Regular), system(11.0, Weight::Regular));
-    let last = segs.len() - 1;
-    let cur_len = band_len(segs[last].1);
-    let cur_name = text1(&segs[last].0, &f_cur, &ink(), w, scale);
-    // A failure has no length worth saying: its name alone.
-    let cur_time = text1(if segs[last].0 == "Failed" { String::new() } else { format!("  {cur_len}") }.as_str(), &f_len, &ink2(), w, scale);
-    let labels: Vec<Retained<CATextLayer>> = segs.iter().enumerate()
-        .map(|(i, (n, _))| if i == last && !done { cur_name.clone() } else { text1(if named[i] { n } else { "" }, &f_past, &*if done { ink2() } else { white(0.4) }, w, scale) }).collect();
-    let need: Vec<f64> = labels.iter().enumerate()
-        .map(|(i, l)| if i == last && !done { l.bounds().size.width + cur_time.bounds().size.width + 4.0 } else if named[i] { l.bounds().size.width + 8.0 } else { 8.0 }).collect();
-    let cap = if done { 20.0 } else { 0.0 };
-    let avail = (w - cap - gap * last as f64).max(10.0);
-    let total = segs.iter().map(|s| s.1).sum::<f64>().max(1.0);
-    let mut ws: Vec<f64> = segs.iter().zip(&need).map(|(s, q)| q.max(s.1 / total * avail)).collect();
-    for _ in 0..8 {
-        let over = ws.iter().sum::<f64>() - avail;
-        if over <= 0.01 { break }
-        let flex: Vec<f64> = ws.iter().zip(&need).map(|(a, q)| a - q).collect();
-        let fs: f64 = flex.iter().filter(|f| **f > 0.0).sum();
-        if fs <= 0.0 { let k = avail / ws.iter().sum::<f64>(); ws.iter_mut().for_each(|a| *a *= k); break }
-        for (a, f) in ws.iter_mut().zip(&flex) { if *f > 0.0 { *a -= over * f / fs } }
-    }
-    let ly = y + rib_h + 7.0;
-    let mut x = 0.0;
-    for (i, ((name, _), sw)) in segs.iter().zip(&ws).enumerate() {
-        let cur = i == last && !done;
-        // The band in neutrals ("stick to the default, with just some accent colours when something is
-        // more important"): the stage in hand bright, the stages behind it dim; colour only for a wait or a failure.
-        let hue = if cur && state == "waiting" { orange() } else if cur && (state == "failed" || name == "Failed") { red() } else { stage_colour(name) };
-        if cur && name == "Paused" {
-            let seg = boxed(x, y, *sw, rib_h, &clear(), rib_h / 2.0);
-            seg.setBorderColor(Some(&ink2().CGColor()));
-            seg.setBorderWidth(1.4);
-            root.addSublayer(&seg);
-        } else if cur {
-            let seg = boxed(x, y, *sw, rib_h, &hue, rib_h / 2.0);
-            glow_layer(&seg, &hue);
-            root.addSublayer(&seg);
-        } else {
-            let past = if name == "Failed" { red() } else { hue };
-            // Behind the stage in hand: a dim neutral, never a second bright colour.
-            let past = if name == "Failed" { past } else { white(if done { 0.34 } else { 0.24 }) };
-            root.addSublayer(&boxed(x, y, *sw, rib_h, &past, rib_h / 2.0));
-        }
-        let l = &labels[i];
-        l.setPosition(pt(x, ly));
-        root.addSublayer(l);
-        if cur {
-            cur_time.setPosition(pt(x + l.bounds().size.width, ly + l.bounds().size.height - cur_time.bounds().size.height));
-            root.addSublayer(&cur_time);
-        }
-        x += sw + gap;
-    }
-    if done {
-        let check = sym("checkmark.circle.fill", 15.0, &[black(), green()], scale);
-        check.setPosition(pt(w - 8.0, y + rib_h / 2.0));
-        root.addSublayer(&check);
-    }
-    ly + cur_name.bounds().size.height
 }
 
 /// The band's segments with a stage that runs on in the next one merged (Reading, Reading is one Reading).
@@ -1431,10 +1395,3 @@ pub fn band_len(secs: f64) -> String {
     if s >= 3600 { format!("{} h {:02}", s / 3600, s % 3600 / 60) } else if s >= 60 { format!("{} min", s / 60) } else { "<1 min".into() }
 }
 
-/// A soft glow of `c` around a band layer (its shadow; static, nothing animates).
-fn glow_layer(l: &CALayer, c: &NSColor) {
-    l.setShadowColor(Some(&c.CGColor()));
-    l.setShadowOpacity(0.85);
-    l.setShadowRadius(4.0);
-    l.setShadowOffset(objc2_core_foundation::CGSize { width: 0.0, height: 0.0 });
-}

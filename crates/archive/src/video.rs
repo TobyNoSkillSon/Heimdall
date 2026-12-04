@@ -12,6 +12,16 @@ use std::path::{Path, PathBuf};
 pub mod native;
 
 pub const SEGMENT_NS: u64 = 60_000_000_000;
+/// The reserved display number of Seeing's camera footage (personal edition): its epochs live beside the screen's in
+/// `video_segments`, so the one `screen` forget cuts them the same way and the compactor tiers them; readers of the
+/// screen (search's screen states, frames, clips) skip it. No CoreGraphics display has this number.
+pub const CAMERA_DISPLAY: u32 = 0xFFFF_FFF0;
+// The camera's footage is kept as it was recorded, for good: its size, its frame rate, its encoded bytes. The user, 1 Dec
+// 22:10: "let's just store the camera resolution fully from now on. Let's not compact it after some time, let's not
+// lower the resolution… keep it fully in the archive. And then if the disk on the Mac is going to run full, then we'll
+// think about doing something." This replaces his 17 Nov 22:45 rule (1080p 30 fps for a day, then 720p at 10 fps);
+// footage already shrunk under it stays as it is. Tiering only moves a camera epoch's samples, byte for byte, from the
+// hot pack into its month pack (`Kept::of` is `None`).
 pub const MAX_SAMPLE_BYTES: usize = 32 << 20;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Geometry {
@@ -62,6 +72,21 @@ CREATE TABLE IF NOT EXISTS video_gaps(id INTEGER PRIMARY KEY,session INTEGER NOT
 
 pub fn key(sha: &str) -> String {
     format!("v/{sha}")
+}
+/// Per store (canonical root), bumped each time a forget (`forget.rs`) closes an epoch a recorder of this process may
+/// still be writing. A recorder compares it with the value it began its epoch under and starts a new epoch (a new
+/// keyframe) when it changed: the next sample of the old one would follow frames that are gone.
+fn forgotten() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, u64>> {
+    static FORGOTTEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, u64>>> = std::sync::OnceLock::new();
+    FORGOTTEN.get_or_init(Default::default)
+}
+pub fn forget_generation(root: &Path) -> u64 {
+    let key = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    forgotten().lock().unwrap().get(&key).copied().unwrap_or(0)
+}
+pub(crate) fn bump_forget_generation(root: &Path) {
+    let key = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    *forgotten().lock().unwrap().entry(key).or_default() += 1;
 }
 /// The recording's writes go through the store's writer (`live.rs`): a sample's blob is committed to the hot pack
 /// first, on the caller, and its rows by a writer job that re-checks the blob under the index write lock, like the
@@ -174,8 +199,12 @@ impl Writer {
             tx.execute("UPDATE video_samples SET end_ns=max(end_ns,?2) WHERE segment=?1 AND host_ns=(SELECT max(host_ns) FROM video_samples WHERE segment=?1) AND EXISTS(SELECT 1 FROM video_segments WHERE id=?1 AND session=?3 AND closed=0)",params![segment,end_ns as i64,session])?;
             tx.execute("UPDATE video_segments SET end_ns=max(end_ns,?2) WHERE id=?1 AND session=?3 AND closed=0",params![segment,end_ns as i64,session])?;
             if let Some(o) = &observation {
-                let fps: u32 = tx.query_row("SELECT fps FROM video_segments WHERE id=?1", [segment], |r| r.get(0))?;
-                crate::timeline::recording::observe(tx, segment, host_ns.unwrap_or_else(||end_ns.saturating_sub(1_000_000_000 / fps as u64)), o)?;
+                // Only an open epoch of this session takes the observation: one a forget closed or removed meanwhile
+                // (`forget.rs`) has nothing to project and must not fail the recorder.
+                let fps: Option<u32> = tx.query_row("SELECT fps FROM video_segments WHERE id=?1 AND session=?2 AND closed=0", params![segment, session], |r| r.get(0)).optional()?;
+                if let Some(fps) = fps {
+                    crate::timeline::recording::observe(tx, segment, host_ns.unwrap_or_else(||end_ns.saturating_sub(1_000_000_000 / fps as u64)), o)?;
+                }
             }
             Ok(())
         })?;
@@ -612,7 +641,77 @@ enum Epoch {
     Held(String),
     Stopped,
 }
-/// One closed <=60 s epoch: decode, re-encode at 1 fps, verify, store cold, swap references, collect, reclaim.
+/// What an epoch older than a day is re-encoded to: the screen at its own size, one frame a second, quality 0.5. The
+/// camera is never re-encoded (`None`): its samples move to the month pack as recorded.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Kept {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub quality: f64,
+}
+impl Kept {
+    pub fn of(seg: &Segment) -> Option<Self> {
+        (seg.geometry.display != CAMERA_DISPLAY).then(|| Kept { width: seg.format.width, height: seg.format.height, fps: 1, quality: 0.5 })
+    }
+}
+/// Resamples packed RGB8 from `sw`×`sh` to `dw`×`dh` by area averaging (each output pixel the mean of the source area
+/// it covers, fractional edges weighted).
+pub fn scale_rgb(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    let (sw, sh, dw, dh) = (sw as usize, sh as usize, dw as usize, dh as usize);
+    assert!(src.len() == sw * sh * 3 && dw > 0 && dh > 0, "scale_rgb: frame size");
+    // Weights of the source cells under each destination cell along one axis.
+    fn spans(s: usize, d: usize) -> Vec<Vec<(usize, f32)>> {
+        let ratio = s as f64 / d as f64;
+        (0..d)
+            .map(|i| {
+                let (a, b) = (i as f64 * ratio, (i + 1) as f64 * ratio);
+                let mut out = vec![];
+                let mut j = a.floor() as usize;
+                while (j as f64) < b && j < s {
+                    let w = (b.min(j as f64 + 1.) - a.max(j as f64)) / ratio;
+                    if w > 0. {
+                        out.push((j, w as f32));
+                    }
+                    j += 1;
+                }
+                out
+            })
+            .collect()
+    }
+    let (xs, ys) = (spans(sw, dw), spans(sh, dh));
+    // Horizontal pass into f32 rows, then vertical.
+    let mut mid = vec![0f32; dw * sh * 3];
+    for y in 0..sh {
+        let row = &src[y * sw * 3..(y + 1) * sw * 3];
+        for (x, span) in xs.iter().enumerate() {
+            let mut acc = [0f32; 3];
+            for &(j, w) in span {
+                for c in 0..3 {
+                    acc[c] += row[j * 3 + c] as f32 * w;
+                }
+            }
+            mid[(y * dw + x) * 3..(y * dw + x) * 3 + 3].copy_from_slice(&acc);
+        }
+    }
+    let mut out = vec![0u8; dw * dh * 3];
+    for (y, span) in ys.iter().enumerate() {
+        for x in 0..dw {
+            let mut acc = [0f32; 3];
+            for &(j, w) in span {
+                for c in 0..3 {
+                    acc[c] += mid[(j * dw + x) * 3 + c] * w;
+                }
+            }
+            for c in 0..3 {
+                out[(y * dw + x) * 3 + c] = acc[c].round().clamp(0., 255.) as u8;
+            }
+        }
+    }
+    out
+}
+/// One closed <=60 s epoch: decode, re-encode (`Kept`: the screen at 1 fps), verify, store cold, swap references,
+/// collect, reclaim. A camera epoch skips the re-encode: its recorded samples are stored cold unchanged.
 #[cfg(target_os = "macos")]
 fn tier_epoch(root: &Path, db: &rusqlite::Connection, queue: &crate::live::Queue, id: i64, wait: std::time::Duration, more: &mut dyn FnMut() -> bool) -> Result<Epoch> {
     // The swap needs the exclusive lifetime lock; while a reader holds it, decoding would be wasted. Probed before this
@@ -632,41 +731,14 @@ fn tier_epoch(root: &Path, db: &rusqlite::Connection, queue: &crate::live::Queue
         return Ok(if n == 1 { Epoch::Retired } else { Epoch::KeptHot });
     }
     let hot_bytes: usize = old.iter().map(|s| s.data.len()).sum();
-    let mut decoder = native::Decoder::new(&seg.format)?;
-    let mut encoder = native::Encoder::new(seg.format.width, seg.format.height, 1, 0.5)?;
-    let mut cold = vec![];
-    let mut format = None;
-    let mut next = seg.start_ns;
-    for sample in &old {
-        if !more() {
-            return Ok(Epoch::Stopped);
-        }
-        if sample.host_ns >= next || cold.last().is_none_or(|s: &Sample|sample.host_ns>s.end_ns) {
-            let rgb = decoder.decode(sample)?;
-            let (f, mut s) = encoder.encode(&rgb, sample.host_ns, sample.end_ns)?;
-            if let Some(prev) = cold.last_mut() {
-                let prev: &mut Sample = prev;
-                prev.end_ns = prev.end_ns.min(s.host_ns);
-            }
-            s.end_ns = sample.end_ns;
-            cold.push(s);
-            format = Some(f);
-            next = sample.host_ns + 1_000_000_000;
-        } else {
-            decoder.advance(sample)?;
-            cold.last_mut().unwrap().end_ns = sample.end_ns;
-        }
-    }
-    let format = format.context("empty archival epoch")?;
-    let mut check = native::Decoder::new(&format)?;
-    for s in &cold {
-        if !more() {return Ok(Epoch::Stopped);}
-        let rgb = check.decode(s)?;
-        ensure!(
-            rgb.len() == (format.width as usize * format.height as usize * 3),
-            "archival video verification failed"
-        );
-    }
+    let (cold, format, fps) = match Kept::of(&seg) {
+        Some(kept) => match reencode(&seg, &old, kept, more)? {
+            Some((cold, format)) => (cold, format, kept.fps),
+            None => return Ok(Epoch::Stopped),
+        },
+        // The camera, as recorded: the same bytes, size and rate, in the month pack.
+        None => (old, seg.format.clone(), seg.fps),
+    };
     if !more() {return Ok(Epoch::Stopped);}
     let pack = store::month(seg.wall_ns);
     let items: Vec<_> = cold
@@ -684,7 +756,8 @@ fn tier_epoch(root: &Path, db: &rusqlite::Connection, queue: &crate::live::Queue
     let swap_started = std::time::Instant::now();
     let swapped = loop {
         let (r, format, cold, pack) = (root.to_path_buf(), format.clone(), cold.clone(), pack.clone());
-        let swapped = queue.background(move |tx| swap(tx, &r, id, &pack, &format, &cold))?;
+        let span = (seg.start_ns, seg.end_ns);
+        let swapped = queue.background(move |tx| swap(tx, &r, id, span, &pack, &format, &cold, fps))?;
         if let Some(swapped) = swapped {
             break Some(swapped);
         }
@@ -724,12 +797,63 @@ fn tier_epoch(root: &Path, db: &rusqlite::Connection, queue: &crate::live::Queue
     Ok(Epoch::Tiered)
 }
 
+/// The screen's re-encode of one epoch (`Kept`): every frame due at its rate decoded, encoded and the result checked to
+/// decode; `None` when `more()` refused on the way.
+#[cfg(target_os = "macos")]
+fn reencode(seg: &Segment, old: &[Sample], kept: Kept, more: &mut dyn FnMut() -> bool) -> Result<Option<(Vec<Sample>, Format)>> {
+    let mut decoder = native::Decoder::new(&seg.format)?;
+    let mut encoder = native::Encoder::new(kept.width, kept.height, kept.fps, kept.quality)?;
+    let mut cold = vec![];
+    let mut format = None;
+    let mut next = seg.start_ns;
+    for sample in old {
+        if !more() {
+            return Ok(None);
+        }
+        if sample.host_ns >= next || cold.last().is_none_or(|s: &Sample|sample.host_ns>s.end_ns) {
+            let rgb = decoder.decode(sample)?;
+            let rgb = if (kept.width, kept.height) == (seg.format.width, seg.format.height) {
+                rgb
+            } else {
+                scale_rgb(&rgb, seg.format.width, seg.format.height, kept.width, kept.height)
+            };
+            let (f, mut s) = encoder.encode(&rgb, sample.host_ns, sample.end_ns)?;
+            if let Some(prev) = cold.last_mut() {
+                let prev: &mut Sample = prev;
+                prev.end_ns = prev.end_ns.min(s.host_ns);
+            }
+            s.end_ns = sample.end_ns;
+            cold.push(s);
+            format = Some(f);
+            // A tenth of slack: a 30 fps frame lands a hair before each tenth of a second (33,333,333 ns steps).
+            let step = 1_000_000_000 / kept.fps as u64;
+            next = sample.host_ns + step - step / 10;
+        } else {
+            decoder.advance(sample)?;
+            cold.last_mut().unwrap().end_ns = sample.end_ns;
+        }
+    }
+    let format = format.context("empty archival epoch")?;
+    let mut check = native::Decoder::new(&format)?;
+    for s in &cold {
+        if !more() {return Ok(None);}
+        let rgb = check.decode(s)?;
+        ensure!(
+            rgb.len() == (format.width as usize * format.height as usize * 3),
+            "archival video verification failed"
+        );
+    }
+    Ok(Some((cold, format)))
+}
 /// One epoch's reference swap inside a writer job: `None` while a reader holds the archive, `Some(false)` when the
 /// epoch changed meanwhile, `Some(true)` once its samples point at the cold blobs.
 #[cfg(target_os = "macos")]
-fn swap(tx: &rusqlite::Connection, root: &Path, id: i64, pack: &str, format: &str, cold: &[Sample]) -> Result<Option<bool>> {
+#[allow(clippy::too_many_arguments)]
+fn swap(tx: &rusqlite::Connection, root: &Path, id: i64, span: (u64, u64), pack: &str, format: &str, cold: &[Sample], fps: u32) -> Result<Option<bool>> {
     let Some(_lock) = compact::exclusive_lock(root)? else { return Ok(None) };
-    let unchanged: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM video_segments WHERE id=?1 AND tier='hot' AND closed=1)", [id], |r| r.get(0))?;
+    // The epoch's span as it was decoded: a forget that cut it meanwhile (`forget.rs`) changed its end, and the cold
+    // samples would bring the forgotten frames back.
+    let unchanged: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM video_segments WHERE id=?1 AND tier='hot' AND closed=1 AND start_ns=?2 AND end_ns=?3)", params![id, span.0 as i64, span.1 as i64], |r| r.get(0))?;
     if !unchanged {
         return Ok(Some(false));
     }
@@ -746,7 +870,7 @@ fn swap(tx: &rusqlite::Connection, root: &Path, id: i64, pack: &str, format: &st
         ensure!(store::has(root, pack, &key(&sha))?, "archival video blob missing");
         tx.execute("INSERT INTO video_samples VALUES(?1,?2,?3,?4,?5,?6)", params![id, s.host_ns as i64, s.end_ns as i64, s.key, sha, pack])?;
     }
-    tx.execute("UPDATE video_segments SET tier='archive',fps=1,format=?2 WHERE id=?1", params![id, format])?;
+    tx.execute("UPDATE video_segments SET tier='archive',fps=?3,format=?2 WHERE id=?1", params![id, format, fps])?;
     Ok(Some(true))
 }
 
@@ -982,6 +1106,81 @@ mod tests {
         let id = id.unwrap();
         writer.close(id).unwrap();
         id
+    }
+    /// (bug note 2026-12-01T22-11-07): "let's just store the camera resolution fully from now on.
+    /// Let's not compact it after some time, let's not lower the resolution". Two seconds of camera footage at 1080p
+    /// 30 fps, older than a day, come out of tiering in the month pack byte for byte: 1080p, 30 frames a second, every
+    /// sample, decodable; a screen epoch beside it keeps its own rule. Before, it came out at 720p and 10 fps.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn camera_epochs_older_than_a_day_are_kept_as_recorded() {
+        let root = tempfile::tempdir().unwrap();
+        let writer = Writer::open(&root.path().join("session-camera")).unwrap();
+        let (w, h) = (1920u32, 1080u32);
+        let mut encoder = native::Encoder::new(w, h, 30, 0.8).unwrap();
+        let mut id = None;
+        let start = 1_000_000_000u64;
+        let frame_ns = 1_000_000_000 / 30;
+        let mut recorded = vec![];
+        for i in 0..60u64 {
+            // A gradient that moves, so frames differ as a person's would.
+            let rgb: Vec<u8> = (0..(w * h) as usize).flat_map(|p| {
+                let (x, y) = (p % w as usize, p / w as usize);
+                [((x + i as usize * 8) % 256) as u8, ((y + i as usize * 4) % 256) as u8, 90]
+            }).collect();
+            let (format, sample) = encoder.encode(&rgb, start + i * frame_ns, start + (i + 1) * frame_ns).unwrap();
+            let id = *id.get_or_insert_with(|| writer.begin(&Geometry { display: CAMERA_DISPLAY, x: 0., y: 0., width: w, height: h }, &format, sample.host_ns, 1, 30).unwrap());
+            writer.append(id, &sample).unwrap();
+            recorded.push(sample);
+        }
+        let id = id.unwrap();
+        writer.close(id).unwrap();
+        let screen = noise_epoch(&writer, 10_000_000_000, 2, 3);
+        let t = tier_while(root.path(), DAY_NS + 100_000_000_000, PASS_EPOCHS, &mut || true).unwrap();
+        assert_eq!((t.tiered, t.errors.len()), (2, 0), "{t:?}");
+        let db = store::open(root.path()).unwrap();
+        let seg = db.query_row("SELECT id,session,geometry,format,start_ns,end_ns,wall_ns,fps,tier,closed FROM video_segments WHERE id=?1", [id], row).unwrap();
+        assert_eq!((seg.format.width, seg.format.height, seg.fps, seg.tier.as_str()), (1920, 1080, 30, "archive"));
+        assert_eq!(seg.geometry.display, CAMERA_DISPLAY);
+        let packs: Vec<String> = db.prepare("SELECT DISTINCT pack FROM video_samples WHERE segment=?1").unwrap().query_map([id], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        assert_eq!(packs, [store::month(seg.wall_ns)], "moved out of the hot pack");
+        let kept = samples(root.path(), id, u64::MAX >> 1).unwrap();
+        assert_eq!(kept.len(), recorded.len(), "every frame, thirty a second");
+        for (k, r) in kept.iter().zip(&recorded) {
+            assert_eq!((k.host_ns, k.end_ns, k.key, &k.data), (r.host_ns, r.end_ns, r.key, &r.data), "the recorded bytes, unchanged");
+        }
+        let mut decoder = native::Decoder::new(&seg.format).unwrap();
+        assert_eq!(decoder.decode(&kept[0]).unwrap().len(), 1920 * 1080 * 3);
+        let screen_seg = db.query_row("SELECT id,session,geometry,format,start_ns,end_ns,wall_ns,fps,tier,closed FROM video_segments WHERE id=?1", [screen], row).unwrap();
+        assert_eq!((screen_seg.format.width, screen_seg.fps), (256, 1), "the screen keeps its size at one frame a second");
+    }
+    #[test]
+    fn the_camera_is_never_re_encoded_and_the_screen_drops_to_one_frame_a_second() {
+        let seg = |display, w, h, fps| Segment {
+            id: 1,
+            session: 1,
+            geometry: Geometry { display, x: 0., y: 0., width: w, height: h },
+            format: Format { width: w, height: h, hvcc: vec![], parameters: vec![] },
+            start_ns: 0,
+            end_ns: 1,
+            wall_ns: 0,
+            fps,
+            tier: "hot".into(),
+            closed: true,
+        };
+        assert_eq!(Kept::of(&seg(CAMERA_DISPLAY, 1920, 1080, 30)), None);
+        assert_eq!(Kept::of(&seg(CAMERA_DISPLAY, 640, 480, 5)), None);
+        assert_eq!(Kept::of(&seg(1, 3456, 2234, 5)), Some(Kept { width: 3456, height: 2234, fps: 1, quality: 0.5 }));
+    }
+    #[test]
+    fn area_scaling_keeps_flat_colour_and_averages_detail() {
+        let flat = vec![200u8; 6 * 4 * 3];
+        assert_eq!(scale_rgb(&flat, 6, 4, 4, 2), vec![200u8; 4 * 2 * 3]);
+        // A one-pixel checkerboard averages to grey.
+        let checker: Vec<u8> = (0..6 * 6).flat_map(|p| { let v = if (p % 6 + p / 6) % 2 == 0 { 255 } else { 0 }; [v, v, v] }).collect();
+        let out = scale_rgb(&checker, 6, 6, 3, 3);
+        assert!(out.iter().all(|v| (120..=135).contains(v)), "{out:?}");
+        assert_eq!(scale_rgb(&flat, 6, 4, 6, 4), flat, "same size is a copy");
     }
     fn tier_of(root: &Path, id: i64) -> String {
         store::open(root).unwrap().query_row("SELECT tier FROM video_segments WHERE id=?1", [id], |r| r.get(0)).unwrap()
@@ -1238,5 +1437,43 @@ mod tests {
         db.execute("UPDATE video_samples SET sha256='0'||substr(sha256,2) WHERE segment=?1 AND host_ns=?2", params![b, (start_b + 2 * S) as i64]).unwrap();
         let resumed = frames.png(root.path(), session, b, start_b + 8 * S, &out.path().join("changed.png"), &mut || true);
         assert!(format!("{:#}", resumed.unwrap_err()).contains("missing"), "the changed sample is read again, not skipped");
+    }
+    /// A tiering pass that read an epoch before a forget cut it (`forget.rs`) swaps nothing in: its cold samples, made
+    /// from frames the forget removed, would bring them back. The epoch keeps only the hot frames before the range.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_tier_swap_of_an_epoch_a_forget_cut_since_it_was_read_writes_nothing() {
+        const S: u64 = 1_000_000_000;
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let writer = Writer::open(&root.join("session-tier-forget")).unwrap();
+        let geometry = Geometry { display: 1, x: 0., y: 0., width: 8, height: 8 };
+        let format = Format { width: 8, height: 8, hvcc: vec![], parameters: vec![] };
+        let wall = crate::wall_ns() - 600 * S;
+        let id = writer.begin(&geometry, &format, 0, wall, 5).unwrap();
+        for i in 0..10u64 {
+            writer.append(id, &Sample { host_ns: i * S, end_ns: (i + 1) * S, key: true, data: vec![i as u8 + 1; 16] }).unwrap();
+        }
+        writer.close(id).unwrap();
+        let queue = crate::live::Queue::shared(root).unwrap();
+        // The pass read the epoch (its span) and wrote its cold blob to the month pack.
+        let span: (u64, u64) = store::open(root).unwrap().query_row("SELECT start_ns,end_ns FROM video_segments WHERE id=?1", [id], |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64))).unwrap();
+        assert_eq!(span, (0, 10 * S));
+        let cold = vec![Sample { host_ns: 0, end_ns: 10 * S, key: true, data: b"cold stand-in".to_vec() }];
+        let pack = store::month(wall);
+        store::put(root, &pack, &[(key(&hash(&cold[0].data)), cold[0].data.as_slice())]).unwrap();
+        // Meanwhile a forget takes 5-10 s.
+        let request = crate::forget::Request::new(wall + 5 * S, wall + 10 * S, &[], "test").unwrap();
+        let report = crate::forget::run(root, &request, false).unwrap();
+        assert_eq!(report.rows("video_samples"), 5);
+        let (r, p, c) = (root.to_path_buf(), pack.clone(), std::sync::Arc::new(cold));
+        let swapped = queue.background(move |tx| swap(tx, &r, id, span, &p, "{}", &c, 1)).unwrap();
+        assert_eq!(swapped, Some(false), "the epoch changed since it was read");
+        let rows: Vec<(i64, String)> = store::open(root).unwrap()
+            .prepare("SELECT host_ns,pack FROM video_samples WHERE segment=?1 ORDER BY host_ns").unwrap()
+            .query_map([id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+            .collect::<rusqlite::Result<_>>().unwrap();
+        assert_eq!(rows, (0..5).map(|i| ((i * S) as i64, store::HOT.to_owned())).collect::<Vec<_>>(), "only the hot frames before the range");
+        assert_eq!(tier_of(root, id), "hot");
     }
 }

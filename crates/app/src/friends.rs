@@ -44,7 +44,7 @@ mod live {
     /// Image files larger than this are not read for a QR code.
     const MAX_QR_IMAGE_BYTES: u64 = 40 * 1024 * 1024;
     const LINK_PREFIX: &str = "heimdall://friend/";
-    const IDENTITY_SERVICE: &str = "Heimdall friends identity";
+    const IDENTITY_SERVICE: &str = if crate::edition::T3_IDENTITY { "Heimdall T3 friends identity" } else { "Heimdall friends identity" };
     const DEFAULT_FRIEND: &str = "Friend";
     /// The most files an ask card offers to share (Share…), newest first.
     const SHARE_LIST_MAX: usize = 5;
@@ -161,11 +161,16 @@ mod live {
             } else {
                 IdentityStore::File(data.join("identity.key"))
             };
-            // The guest's model call uses the user's Anthropic key; without one every question is escalated to him.
+            // The guest's model call uses the user's Anthropic key; without one every question is escalated to him. Heimdall
+            // T3 reads it under its own name, which the Keychain handover fills (`t3native_secrets`, `--missing`).
             let guest: Arc<dyn Guest> = match anthropic_key().map(HaikuGuest::new) {
                 Some(Ok(guest)) => Arc::new(Gated(Arc::new(guest))),
                 _ => {
-                    eprintln!("friends: no Anthropic key, so every question goes to User");
+                    if crate::edition::COEXIST {
+                        eprintln!("friends: no Anthropic key under Heimdall T3's name (Heimdall --import-installed-secrets --missing takes the installed Heimdall's), so every question goes to User");
+                    } else {
+                        eprintln!("friends: no Anthropic key, so every question goes to User");
+                    }
                     Arc::new(AskAlways)
                 }
             };
@@ -212,7 +217,7 @@ mod live {
     }
 
     /// The user's Anthropic key through the provider module, never printed or logged. `None` when there is none.
-    fn anthropic_key() -> Option<String> {
+    pub(super) fn anthropic_key() -> Option<String> {
         let provider = agent::provider::provider(agent::provider::ANTHROPIC)?;
         agent::provider::api_key(provider).ok().filter(|key| !key.trim().is_empty())
     }
@@ -481,7 +486,7 @@ mod live {
                     header: None,
                     text: text.into(),
                     multi_select: false,
-                    allow_other: false, field: None,
+                    allow_other: false, context: None, field: None,
                     options: options.iter().map(|o| AskOption::label(o)).collect(),
                 }],
                 expires_ms,

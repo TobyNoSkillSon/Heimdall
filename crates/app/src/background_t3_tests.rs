@@ -193,33 +193,84 @@ fn without_project_rights_the_threads_go_to_the_home_project() {
     assert_eq!(fake.args("t3_thread_launch")[0]["projectId"], "p-root");
 }
 
-/// A message over T3's launch cap is never sent: the call is settled, so the job does not retry the same input (8 Nov:
-/// Goals was refused 18 times).
+/// Bug note 2026-11-21T19-15-58-2: a message over T3's launch cap is cut under it and launched, never refused whole
+/// (21 Nov: the Plan refresher's 170,627 characters stopped the pass). The input's head and tail stay, with a marker
+/// where the middle went; T3 counts UTF-16 units, so 70,000 emoji (140,000 units) are cut too. Only rules and a schema
+/// that alone pass the cap are refused, and that call is settled, so the job does not retry it (8 Nov: Goals was
+/// refused 18 times).
 #[test]
-fn a_message_over_t3s_cap_is_settled_without_a_launch() {
+fn a_message_over_t3s_cap_is_cut_under_it_and_launched() {
     let dir = tempfile::tempdir().unwrap();
     let fake = Fake::new(vec![item(1, "assistant_message", "{\"ok\": true, \"word\": \"x\"}")], vec![done()]);
     let (e, _) = lab(&fake, dir.path());
     let mut c = job();
-    c.prompt.push(&"y".repeat(LAUNCH_MAX_CHARS));
+    let mut p = Prompt::default();
+    p.stable("<history>long ago</history>\n");
+    for k in 0..20_000 { p.stable(format!("line {k} of the conversation\n")); }
+    p.push("Now: 10:00. Set ok and word.");
+    c.prompt = p;
+    assert!(t3_len(&message(&c)) > LAUNCH_MAX_CHARS, "the input is over the cap");
+    rt().block_on(call::ask(&e, &c)).unwrap();
+    let sent = fake.args("t3_thread_launch")[0]["message"].as_str().unwrap().to_owned();
+    assert!(t3_len(&sent) <= LAUNCH_MAX_CHARS, "{} units", t3_len(&sent));
+    assert!(sent.contains("You sort things.") && sent.contains("<json_schema>"), "rules and schema whole");
+    assert!(sent.contains("<history>long ago</history>\nline 0 of"), "the head stays");
+    assert!(sent.contains("line 19999 of the conversation\nNow: 10:00. Set ok and word."), "the newest lines and instruction stay");
+    assert!(sent.contains("characters cut here") && !sent.contains("line 9000 of"), "the middle goes, marked");
+    // Whole lines on each side of the marker.
+    let at = sent.find("\n[… ").unwrap();
+    assert!(sent[..at].ends_with("conversation\n") && sent[at..].contains("…]\nline "), "{}", &sent[at - 40..at + 120]);
+
+    let fake = Fake::new(vec![item(1, "assistant_message", "{\"ok\": true, \"word\": \"x\"}")], vec![done()]);
+    let (e, _) = lab(&fake, dir.path());
+    let mut c = job();
+    c.prompt.push(&"😀".repeat(70_000));
+    rt().block_on(call::ask(&e, &c)).unwrap();
+    let sent = fake.args("t3_thread_launch")[0]["message"].as_str().unwrap().to_owned();
+    assert!(t3_len(&sent) <= LAUNCH_MAX_CHARS && sent.contains("😀"), "{} units", t3_len(&sent));
+
+    let fake = Fake::new(vec![item(1, "assistant_message", "{\"ok\": true, \"word\": \"x\"}")], vec![done()]);
+    let (e, _) = lab(&fake, dir.path());
+    let rules = "r".repeat(LAUNCH_MAX_CHARS);
+    let c = Call { system: &rules, ..job() };
     let err = rt().block_on(call::ask(&e, &c)).unwrap_err();
     assert!(call::settled(&err) && err.to_string().contains("over T3's 120000"), "{err:#}");
     assert!(fake.args("t3_thread_launch").is_empty(), "not launched");
 }
 
-/// Bug note 2026-11-08T02-03-41: T3 counts a message in UTF-16 units, so 70,000 emoji (70,000 characters, 140,000
-/// units) are over its cap and never launched; a launch T3 refuses for its arguments (the 8 Nov error, word for word)
-/// is settled, not retried, and marks no backend.
+/// Bug note 2026-11-21T19-15-58-2: a rolling session's first message over the cap leaves out its oldest earlier turns
+/// first; the newest turns and the new input stay whole.
 #[test]
-fn t3s_own_measure_and_its_argument_refusal_settle_the_call() {
+fn a_sessions_oldest_turns_go_first_under_t3s_cap() {
+    let big = |k: usize| format!("turn {k} {}", "z".repeat(30_000));
+    let history: Vec<call::Turn> = (0..6).map(|k| call::Turn { user: big(k).as_str().into(), assistant: format!("{{\"ok\": true, \"word\": \"w{k}\"}}") }).collect();
+    let c = Call { history, session: Some("goals-seg".into()), prompt: "the new lines".into(), ..job() };
+    assert!(t3_len(&message(&c)) > LAUNCH_MAX_CHARS);
+    let sent = fit(&c, message);
+    assert!(t3_len(&sent) <= LAUNCH_MAX_CHARS, "{}", t3_len(&sent));
+    assert!(!sent.contains("turn 0 ") && !sent.contains("turn 2 ") && sent.contains("turn 3 ") && sent.contains("turn 5 "), "oldest out, newest in");
+    assert!(sent.contains("<input>\nthe new lines\n</input>") && !sent.contains("characters cut here"), "the new input whole");
+    // A later turn's message (the new input alone) is under the cap as it is.
+    assert_eq!(fit(&c, next_message), next_message(&c));
+}
+
+/// The middle cut on its own: at least what was asked goes, in UTF-16 units, and short input stays as it is.
+#[test]
+fn cut_middle_cuts_at_least_what_was_asked() {
+    let text: String = (0..5_000).map(|k| format!("é{k}😀\n")).collect();
+    for cut in [1, 1_000, 30_000] {
+        let out = cut_middle(&text, cut);
+        assert!(t3_len(&out) + cut <= t3_len(&text), "cut {cut}: {} of {}", t3_len(&out), t3_len(&text));
+        assert!(out.starts_with("é0😀\n") && out.ends_with("é4999😀\n"));
+    }
+    let c = job();
+    assert_eq!(fit(&c, message), message(&c), "under the cap: as it is");
+}
+
+/// A launch T3 refuses for its arguments (the 8 Nov error, word for word) is settled, not retried, and marks no backend.
+#[test]
+fn t3s_argument_refusal_settles_the_call() {
     let dir = tempfile::tempdir().unwrap();
-    let fake = Fake::new(vec![item(1, "assistant_message", "{\"ok\": true, \"word\": \"x\"}")], vec![done()]);
-    let (e, _) = lab(&fake, dir.path());
-    let mut c = job();
-    c.prompt.push(&"😀".repeat(70_000));
-    let err = rt().block_on(call::ask(&e, &c)).unwrap_err();
-    assert!(call::settled(&err) && err.to_string().contains("over T3's 120000"), "{err:#}");
-    assert!(fake.args("t3_thread_launch").is_empty(), "not launched");
     let mut fake = Fake::new(vec![], vec![done()]);
     Arc::get_mut(&mut fake).unwrap().reject_launch = true;
     let (e, runs) = lab(&fake, dir.path());
@@ -458,9 +509,11 @@ fn the_models_level_reaches_t3_as_options_effort() {
     rt().block_on(call::ask(&e, &job())).unwrap();
     assert_eq!(fake.args("t3_thread_launch")[0]["modelSelection"]["options"], json!({"effort": "ultrathink"}));
     // "t3:" alone is the default instance, for the level as for the model.
+    // (`T3` is that instance in the owner's builds; public's default is T3's own first Claude, so the level is not T3's.)
     crate::background_model::publish_efforts(&[BackgroundEffort { provider: "t3:".into(), id: "claude-haiku-5-5".into(), level: "max".into() }]);
     rt().block_on(call::ask(&e, &job())).unwrap();
-    assert_eq!(fake.args("t3_thread_launch")[1]["modelSelection"]["options"], json!({"effort": "max"}));
+    let level = if T3 == format!("t3:{}", ui::T3_DEFAULT_INSTANCE) { "max" } else { "low" };
+    assert_eq!(fake.args("t3_thread_launch")[1]["modelSelection"]["options"], json!({"effort": level}));
     // No level: the job's own; one the model does not list (with T3's list known): the model's default.
     crate::background_model::publish_efforts(&[]);
     publish_catalog(&serde_json::from_str(include_str!("background_t3_capabilities.json")).unwrap());
@@ -471,7 +524,8 @@ fn the_models_level_reaches_t3_as_options_effort() {
     assert_ne!(call::prompt_hash(&Call { effort: "max", ..job() }), call::prompt_hash(&job()));
 }
 
-/// Deep search and the suggester run tools in Heimdall: not on T3, said plainly, nothing launched.
+/// A tool loop (deep search) runs tools in Heimdall: not on T3, said plainly, nothing launched. (The suggester on T3 is
+/// two plain calls: `suggester::t3`.)
 #[test]
 fn a_tool_loop_is_not_offered_on_t3() {
     let dir = tempfile::tempdir().unwrap();
@@ -519,7 +573,7 @@ fn the_instances_come_from_t3s_capabilities() {
     // Published: the choices check against it.
     publish_catalog(&catalog);
     assert!(choice_ok("claudeAgent_2") && !choice_ok("cursor") && !choice_ok("nowhere"));
-    assert_eq!(choice_ok("codex"), crate::edition::PUBLIC);
+    assert_eq!(choice_ok("codex"), crate::edition::PUBLIC || crate::edition::RELAY_ONLY);
 }
 
 /// The menu's T3 choices: "t3:<instance>" with a model, "t3:" as the default instance; never Codex in the personal
@@ -528,9 +582,9 @@ fn the_instances_come_from_t3s_capabilities() {
 fn t3_choices_are_checked_and_need_a_client() {
     use crate::background_model::BackgroundModel;
     assert_eq!(BackgroundModel::from_ui(T3, "claude-haiku-5-5").unwrap().provider, T3);
-    assert_eq!(BackgroundModel::from_ui("t3:", "claude-haiku-5-5").unwrap().provider, T3);
+    assert_eq!(BackgroundModel::from_ui("t3:", "claude-haiku-5-5").unwrap().provider, format!("t3:{}", ui::T3_DEFAULT_INSTANCE));
     assert!(BackgroundModel::from_ui(T3, " ").is_none() && BackgroundModel::from_ui("t3:bad id", "m").is_none());
-    assert_eq!(BackgroundModel::from_ui("t3:codex", "gpt-6.1-sol").is_some(), crate::edition::PUBLIC);
+    assert_eq!(BackgroundModel::from_ui("t3:codex", "gpt-6.1-sol").is_some(), crate::edition::PUBLIC || crate::edition::RELAY_ONLY);
     // Nothing registered on this thread: the endpoint has no key, so no job calls.
     let e = endpoint(T3, "claude-haiku-5-5");
     assert!(e.key.is_none() && e.provider == T3);
@@ -1023,4 +1077,34 @@ fn a_background_thread_left_active_past_its_deadline_is_interrupted_and_archived
     drop(turn);
     assert!(!in_flight(|s| s.contains("t-turn")));
     sessions(|all| all.clear());
+}
+
+/// T3 names a Claude thread's compaction `compaction` (lab/compaction-hold/FINDING.md): a background thread that
+/// compacts used no tool, and its answer is read as usual.
+#[test]
+fn a_compaction_item_is_no_tool() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::new(vec![item(0, "user_message", "…"), item(1, "compaction", "Context compacted"),
+        item(2, "assistant_message", "```json\n{\"ok\": true, \"word\": \"pong\"}\n```")], vec![done()]);
+    let (e, _runs) = lab(&fake, dir.path());
+    let a = rt().block_on(call::ask(&e, &job())).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&a.text).unwrap(), json!({"ok": true, "word": "pong"}));
+    assert!(fake.args("t3_thread_interrupt").is_empty(), "it ended by itself");
+}
+
+// ---- t3native ----
+/// Review F28/F31: Heimdall T3's Background Tasks list every T3 instance that can run a background thread, Codex and
+/// Grok as well as Claude (the personal edition's Claude-only gate is not Heimdall T3's), and their choices are taken.
+#[test]
+#[cfg(feature = "relay-only")]
+fn heimdall_t3_publishes_every_t3_instance_codex_and_grok_too() {
+    let catalog = json!({"providers":[
+        {"providerInstanceId":"codex","driverKind":"codex","displayName":"Codex","models":[{"id":"gpt-6.2-sol"}],"constraints":[]},
+        {"providerInstanceId":"grok","driverKind":"grok","displayName":"Grok","models":[{"id":"grok-5"}],"runtimeModes":["full-access", RUNTIME_MODE],"constraints":[]},
+        {"providerInstanceId":"claudeAgent","driverKind":"claudeAgent","displayName":"Claude","models":[{"id":"claude-haiku-5-5"}],"constraints":[]}
+    ]});
+    let listed: Vec<String> = publish_catalog(&catalog).into_iter().map(|i| i.instance).collect();
+    assert_eq!(listed, ["codex", "grok", "claudeAgent"]);
+    assert!(choice_ok("codex") && choice_ok("grok") && choice_ok("claudeAgent") && !choice_ok("cursor"));
+    assert_eq!(instances().len(), 3, "the settings tool sees the same list");
 }

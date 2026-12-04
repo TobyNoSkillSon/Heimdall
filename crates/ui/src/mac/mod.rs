@@ -15,6 +15,9 @@ pub(crate) mod background_picker_render;
 /// `--claude-relay`: the relay's menu renders and checks.
 #[cfg(feature = "lab")]
 pub(crate) mod relay_render;
+// ---- t3native ---- `--t3native`: Heimdall T3's menu and Setup renders and checks.
+#[cfg(all(feature = "lab", feature = "t3native"))]
+pub(crate) mod t3native_render;
 mod controls;
 #[path = "../island/mac/draw/mod.rs"]
 pub(crate) mod draw;
@@ -32,6 +35,17 @@ pub(crate) mod lab;
 #[path = "../island/mac/space.rs"]
 pub(crate) mod overlay_space;
 pub(crate) mod menu;
+/// Camera ▸ Show Gaze's live marker (personal edition; bug note 2026-11-20T13-34-01).
+#[cfg(not(feature = "public"))]
+pub(crate) mod gaze_marker;
+/// Camera ▸ Calibrate Gaze…'s overlay (personal edition; bug note 2026-11-20T17-12-13).
+#[cfg(not(feature = "public"))]
+pub(crate) mod gaze_calibration;
+/// Hand motions' highlight around what his gaze and pinch picked (Heimdall T3; `docs/personal/hands-motions.md`).
+#[cfg(not(feature = "public"))]
+pub(crate) mod hand_target;
+#[cfg(all(feature = "lab", not(feature = "public")))]
+pub(crate) mod gaze_windows_check;
 /// [chrome] Support the Developer's resting lighter row.
 pub(crate) mod prominent;
 /// [chrome] `--chrome`: the chrome's offscreen renders and checks.
@@ -43,6 +57,13 @@ pub mod permissions;
 pub(crate) mod provider_key;
 pub(crate) mod provider_rows;
 pub(crate) mod model_choice;
+// ---- t3native ---- Heimdall T3's Agent and Model list.
+#[cfg(feature = "relay-only")]
+pub(crate) mod t3native_menu;
+// ---- t3native ---- Loki, the personal Heimdall T3's private mode: the switch row and Agent ▸ Loki.
+#[cfg(all(feature = "t3native", not(feature = "public")))]
+pub(crate) mod loki_menu;
+pub(crate) mod accounts_menu; // night1130 accounts-routing: Agent ▸ Allowed Accounts, All Background Tasks
 /// Agent ▸ Model ▸ On This Mac's precision rows.
 pub(crate) mod engine_rows;
 /// `--engine-models`: the Engine section's models and precisions, rendered and checked.
@@ -111,6 +132,8 @@ pub(crate) struct State {
     on_action: Box<dyn Fn(UiAction)>,
     /// None only in offscreen renders, which build the real menu with nothing in the menu bar.
     status_item: Option<Retained<NSStatusItem>>,
+    /// What the menu-bar item last drew (`update_status_button`): a call that would draw the same skips AppKit.
+    status_shown: RefCell<Option<StatusLook>>,
     menu: Retained<NSMenu>,
     menu_open: bool,
     /// [menu lane, night 1027] A state change came while the menu was closed and its rows were not synced: the next
@@ -192,8 +215,35 @@ pub(crate) struct State {
     /// Shortcuts ▸ its items, for their checks (`menu::sync_shortcuts`).
     shortcut_items: Vec<(crate::shortcuts::Shortcut, Retained<NSMenuItem>)>,
     islands_on_streams_row: Option<Retained<controls::CheckRow>>,
+    /// Camera ▸ Camera's switch row (camera and gaze, night 1120; its own menu since 20 Nov; personal edition only).
+    camera_row: Option<Retained<controls::CheckRow>>,
+    /// Camera ▸ the cameras' radio buttons: (button, camera id); a button's tag indexes this list (bug note
+    /// 2026-11-20T13-35-29).
+    camera_buttons: Vec<(Retained<NSButton>, String)>,
+    cameras: crate::Cameras,
+    /// Camera ▸ Show Gaze's row (bug note 2026-11-20T13-34-01).
+    show_gaze_row: Option<Retained<controls::CheckRow>>,
+    /// Camera ▸ Eye Tracking's row (22 Nov).
+    eye_tracking_row: Option<Retained<controls::CheckRow>>,
+    // ---- hands (n1122/gestures) ---- (Heimdall T3 only)
+    #[cfg(feature = "t3native")]
+    hand_bar_row: Option<Retained<controls::CheckRow>>,
+    // ---- end hands ----
+    /// Camera ▸ Calibrate Gaze…, Reset Gaze Calibration and the grey gaze line under them, synced while the menu is open
+    /// (review 20 Nov, Neon 6).
+    calibrate_gaze_item: Option<Retained<NSMenuItem>>,
+    reset_gaze_item: Option<Retained<NSMenuItem>>,
+    camera_caption_item: Option<Retained<NSMenuItem>>,
     /// Agent ▸ Control Apps (night1111 computer control).
     computer_control_row: Option<Retained<controls::CheckRow>>,
+    /// Agent ▸ Talk to Loki / Back to Heimdall, and Agent ▸ Loki's model rows (`loki_menu`).
+    loki_row: Option<Retained<NSMenuItem>>,
+    loki_model_rows: Vec<(Retained<objc2_app_kit::NSButton>, Option<String>)>,
+    // ---- night1130 accounts-routing ---- (`accounts_menu`)
+    allowed_menu: Option<(Retained<NSMenuItem>, Retained<NSMenu>)>,
+    allowed_account_rows: Vec<(Retained<objc2_app_kit::NSButton>, String)>,
+    all_background_row: Option<Retained<controls::CheckRow>>,
+    // ---- end night1130 accounts-routing ----
     speed_row: Option<Retained<controls::SpeedRow>>,
     /// The Speed row's note while its sample waits for Jarvis (`UiUpdate::VoiceSample`), kept across menu rebuilds.
     voice_sample_note: Option<String>,
@@ -211,6 +261,9 @@ pub(crate) struct State {
     /// Clock time Heimdall was turned off, for the fact line.
     off_since: Option<String>,
     component_status: std::collections::BTreeMap<String, String>,
+    // ---- t3native ----
+    /// Another Heimdall edition listening on this Mac (`UiUpdate::OtherListener`): its name, for the status line.
+    pub(crate) other_listener: Option<String>,
     sources: Vec<Source>,
     agent: AgentState,
     permissions: Vec<(Permission, PermissionState)>,
@@ -236,6 +289,9 @@ pub(crate) struct State {
     background_rows: background_picker::Rows,
     /// Background Tasks: a task's own Model row under its toggle and the picker it opens (Islands, 30 Oct 03:37).
     task_pickers: Vec<background_picker::TaskPicker>,
+    /// ---- pub1204 picker ---- Agent and Model's rows (Heimdall T3, the relay-only public edition): the same picker as
+    /// Background Tasks ▸ Model, `Scope::Agent`.
+    agent_rows: background_picker::Rows,
     background_caption: Option<Retained<controls::LabelRow>>,
 
     agent_session: AgentSession,
@@ -474,6 +530,18 @@ pub(crate) fn run(options: Options, on_action: Box<dyn Fn(UiAction)>) -> ! {
     // rendered ahead, the system profile read (measured on a build's first launch).
     let sent = on_action_for_drawing.clone();
     draw::install(profile.as_deref(), std::rc::Rc::new(move |shot| sent(UiAction::DrawingSent(shot))), mtm);
+    // Camera ▸ Show Gaze's marker: ordered out from launch, so the capture filters exclude it (personal edition).
+    #[cfg(not(feature = "public"))]
+    gaze_marker::install(mtm);
+    // The hands' target ring: the same, ordered out from launch.
+    #[cfg(not(feature = "public"))]
+    hand_target::install(mtm);
+    // Camera ▸ Calibrate Gaze…'s overlay: the same, ordered out from launch; its Esc stops the run (saved) through the app.
+    #[cfg(not(feature = "public"))]
+    {
+        let sent = on_action_for_drawing.clone();
+        gaze_calibration::install(std::rc::Rc::new(move || sent(UiAction::StopGazeCalibration)), mtm);
+    }
     // ⌃⌘. ⌃⌘/ ⌃⌘M ⌃⌘,, the user's own Heimdall's: never in offscreen renders or a lab instance.
     if render_dir.is_none() && !lab {
         shortcuts::install(mtm);
@@ -504,6 +572,7 @@ impl State {
             options,
             on_action,
             status_item,
+            status_shown: RefCell::new(None),
             menu,
             menu_open: false,
             menu_stale: false,
@@ -549,7 +618,20 @@ impl State {
             listen_known: false,
             shortcut_items: Vec::new(),
             islands_on_streams_row: None,
+            camera_row: None,
+            camera_buttons: Vec::new(),
+            cameras: crate::Cameras::default(),
+            show_gaze_row: None,
+            eye_tracking_row: None,
+            #[cfg(feature = "t3native")]
+            hand_bar_row: None,
+            calibrate_gaze_item: None,
+            reset_gaze_item: None,
+            camera_caption_item: None,
             computer_control_row: None, // night1111 computer control
+            loki_row: None,
+            loki_model_rows: Vec::new(),
+            allowed_menu: None, allowed_account_rows: Vec::new(), all_background_row: None, // night1130 accounts-routing
             speed_row: None,
             voice_sample_note: None,
             speech_voice: Default::default(),
@@ -560,6 +642,7 @@ impl State {
             listen: ListenState::Listening,
             off_since: None,
             component_status: Default::default(),
+            other_listener: None,
             sources: Vec::new(),
             agent: AgentState { harness: Harness::Pi, session: SessionState::Starting },
             permissions: Permission::ALL.iter().map(|p| (*p, PermissionState::NotDetermined)).collect(),
@@ -575,6 +658,7 @@ impl State {
             agent_models_requested: false,
             background_rows: Default::default(),
             task_pickers: Vec::new(),
+            agent_rows: Default::default(),
             background_caption: None,
             api_item: None,
             key_panel: None,
@@ -716,6 +800,7 @@ impl State {
             UiUpdate::RelayAccounts(accounts) => {
                 if self.relay_accounts == accounts { return; }
                 self.relay_accounts = accounts;
+                accounts_menu::relay(self); // night1130 accounts-routing
                 self.rebuild_agent_models();
             }
             UiUpdate::IslandHold(ms) => island::apply(Event::Hold(ms.map_or(f64::INFINITY, |ms| f64::from(ms) / 1000.))),
@@ -723,11 +808,21 @@ impl State {
             UiUpdate::HeimdallSpeaking(on) => island::apply(Event::Speaking(on)),
             UiUpdate::HeimdallSpeechCut => island::apply(Event::SpeechCut),
             UiUpdate::SpokenText(text) => island::apply(Event::SpokenText(text)),
+            UiUpdate::SpokenByPersona(on) => island::apply(Event::SpokenByPersona(on)),
             UiUpdate::LastReply(text) => island::apply(Event::LastReply(text)),
             UiUpdate::WithdrawReply(text) => island::apply(Event::WithdrawReply(text)),
             UiUpdate::Chat(history) => island::apply(Event::Chat(history)),
+            UiUpdate::Persona(view) => island::apply(Event::Persona(view)),
             UiUpdate::FloatingNudge { question } => island::apply(Event::Nudge { question }),
             UiUpdate::Vella { on, keys } => island::apply(Event::Vella { on, keys }),
+            // ---- hands (n1122/gestures) ----
+            UiUpdate::HandBar(bar) => island::apply(Event::HandBar(bar)),
+            UiUpdate::HandAction(action) => island::apply(Event::HandAction(action)),
+            #[cfg(not(feature = "public"))]
+            UiUpdate::HandTarget(target) => hand_target::apply(target, self.mtm),
+            #[cfg(feature = "public")]
+            UiUpdate::HandTarget(_) => {}
+            // ---- end hands ----
             UiUpdate::SpeechLevel(level) => island::apply(Event::SpeechLevel(level as f32 / 1000.)),
             UiUpdate::VoiceSample(note) => {
                 if let Some(row) = &self.speed_row { row.set_note(note.as_deref()); }
@@ -776,6 +871,12 @@ impl State {
                 if self.component_status.get(&component) == message.as_ref() { return; }
                 if let Some(message) = message { self.component_status.insert(component, message); }
                 else { self.component_status.remove(&component); }
+                self.refresh_menu();
+            }
+            // ---- t3native ----
+            UiUpdate::OtherListener(name) => {
+                if self.other_listener == name { return; }
+                self.other_listener = name;
                 self.refresh_menu();
             }
             UiUpdate::Sources(sources) => {
@@ -857,7 +958,19 @@ impl State {
                 let relay_moved = (self.settings_value.agent_relay, self.settings_value.relay_added) != (settings.agent_relay, settings.relay_added);
                 let opened: Vec<MenuSection> = self.settings_value.collapsed.iter().filter(|s| !settings.collapsed.contains(s)).copied().collect();
                 self.settings_value = settings;
+                // Show Gaze off (here or by voice): the marker goes at once; tracking is unaffected.
+                #[cfg(not(feature = "public"))]
+                if !self.settings_value.show_gaze { gaze_marker::apply(false, None, self.mtm); }
                 for section in opened { self.show_section_rows(section); }
+                // ---- menu-jump ---- Loki's row is in the Agent section: its sync shows it even folded, and only the
+                // refresh's `apply_sections` folds it again, so both go in one batch on an open menu.
+                let open = self.menu_open || menu_on_screen(self.mtm);
+                self.batched(|s| {
+                    #[cfg(all(feature = "t3native", not(feature = "public")))]
+                    loki_menu::sync(s);
+                    accounts_menu::sync(s); // night1130 accounts-routing
+                    if open { menu::apply_sections(s); }
+                });
                 self.refresh_menu();
                 if relay_moved { self.rebuild_whole_agent_models(); }
             }
@@ -902,6 +1015,27 @@ impl State {
                 self.microphones = microphones;
                 self.refresh_menu();
             }
+            // Camera ▸ the cameras and the grey gaze line (personal edition; bug note 2026-11-20T13-35-29).
+            UiUpdate::Cameras(cameras) => {
+                if self.cameras == cameras { return; }
+                self.cameras = cameras;
+                self.refresh_menu();
+            }
+            // The live gaze marker: drawn only while Show Gaze is on (bug note 2026-11-20T13-34-01).
+            UiUpdate::GazeMark(_mark) => {
+                #[cfg(not(feature = "public"))]
+                gaze_marker::apply(self.settings_value.show_gaze && self.settings_value.eye_tracking, _mark, self.mtm);
+            }
+            // The guided calibration's dots; `None` takes the overlay down (bug note 2026-11-20T17-12-13).
+            UiUpdate::GazeCalibration(_dot) => {
+                #[cfg(not(feature = "public"))]
+                gaze_calibration::apply(_dot, self.mtm);
+            }
+            // His live gaze on the calibration overlay (22 Nov): drawn only while it is up.
+            UiUpdate::GazeCalibrationLook(_look) => {
+                #[cfg(not(feature = "public"))]
+                gaze_calibration::look(_look);
+            }
             UiUpdate::AppAudio(apps) => {
                 if self.app_audio == apps { return; }
                 self.app_audio = apps;
@@ -931,6 +1065,13 @@ impl State {
             UiUpdate::ShowTranscript => self.show_transcript(),
             UiUpdate::ShowSetup => self.show_setup(),
             UiUpdate::ShowSetupAt(step) => self.show_setup_at(Some(step)),
+            // ---- public-t3 ---- an alpha.2 update: Connect T3 Code alone.
+            UiUpdate::ShowSetupUpdate => {
+                self.show_setup_at(Some(SetupStep::T3));
+                if let Some(w) = self.setup.as_mut() { w.set_update_only(true); }
+                self.sync_setup();
+                self.report_setup_step();
+            }
             // The phrase was heard: Setup closes as Start would (its first message is the app's).
             UiUpdate::SetupHeard => {
                 if let Some(advance) = self.setup.as_mut().filter(|w| w.is_visible()).map(|w| w.finish()) {
@@ -1121,6 +1262,23 @@ impl State {
         for item in items { item.setHidden(!open || item.isSectionHeader()); }
         self.add_provider_choice.insert(picker, open);
     }
+    // ---- night1130 accounts-routing ----
+    /// Background Tasks ▸ All Background Tasks.
+    fn toggle_background_all(&mut self) {
+        self.settings_value.background_all_off = !self.settings_value.background_all_off;
+        accounts_menu::sync(self);
+        self.emit(UiAction::SetBackgroundAll(!self.settings_value.background_all_off));
+        self.refresh_menu();
+    }
+    /// Agent ▸ Allowed Accounts ▸ an account's checkbox (row `index`).
+    fn toggle_allowed_account(&mut self, index: usize) {
+        let Some((_, id)) = self.allowed_account_rows.get(index).cloned() else { return };
+        let all: Vec<String> = self.relay_accounts.iter().map(|a| a.id.clone()).collect();
+        self.settings_value.allowed_accounts = accounts_menu::toggled(&self.settings_value.allowed_accounts, &all, &id);
+        accounts_menu::sync(self);
+        self.emit(UiAction::SetAllowedAccounts(self.settings_value.allowed_accounts.clone()));
+    }
+    // ---- end night1130 accounts-routing ----
     /// Background Tasks ▸ a job's toggle.
     fn toggle_background_task(&mut self, task: crate::model::BackgroundTask) {
         let on = self.settings_value.background_off.contains(&task);
@@ -1169,6 +1327,58 @@ impl State {
         self.refresh_menu();
     }
 
+    /// Camera ▸ Camera (camera and gaze, night 1120): the app starts or stops the camera and saves it.
+    pub(crate) fn toggle_camera(&mut self) {
+        self.settings_value.camera = !self.settings_value.camera;
+        self.emit(UiAction::SetCamera(self.settings_value.camera));
+        self.refresh_menu();
+    }
+
+    // ---- hands (n1122/gestures) ----
+    /// Camera ▸ Hand Bar: the app attaches the hands to the running camera, or takes them off.
+    pub(crate) fn toggle_hand_bar(&mut self) {
+        self.settings_value.hand_bar = !self.settings_value.hand_bar;
+        self.emit(UiAction::SetHandBar(self.settings_value.hand_bar));
+        self.refresh_menu();
+    }
+    // ---- end hands ----
+
+    /// Camera ▸ Eye Tracking: the app starts or stops gaze on the running camera; off also takes
+    /// the marker down at once (no point comes while it is off).
+    pub(crate) fn toggle_eye_tracking(&mut self) {
+        self.settings_value.eye_tracking = !self.settings_value.eye_tracking;
+        #[cfg(not(feature = "public"))]
+        if !self.settings_value.eye_tracking {
+            gaze_marker::apply(false, None, self.mtm);
+        }
+        self.emit(UiAction::SetEyeTracking(self.settings_value.eye_tracking));
+        self.refresh_menu();
+    }
+
+    /// Camera ▸ Show Gaze (bug note 2026-11-20T13-34-01): the marker drawn or not; the app saves it and sends points
+    /// only while it is on. Off takes the marker down at once.
+    pub(crate) fn toggle_show_gaze(&mut self) {
+        self.settings_value.show_gaze = !self.settings_value.show_gaze;
+        #[cfg(not(feature = "public"))]
+        if !self.settings_value.show_gaze {
+            gaze_marker::apply(false, None, self.mtm);
+        }
+        self.emit(UiAction::SetShowGaze(self.settings_value.show_gaze));
+        self.refresh_menu();
+    }
+
+    /// Camera ▸ a camera's row (bug note 2026-11-20T13-35-29): the built-in camera is saved as `None`, the default.
+    pub(crate) fn choose_camera(&mut self, index: usize) {
+        let Some((_, id)) = self.camera_buttons.get(index).cloned() else { return };
+        let Some(camera) = self.cameras.devices.iter().find(|c| c.id == id) else { self.refresh_menu(); return };
+        let pick = (!camera.built_in).then(|| id.clone());
+        if self.settings_value.camera_device != pick {
+            self.settings_value.camera_device = pick.clone();
+            self.emit(UiAction::SelectCamera(pick));
+        }
+        self.refresh_menu();
+    }
+
     /// Show Islands on Streams: applied to the island's windows at once, then saved by the app.
     pub(crate) fn toggle_islands_on_streams(&mut self) {
         self.settings_value.islands_on_streams = !self.settings_value.islands_on_streams;
@@ -1212,9 +1422,20 @@ impl State {
         let hearing = matches!(self.listen, ListenState::Listening) && self.sources.iter().any(|s| s.enabled);
         // Something Heimdall cannot fix by itself: the helmet in bright red until it is fixed.
         let alerting = island::alerting();
+        // Idle CPU, 17 Nov ("it's way too laggy"): this ran on every health cue, identity echo and click, and each
+        // call built a fresh image and set it, so the menu bar and WindowServer redrew an unchanged helmet. Now only
+        // a change of what is shown reaches AppKit.
+        let look = StatusLook {
+            hearing,
+            alerting,
+            tooltip: status_tooltip(&crate::identity::name(), &self.listen, alerting),
+            mark: helmet::mark_key(),
+        };
+        if !status_needs_redraw(self.status_shown.borrow().as_ref(), &look) { return; }
         let image = if alerting { helmet::menu_bar_attention_image() } else { helmet::menu_bar_image(!hearing) };
         button.setImage(Some(&image));
-        button.setToolTip(Some(&util::ns(&status_tooltip(&crate::identity::name(), &self.listen, alerting))));
+        button.setToolTip(Some(&util::ns(&look.tooltip)));
+        *self.status_shown.borrow_mut() = Some(look);
     }
 
     /// The island's red pill was clicked (it already collapsed to its glyph). Settings and the menu open here; crates/app
@@ -1223,7 +1444,8 @@ impl State {
         use crate::island::HealthControl;
         match control {
             HealthControl::OpenSettings(permission) if !self.options.fake_permissions => permissions::open_system_settings(permission),
-            HealthControl::OpenAgent => self.show_agent(),
+            // ---- t3native ---- Heimdall T3's agent is its relay thread in T3 Code (parity gap 13, 21 Nov).
+            HealthControl::OpenAgent => match open_agent_emits(crate::RELAY_ONLY) { Some(a) => self.emit(a), None => self.show_agent() },
             HealthControl::OpenMenu => {
                 // The menu is rebuilt before it opens: a state change made while it was closed was not synced, and
                 // menuNeedsUpdate: cannot take the state while this call holds it.
@@ -1371,8 +1593,27 @@ impl State {
             self.menu_stale = true;
             return;
         }
-        menu::sync_tracking(self);
+        // ---- menu-jump (bug note 2026-11-27T16-02-43) ----
+        // One relayout for the whole sync, as a header press has (`toggle_section`): the syncs show rows a folded
+        // section then hides again (`apply_sections`), and unbatched AppKit relaid the open menu and asked its window for
+        // a taller size and back once per such row, each update while the menu was open.
+        self.batched(menu::sync_tracking);
     }
+
+    /// `f` with AppKit's per-item change messages held, so the menu lays out once for the net change (MENU_UNBATCHED:
+    /// AppKit's per-row updates, for the before measurement).
+    fn batched(&mut self, f: impl FnOnce(&mut Self)) {
+        let batch = std::env::var_os("MENU_UNBATCHED").is_none();
+        // Already held by a caller (a header press): nested, the outer re-enable lays out.
+        #[allow(deprecated)]
+        let held = batch && self.menu.menuChangedMessagesEnabled();
+        #[allow(deprecated)]
+        if held { self.menu.setMenuChangedMessagesEnabled(false); }
+        f(self);
+        #[allow(deprecated)]
+        if held { self.menu.setMenuChangedMessagesEnabled(true); }
+    }
+    // ---- /menu-jump ----
 
     /// Brings a window forward and activates Heimdall (the user opened it from the menu). Render mode only orders it in,
     /// so rendering never takes focus from the app the user is using.
@@ -1601,7 +1842,7 @@ impl State {
         self.report_setup_step();
         if close {
             // Opened again later (the status line's Set Up… for a permission taken away): the permissions, not the tour.
-            if let Some(w) = self.setup.as_mut() { w.close(); w.go_to(SetupStep::Permissions); }
+            if let Some(w) = self.setup.as_mut() { w.close(); w.set_update_only(false); w.go_to(SetupStep::Permissions); }
             self.emit(UiAction::SetupDone);
         }
     }
@@ -1638,6 +1879,10 @@ impl State {
         setup.show(&self.permissions);
         self.sync_setup();
         let Some(setup) = self.setup.as_mut() else { return };
+        // ---- public-t3 ---- the step is told again at each opening, so Connect T3 Code's rows are read again.
+        if cfg!(feature = "public") { self.setup_reported = None; }
+        // ---- public-t3 ---- any other opening shows the whole tour (`ShowSetupUpdate` sets the one page after this).
+        if setup.update_only { setup.set_update_only(false); }
         if let Some(step) = step {
             setup.go_to(step);
         }
@@ -2063,6 +2308,15 @@ define_class!(
             with_state(move |s| background_picker::task_chosen(s, &sender));
         }
 
+        /// ---- pub1204 picker ---- Agent and Model ▸ a model, or Automatic: the relay's account and model, at once
+        /// (`UiAction::SelectRelayRoute`, `SelectRelayAccount(None)`).
+        #[unsafe(method(chooseAgentModel:))]
+        fn choose_agent_model(&self, sender: &AnyObject) {
+            // The radio (pointer) or its item (Return on the highlighted row): both carry the row's tag.
+            let index: isize = unsafe { objc2::msg_send![sender, tag] };
+            with_state(move |s| background_picker::agent_chosen(s, index));
+        }
+
         /// Inference Engine ▸ Thinking for the local model.
         #[unsafe(method(engineThinking:))]
         fn engine_thinking(&self, sender: &objc2_app_kit::NSSegmentedControl) {
@@ -2316,9 +2570,27 @@ define_class!(
             with_state(|s| { if !s.runtime_settings.pending_reload.is_empty() { s.emit(UiAction::Reload); } });
         }
 
+        /// Agent ▸ Talk to Loki / Back to Heimdall (`loki_menu`).
+        #[unsafe(method(toggleLoki:))]
+        fn toggle_loki(&self, _sender: &AnyObject) {
+            with_state(|s| { s.menu.cancelTracking(); s.emit(UiAction::ToggleLoki) });
+        }
+
+        /// Agent ▸ Loki ▸ a model (`loki_menu`): Loki's next turn runs there.
+        #[unsafe(method(chooseLokiModel:))]
+        fn choose_loki_model(&self, sender: &NSButton) {
+            let index = sender.tag() as usize;
+            with_state_after_event(move |s| {
+                let Some((_, id)) = s.loki_model_rows.get(index).cloned() else { return };
+                for (n, (button, _)) in s.loki_model_rows.iter().enumerate() { button.setState(if n == index { 1 } else { 0 }); }
+                s.emit(UiAction::SelectLokiModel(id));
+            });
+        }
+
         #[unsafe(method(openAgent:))]
         fn open_agent(&self, _sender: &AnyObject) {
-            with_state(|s| s.show_agent());
+            // ---- t3native ---- Heimdall T3's Debug Agent is the relay's T3 thread (`UiAction::OpenRelayThread`).
+            with_state(|s| if crate::RELAY_ONLY { s.menu.cancelTracking(); s.emit(UiAction::OpenRelayThread) } else { s.show_agent() });
         }
 
         #[unsafe(method(chooseScreen:))]
@@ -2365,6 +2637,49 @@ define_class!(
             with_state(|s| s.toggle_islands_on_streams());
         }
 
+        /// Camera ▸ Camera's item action (camera and gaze, night 1120); a click goes through `check_row_clicked`.
+        #[unsafe(method(toggleCamera:))]
+        fn toggle_camera(&self, _sender: &AnyObject) {
+            with_state(|s| s.toggle_camera());
+        }
+
+        /// Camera ▸ Show Gaze's item action; a click goes through `check_row_clicked`.
+        // ---- hands (n1122/gestures) ----
+        #[unsafe(method(toggleHandBar:))]
+        fn toggle_hand_bar(&self, _sender: &AnyObject) {
+            with_state(|s| s.toggle_hand_bar());
+        }
+        // ---- end hands ----
+        #[unsafe(method(toggleShowGaze:))]
+        fn toggle_show_gaze(&self, _sender: &AnyObject) {
+            with_state(|s| s.toggle_show_gaze());
+        }
+
+        /// Camera ▸ Eye Tracking's item action; a click goes through `check_row_clicked`.
+        #[unsafe(method(toggleEyeTracking:))]
+        fn toggle_eye_tracking(&self, _sender: &AnyObject) {
+            with_state(|s| s.toggle_eye_tracking());
+        }
+
+        /// Camera ▸ Calibrate Gaze… (bug note 2026-11-20T17-12-13): the app starts the dots on the display he is on.
+        #[unsafe(method(calibrateGaze:))]
+        fn calibrate_gaze(&self, _sender: &AnyObject) {
+            with_state(|s| s.emit(UiAction::CalibrateGaze));
+        }
+
+        /// Camera ▸ Reset Gaze Calibration (22 Nov): the app clears every stored calibration point.
+        #[unsafe(method(resetGazeCalibration:))]
+        fn reset_gaze_calibration(&self, _sender: &AnyObject) {
+            with_state(|s| s.emit(UiAction::ResetGazeCalibration));
+        }
+
+        /// Camera ▸ a camera's radio row (its tag indexes `camera_buttons`).
+        #[unsafe(method(chooseCamera:))]
+        fn choose_camera(&self, sender: &AnyObject) {
+            let index: isize = unsafe { objc2::msg_send![sender, tag] };
+            with_state(move |s| s.choose_camera(index as usize));
+        }
+
         /// Agent ▸ Control Apps' item action (night1111 computer control); a click goes through `check_row_clicked`.
         #[unsafe(method(toggleComputerControl:))]
         fn toggle_computer_control(&self, _sender: &AnyObject) {
@@ -2401,6 +2716,19 @@ define_class!(
             with_state(|s| s.toggle_wake_sound());
         }
 
+        // ---- night1130 accounts-routing ----
+        /// Background Tasks ▸ All Background Tasks' item action; a click goes through `check_row_clicked`.
+        #[unsafe(method(toggleBackgroundAll:))]
+        fn toggle_background_all(&self, _sender: &NSMenuItem) {
+            with_state(|s| s.toggle_background_all());
+        }
+        /// Agent ▸ Allowed Accounts ▸ an account (its tag is its row).
+        #[unsafe(method(toggleAllowedAccount:))]
+        fn toggle_allowed_account(&self, sender: &NSButton) {
+            let index = sender.tag() as usize;
+            with_state_after_event(move |s| s.toggle_allowed_account(index));
+        }
+        // ---- end night1130 accounts-routing ----
         /// Background Tasks ▸ a job's item action (its tag is the row); a click goes through `check_row_clicked`.
         #[unsafe(method(toggleBackgroundTask:))]
         fn toggle_background_task(&self, sender: &NSMenuItem) {
@@ -2447,6 +2775,7 @@ define_class!(
             // Above Setup and other app windows, which open later at the same centre and hid it in the VM.
             window.setLevel(objc2_app_kit::NSFloatingWindowLevel);
             window.center();
+            #[allow(deprecated)]
             NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
             window.makeKeyAndOrderFront(None);
             OPEN_ALERT.with(|a| *a.borrow_mut() = Some((panel, alert.offer)));
@@ -2806,6 +3135,26 @@ define_class!(
             });
         }
 
+        /// ---- public-t3 ---- Connect T3 Code ▸ Open T3 Code (no agent account yet): T3 Code comes forward, where the
+        /// user signs in to an agent (the same action as Debug Agent).
+        #[unsafe(method(setupT3Account:))]
+        fn setup_t3_account(&self, _sender: &AnyObject) {
+            with_state(|s| s.emit(UiAction::OpenRelayThread));
+        }
+
+        // ---- t3native ----
+        /// Connect T3 Code ▸ a harness row (tag: its row, `pages::HARNESS_PICK` added for a click on its name): Write
+        /// sends `UiAction::WriteHarnessMcp` and picks it; a name click only picks it (its by-hand command shows).
+        #[unsafe(method(setupHarness:))]
+        fn setup_harness(&self, sender: &NSButton) {
+            let tag = sender.tag() as usize;
+            with_state(move |s| {
+                let Some(w) = s.setup.as_mut() else { return };
+                if let Some(index) = tag.checked_sub(setup::HARNESS_PICK) { w.pick_harness(index); return; }
+                if let Some(action) = w.write_harness(tag) { s.emit(action); }
+            });
+        }
+
         /// Arsenal's tiles: Add Arsenal or Use it (tag 0), Not now (1); Continue acts on the choice.
         #[unsafe(method(setupArsenal:))]
         fn setup_arsenal(&self, sender: &NSButton) {
@@ -2867,6 +3216,18 @@ define_class!(
                 let Some(advance) = s.setup.as_mut().filter(|w| w.phrase_fix_offered()).map(|w| w.finish()) else { return };
                 s.after_setup_advance(advance);
             });
+        }
+
+        /// The Camera step's tiles (camera and gaze, night 1120; personal edition): Allow Camera or Not now.
+        #[unsafe(method(setupCamera:))]
+        fn setup_camera(&self, sender: &NSButton) {
+            let allow = sender.tag() == 0;
+            #[cfg(not(feature = "public"))]
+            with_state(move |s| {
+                if let Some(w) = s.setup.as_mut() { w.choose_camera(allow) }
+            });
+            #[cfg(feature = "public")]
+            let _ = allow;
         }
 
         /// Vella's tiles: Add Vella (the default) or Not now; Continue acts on the choice.
@@ -2936,6 +3297,21 @@ impl Controller {
 
 
 /// A tile's click or accessibility press (main thread, inside the menu's tracking loop).
+/// Everything the menu-bar item draws from: the crossed-out and red states, the tooltip (which carries the name the
+/// image's accessibility description uses) and the configured mark (`helmet::mark_key`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StatusLook {
+    pub(crate) hearing: bool,
+    pub(crate) alerting: bool,
+    pub(crate) tooltip: String,
+    pub(crate) mark: u64,
+}
+
+/// Whether the menu-bar item must be drawn again: nothing drawn yet, or anything it shows changed.
+pub(crate) fn status_needs_redraw(shown: Option<&StatusLook>, next: &StatusLook) -> bool {
+    shown != Some(next)
+}
+
 /// The menu-bar item's tooltip: the assistant's name and what it is doing ("Heimdall · listening").
 pub(crate) fn status_tooltip(name: &str, listen: &ListenState, alerting: bool) -> String {
     let what = match listen {
@@ -2988,6 +3364,8 @@ pub(crate) fn check_row_clicked(row: usize) {
         with_state(|s| s.toggle_launch_at_login());
     } else if row == menu::WAKE_SOUND_ROW {
         with_state(|s| s.toggle_wake_sound());
+    } else if row == accounts_menu::ALL_BACKGROUND_ROW {
+        with_state(|s| s.toggle_background_all()); // night1130 accounts-routing
     } else if let Some(task) = menu::background_task_from_row(row) {
         with_state(move |s| s.toggle_background_task(task));
     } else if row == menu::ISLANDS_SHOWN_ROW {
@@ -2996,6 +3374,14 @@ pub(crate) fn check_row_clicked(row: usize) {
         with_state(|s| s.toggle_islands_on_streams());
     } else if row == menu::COMPUTER_CONTROL_ROW {
         with_state(|s| s.toggle_computer_control()); // night1111 computer control
+    } else if row == menu::CAMERA_ROW {
+        with_state(|s| s.toggle_camera()); // camera and gaze (night 1120)
+    } else if row == menu::SHOW_GAZE_ROW {
+        with_state(|s| s.toggle_show_gaze()); // Show Gaze (bug note 2026-11-20T13-34-01)
+    } else if row == menu::EYE_TRACKING_ROW {
+        with_state(|s| s.toggle_eye_tracking()); // Eye Tracking (22 Nov)
+    } else if row == menu::HAND_BAR_ROW {
+        with_state(|s| s.toggle_hand_bar()); // hands (n1122/gestures)
     } else if let Some(section) = menu::section_from_row(row) {
         with_state(move |s| s.toggle_section(section));
     } else if let Some(picker) = menu::Picker::from_row(row) {
@@ -3028,3 +3414,45 @@ fn clock_now() -> String {
     formatter.setDateFormat(Some(&util::ns("HH:mm")));
     formatter.stringFromDate(&date).to_string()
 }
+
+#[cfg(test)]
+mod status_look_tests {
+    use super::{status_needs_redraw, status_tooltip, StatusLook};
+    use crate::model::ListenState;
+
+    fn look(hearing: bool, alerting: bool, listen: &ListenState, mark: u64) -> StatusLook {
+        StatusLook { hearing, alerting, tooltip: status_tooltip("Heimdall", listen, alerting), mark }
+    }
+
+    /// Idle CPU, 17 Nov: a health cue or echo that changes nothing shown leaves the menu bar alone; the first draw and
+    /// every visible change (crossed out, red, tooltip, name, mark) still draw.
+    #[test]
+    fn the_menu_bar_item_draws_only_when_what_it_shows_changes() {
+        let on = look(true, false, &ListenState::Listening, 1);
+        assert!(status_needs_redraw(None, &on), "first draw");
+        assert!(!status_needs_redraw(Some(&on), &on.clone()), "a repeated health cue");
+        assert!(status_needs_redraw(Some(&on), &look(false, false, &ListenState::Paused, 1)), "listening off");
+        assert!(status_needs_redraw(Some(&on), &look(true, true, &ListenState::Listening, 1)), "a held problem turns it red");
+        assert!(status_needs_redraw(Some(&on), &look(true, false, &ListenState::Listening, 2)), "a new mark");
+        let renamed = StatusLook { tooltip: status_tooltip("Ivy", &ListenState::Listening, false), ..on.clone() };
+        assert!(status_needs_redraw(Some(&on), &renamed), "a new name");
+        // Every source off keeps Listening but crosses the helmet out.
+        assert!(status_needs_redraw(Some(&on), &StatusLook { hearing: false, ..on.clone() }));
+    }
+}
+
+// ---- t3native ----
+/// What the red pill's "open agent" (and Debug Agent) emits instead of opening the Agent window: Heimdall T3's relay
+/// thread in T3 Code (parity gap 13, 21 Nov: the Agent window is Pi's, empty in Heimdall T3); `None` elsewhere.
+pub(crate) fn open_agent_emits(t3: bool) -> Option<UiAction> {
+    t3.then_some(UiAction::OpenRelayThread)
+}
+#[cfg(test)]
+mod t3_open_agent_tests {
+    #[test]
+    fn the_red_pills_open_agent_opens_the_relay_thread_in_heimdall_t3() {
+        assert_eq!(super::open_agent_emits(true), Some(crate::UiAction::OpenRelayThread));
+        assert_eq!(super::open_agent_emits(false), None, "the other editions open the Agent window");
+    }
+}
+// ---- end t3native ----

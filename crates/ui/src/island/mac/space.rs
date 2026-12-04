@@ -393,6 +393,17 @@ mod live {
 
     thread_local! {
         static OVERLAY: RefCell<Option<Overlay<Real>>> = const { RefCell::new(None) };
+        /// While a check records (`recording`), what asked to join; SkyLight is never reached then.
+        #[cfg(all(feature = "lab", not(feature = "public")))]
+        static RECORDED: RefCell<Option<Vec<super::WindowId>>> = const { RefCell::new(None) };
+    }
+
+    /// Runs `check` with every `join` recorded instead of made: the windows that joined, in order.
+    #[cfg(all(feature = "lab", not(feature = "public")))]
+    pub(crate) fn recording(check: impl FnOnce()) -> Vec<super::WindowId> {
+        RECORDED.with(|r| *r.borrow_mut() = Some(Vec::new()));
+        check();
+        RECORDED.with(|r| r.borrow_mut().take()).unwrap_or_default()
     }
 
     fn with(f: impl FnOnce(&mut Overlay<Real>)) {
@@ -412,6 +423,10 @@ mod live {
     /// offscreen checks and renders.
     pub(crate) fn join(window: &objc2_app_kit::NSWindow, title: &str) {
         let number = window.windowNumber() as i64;
+        #[cfg(all(feature = "lab", not(feature = "public")))]
+        if RECORDED.with(|r| r.borrow_mut().as_mut().map(|joins| joins.push(number))).is_some() {
+            return;
+        }
         with(|o| o.join(number, title));
     }
 
@@ -450,6 +465,8 @@ mod live {
 
 #[cfg(target_os = "macos")]
 pub(crate) use live::{join, release, watch};
+#[cfg(all(target_os = "macos", feature = "lab", not(feature = "public")))]
+pub(crate) use live::recording;
 
 #[cfg(test)]
 mod tests {

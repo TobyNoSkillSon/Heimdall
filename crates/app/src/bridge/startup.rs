@@ -292,12 +292,7 @@ pub(super) async fn open(
     let reload_note = reload_note.or_else(|| pending.as_ref().map(|p|reload_line(&p.reason)));
     let feed = AgentFeed::open(s, data, session, ui);
     let run = crate::archive::run_dir(data, session);
-    let spool = if s.dry_run {
-        crate::settings::private_dir(&run)?;
-        run.join("dry-run-spool.sqlite")
-    } else {
-        data.join("pi-spool.sqlite")
-    };
+    let spool = spool_path(s, data, session)?;
     // The (provider, model) this start asked Pi for; Pi must report the same one.
     let mut selected_model: Option<(String, String)> = None;
     // The context window this start runs with (the compaction policy's budget for the local engine).
@@ -321,6 +316,9 @@ pub(super) async fn open(
             tx,
             rx,
         })
+    } else if crate::edition::RELAY_ONLY {
+        // ---- t3native ---- No Pi, no runtime, no engine, no provider check: the T3 relay thread is the agent.
+        Adapter::Relay(RelayOnly)
     } else {
         let path = active_session(data)?;
         let p=startup.as_ref().unwrap();
@@ -461,8 +459,12 @@ pub(super) async fn open(
         },
         spool,
     )?;
-    if !s.dry_run {
-        b.recover_receipts(&active_session(data)?)?;
+    match receipt_recovery(&b.harness.inner, s.dry_run) {
+        Some(ReceiptRecovery::PiSession) => b.recover_receipts(&active_session(data)?)?,
+        // ---- t3native ---- review 20 Nov (F22): the relay keeps no session file; with no evidence every delivery a
+        // quit or crash left in flight ends as history instead of holding the bridge in NeedsReconciliation.
+        Some(ReceiptRecovery::NoEvidence) => b.recover_from(agent::session::Evidence::default())?,
+        None => {}
     }
     // A verified start (E4): everything pending from before is history; the catch-up, the reload's reason and the
     // restart message enter the conversation before any wake, and no notice wakes the agent until the user speaks.
@@ -473,6 +475,20 @@ pub(super) async fn open(
     }
     if let Some(p)=&startup { p.check()?; }
     Ok(b)
+}
+
+/// How a start settles the deliveries a quit or crash left in flight: Pi's session file decides for the built-in
+/// agent; Heimdall T3's relay has no session file, so it recovers with no evidence (`Bridge::recover_from`).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ReceiptRecovery { PiSession, NoEvidence }
+pub(super) fn receipt_recovery(adapter: &Adapter, dry_run: bool) -> Option<ReceiptRecovery> {
+    if dry_run { return None; }
+    match adapter {
+        Adapter::Pi(_) => Some(ReceiptRecovery::PiSession),
+        // ---- t3native ---- review 20 Nov (F22).
+        Adapter::Relay(_) => Some(ReceiptRecovery::NoEvidence),
+        Adapter::Unavailable(_) | Adapter::Dry(_) => None,
+    }
 }
 
 /// The line before the restart message after a reload (E4.1): `Reloaded: <reason>` without receipt ids.
@@ -555,4 +571,39 @@ mod carry_tests {
         assert_eq!(carry_ended(Some(carried), &json!({"type":"compaction_start"})), None);
         assert_eq!(carry_ended(None, &done), None);
     }
+
+    /// ---- t3native ---- Review 20 Nov (F22): a wake left 'submitted' by a quit or crash put Heimdall T3's bridge in
+    /// NeedsReconciliation at the next start, because receipts were recovered for Pi only. The relay recovers with no
+    /// evidence: the delivery ends as history and the bridge starts idle. Dry runs recover nothing, as before.
+    #[test]
+    fn a_relay_start_settles_a_delivery_a_crash_left_submitted() {
+        assert_eq!(receipt_recovery(&Adapter::Relay(RelayOnly), false), Some(ReceiptRecovery::NoEvidence));
+        assert_eq!(receipt_recovery(&Adapter::Relay(RelayOnly), true), None);
+        assert_eq!(receipt_recovery(&Adapter::Unavailable(Unavailable), false), None);
+        let dir = tempfile::tempdir().unwrap();
+        let spool = dir.path().join("relay-spool.sqlite");
+        drop(agent::Bridge::open(RelayOnly, &spool).unwrap());
+        rusqlite::Connection::open(&spool).unwrap()
+            .execute("INSERT INTO deliveries(id,wire,query,last_seq,state) VALUES('crashed','{}',1,0,'submitted')", []).unwrap();
+        let mut b = agent::Bridge::open(RelayOnly, &spool).unwrap();
+        assert_eq!(b.status, agent::Status::NeedsReconciliation("crashed".into()), "the crash's leftover, before recovery");
+        b.recover_from(agent::session::Evidence::default()).unwrap();
+        assert_eq!(b.status, agent::Status::Idle);
+        assert!(b.inflight().unwrap().is_empty());
+    }
+}
+
+/// The delivery store a start opens: the dry run's own in the run folder; ---- t3native ---- Heimdall T3's relay store
+/// (never a Pi spool); else Pi's. The failed start's stand-in (`health::unavailable`) opens the same one (parity gap 12,
+/// 21 Nov: it opened `pi-spool.sqlite` in Heimdall T3, so what queued after a failed start never reached the relay).
+pub(crate) fn spool_path(s: &Settings, data: &Path, session: &Path) -> Result<std::path::PathBuf> {
+    Ok(if s.dry_run {
+        let run = crate::archive::run_dir(data, session);
+        crate::settings::private_dir(&run)?;
+        run.join("dry-run-spool.sqlite")
+    } else if crate::edition::RELAY_ONLY {
+        data.join("relay-spool.sqlite")
+    } else {
+        data.join("pi-spool.sqlite")
+    })
 }

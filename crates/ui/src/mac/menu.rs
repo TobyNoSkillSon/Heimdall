@@ -16,14 +16,20 @@ use crate::model::*;
 /// The line under the tiles, only when it says something they don't: a problem (orange; Set Up… opens Setup)
 /// or since when Heimdall is off (grey). `None` while Heimdall listens normally.
 pub fn status_line(state: &State) -> Option<(String, bool)> {
+    // ---- t3native ---- Another edition listens: this one stays quiet and says so, plainly (any edition the app tells).
+    if let Some(name) = &state.other_listener {
+        if state.listen != ListenState::NeedsSetup { return Some((other_listener_line(name), false)); }
+    }
     match &state.listen {
         ListenState::Listening => {
             if !state.all_granted() { return Some(("Listening — Set Up…".into(), true)); }
             if let Some(line) = retry_line(&state.runtime_settings.pending_reload) { return Some((line, true)); }
             // Each problem is already one sentence the user can act on (the app filters the rest), each on its own line.
-            if !state.component_status.is_empty() {
+            // ---- t3native ---- Heimdall T3 has no engine or provider: their problems never reach its line.
+            let shown: Vec<&String> = state.component_status.iter().filter(|(c, m)| !(crate::RELAY_ONLY && engine_or_provider_problem(c, m))).map(|(_, m)| m).collect();
+            if !shown.is_empty() {
                 // The app writes them for Heimdall; they read in the configured name.
-                return Some((state.component_status.values().map(|m| crate::identity::named(m)).collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>().join("\n"), true));
+                return Some((shown.into_iter().map(|m| crate::identity::named(m)).collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>().join("\n"), true));
             }
             if !state.sources.is_empty() && !state.sources.iter().any(|s| s.enabled) {
                 return Some(("Every source is off".into(), true));
@@ -38,6 +44,35 @@ pub fn status_line(state: &State) -> Option<(String, bool)> {
         ListenState::Failed(message) => Some((failure_line(message), true)),
     }
 }
+
+// ---- t3native ----
+/// Agent and Model's grey value: "Opus 5.5 · Claude code 2" for "Claude Opus 5.5 · Claude code 2" (the family name
+/// goes so it fits the value column), after the harness's mark (`mark`, as Background Tasks' Default row shows its
+/// model's), the whole line in its tooltip.
+pub(crate) fn t3native_row_value(item: &NSMenuItem, line: &str, mark: Option<&str>) {
+    let mut parts = line.splitn(2, " \u{b7} ");
+    let model = parts.next().unwrap_or_default();
+    let short = model.strip_prefix("Claude ").unwrap_or(model);
+    let value = match parts.next() { Some(account) => format!("{short} \u{b7} {account}"), None => short.to_string() };
+    set_value_marked(item, Some(&value), mark);
+    item.setToolTip(Some(&ns(line)));
+}
+
+/// The status line while another Heimdall edition listens: "Heimdall is listening; this one stays quiet".
+pub fn other_listener_line(name: &str) -> String {
+    let name = name.trim();
+    format!("{} is listening; this one stays quiet", if name.is_empty() { "Heimdall" } else { name })
+}
+
+/// A component's line about the local engine or a model provider ("Engine off", "No model loaded", a provider's key):
+/// Heimdall T3 has neither, so its status line leaves them out.
+pub fn engine_or_provider_problem(component: &str, message: &str) -> bool {
+    let c = component.to_lowercase();
+    let m = message.to_lowercase();
+    ["engine", "splash", "provider", "api-key", "api_key"].iter().any(|k| c.contains(k))
+        || ["engine off", "engine failed", "no model loaded", "local splash engine", "api key", "key rejected", "add a subscription"].iter().any(|k| m.contains(k))
+}
+// ---- end t3native ----
 
 /// A failure's line: the message alone (capitalised) when it already says it stopped, else "Stopped — …".
 pub fn failure_line(message: &str) -> String {
@@ -85,6 +120,10 @@ fn sync_status(item: &NSMenuItem, row: &controls::LabelRow, state: &State) {
 /// While the Claude relay answers (chosen as the agent, or covering in emergency mode) it names the relay's model
 /// instead (bug, 30 Oct: the line said GPT-6.1 Sol while the relay answered).
 pub fn agent_model_line(state: &State) -> String {
+    // ---- t3native ---- The agent is always T3's: its model and account, never an engine fallback.
+    #[cfg(feature = "relay-only")]
+    return super::t3native_menu::caption(&state.settings_value, &state.relay_models, &state.relay_accounts);
+    #[cfg(not(feature = "relay-only"))]
     relay_caption(&state.settings_value, &state.relay, &state.relay_models)
         .unwrap_or_else(|| agent_caption(&state.api, &loaded_label(&state.engine).unwrap_or_default(), &state.settings_value.engine_thinking))
 }
@@ -173,6 +212,15 @@ fn sync_session(item: &NSMenuItem, row: &controls::LabelRow, state: &State) {
         item.setHidden(false);
         row.set(line, false, false);
         row.setToolTip(None);
+        return;
+    }
+    // ---- t3native ---- The Agent and Model row's value names the T3 model and account; no engine or provider problem.
+    if crate::RELAY_ONLY {
+        let line = agent_model_line(state);
+        let mark = super::background_picker::agent_mark(state);
+        if let Some(api_item) = &state.api_item { t3native_row_value(api_item, &line, mark.as_deref()); }
+        row.set(&caption_lines(&line), false, false);
+        item.setHidden(true);
         return;
     }
     // [menu lane] Listening off no longer stops the agent: only Agent off hides its caption.
@@ -773,7 +821,7 @@ pub(crate) fn shortcuts_menu(state: &mut State, target: Option<&AnyObject>, mtm:
 
 fn shortcut_item(s: crate::shortcuts::Shortcut, target: Option<&AnyObject>, mtm: MainThreadMarker) -> Retained<NSMenuItem> {
     let k = s.keys();
-    let item = menu_item(s.title(), Some(s.symbol()), Some(sel!(runShortcut:)), &k.key.to_string(), target, mtm);
+    let item = menu_item(&s.shown_title(), Some(s.symbol()), Some(sel!(runShortcut:)), &k.key.to_string(), target, mtm);
     item.setKeyEquivalentModifierMask(modifier_flags(k));
     item.setTag(s.id() as isize);
     if let Some(why) = super::shortcuts::unavailable(s) {
@@ -866,6 +914,9 @@ pub fn build(state: &mut State) {
     menu.addItem(&submenu_item("Microphone", Some("mic"), &microphone_menu(state, target, mtm), mtm));
     menu.addItem(&submenu_item("App Audio", Some("speaker.wave.2"), &app_audio_menu(state, target, mtm), mtm));
     menu.addItem(&submenu_item("Recording", Some("record.circle"), &screen_menu(state, target, mtm), mtm));
+    // Camera, right below Recording (personal edition; bug note 2026-11-20T13-35-29).
+    #[cfg(not(feature = "public"))]
+    menu.addItem(&submenu_item("Camera", Some(CAMERA_ICON), &camera_menu(state, target, mtm), mtm));
     menu.addItem(&NSMenuItem::separatorItem(mtm));
 
     // One big section open at a time (UX climb 30 Oct: the menu fits a 14-inch screen).
@@ -883,20 +934,28 @@ pub fn build(state: &mut State) {
     agent_model_item(state, &menu, target, mtm);
     if let Some((item, row)) = &state.session_item { sync_session(item, row, state); }
     // [/providers]
+    // ---- night1130 accounts-routing ---- Agent ▸ Allowed Accounts.
+    super::accounts_menu::add(state, &menu, target, mtm);
     let (item, row) = computer_control_item(state.settings_value.computer_control, target, mtm);
     menu.addItem(&item);
     state.computer_control_row = Some(row);
+    // ---- t3native ---- Loki, the private mode: the switch row and Agent ▸ Loki (loki_menu.rs).
+    #[cfg(all(feature = "t3native", not(feature = "public")))]
+    super::loki_menu::add(state, &menu, target, mtm);
     // [chrome] "Rename 'Open agent' to 'Debug agent'" (the [debug] worker's window behind it).
     menu.addItem(&menu_item(DEBUG_AGENT_TITLE, Some("waveform.path.ecg"), Some(sel!(openAgent:)), "", target, mtm));
     end_section(state, &menu, MenuSection::Agent, header, from);
     menu.addItem(&NSMenuItem::separatorItem(mtm));
 
     // Engine (30 Oct): the local engine's live state, the models on this Mac to load, Add Model ▸ (engine_section.rs).
-    let (header, _) = section_header(state, &menu, MenuSection::Engine, mtm);
-    super::engine_section::add_rows(state, &menu, header.clone(), target, mtm);
-    let items = state.engine_rows.items();
-    state.sections.insert(MenuSection::Engine, (header, items));
-    menu.addItem(&NSMenuItem::separatorItem(mtm));
+    // ---- t3native ---- Heimdall T3 has no Engine section.
+    if !crate::RELAY_ONLY {
+        let (header, _) = section_header(state, &menu, MenuSection::Engine, mtm);
+        super::engine_section::add_rows(state, &menu, header.clone(), target, mtm);
+        let items = state.engine_rows.items();
+        state.sections.insert(MenuSection::Engine, (header, items));
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+    }
 
     // Decider (30 Oct 02:59): its version and the precision it runs in, click-then-Confirm (decider_section.rs).
     let (header, _) = section_header(state, &menu, MenuSection::Decider, mtm);
@@ -938,6 +997,10 @@ pub fn build(state: &mut State) {
     row.set(&one_line(&background_caption(&state.api, &state.engine, &state.settings_value.background_model)), false, false);
     menu.addItem(&caption);
     state.background_caption = Some(row);
+    // ---- night1130 accounts-routing ---- one switch for every background job, first, above the model and the jobs' own.
+    let (item, row) = super::accounts_menu::all_background_item(!state.settings_value.background_all_off, target, mtm);
+    menu.addItem(&item);
+    state.all_background_row = Some(row);
     // Providers opening in place to their models and levels (`background_picker`); it sets the caption too.
     let sub = super::background_picker::menu(state, target, mtm);
     menu.addItem(&submenu_item(BACKGROUND_MODEL_TITLE, Some(MODEL_ROW_ICON), &sub, mtm));
@@ -948,11 +1011,15 @@ pub fn build(state: &mut State) {
         (task, row)
     }).collect();
     super::background_picker::add_task_rows(state, &menu, target, mtm);
+    super::accounts_menu::sync(state); // night1130 accounts-routing: dimmed while All Background Tasks is off
     // Emergency mode: the same rows greyed under one warning triangle, in their place (`background_paused`).
-    let paused = super::background_paused::item(&state.settings_value.background_off, mtm);
-    menu.addItem(&paused.item);
-    super::background_paused::sync(&paused, &state.background_task_rows, &state.settings_value.background_off, &state.relay, &|t| super::background_picker::paused_value(state, t));
-    state.background_paused = Some(paused);
+    // ---- t3native ---- Heimdall T3 has no emergency cover agent: no paused row.
+    if !crate::RELAY_ONLY {
+        let paused = super::background_paused::item(&state.settings_value.background_off, mtm);
+        menu.addItem(&paused.item);
+        super::background_paused::sync(&paused, &state.background_task_rows, &state.settings_value.background_off, &state.relay, &|t| super::background_picker::paused_value(state, t));
+        state.background_paused = Some(paused);
+    }
     end_section(state, &menu, MenuSection::Background, header, from);
     menu.addItem(&NSMenuItem::separatorItem(mtm));
 
@@ -1281,6 +1348,181 @@ pub(crate) const WAKE_SOUND_ICON: &str = "bell";
 pub const ISLANDS_ON_STREAMS_ROW: usize = 3;
 pub(crate) const ISLANDS_ON_STREAMS_TITLE: &str = "Show Islands on Streams";
 pub(crate) const ISLANDS_ON_STREAMS_ICON: &str = "dot.radiowaves.left.and.right";
+// ---- Camera and gaze (personal edition, night 1120; docs/personal/gaze.md) ----
+/// `check_row_clicked` index of Camera ▸ Camera (the switch).
+pub const CAMERA_ROW: usize = 41;
+/// `check_row_clicked` index of Camera ▸ Show Gaze (bug note 2026-11-20T13-34-01).
+pub const SHOW_GAZE_ROW: usize = 42;
+#[cfg(not(feature = "public"))]
+pub(crate) const SHOW_GAZE_TITLE: &str = "Show Gaze";
+#[cfg(not(feature = "public"))]
+pub(crate) const SHOW_GAZE_ICON: &str = "dot.viewfinder";
+/// `check_row_clicked` index of Camera ▸ Eye Tracking (22 Nov).
+pub const EYE_TRACKING_ROW: usize = 44;
+#[cfg(not(feature = "public"))]
+pub(crate) const EYE_TRACKING_TITLE: &str = "Eye Tracking";
+#[cfg(not(feature = "public"))]
+pub(crate) const EYE_TRACKING_ICON: &str = "eye";
+/// Camera ▸ Calibrate Gaze… (bug note 2026-11-20T17-12-13): the guided dot sequence on the display he is on.
+#[cfg(not(feature = "public"))]
+pub(crate) const CALIBRATE_GAZE_TITLE: &str = "Calibrate Gaze…";
+#[cfg(not(feature = "public"))]
+pub(crate) const CALIBRATE_GAZE_ICON: &str = "scope";
+/// Camera ▸ Reset Gaze Calibration (22 Nov): clears every stored calibration point (runs accumulate otherwise).
+#[cfg(not(feature = "public"))]
+pub(crate) const RESET_GAZE_TITLE: &str = "Reset Gaze Calibration";
+#[cfg(not(feature = "public"))]
+pub(crate) const RESET_GAZE_ICON: &str = "arrow.counterclockwise";
+#[cfg(not(feature = "public"))]
+pub(crate) const CAMERA_TITLE: &str = "Camera";
+#[cfg(not(feature = "public"))]
+pub(crate) const CAMERA_ICON: &str = "video";
+/// Camera ▸ Camera: the camera and the gaze track on or off; it records only while Seeing is on. Off after install
+/// until the user says "camera on". Toggles in place like Wake Sound.
+#[cfg(not(feature = "public"))]
+pub(crate) fn camera_item(on: bool, target: Option<&AnyObject>, mtm: MainThreadMarker) -> (Retained<NSMenuItem>, Retained<controls::CheckRow>) {
+    let item = menu_item(CAMERA_TITLE, Some(CAMERA_ICON), Some(sel!(toggleCamera:)), "", target, mtm);
+    item.setTag(CAMERA_ROW as isize);
+    let row = controls::CheckRow::new(CAMERA_ROW, CAMERA_TITLE, Some(CAMERA_ICON), on, mtm);
+    item.setView(Some(&row));
+    (item, row)
+}
+/// Camera ▸ Show Gaze: the live marker drawn or not (tracking is unaffected). Toggles in place like Wake Sound.
+#[cfg(not(feature = "public"))]
+pub(crate) fn show_gaze_item(on: bool, target: Option<&AnyObject>, mtm: MainThreadMarker) -> (Retained<NSMenuItem>, Retained<controls::CheckRow>) {
+    let item = menu_item(SHOW_GAZE_TITLE, Some(SHOW_GAZE_ICON), Some(sel!(toggleShowGaze:)), "", target, mtm);
+    item.setTag(SHOW_GAZE_ROW as isize);
+    let row = controls::CheckRow::new(SHOW_GAZE_ROW, SHOW_GAZE_TITLE, Some(SHOW_GAZE_ICON), on, mtm);
+    item.setView(Some(&row));
+    (item, row)
+}
+/// Camera ▸ Eye Tracking: gaze computed from the camera, or not. Toggles in place like Wake Sound.
+#[cfg(not(feature = "public"))]
+pub(crate) fn eye_tracking_item(on: bool, target: Option<&AnyObject>, mtm: MainThreadMarker) -> (Retained<NSMenuItem>, Retained<controls::CheckRow>) {
+    let item = menu_item(EYE_TRACKING_TITLE, Some(EYE_TRACKING_ICON), Some(sel!(toggleEyeTracking:)), "", target, mtm);
+    item.setTag(EYE_TRACKING_ROW as isize);
+    let row = controls::CheckRow::new(EYE_TRACKING_ROW, EYE_TRACKING_TITLE, Some(EYE_TRACKING_ICON), on, mtm);
+    item.setView(Some(&row));
+    (item, row)
+}
+/// The Camera submenu's switches as the settings hold them.
+#[cfg(not(feature = "public"))]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct CameraSwitches {
+    pub camera: bool,
+    pub eye_tracking: bool,
+    pub show_gaze: bool,
+    /// Hand Gestures (Heimdall T3 only; `None` leaves the row out).
+    pub hands: Option<bool>,
+}
+/// The Camera submenu's parts the menu keeps to sync while it is open.
+#[cfg(not(feature = "public"))]
+pub(crate) struct CameraMenu {
+    pub menu: Retained<NSMenu>,
+    pub buttons: Vec<(Retained<NSButton>, String)>,
+    pub camera_row: Retained<controls::CheckRow>,
+    pub hands_row: Option<Retained<controls::CheckRow>>,
+    pub eye_row: Retained<controls::CheckRow>,
+    pub gaze_row: Retained<controls::CheckRow>,
+    pub calibrate: Retained<NSMenuItem>,
+    pub reset: Retained<NSMenuItem>,
+    pub caption: Option<Retained<NSMenuItem>>,
+}
+/// Show Gaze and the calibration items work only with Eye Tracking on (and the calibration items on a running camera).
+#[cfg(not(feature = "public"))]
+pub(crate) fn sync_gaze_rows(gaze_row: &controls::CheckRow, calibrate: &NSMenuItem, reset: &NSMenuItem, eye_tracking: bool, can_calibrate: bool) {
+    gaze_row.set_dimmed(!eye_tracking);
+    calibrate.setEnabled(can_calibrate && eye_tracking);
+    reset.setEnabled(can_calibrate && eye_tracking);
+}
+/// The Camera submenu ("Below recording we should have another tab … for camera so that I can
+/// actually choose which one I want"; 22 Nov 19:41: "I want to have camera so that it just records and then … we can
+/// talk with gestures … but there should be also like one more for like eye tracking … and then on the bottom yeah like
+/// show gaze"). Camera (it records, nothing more), then the independent switches Hand Gestures (Heimdall T3) and Eye
+/// Tracking; the cameras as radio rows (built-in first and the default; the pick kept across restarts); then Show
+/// Gaze, Calibrate Gaze…, Reset Gaze Calibration and the grey gaze line, dimmed while Eye Tracking is off. The menu
+/// and the offscreen render build it the same way.
+#[cfg(not(feature = "public"))]
+pub(crate) fn camera_submenu(on: CameraSwitches, cameras: &crate::Cameras, picked: Option<&str>, target: Option<&AnyObject>, mtm: MainThreadMarker) -> CameraMenu {
+    let sub = NSMenu::new(mtm);
+    sub.setAutoenablesItems(false);
+    let (camera, camera_row) = camera_item(on.camera, target, mtm);
+    let hands = on.hands.map(|o| hands_item(o, target, mtm));
+    let (eye, eye_row) = eye_tracking_item(on.eye_tracking, target, mtm);
+    let (gaze, gaze_row) = show_gaze_item(on.show_gaze, target, mtm);
+    let rows = cameras.rows(picked);
+    let switches = [Some(&camera_row), hands.as_ref().map(|h| &h.1), Some(&eye_row), Some(&gaze_row)];
+    let widest = switches.iter().flatten().map(|r| r.frame().size.width).fold(200.0, f64::max);
+    let width = rows.iter().map(|r| text_width(&r.title, &menu_font()) + 52.0).fold(widest, f64::max);
+    sub.addItem(&camera);
+    if let Some((item, _)) = &hands {
+        sub.addItem(item);
+    }
+    sub.addItem(&eye);
+    sub.addItem(&NSMenuItem::separatorItem(mtm));
+    let mut buttons = vec![];
+    if rows.is_empty() {
+        sub.addItem(&caption_item("No camera found", mtm));
+    }
+    for row in rows {
+        let tag = buttons.len() as isize;
+        let (item, button) = control_row(&row.title, sel!(chooseCamera:), row.on, false, width, tag, target, mtm);
+        button.setEnabled(row.enabled);
+        item.setEnabled(row.enabled);
+        buttons.push((button, row.id));
+        sub.addItem(&item);
+    }
+    sub.addItem(&NSMenuItem::separatorItem(mtm));
+    sub.addItem(&gaze);
+    // Calibrate Gaze… (bug note 2026-11-20T17-12-13): enabled while the camera runs with Eye Tracking on; its readout
+    // is the grey line.
+    let calibrate = menu_item(CALIBRATE_GAZE_TITLE, Some(CALIBRATE_GAZE_ICON), Some(sel!(calibrateGaze:)), "", target, mtm);
+    sub.addItem(&calibrate);
+    // Reset Gaze Calibration (22 Nov): runs accumulate, so this is how he starts from nothing; enabled with Calibrate.
+    let reset = menu_item(RESET_GAZE_TITLE, Some(RESET_GAZE_ICON), Some(sel!(resetGazeCalibration:)), "", target, mtm);
+    sub.addItem(&reset);
+    sync_gaze_rows(&gaze_row, &calibrate, &reset, on.eye_tracking, cameras.can_calibrate);
+    let caption = cameras.caption.as_ref().map(|c| caption_item(c, mtm));
+    if let Some(caption) = &caption {
+        sub.addItem(caption);
+    }
+    CameraMenu { menu: sub, buttons, camera_row, hands_row: hands.map(|h| h.1), eye_row, gaze_row, calibrate, reset, caption }
+}
+#[cfg(not(feature = "public"))]
+fn camera_menu(state: &mut State, target: Option<&AnyObject>, mtm: MainThreadMarker) -> Retained<NSMenu> {
+    let v = &state.settings_value;
+    let switches = CameraSwitches { camera: v.camera, eye_tracking: v.eye_tracking, show_gaze: v.show_gaze, hands: cfg!(feature = "t3native").then_some(v.hand_bar) };
+    let built = camera_submenu(switches, &state.cameras, state.settings_value.camera_device.as_deref(), target, mtm);
+    state.camera_buttons = built.buttons;
+    state.camera_row = Some(built.camera_row);
+    state.eye_tracking_row = Some(built.eye_row);
+    state.show_gaze_row = Some(built.gaze_row);
+    state.calibrate_gaze_item = Some(built.calibrate);
+    state.reset_gaze_item = Some(built.reset);
+    state.camera_caption_item = built.caption;
+    // ---- hands (n1122/gestures) ---- (Heimdall T3 only)
+    #[cfg(feature = "t3native")]
+    {
+        state.hand_bar_row = built.hands_row;
+    }
+    // ---- end hands ----
+    built.menu
+}
+// ---- end camera and gaze ----
+// ---- hands (n1122/gestures) ----
+/// `check_row_clicked` index of Camera ▸ Hand Gestures (key `hand_bar`).
+pub const HAND_BAR_ROW: usize = 43;
+/// Camera ▸ Hand Gestures (Heimdall T3), right under the camera's switch: hand motions on the running camera; they need
+/// no eye tracking (pinch-click does, and is offered only with it).
+#[cfg(not(feature = "public"))]
+pub(crate) fn hands_item(on: bool, target: Option<&AnyObject>, mtm: MainThreadMarker) -> (Retained<NSMenuItem>, Retained<controls::CheckRow>) {
+    let item = menu_item("Hand Gestures", Some("hand.raised"), Some(sel!(toggleHandBar:)), "", target, mtm);
+    item.setTag(HAND_BAR_ROW as isize);
+    let row = controls::CheckRow::new(HAND_BAR_ROW, "Hand Gestures", Some("hand.raised"), on, mtm);
+    item.setView(Some(&row));
+    (item, row)
+}
+// ---- end hands ----
 /// `check_row_clicked` index of Agent ▸ Control Apps (past the sections' 20 on and Add Provider's 10 on).
 pub const COMPUTER_CONTROL_ROW: usize = 40;
 pub(crate) const COMPUTER_CONTROL_TITLE: &str = "Control Apps";
@@ -1299,7 +1541,9 @@ pub(crate) fn computer_control_item(on: bool, target: Option<&AnyObject>, mtm: M
 /// radios, facts and thinking selector keep their state slots, so choosing and syncing work as they did.
 fn agent_model_item(state: &mut State, menu: &NSMenu, target: Option<&AnyObject>, mtm: MainThreadMarker) {
     let sub = agent_model_menu(state, target, mtm);
-    let item = submenu_item(MODEL_ROW_TITLE, Some(MODEL_ROW_ICON), &sub, mtm);
+    // ---- t3native ---- One list, "Agent and Model": T3's models and accounts.
+    let title = if crate::RELAY_ONLY { AGENT_AND_MODEL_TITLE } else { MODEL_ROW_TITLE };
+    let item = submenu_item(title, Some(MODEL_ROW_ICON), &sub, mtm);
     menu.addItem(&item);
     state.engine_item = None;
     state.api_item = Some(item);
@@ -1308,6 +1552,16 @@ fn agent_model_item(state: &mut State, menu: &NSMenu, target: Option<&AnyObject>
 /// Agent ▸ Model's list, its live rows kept in `state` for syncing and clicks. Background Tasks ▸ Model's Add Model… pops up a
 /// fresh one under the menu bar item (`State::pop_up_agent_models`).
 pub(crate) fn agent_model_menu(state: &mut State, target: Option<&AnyObject>, mtm: MainThreadMarker) -> Retained<NSMenu> {
+    // ---- t3native ----
+    #[cfg(feature = "relay-only")]
+    return super::t3native_menu::agent_menu(state, target, mtm);
+    #[cfg(not(feature = "relay-only"))]
+    agent_model_menu_providers(state, target, mtm)
+}
+
+/// The personal and public editions' Agent ▸ Model: providers, Add Provider, This Mac, the relay, Confirm.
+#[cfg_attr(feature = "relay-only", allow(dead_code))]
+fn agent_model_menu_providers(state: &mut State, target: Option<&AnyObject>, mtm: MainThreadMarker) -> Retained<NSMenu> {
     let thinking = state.settings_value.engine_thinking.clone();
     let engine = state.engine.clone();
     let (sub, mut rows) = api_providers_menu(&agent_api(state), &state.api_expanded, Some((&engine, &thinking)), state.settings_value.engine_context,
@@ -1326,6 +1580,8 @@ pub(crate) fn agent_model_menu(state: &mut State, target: Option<&AnyObject>, mt
 /// Provider and Providers (Add Provider ▸ Local Splash Engine, Providers ▸ Local Splash Engine ▸ Remove), so the
 /// open menu shows the change instead of closing. A submenu open under it closes, as its row is replaced.
 pub(crate) fn relay_whole_agent_models(state: &mut State) {
+    // ---- t3native ----
+    if crate::RELAY_ONLY { return t3native_relay(state); }
     let live = state.api_rows.models.first().map(|(b, _, _)| b).or(state.api_rows.local.as_ref()).or(state.relay_row.as_ref())
         .and_then(|b| b.enclosingMenuItem()).and_then(|i| unsafe { i.menu() })
         .or_else(|| state.api_item.as_ref().and_then(|i| i.submenu()));
@@ -1335,6 +1591,13 @@ pub(crate) fn relay_whole_agent_models(state: &mut State) {
     let fresh = agent_model_menu(state, Some(&*target), state.mtm);
     while sub.numberOfItems() > 0 { sub.removeItemAtIndex(0); }
     move_items(&fresh, &sub, fresh.numberOfItems(), 0);
+}
+
+// ---- t3native ----
+/// Heimdall T3's Agent and Model laid again in place (`t3native_menu::relay`); nothing in the other editions.
+fn t3native_relay(_state: &mut State) {
+    #[cfg(feature = "relay-only")]
+    super::t3native_menu::relay(_state);
 }
 
 /// Agent ▸ Model ▸ Claude Code subscription (docs/claude-relay.md): the agent is a Claude thread in T3 Code.
@@ -1478,6 +1741,8 @@ pub(crate) fn relay_account_titles(state: &State) -> Vec<(String, Option<String>
 
 /// Agent ▸ Model's model rows laid again where the menu shows them (a pending choice, Confirm, the relay's models).
 pub(crate) fn relay_live_agent_models(state: &mut State) {
+    // ---- t3native ---- One flat list: laid again whole, in place.
+    if crate::RELAY_ONLY { return t3native_relay(state); }
     let live = state.api_rows.models.first().map(|(b, _, _)| b).or(state.api_rows.local.as_ref()).or(state.relay_row.as_ref())
         .and_then(|b| b.enclosingMenuItem()).and_then(|i| unsafe { i.menu() });
     if let Some(sub) = live.or_else(|| state.api_item.as_ref().and_then(|i| i.submenu())) {
@@ -1492,6 +1757,9 @@ pub(crate) const BACKGROUND_MODEL_TITLE: &str = "Default";
 
 /// Agent ▸ Model's row title (the caption above it names the model, its thinking and provider).
 pub(crate) const MODEL_ROW_TITLE: &str = "Model";
+// ---- t3native ----
+/// Heimdall T3's one list in the Agent section: T3's models and accounts.
+pub(crate) const AGENT_AND_MODEL_TITLE: &str = "Agent and Model";
 /// The Model rows' icon: Agent, Speaking and Background Tasks alike.
 pub(crate) const MODEL_ROW_ICON: &str = "square.stack.3d.up";
 
@@ -1549,6 +1817,11 @@ pub(crate) fn provider_image(name: &str) -> Option<Retained<objc2_app_kit::NSIma
         "anthropic" => include_bytes!("../../assets/providers/anthropic@2x.png"),
         // [menu lane] ChatGPT's own menu-bar template mark (assets/providers/SOURCES.md).
         "codex" | "openai" => include_bytes!("../../assets/providers/openai@2x.png"),
+        // [pub1204 picker] xAI's Grok mark, Google's Gemini sparkle and Antigravity's one-colour icon, from their source
+        // vectors (assets/providers/SOURCES.md).
+        "grok" | "xai" => include_bytes!("../../assets/providers/grok@2x.png"),
+        "gemini" => include_bytes!("../../assets/providers/gemini@2x.png"),
+        "antigravity" => include_bytes!("../../assets/providers/antigravity@2x.png"),
         _ => return None,
     };
     let data=objc2_foundation::NSData::with_bytes(bytes);
@@ -2255,6 +2528,8 @@ fn agent_model_keys(api: &ApiProviders) -> Vec<(String, String)> {
 /// Providers and Add Provider keep their items, so a picker open under them stays open and keeps its rows. Background
 /// Tasks ▸ Model holds no submenus: its items are laid again whole. Nothing changes while the set is the same.
 fn sync_model_sets(state: &mut State) {
+    // ---- t3native ---- No API model rows: T3's models arrive as `RelayModels`, which lay the list again themselves.
+    if crate::RELAY_ONLY { return; }
     let have: Vec<(String, String)> = state.api_rows.models.iter().map(|(_, p, i)| (p.clone(), i.clone())).collect();
     if have != agent_model_keys(&state.api) {
         // The menu the live rows are in: the status menu's Agent ▸ Model, or the one Background Tasks' Add Model…
@@ -2498,7 +2773,9 @@ fn sync_tile_tooltips(state: &State) {
 }
 
 fn agent_tooltip(harness: Harness) -> String {
-    format!("Off: {} listens, transcribes and archives; nothing is sent to {}", crate::identity::name(), harness.title())
+    // ---- t3native ---- The agent is T3 Code's thread, not Pi.
+    let to = if crate::RELAY_ONLY { "the agent in T3 Code" } else { harness.title() };
+    format!("Off: {} listens, transcribes and archives; nothing is sent to {to}", crate::identity::name())
 }
 
 /// Seeing ▸ Recording's rows: Resolution, smallest first, then Frame Rate. With one display each resolution names
@@ -2682,6 +2959,24 @@ pub fn sync_tracking(state: &mut State) {
     sync_islands_display(state); // Islands Display (night 1107)
     sync_shortcuts(state);
     if let Some(row) = &state.islands_on_streams_row { row.set_on(state.settings_value.islands_on_streams); }
+    if let Some(row) = &state.camera_row { row.set_on(state.settings_value.camera); } // camera and gaze (night 1120)
+    if let Some(row) = &state.show_gaze_row { row.set_on(state.settings_value.show_gaze); } // Show Gaze (20 Nov)
+    if let Some(row) = &state.eye_tracking_row { row.set_on(state.settings_value.eye_tracking); } // Eye Tracking (22 Nov)
+    #[cfg(feature = "t3native")]
+    if let Some(row) = &state.hand_bar_row { row.set_on(state.settings_value.hand_bar); } // hands (n1122/gestures)
+    // Calibrate Gaze… follows the camera and the grey line its readout while the menu is open (review 20 Nov, Neon 6).
+    // Show Gaze and both calibration items are dimmed while Eye Tracking is off (22 Nov).
+    #[cfg(not(feature = "public"))]
+    if let (Some(row), Some(calibrate), Some(reset)) = (&state.show_gaze_row, &state.calibrate_gaze_item, &state.reset_gaze_item) {
+        sync_gaze_rows(row, calibrate, reset, state.settings_value.eye_tracking, state.cameras.can_calibrate);
+    }
+    if let (Some(item), Some(caption)) = (&state.camera_caption_item, &state.cameras.caption) { item.setTitle(&ns(caption)); }
+    // Camera rows keep their place; the check follows the pick (bug note 2026-11-20T13-35-29).
+    let camera_rows = state.cameras.rows(state.settings_value.camera_device.as_deref());
+    for (button, id) in &state.camera_buttons {
+        let on = camera_rows.iter().any(|r| &r.id == id && r.on);
+        button.setState(if on { NSControlStateValueOn } else { NSControlStateValueOff });
+    }
     if let Some(row) = &state.computer_control_row { row.set_on(state.settings_value.computer_control); } // night1111 computer control
     if let Some(row) = &state.speed_row { row.set_percent(state.settings_value.voice_speed_percent); }
     super::speaking_menu::sync(state); // [speech] night 1022
@@ -2694,6 +2989,15 @@ pub fn sync_tracking(state: &mut State) {
         }
         if item.action() == Some(sel!(quit:)) {
             item.setTitle(&ns(&quit_title(&crate::identity::app_title())));
+        }
+    }
+    // Morgan item 4: Wake and Message rows follow a rename ("Wake Kuzia").
+    if let Some(sub) = items.iter().find(|i| i.title().to_string().split('\t').next() == Some(SHORTCUTS_TITLE)).and_then(|i| i.submenu()) {
+        for item in sub.itemArray().iter() {
+            if item.action() != Some(sel!(runShortcut:)) { continue }
+            let Some(s) = crate::shortcuts::Shortcut::ALL.into_iter().find(|s| s.id() as isize == item.tag()) else { continue };
+            let shown = s.shown_title();
+            if item.title().to_string() != shown { item.setTitle(&ns(&shown)); }
         }
     }
     // Microphone rows keep their place while tracking; states and titles follow the latest data.
@@ -2778,7 +3082,8 @@ mod tests {
     // check rows from 2; a shared index would make one switch's click flip another.
     #[test]
     fn every_check_row_index_is_its_own() {
-        let mut rows = vec![LOGIN_ROW, WAKE_SOUND_ROW, ISLANDS_SHOWN_ROW, ISLANDS_ON_STREAMS_ROW];
+        let mut rows = vec![LOGIN_ROW, WAKE_SOUND_ROW, ISLANDS_SHOWN_ROW, ISLANDS_ON_STREAMS_ROW, COMPUTER_CONTROL_ROW, CAMERA_ROW, SHOW_GAZE_ROW,
+            super::super::accounts_menu::ALL_BACKGROUND_ROW]; // night1130 accounts-routing
         rows.extend(BackgroundTask::ALL.into_iter().map(background_task_row));
         rows.extend(Picker::ALL.into_iter().map(Picker::row));
         let mut unique = rows.clone();
@@ -2841,8 +3146,12 @@ mod tests {
     #[test]
     fn at_most_one_big_section_is_open() {
         use MenuSection::*;
-        assert_eq!(one_open(&[]), vec![Engine, Decider, Personalisation, Background], "every section saved open: Agent stays");
-        assert_eq!(one_open(&[Agent, Decider]), vec![Agent, Decider, Personalisation, Background]);
+        // The edition's sections (Heimdall T3 has no Engine section).
+        let but = |s: MenuSection| MenuSection::ALL.iter().copied().filter(|x| *x != s).collect::<Vec<_>>();
+        assert_eq!(one_open(&[]), but(Agent), "every section saved open: Agent stays");
+        let first_open = MenuSection::ALL.iter().copied().find(|s| ![Agent, Decider].contains(s)).unwrap();
+        assert_eq!(first_open, if crate::RELAY_ONLY { Personalisation } else { Engine });
+        assert_eq!(one_open(&[Agent, Decider]), but(first_open));
         assert_eq!(one_open(&MenuSection::ALL), MenuSection::ALL.to_vec(), "all folded stays folded");
     }
     /// A click's list opens the section clicked alone, or folds everything, and is already normalised (the echo of it
@@ -2989,3 +3298,25 @@ mod islands_display_tests {
     }
 }
 // ---- end islands display ----
+
+// ---- t3native ----
+#[cfg(test)]
+mod t3native_tests {
+    use super::*;
+
+    #[test]
+    fn another_listening_edition_gets_one_plain_line() {
+        assert_eq!(other_listener_line("Heimdall"), "Heimdall is listening; this one stays quiet");
+        assert_eq!(other_listener_line("  "), "Heimdall is listening; this one stays quiet");
+    }
+
+    #[test]
+    fn engine_and_provider_problems_are_told_apart() {
+        assert!(engine_or_provider_problem("engine", "Engine off"));
+        assert!(engine_or_provider_problem("agent", "No model loaded"));
+        assert!(engine_or_provider_problem("provider:anthropic", "Key rejected / no subscription"));
+        assert!(!engine_or_provider_problem("capture", "Microphone unplugged — choose another"));
+        assert!(!engine_or_provider_problem("embedding-index", "Search index paused: disk full"));
+    }
+
+}

@@ -535,3 +535,15 @@ fn concurrent_manifest_writes_never_collide() {
     assert_eq!(models::read_manifest(&roots, Q4).files.len(), 1);
     assert_eq!(fs::read_dir(&roots.manifests).unwrap().count(), 1, "no staging file left");
 }
+
+/// Night 28 Nov (lane F, model home): pulls land in Heimdall's own hub beside its models root, `<data>/splash/hub`,
+/// so the shared Hugging Face cache stays clear ("the cache, it should always be clear").
+#[test]
+fn pulls_put_the_weights_in_heimdalls_own_hub() {
+    let t = TempDir::new().unwrap();
+    let roots = Roots::for_data(t.path());
+    assert_eq!(roots.hf, t.path().join("splash/hub"));
+    assert_eq!(roots.hf, models::engine_hub(t.path()));
+    assert_eq!(roots.models, t.path().join("splash/models"));
+    assert!(!roots.hf.to_string_lossy().contains(".cache/huggingface"));
+}

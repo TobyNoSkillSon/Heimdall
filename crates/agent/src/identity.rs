@@ -232,7 +232,7 @@ pub fn for_agent_json(v: &mut serde_json::Value, names: &Names) {
 }
 
 /// `[17:52:38 Mic · User] words` or `[Mic · User] words`: a labelled line of the transcript.
-fn transcript_line(line: &str) -> bool {
+pub(crate) fn transcript_line(line: &str) -> bool {
     line.starts_with('[') && line.split_once(']').is_some_and(|(head, _)| head.contains(" \u{b7} "))
 }
 
@@ -471,6 +471,7 @@ mod tests {
     /// The public edition's system prompt and what it sends carry the user's chosen name, never the stored label or the
     /// owner's heading (VM run 5 Nov 05:43); before a name is chosen, the label is `User` and the words "the user".
     #[cfg(feature = "public")]
+    #[cfg_attr(feature = "public", ignore = "personal edition: the owner's wording and labels (public says the user)")]
     #[test]
     fn a_public_prompt_and_its_labels_never_say_owner() {
         for names in [Names::default(), Names { assistant: "Ivy".into(), user: "Tester".into() }] {

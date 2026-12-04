@@ -45,6 +45,11 @@ pub fn start(data: &Path, helper_off: bool, hidden: bool, tools: &Arc<crate::bri
     let default = crate::settings::profile_data();
     let (root, dir) = root_for(data, default.as_deref());
     let host = Arc::new(Host::new(root.clone(), Some(data.join("islands-bindings.json"))));
+    // The islands journal (17 Nov): every island state and click, kept in this data folder like the archive.
+    match super::journal::Journal::in_data(data) {
+        Ok(j) => host.set_journal(Some(Arc::new(j))),
+        Err(e) => eprintln!("islands: journal not opened (islands run without it): {e:#}"),
+    }
     let weak = Arc::downgrade(tools);
     // A thread's open request is answered on the notch card (binding.rs `card`), so the notch gets its updates.
     let notch = weak.clone();
@@ -64,13 +69,13 @@ pub fn start(data: &Path, helper_off: bool, hidden: bool, tools: &Arc<crate::bri
     }));
     if !super::install(host.clone()) { return }
     // The clean slate (`docs/one-system.md`), once, before anything else writes the lists: the old lists
-    // into the record, the three lists empty, the old goals proposed again for his yes.
+    // into the record, the three lists empty but for the old active goals, kept by name (15 Nov: Goals take no proposals).
     match super::slate::ensure(&root, crate::islands::tools::now_s() as i64, !cfg!(feature = "public")) {
         Ok(did) => for d in did { eprintln!("Clean slate: {d}") },
         Err(e) => eprintln!("Clean slate: not done (the lists are as they were): {e:#}"),
     }
     // Goals in To do's place before anything draws (no To do list), whether Background Tasks ▸
-    // Goals is on or not: the seeds on a first run, todo.json migrated once (`goals::ops::ensure`).
+    // Goals is on or not: an empty list on a first run, todo.json migrated once (`goals::ops::ensure`).
     match crate::goals::ops::ensure(&root, crate::islands::tools::now_s() as i64, !cfg!(feature = "public")) {
         Ok(did) => for d in did { eprintln!("Goals: {d}") },
         Err(e) => eprintln!("Goals: To do not migrated: {e:#}"),
@@ -134,6 +139,8 @@ pub fn binding_loop(workers: Arc<t3::Workers>, stop: tokio::sync::watch::Receive
     let h = host.clone();
     workers.on_result_delivered(Arc::new(move |thread| h.bindings.told(thread, super::tools::now_s())));
     let passes = workers.passes();
+    // The Crew island follows the crew after each pass, for as long as this binding loop (15 Nov).
+    tokio::spawn(super::crew::follow(host.root.clone(), workers.clone(), passes.clone(), stop.clone()));
     let src: Arc<dyn super::binding::ThreadSource> = Arc::new(super::binding::T3Source::new(workers));
     // Kept alive: a run that panics or ends is logged and started again (bug note 2026-11-07T13-12-26).
     Some(tokio::spawn(super::binding::supervise(host, src, passes, stop, super::binding::RESTART_FIRST)))

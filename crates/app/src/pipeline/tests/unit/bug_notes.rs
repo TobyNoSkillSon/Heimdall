@@ -4,6 +4,7 @@
     /// (partial, window decode, final), nothing starts a note: no command candidate or cue, nothing in the inbox, and
     /// listening never pauses; the words stay ordinary speech.
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
     fn saying_bug_note_starts_nothing_on_any_path() {
         for text in ["bug note the menu froze", "Bug note.", "bugnote he ignored me", "bug notes are piling up",
             "But note, it failed.", "Heimdall bug again", "zgłoś błąd menu się zawiesiło", "zgłoś bóląd", "okay bug note"] {
@@ -29,6 +30,7 @@
     }
     /// The menu's count is the inbox's: notes filed by the tool show up, and notes the night round resolved stop
     /// counting the next time the menu opens.
+    #[cfg_attr(feature = "public", ignore = "personal edition: bug notes and approval grants are off in public")]
     #[test]
     fn menu_count_follows_the_inbox_when_the_menu_opens() {
         let (_t, mut a, _source) = note_rig();

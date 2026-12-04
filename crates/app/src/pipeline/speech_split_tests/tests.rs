@@ -1094,3 +1094,52 @@
             matches!(updates.last(), Some(ui::UiUpdate::TranscriptRuns { lines, .. }) if lines.len() == 1)
         );
     }
+    /// Review 1202 #5: the helper keeps its models loaded (about 1.3 GB) between jobs, so it is unloaded whenever no
+    /// job can move: a separated job with no listening worker to transcribe it stays parked and the helper goes; with a
+    /// worker, a job whose side ASR never answers lets it go after `CORRECTION_IDLE`.
+    #[test]
+    fn the_helper_unloads_when_no_correction_job_can_move() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut p = Pipeline::new(temp.path().join("data"), temp.path().join("models"), Settings::default(), None, true).unwrap();
+        let (runtime, pop) = crate::speech_split::Runtime::held_queue();
+        assert!(pop());
+        p.speech_split.runtime = Some(runtime);
+        let job = || Decoding {
+            input: Input {
+                region: heimdall_night::dataset::Region { session: "s".into(), source: "call".into(), start_ns: 0, end_ns: S, speakers: 2, utterance_ids: vec![], audio: vec![] },
+                start_ns: 0,
+                samples: vec![],
+                enrollments: EnrollmentStore::uncalibrated(),
+            },
+            output: Output {
+                tracks: (0..2).map(|_| heimdall_night::correction::Track { samples: vec![0.; 3200], identity: serde_json::Value::Null }).collect(),
+                cpu_seconds: 0.,
+                separation_seconds: 0.,
+                total_seconds: 0.,
+            },
+            words: [None, None],
+            admitted: Instant::now(),
+        };
+        p.speech_split.reservations.insert("parked".into(), JOB_BYTES);
+        p.speech_split.reserved_bytes += JOB_BYTES;
+        p.speech_split.decoded.insert("parked".into(), job());
+        // No listening worker: nothing can transcribe the separated tracks. The helper goes; the job stays parked.
+        assert!(p.live_worker.is_none());
+        p.correction_tick().unwrap();
+        assert!(pop(), "unloaded with no worker to finish the job");
+        assert_eq!(p.speech_split.decoded.len(), 1, "parked, not dropped");
+        // A worker is back: the job goes to side ASR and, while it is moving, the helper is kept.
+        let worker = Arc::new(listen::ListenWorker::spawn(Default::default(), empty_engine).unwrap());
+        worker.wait_ready().unwrap();
+        p.live_worker = Some(worker.clone());
+        p.correction_tick().unwrap();
+        assert_eq!(p.speech_split.inflight.len(), 2);
+        assert!(!pop(), "work in flight keeps the helper");
+        p.correction_tick().unwrap();
+        assert!(!pop(), "still within the idle time");
+        // Its answers never come back: after the idle time the helper goes anyway.
+        p.speech_split.progress.as_mut().unwrap().1 = Instant::now().checked_sub(CORRECTION_IDLE + std::time::Duration::from_secs(1)).unwrap();
+        p.correction_tick().unwrap();
+        assert!(pop(), "unloaded after nothing moved for the idle time");
+        worker.request_shutdown();
+    }

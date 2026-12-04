@@ -37,6 +37,7 @@ impl Quota {
     }
     /// One short line for a choice card: "5-hour 40% · weekly 72% · resets Sun 14:00", or that it is unknown.
     pub fn line(&self, clock: &dyn Fn(u64) -> String) -> String {
+        if let Some(stale) = self.error.as_deref().filter(|e| e.starts_with(crate::accounts::STALE)) { return format!("quota {stale}"); }
         if !self.known() { return "quota unknown".into(); }
         let pct = |n: &str, w: &Window| w.used_pct.map(|u| format!("{n} {}%", u.round() as i64));
         let mut parts: Vec<String> = [pct("5-hour", &self.five_hour), pct("weekly", &self.weekly)].into_iter().flatten().collect();
@@ -76,6 +77,9 @@ fn candidates(catalog: &Value, quotas: &Quotas) -> Vec<Candidate> {
         let models: Vec<String> = p["models"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str().map(str::to_owned)).collect();
         let Some(instance) = p["providerInstanceId"].as_str() else { continue };
         if disabled || !full || models.is_empty() { continue; }
+        // ---- night1130 accounts-routing ---- Only the accounts the user allowed, and none seen dead (billing, sign-in):
+        // the relay's and the outage's pickers never land there by themselves.
+        if !crate::accounts::routable(instance, crate::now_ms()) { continue; }
         let driver = p["driverKind"].as_str().unwrap_or(instance).to_owned();
         let harness = Harness { instance: instance.into(), name: p["displayName"].as_str().unwrap_or(instance).into(), driver, model: models[0].clone() };
         out.push(Candidate { order, harness, models, quota: quotas.get(instance).cloned() });
@@ -318,3 +322,33 @@ mod tests {
     }
 
 }
+
+// ---- night1130 accounts-routing ----
+#[cfg(test)]
+mod night1130_accounts_routing_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// and 12:02: the relay and the outage pick only from his list, and never a dead account on it.
+    #[test]
+    fn the_relay_and_outage_pickers_use_only_allowed_live_accounts() {
+        crate::accounts::isolate_this_thread();
+        let catalog = json!({"providers":[
+            {"providerInstanceId":"claudeAgent","driverKind":"claudeAgent","models":[{"id":"claude-opus-5-5"}]},
+            {"providerInstanceId":"claudeAgent_2","driverKind":"claudeAgent","models":[{"id":"claude-opus-5-5"}]},
+            {"providerInstanceId":"codex","driverKind":"codex","models":[{"id":"gpt-6"}]},
+            {"providerInstanceId":"grok","driverKind":"grok","models":[{"id":"grok-5"}]}
+        ]});
+        let order: Vec<String> = ["claude", "codex", "*"].iter().map(|s| s.to_string()).collect();
+        let ids = |h: Vec<Harness>| h.into_iter().map(|h| h.instance).collect::<Vec<_>>();
+        crate::accounts::set_allowed(Some(vec!["claudeAgent".into(), "codex".into()]));
+        assert_eq!(ids(initial(&catalog, &Quotas::new(), &order, None, None)), ["claudeAgent", "codex"]);
+        let failed = Failed { instance: Some("claudeAgent".into()), driver: Some("claudeAgent".into()), model: None, pi_provider: None };
+        assert_eq!(ids(failover(&catalog, &Quotas::new(), &failed, &order, true)), ["codex"], "never account 2 or Grok");
+        // No list: account 2 again, unless it is seen dead.
+        crate::accounts::set_allowed(None);
+        crate::accounts::mark_gone("claudeAgent_2", crate::accounts::GoneReason::Billing, "payment is past due", None, crate::now_ms());
+        assert_eq!(ids(failover(&catalog, &Quotas::new(), &failed, &order, true)), ["codex", "grok"]);
+    }
+}
+// ---- end night1130 accounts-routing ----

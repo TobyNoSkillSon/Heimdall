@@ -277,6 +277,18 @@ fn event(r: &Record) -> Option<Option<(&'static str, String)>> {
             let error = plain(&p["error"]).map(|e| format!(": {e}")).unwrap_or_default();
             line("speech", format!("{what}{clip} {outcome}{}{error}{}", why(&p["reason"]), ms(&p["elapsed_ms"])))
         }
+        // ---- night1130 speech-gate: every line's play or skip, one shape (bridge/speech_gate.rs) ----
+        "speech_line" => {
+            let what = match plain(&p["line"]).as_deref() {
+                Some("ack") => "acknowledgement".to_owned(),
+                Some("wake") => "wake sound".to_owned(),
+                Some(other) => format!("{other} line"),
+                None => "line".to_owned(),
+            };
+            let via = plain(&p["via"]).filter(|v| v == "typed").map(|_| " (typed message)").unwrap_or_default();
+            let outcome = plain(&p["outcome"]).unwrap_or_else(|| "?".into());
+            line("speech", format!("{what}{via} {outcome}{}{}", why(&p["reason"]), ms(&p["elapsed_ms"])))
+        }
         "speech_stopped" => line("speech", format!("stopped{}{}", why(&p["reason"]), plain(&p["speaker"]).map(|s| format!(" by {s}")).unwrap_or_default())),
         "voice_reply" => line("speech", match (plain(&p["error"]).or_else(|| plain(&p["audio_error"])), plain(&p["outcome"])) {
             (Some(e), _) => format!("voice reply failed: {e}"),
@@ -545,6 +557,11 @@ fn drama3(p: &Value) -> Option<(String, Repeats)> {
                 p["sentence"], p["attempt"].as_u64().map_or(0, |a| a + 1), speak::drama3::ATTEMPTS, edit_list(&p["result"]).join(", "),
                 quoted(&p["result"]["transcript"])), Kept)
         }
+        // The last resort (bug note 2026-11-27T13-08-22): no take was close enough, and his closest is said rather than
+        // switch voices mid-reply. Its cause class keeps it in the night sweep (`cause=`).
+        "take_kept" if p["last_resort"] == true => (format!("Jarvis take kept (sentence {}, attempt {} of {}): his closest take, said rather than switching voices mid-reply after {} [kept cause={}]",
+            p["sentence"], p["attempt"].as_u64().map_or(0, |a| a + 1), speak::drama3::ATTEMPTS, plain(&p["reason"]).unwrap_or_else(|| "his retries".into()),
+            speak::drama3::fallback_cause(p["reason"].as_str().unwrap_or(""))), Kept),
         "take_kept" => (format!("Jarvis take kept (sentence {}, attempt {} of {}): his best take rather than the lighter voice after {}",
             p["sentence"], p["attempt"].as_u64().map_or(0, |a| a + 1), speak::drama3::ATTEMPTS, plain(&p["reason"]).unwrap_or_else(|| "his retries".into())), Kept),
         "interrupted_restart" => (format!("Jarvis reloading at once: {reason} after an interruption (not counted as a failure)"), Folded),
@@ -687,7 +704,10 @@ fn switches(p: &Value) -> Option<String> {
     // Relay mode names itself (28 Oct 17:26: "Agent on (gpt-6-luna)" while Claude via T3 was the agent, and a relay
     // switch with the model unchanged printed no line at all).
     let model = if flag("agent_relay") {
-        format!(" (Claude via T3{})", plain(&s["agent_relay_model"]).map(|m| format!(" · {m}")).unwrap_or_default())
+        // Bug note 2026-12-03T18-42-25: the relay's real harness, not "Claude via T3" for every one.
+        let order: Vec<String> = s["relay_order"].as_array().map(|a| a.iter().filter_map(|o| o.as_str().map(str::to_owned)).collect()).unwrap_or_default();
+        let via = crate::setup_wizard::relay_via(plain(&s["agent_relay_account"]).as_deref(), &order);
+        format!(" ({via}{})", plain(&s["agent_relay_model"]).map(|m| format!(" · {m}")).unwrap_or_default())
     } else {
         plain(&s["agent_model"]["api"]["id"]).map(|m| format!(" ({m})")).unwrap_or_default()
     };
@@ -794,6 +814,8 @@ mod tests {
         assert_eq!(l, "voice: Jarvis take kept (sentence 1, attempt 3 of 3): jarovit→yarovit, his best take rather than the lighter voice; heard \"The Baltic Slavs also had a dedicated war god Yarovit.\"");
         let l = line_of("drama3", json!({"event":"take_kept","sentence":3,"attempt":0,"errors":1,"reason":"word coverage"}));
         assert_eq!(l, "voice: Jarvis take kept (sentence 3, attempt 1 of 3): his best take rather than the lighter voice after word coverage");
+        let l = line_of("drama3", json!({"event":"take_kept","sentence":3,"attempt":0,"errors":2,"reason":"word coverage","last_resort":true}));
+        assert_eq!(l, "voice: Jarvis take kept (sentence 3, attempt 1 of 3): his closest take, said rather than switching voices mid-reply after word coverage [kept cause=word_check]");
         let l = line_of("drama3", json!({"event":"interrupted_restart","reason":"Drama 3 cancellation deadline"}));
         assert_eq!(l, "voice: Jarvis reloading at once: Drama 3 cancellation deadline after an interruption (not counted as a failure)");
         // Accepted takes, word-check stalls (the rejection says it) and memory_wait repeats stay out.
@@ -872,8 +894,14 @@ mod tests {
         let mut relay = s.clone();
         relay["settings"]["agent_relay"] = json!(true);
         relay["settings"]["agent_relay_model"] = json!("claude-sonnet-5-5");
-        let l = line_of("settings_applied", relay);
-        assert!(l.starts_with("settings: Listening on, Seeing on, Speaking on, Agent on (Claude via T3 · claude-sonnet-5-5), Engine off"), "relay mode names itself: {l}");
+        let l = line_of("settings_applied", relay.clone());
+        assert!(l.starts_with("settings: Listening on, Seeing on, Speaking on, Agent on (Claude Code via T3 · claude-sonnet-5-5), Engine off"), "relay mode names itself: {l}");
+        // Bug note 2026-12-03T18-42-25 (3 Dec 18:00:12): "Agent on (Claude via T3 · gemini-4-neon)" on Antigravity.
+        let mut neon = relay.clone();
+        neon["settings"]["agent_relay_account"] = json!("antigravity");
+        neon["settings"]["agent_relay_model"] = json!("gemini-4-neon");
+        let l = line_of("settings_applied", neon);
+        assert!(l.starts_with("settings: Listening on, Seeing on, Speaking on, Agent on (Antigravity via T3 · gemini-4-neon), Engine off"), "the relay's real harness: {l}");
         // G1 (20 Oct 18:16:30 "settings: Listening off, Seeing off, Speaking off, Agent on" while both ran): the real
         // serialised Settings omit `paused` and `screen_off` when false.
         let mut real = crate::settings::Settings { dry_run: false, engine_on: true, speak_replies: false, ..Default::default() };
@@ -918,6 +946,8 @@ mod tests {
             ("voice_ack", json!({"reason":"agent_off"}), "speech: no acknowledgement (agent_off)"),
             ("voice_ack_playback", json!({"clip_id":"c9","outcome":"played","reason":null,"error":null,"elapsed_ms":412.3}), "speech: acknowledgement c9 played after 412 ms"),
             ("voice_reply_playback", json!({"clip_id":"r1","outcome":"failed","error":"device gone","elapsed_ms":3.0}), "speech: voice-bank reply r1 failed: device gone after 3 ms"),
+            ("speech_line", json!({"schema":1,"line":"ack","via":"typed","outcome":"skipped","reason":"owner_talking"}), "speech: acknowledgement (typed message) skipped (owner_talking)"),
+            ("speech_line", json!({"schema":1,"line":"final","outcome":"played","reason":null}), "speech: final line played"),
             ("speech_stopped", json!({"reason":"guest_voice","speaker":"Dave"}), "speech: stopped (guest_voice) by Dave"),
             ("speech_held", json!({"reason":"in a call"}), "speech: speech_held (heimdall:voice): reason: in a call"),
             ("echo_guard", json!({"outcome":"echo_words_left_out","heard":"private words","kept":"words"}), "listen: echo guard: echo_words_left_out"),

@@ -286,6 +286,41 @@ async fn off_on_during_recording_cannot_adopt_a_new_epoch() {
     );
     h.shutdown().await.unwrap();
 }
+/// Agent off landing while a request is being recorded, before its first byte reaches Pi (3 Dec full check:
+/// `get_commands` cancelled at 0/76 bytes, Pi killed at once, "stopped after 4 ms with crucial work unfinished
+/// (interrupted)"). Nothing partial is on Pi's stdin, so Pi is not killed for it: it runs until the state write
+/// admitted before Off ends, and only then does its stop watcher end it.
+#[tokio::test]
+async fn off_before_the_first_byte_leaves_pi_to_its_crucial_work() {
+    use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
+    let d = tempfile::tempdir().unwrap();
+    let gate = Arc::new(agent::delivery::DeliveryGate::new(true));
+    let mut h = Pi::launch_config_permitted(config(d.path()), Some(gate.permit().unwrap())).unwrap();
+    h.state().await.unwrap();
+    let write = gate.crucial_write(&gate.permit().unwrap()).unwrap();
+    let (off, armed) = (gate.clone(), Arc::new(AtomicBool::new(true)));
+    let arm = armed.clone();
+    h.set_transport_recorder(Arc::new(move |direction, _| {
+        if direction == "send" && arm.swap(false, Ordering::AcqRel) {
+            off.intent(agent::delivery::StopReason::Agent, false);
+        }
+        Ok(())
+    }));
+    let e = h.state().await.unwrap_err();
+    let blocked = e.downcast_ref::<agent::delivery::DeliveryBlocked>().expect("cancelled by Off");
+    assert_eq!(blocked.written, 0, "{e:#}");
+    assert!(!armed.load(Ordering::Acquire));
+    // The stop watcher polls every 20 ms; well past that, Pi still runs while the write lives.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(h.pid().is_some(), "Pi was killed for a cancelled request that wrote nothing");
+    drop(write);
+    let began = std::time::Instant::now();
+    while h.pid().is_some() {
+        assert!(began.elapsed() < Duration::from_secs(5), "Pi still runs after the write ended");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    h.shutdown().await.unwrap();
+}
 #[test]
 fn inherited_environment_does_not_enable_cloud_or_global_resources() {
     let d = tempfile::tempdir().unwrap();

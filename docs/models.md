@@ -9,6 +9,12 @@ at a test mirror.
 Code: `crates/agent/src/provider.rs` (`PROVIDERS`, `ApiModel`, `Limits`, `AgentModel`), `crates/agent/src/runtime.rs`
 (`configure`, `configure_api_carrying`), `crates/app/src/model_store.rs`, `crates/app/src/model_downloads.lock.json`.
 
+**Never delete a pinned model.** Every file the app bundle ships from `models/` is pinned by a lock file, whatever the
+status of other model versions (30 Nov 2026: Decider V5 and V6 were deleted in a disk cleanup though V5 is the shipped
+decider, and the next bundle could not be built). Before deleting anything under `models/`, run
+`scripts/pinned_models.py --check <path>` (exit 1 names the pinned files); each folder holding pinned files carries a
+`PINNED-BY-HEIMDALL-BUNDLE.txt` marker (`scripts/pinned_models.py --mark`, rerun after a lock changes).
+
 Connect flows live elsewhere: ChatGPT in [chatgpt.md](chatgpt.md), the other providers in
 [crates/agent/README.md](../crates/agent/README.md). Every settings key: [settings.md](settings.md).
 
@@ -21,7 +27,7 @@ Connect flows live elsewhere: ChatGPT in [chatgpt.md](chatgpt.md), the other pro
 | `openai` | ChatGPT | Sign in with ChatGPT | Subscription. Models from the account's own list. |
 | `opencode-go` | OpenCode Go | Console sign-in or a key | Subscription. Models from `/v1/models`; models.dev fills what Pi's catalog lacks. |
 | `anthropic` | Anthropic | API key (and a workspace for `sk-ant-usr-…` keys) | One-hour prompt cache (`hour_cache`). |
-| `openai-compatible` | OpenAI-Compatible | Base URL, key optional | Any server speaking OpenAI chat completions; models from `<base>/models`. |
+| `openai-compatible` | OpenAI-Compatible | Base URL, key optional | Any server speaking OpenAI chat completions; models from `<base>/models`. In Heimdall T3 it runs through OpenCode in T3 Code ([custom-provider.md](custom-provider.md)). |
 | `anthropic-compatible` | Anthropic-Compatible | Base URL without `/v1`, key optional | Any server speaking the Anthropic Messages API; models from `<base>/v1/models`. |
 
 The built-in engine ([inference-engine.md](inference-engine.md)) is not a provider.
@@ -149,13 +155,22 @@ Hugging Face at pinned revisions into `<data>/models` ([home.md](home.md)). Size
 |---|---|---|---|
 | Parakeet | `parakeet` | 632 MB | listening |
 | Speakers (Nemotron 3 diarization, ReDimNet2 B6) | `speakers` | 158 MB | listening |
-| Decider V6, 4-bit (default) / 8-bit / 16-bit | `decider-4bit`, `decider-8bit`, `decider-16bit` | 1.37 / 2.10 / 3.48 GB | listening |
+| Decider V8 4-bit (default); Decider V6 8-bit / 16-bit | `decider-4bit`, `decider-8bit`, `decider-16bit` | 1.37 / 2.10 / 3.48 GB | listening |
 | MossFormer2 | `night` | 91 MB | speech separation |
 | EmbeddingGemma 2 | `embedding` | 1.53 GB | memory search |
 | Qwen3-Reranker-0.6B | `reranker` | 1.20 GB | memory search (reranking) |
 
 Total at the default precision: 4.98 GB (5.71 GB at 8-bit, 7.09 GB at 16-bit). Each precision is published, so the chosen one downloads directly; nothing is
 converted on the Mac.
+
+The 4-bit decider is Decider V8 from `Toby-NoSkillSon/heimdall-d1-v8`, published in 4-bit only; 8-bit and 16-bit stay Decider V6 from `Toby-NoSkillSon/heimdall-d1-v6`. Decider V7 stays published, 4-bit
+only, at `Toby-NoSkillSon/heimdall-d1-v7`. The public edition runs the decider its download at the chosen precision holds
+(`settings::public_decider_model`, applied on load and on every settings change): V8 at 4 bits, the default, V6 at 8 and
+16 bits. An earlier settings file ("v6" or "v7" at 4 bits) moves to V8 on its first load.
+
+Both editions run Decider V8 4-bit by default (since 4 Dec 2026): `decide::precision::Pick::DEFAULT`. The personal edition bundles it (`d1/d1-2B-heimdall-v8-4bit`, 4-bit only, with V7, V6
+and V5 in every precision, `scripts/bundle_models.py`); a personal settings file without `decider_model` runs V8, and one
+that names `v7`, `v6` or `v5` keeps it ([settings.md](settings.md)). The 4-bit export reproduces V7's shipped 4-bit byte for byte from V7.
 
 - The pins: `crates/app/src/model_downloads.lock.json` (each file's URL with its revision, size and SHA-256), written by
   `scripts/downloads_lock.py` from the listen, decide, embedding and speaker locks. `scripts/downloads_lock.py --check`

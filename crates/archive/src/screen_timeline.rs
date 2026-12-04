@@ -352,7 +352,8 @@ pub fn backfill(root: &Path, more: &mut impl FnMut() -> bool) -> Result<usize> {
     }
     let _reader = crate::compact::reader_lock(root)?;
     let db = store::open(root)?;
-    let id:Option<i64>=db.query_row("SELECT s.id FROM video_segments s LEFT JOIN timeline_video_backfill b ON b.segment=s.id WHERE s.closed=1 AND coalesce(b.end_ns,-1)<s.end_ns ORDER BY s.session,s.display,s.start_ns,s.id LIMIT 1",[],|r|r.get(0)).optional()?;
+    // The camera's footage (personal edition) is not the screen: search's screen states never come from it.
+    let id:Option<i64>=db.query_row("SELECT s.id FROM video_segments s LEFT JOIN timeline_video_backfill b ON b.segment=s.id WHERE s.closed=1 AND s.display<>?1 AND coalesce(b.end_ns,-1)<s.end_ns ORDER BY s.session,s.display,s.start_ns,s.id LIMIT 1",[video::CAMERA_DISPLAY],|r|r.get(0)).optional()?;
     let Some(id) = id else { return Ok(0) };
     let segment=db.query_row("SELECT id,session,geometry,format,start_ns,end_ns,wall_ns,fps,tier,closed FROM video_segments WHERE id=?1",[id],video::row)?;
     let known: bool = db.query_row(
@@ -431,6 +432,12 @@ pub fn backfill(root: &Path, more: &mut impl FnMut() -> bool) -> Result<usize> {
         return Ok(0);
     }
     transaction(&db, || {
+        // The epoch as it was decoded: a forget (`forget.rs`) that cut or removed it meanwhile leaves it to the next
+        // call, so nothing analysed from forgotten frames (events, the detector's grid) is written.
+        let unchanged: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM video_segments WHERE id=?1 AND start_ns=?2 AND end_ns=?3)", params![id, segment.start_ns as i64, segment.end_ns as i64], |r| r.get(0))?;
+        if !unchanged {
+            return Ok(());
+        }
         for (ns, o) in events {
             db.execute(
                 "INSERT OR IGNORE INTO video_screen_events VALUES(?1,?2,?3,?4)",

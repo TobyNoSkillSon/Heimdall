@@ -15,6 +15,7 @@
         Ok(())
     }
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
     fn runtime_failure_thread_keeps_collecting_and_queueing_wakes() -> Result<()> {
         let temp=tempfile::tempdir()?;
         let session=temp.path().join("archive/session");

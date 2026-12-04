@@ -54,6 +54,19 @@ pub struct VoiceChoice {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub own: bool,
 }
+/// A line's own voice, ahead of the reply voice the menu chose (Loki's, loki/app.rs): a stock Phonon S preset only,
+/// never Jarvis and never a quoted voice. Put on the line just before it is queued (`bridge::Tools::speak`) and taken
+/// off by the synthesizer before anything is said or shown.
+const ROUTE_MARK: char = '\u{F8FF}';
+/// `text` said in the Phonon S preset `preset`.
+pub fn with_route(preset: &str, text: &str) -> String { format!("{ROUTE_MARK}phonon:{preset}{ROUTE_MARK}{text}") }
+/// The line's own voice and the line without its mark, when it has one.
+pub fn take_route(text: &str) -> Option<(Route, &str)> {
+    let rest = text.trim_start().strip_prefix(ROUTE_MARK)?;
+    let (tag, rest) = rest.split_once(ROUTE_MARK)?;
+    Some((Route::Phonon(tag.strip_prefix("phonon:")?.to_owned()), rest))
+}
+
 impl Default for VoiceChoice {
     fn default() -> Self {
         // The public edition ships Phonon S only (docs/editions.md); Drama 3 is the personal default.
@@ -151,7 +164,7 @@ pub const ELEVENLABS_API: &str = "https://api.elevenlabs.io";
 const ELEVENLABS_FORMAT: &str = "pcm_24000";
 const ELEVENLABS_RATE: u32 = 24_000;
 /// The public edition has its own Keychain name, so it never reads the personal app's item; the personal name is unchanged.
-pub(crate) const KEYCHAIN_SERVICE: &str = if crate::edition::PUBLIC { "Heimdall Alpha API provider: ElevenLabs" } else { "Heimdall API provider: ElevenLabs" };
+pub(crate) const KEYCHAIN_SERVICE: &str = if crate::edition::T3_IDENTITY { "Heimdall T3 API provider: ElevenLabs" } else if crate::edition::PUBLIC { "Heimdall Alpha API provider: ElevenLabs" } else { "Heimdall API provider: ElevenLabs" };
 const KEY_ENV: &str = "HEIMDALL_ELEVENLABS_KEY";
 
 /// The saved key: the environment's (lab), else the one in `keychain` (the installed app's Keychain without a prompt or

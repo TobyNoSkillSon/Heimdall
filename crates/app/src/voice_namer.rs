@@ -275,7 +275,7 @@ pub struct Proposal {
 fn words(s: &str) -> Vec<String> {
     s.split(|c: char| !(c.is_alphanumeric() || c == '\'' || c == '-')).filter(|w| !w.is_empty()).map(|w| w.to_lowercase()).collect()
 }
-/// Whether `text` says `name`, allowing the speech recogniser's spelling drift on longer names ("Fosta" for
+/// Whether `text` says `name`, allowing the speech recogniser's spelling drift on longer names ("Morgen" for
 /// "Morgan"): same first letter and at most two edits for names of five letters or more.
 pub(crate) fn says(text: &str, name: &str) -> bool {
     let name = words(name);

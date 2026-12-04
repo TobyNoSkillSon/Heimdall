@@ -2,9 +2,40 @@
 use super::*;
 
 impl Pipeline {
+    /// One UI action. Whatever it changed in `settings` is in settings.json when it returns (24 Nov: Speaking ▸ Phonon
+    /// stayed in memory only, because the speech-voice branch returned before the save, and the 01:03 install restart
+    /// loaded Drama 3 again). Branches that return early save through here; a branch that already saved is not
+    /// written twice.
     pub fn action(&mut self, a: ui::UiAction) -> Result<()> {
+        let before = self.settings.clone();
+        let result = self.handle_action(a);
+        if self.settings != before && !self.settings_saved_match() { self.save_or_note(); }
+        result
+    }
+    fn handle_action(&mut self, a: ui::UiAction) -> Result<()> {
         // Typed "bad suggestion" or "irrelevant" just after a suggestion card: feedback for the suggester, not a message
         // to the agent (suggest.rs).
+        // Loki's private mode: while Loki is on air a typed message is his; Heimdall, the suggester and the chat never
+        // see it (loki/mod.rs).
+        #[cfg(not(feature = "public"))]
+        if let ui::UiAction::AgentWindow(ui::AgentWindowAction::Send { text, .. }) = &a {
+            if let Some(l) = self.loki().filter(|l| l.private()) {
+                // A typed return ("back to Heimdall", "Heimdall, what's next") switches as the spoken one does; an
+                // address with more words then goes on to Heimdall as his typed message.
+                if let crate::loki::route::Route::ToHeimdall { forward } = l.route(&decide::names::current().assistant, text) {
+                    if l.to_heimdall("switch")? { self.loki_switched(&l, false); }
+                    #[cfg(not(test))]
+                    crate::loki::notch::push();
+                    if !forward { return Ok(()); }
+                } else {
+                    // His session can't take it: said on the island, never lost quietly.
+                    if l.typed(text) { if !self.settings.dry_run { self.ui(ui::UiUpdate::AgentSent); } } else { self.loki_not_heard(); }
+                    #[cfg(not(test))]
+                    crate::loki::notch::push();
+                    return Ok(());
+                }
+            }
+        }
         if let ui::UiAction::AgentWindow(ui::AgentWindowAction::Send { text, .. }) = &a {
             if self.suggest_feedback(text) {
                 return Ok(());
@@ -13,11 +44,19 @@ impl Pipeline {
         match a {
             // Setup's own actions (setup_wizard.rs).
             a @ (ui::UiAction::SetupOpened | ui::UiAction::ChooseHome(_) | ui::UiAction::ConfirmHomeMove | ui::UiAction::KeepHome
-                | ui::UiAction::SetupDone | ui::UiAction::SetupAt(_) | ui::UiAction::ConnectT3 | ui::UiAction::InstallT3 | ui::UiAction::InstallVella | ui::UiAction::InstallArsenal
+                | ui::UiAction::SetupDone | ui::UiAction::SetupAt(_) | ui::UiAction::ConnectT3 | ui::UiAction::WriteHarnessMcp(_) | ui::UiAction::InstallT3 | ui::UiAction::InstallVella | ui::UiAction::InstallArsenal
                 | ui::UiAction::SetHarnessAutonomy(_)) => {
                 for update in crate::setup_wizard::action(self, a) { self.ui(update); }
                 return Ok(());
             }
+            // Loki's private mode (pipeline/loki.rs): a drop goes to Loki as his typed message; drawing mode's Send is
+            // refused (Loki takes words only, and Heimdall's next wake must not carry it).
+            #[cfg(not(feature = "public"))]
+            ui::UiAction::DrawingSent(_) if self.loki().is_some_and(|l| l.private()) => { self.loki_refuse_drawing(); return Ok(()); }
+            #[cfg(not(feature = "public"))]
+            ui::UiAction::Dropped(d) if self.loki().is_some_and(|l| l.private()) => { self.loki_drop(None, d); return Ok(()); }
+            #[cfg(not(feature = "public"))]
+            ui::UiAction::TypedWithDrop { text, dropped } if self.loki().is_some_and(|l| l.private()) => { self.loki_drop(Some(text), dropped); return Ok(()); }
             // Drawing mode's Send: attached to the pending utterance, never a wake (drawing.rs).
             ui::UiAction::DrawingSent(shot) => return self.attach_marked(shot),
             // Setup ▸ Arsenal ▸ Use it or Not now: the bridge Pi's extension registers; a running agent restarts to take it.
@@ -60,6 +99,30 @@ impl Pipeline {
             // The open pull-down's composer sent with a drop attached: his typed words and the drop as one message
             // (drops.rs), the same delivery as a notch drop's, so Pi and the relay take it alike.
             ui::UiAction::TypedWithDrop { text, dropped } => return self.typed_with_drop(text, dropped),
+            // Persona mode at the notch (persona/notch.rs): Back ends the mode; his typed words go to the persona.
+            #[cfg(not(feature = "public"))]
+            ui::UiAction::PersonaEnd => {
+                let c = self.persona();
+                match &c {
+                    Some(c) if c.active().is_some() => { c.end("the notch's Back"); }
+                    // Loki's panel shares the persona's (loki/notch.rs): its Back returns to Heimdall.
+                    _ => if let Some(l) = self.loki().filter(|l| l.private()) {
+                        match l.to_heimdall("switch") { Ok(true) => self.loki_switched(&l, false), Ok(false) => {}, Err(e) => eprintln!("loki: Back did not return: {e:#}") }
+                    },
+                }
+                crate::persona::notch::push_with(c.as_deref());
+            }
+            #[cfg(not(feature = "public"))]
+            ui::UiAction::PersonaTyped(text) => {
+                let persona_live = self.persona().is_some_and(|c| c.active().is_some());
+                match self.persona() {
+                    Some(c) if c.hear(&text) => { self.persona_sent(); }
+                    // Loki's composer: his typed words go to him while he is on air.
+                    _ if !persona_live && self.loki().is_some_and(|l| l.private()) => { if let Some(l) = self.loki() { if !l.typed(&text) { self.loki_not_heard() } crate::persona::notch::push(); } }
+                    // The mode ended meanwhile: the words go to Heimdall as typed.
+                    _ => if let Some(runtime) = self.agent.as_ref() { runtime.window_action(ui::AgentWindowAction::Send { text, steer: false })?; },
+                }
+            }
             // ---- Night 1022 [notch]: a turn pulled out of the notch becomes floating document islands
             // (`islands::nudge::pull_out_turn`: its reply and its notes, 23 Oct, in the islands folder's docs/, viewer
             // islands from the notch). The islands host's folder (a lab Heimdall's own); no host, nothing is written.
@@ -182,10 +245,41 @@ impl Pipeline {
             }
             // Agent ▸ Model ▸ Claude Code subscription ▸ a model, confirmed: the relay on that T3 model (a running relay moves to it).
             // A pick, so it is the agent from now on.
+            // ---- Loki, Heimdall's private mode (loki/mod.rs, pipeline/loki.rs) ----
+            #[cfg(not(feature = "public"))]
+            ui::UiAction::ToggleLoki => self.loki_toggle(),
+            #[cfg(not(feature = "public"))]
+            ui::UiAction::SelectLokiModel(model) => {
+                if self.settings.private_agent_model == model { return Ok(()); }
+                let mut next = self.settings.clone();
+                next.private_agent_model = model;
+                // His account goes with his model: Automatic within its provider.
+                next.private_agent_account = None;
+                self.apply_menu_settings(next)?;
+                self.loki_configure();
+            }
+            #[cfg(not(feature = "public"))]
+            ui::UiAction::SetLokiEnabled(on) => {
+                if self.settings.private_agent == on { return Ok(()); }
+                let mut next = self.settings.clone();
+                next.private_agent = on;
+                self.apply_menu_settings(next)?;
+            }
+            #[cfg(not(feature = "public"))]
+            ui::UiAction::SelectLokiVoice(voice) => {
+                if self.settings.private_agent_voice == voice { return Ok(()); }
+                let mut next = self.settings.clone();
+                next.private_agent_voice = voice;
+                self.apply_menu_settings(next)?;
+                // His next line is said in it (`Loki::voice`), no restart.
+                self.loki_configure();
+            }
             ui::UiAction::SelectRelayModel(model) => {
                 if self.settings.agent_relay && self.settings.agent_relay_model.as_deref() == Some(model.as_str()) { return Ok(()); }
                 let mut next = self.settings.clone();
                 next.agent_relay = true;
+                // ---- t3native ---- a model another T3 agent offers moves the account with it (Agent and Model).
+                if crate::edition::RELAY_ONLY { next.agent_relay_account = self.tools.relay_catalog.account_for(&model, next.agent_relay_account.as_deref()); }
                 next.agent_relay_model = Some(model);
                 self.apply_menu_settings(next)?;
             }
@@ -195,6 +289,12 @@ impl Pipeline {
                 if self.settings.agent_relay && self.settings.agent_relay_account == account { return Ok(()); }
                 let mut next = self.settings.clone();
                 next.agent_relay = true;
+                // ---- t3native ---- an account that does not offer the chosen model runs its own first model.
+                if crate::edition::RELAY_ONLY {
+                    if let (Some(a), Some(m)) = (account.as_deref(), next.agent_relay_model.as_deref()) { if !self.tools.relay_catalog.offers(a, m) { next.agent_relay_model = None; } }
+                    // Review F29: Automatic starts with Claude; a model no Claude account offers (a Codex or Grok one) goes too.
+                    if account.is_none() && next.agent_relay_model.as_deref().is_some_and(|m| !automatic_runs(&self.tools.relay_catalog, m)) { next.agent_relay_model = None; }
+                }
                 next.agent_relay_account = account;
                 self.apply_menu_settings(next)?;
             }
@@ -220,6 +320,7 @@ impl Pipeline {
                 let mut next = self.settings.clone();
                 next.agent_model = agent::provider::AgentModel::Api { provider, id };
                 next.agent_relay = false;
+                crate::background_model::follow_agent(&mut next); // Morgan item 6: no background model yet takes it
                 self.apply_menu_settings(next)?;
             }
             ui::UiAction::SetApiModelAdded { provider, id, on } => {
@@ -300,7 +401,7 @@ impl Pipeline {
                 if !crate::background_model::reads_own_model(task) { return Ok(()); }
                 let model = if provider.is_empty() { None } else {
                     let Some(m) = crate::background_model::BackgroundModel::from_ui(&provider, &id) else { return Ok(()) };
-                    // Suggestions runs a tool loop: never on T3.
+                    // Suggestions runs a tool loop: never on T3, but in Heimdall T3 (`suggester::t3`).
                     if !crate::background_model::task_accepts(task, &m) { return Ok(()); }
                     Some(m)
                 };
@@ -326,6 +427,24 @@ impl Pipeline {
                 if next.background_off == self.settings.background_off { return Ok(()); }
                 self.apply_menu_settings(next)?;
             }
+            // ---- night1130 accounts-routing ----
+            // Background Tasks ▸ All Background Tasks (bug note 2026-11-30T07-13-55): every recurring job at once.
+            ui::UiAction::SetBackgroundAll(on) => {
+                if self.settings.background_all_off == !on { return Ok(()); }
+                let mut next = self.settings.clone();
+                next.background_all_off = !on;
+                self.apply_menu_settings(next)?;
+            }
+            // Agent ▸ Allowed Accounts, or the user's words through the settings tool (30 Nov 10:05).
+            ui::UiAction::SetAllowedAccounts(list) => {
+                let mut list: Vec<String> = list.iter().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect();
+                list.dedup();
+                if list == self.settings.allowed_accounts { return Ok(()); }
+                let mut next = self.settings.clone();
+                next.allowed_accounts = list;
+                self.apply_menu_settings(next)?;
+            }
+            // ---- end night1130 accounts-routing ----
             ui::UiAction::SetEngineThinking(level) => {
                 if !agent::provider::LOCAL_THINKING.contains(&level.as_str()) || self.settings.engine_model.is_empty() { return Ok(()); }
                 let mut next = self.settings.clone();
@@ -347,8 +466,12 @@ impl Pipeline {
                 hub.default_taken(p.id);
                 let mut next = self.settings.clone();
                 if !next.api_models.iter().any(|m| m.key() == model.key()) { next.api_models.push(model.clone()); }
-                if adopt { next.agent_model = agent::provider::AgentModel::Api { provider: model.provider.clone(), id: model.id.clone() }; }
-                if next.api_models == self.settings.api_models && next.agent_model == self.settings.agent_model { return Ok(()); }
+                if adopt {
+                    next.agent_model = agent::provider::AgentModel::Api { provider: model.provider.clone(), id: model.id.clone() };
+                    // Morgan item 6 (3 Dec): Setup's API choice runs the background jobs too, not "No model".
+                    crate::background_model::follow_agent(&mut next);
+                }
+                if next.api_models == self.settings.api_models && next.agent_model == self.settings.agent_model && next.background_model == self.settings.background_model { return Ok(()); }
                 self.apply_menu_settings(next)?;
             }
             ui::UiAction::StartProviderLogin { provider } => {
@@ -415,10 +538,19 @@ impl Pipeline {
                 self.tools.speech_voices.connect_own(url, key);
                 return Ok(());
             }
+            // ---- pub1204 custom ---- Heimdall T3's Custom provider: OpenCode in T3 Code takes the endpoint
+            // (docs/custom-provider.md); the panel hears how it went from `custom_opencode`.
+            ui::UiAction::ConnectProviderEndpoint { provider, url, key } if crate::custom_opencode::routes(&provider) => {
+                if !self.replay && !cfg!(test) { crate::custom_opencode::connect_in_background(provider, url, key); }
+                return Ok(());
+            }
             // [providers] An OpenAI-compatible server or the user's own local engine.
             ui::UiAction::ConnectProviderEndpoint { provider, url, key } => {
                 self.tools.api.connect_endpoint(provider, url, key);
                 return Ok(());
+            }
+            ui::UiAction::DisconnectProvider { provider } if crate::custom_opencode::routes(&provider) => {
+                if !self.replay && !cfg!(test) { crate::custom_opencode::disconnect_in_background(); }
             }
             ui::UiAction::DisconnectProvider { provider } => {
                 if let Err(e) = self.tools.api.disconnect(&provider) { self.note_line(&format!("Disconnect failed: {e:#}")); }
@@ -427,7 +559,7 @@ impl Pipeline {
                 // The menu opened: which engine precisions are on this Mac now; old reasons on their rows go.
                 self.engine_menu_opened();
                 #[cfg(not(test))]
-                if !self.replay { self.tools.api.refresh(false); self.tools.emergency.refresh_relay_models(); self.tools.refresh_relay_catalog(); }
+                if !self.replay { if crate::api_providers::starts_providers() { self.tools.api.refresh(false); } self.tools.emergency.refresh_relay_models(); self.tools.refresh_relay_catalog(); } // ---- t3native ---- no catalog fetch in Heimdall T3 (F21)
                 // The menu opened: "Bug Notes (N)" counts the inbox as it is now (the night round may have cleared it).
                 if self.bugs.refresh() { self.ui(ui::UiUpdate::BugNotes(self.bugs.listed.clone())); }
                 return Ok(());
@@ -451,6 +583,18 @@ impl Pipeline {
                     self.apply_menu_settings(next)?;
                 }
             }
+            // ---- t3native ---- Agent ▸ Debug Agent in Heimdall T3: T3 Code forward, where the relay's thread is the one
+            // titled as `t3::observer::RELAY_TITLES` names it (T3 Code opens no thread from outside: its URL scheme
+            // only carries sign-ins).
+            ui::UiAction::OpenRelayThread => {
+                let home = heimdall_home::Env::current().user_home;
+                let detection = t3::install::detect(&home, &t3::install::app_dirs(&home));
+                let mut open = std::process::Command::new("/usr/bin/open");
+                match detection.best() { Some(app) => { open.arg(&app.path); } None => { open.args(["-b", t3::install::BUNDLE_ID]); } }
+                if let Err(e) = open.spawn() { self.note_line(&format!("Debug Agent: T3 Code did not open: {e}")); }
+                self.ui(ui::UiUpdate::Health(ui::HealthCue::Notice { part: ui::Part::Agent,
+                    label: format!("Heimdall's agent is the T3 thread \u{201c}{}\u{201d}", t3::observer::relay_titles()[1]) }));
+            }
             ui::UiAction::Health { control: ui::HealthControl::ShowArchive, .. } => {
                 std::process::Command::new("/usr/bin/open").arg(self.data.join("archive")).spawn()?;
             }
@@ -469,12 +613,51 @@ impl Pipeline {
             ui::UiAction::SetIslandsDisplay(display) => {
                 let mut next = self.settings.clone(); next.islands_display = display; self.apply_menu_settings(next)?;
             }
+            // Camera and gaze (personal edition, night 1120): kept here; the live loop starts or stops the camera.
+            ui::UiAction::SetCamera(b) => {
+                let mut next = self.settings.clone(); next.camera = b; self.apply_menu_settings(next)?;
+            }
+            // Camera ▸ a camera picked (bug note 2026-11-20T13-35-29; `None` the built-in one) and Show Gaze (13-34-01):
+            // kept here; the live loop restarts the camera on the new device and sends the marker's points.
+            ui::UiAction::SelectCamera(id) => {
+                let mut next = self.settings.clone(); next.camera_device = id; self.apply_menu_settings(next)?;
+            }
+            // ---- hands (n1122/gestures) ----
+            ui::UiAction::SetHandBar(b) => {
+                let mut next = self.settings.clone(); next.hand_bar = b; self.apply_menu_settings(next)?;
+            }
+            ui::UiAction::SetHandBarActions(b) => {
+                // Re-review R1: used here, where it takes effect, so a line of his since the tool planned still counts.
+                #[cfg(feature = "t3native")]
+                {
+                    let mut ask = self.tools.hand_ask.lock().unwrap();
+                    if !b {
+                        ask.take_back();
+                    } else if !self.settings.hand_bar_actions {
+                        ask.take(capture::host_now_ns()).map_err(|why| anyhow::anyhow!("hand actions stay watch-only: {why}"))?;
+                    }
+                }
+                let mut next = self.settings.clone(); next.hand_bar_actions = b; self.apply_menu_settings(next)?;
+            }
+            // ---- end hands ----
+            ui::UiAction::SetShowGaze(b) => {
+                let mut next = self.settings.clone(); next.show_gaze = b; self.apply_menu_settings(next)?;
+            }
+            // Camera ▸ Eye Tracking: kept; the live loop's camera tick starts or stops gaze on the
+            // running camera at once.
+            ui::UiAction::SetEyeTracking(b) => {
+                let mut next = self.settings.clone(); next.eye_tracking = b; self.apply_menu_settings(next)?;
+            }
             // Show Islands on Streams: the UI has already applied it to its windows; this keeps it.
             ui::UiAction::SetIslandsOnStreams(b) => {
                 let mut next = self.settings.clone(); next.islands_on_streams = b; self.apply_menu_settings(next)?;
             }
             ui::UiAction::SetComputerControl(b) => {
-                let mut next = self.settings.clone(); next.computer_control = b; self.apply_menu_settings(next)?;
+                let mut next = self.settings.clone(); next.computer_control = b;
+                // Review 19 Nov (S2): an off is the user's unless the agent's settings tool sent it; any on clears the mark.
+                let by_agent = crate::settings_tool::take_agent_control();
+                next.computer_control_off_by_user = !b && !by_agent;
+                self.apply_menu_settings(next)?;
             }
             ui::UiAction::SetSpeakReplies(b) => {
                 let mut next = self.settings.clone(); next.speak_replies = b; self.apply_menu_settings(next)?;
@@ -578,6 +761,20 @@ impl Pipeline {
                 let typed = answers.first().and_then(|a| a.other.clone());
                 self.voice_card_answer(&request_id, &choice, typed.as_deref())?;
             }
+            // ---- t3native ---- A persona's account card (persona/choice.rs).
+            #[cfg(feature = "t3native")]
+            ui::UiAction::AgentNotice(ui::agent_notice::AgentNoticeAction::Answer { request_id, answers, .. })
+                if request_id.starts_with(crate::persona::choice::PREFIX) =>
+            {
+                let choice = answers.first().and_then(|a| a.labels.first()).cloned().unwrap_or_default();
+                if let Some(c) = crate::persona::choice::chooser() { c.answer(&request_id, &choice); }
+            }
+            #[cfg(feature = "t3native")]
+            ui::UiAction::AgentNotice(ui::agent_notice::AgentNoticeAction::Dismiss { request_id })
+                if request_id.starts_with(crate::persona::choice::PREFIX) =>
+            {
+                if let Some(c) = crate::persona::choice::chooser() { c.answer(&request_id, ""); }
+            }
             // The recovery card and the return question (`emergency_recovery`): the controller acts on the answer; a
             // local-model pick is switched to here, by the menu's own path.
             ui::UiAction::AgentNotice(ui::agent_notice::AgentNoticeAction::Answer { request_id, answers, .. })
@@ -596,6 +793,20 @@ impl Pipeline {
                 if request_id.starts_with(crate::emergency_recovery::PREFIX) || request_id.starts_with(crate::emergency_recovery::RETURN_PREFIX) =>
             {
                 self.tools.emergency.answer(&request_id, "");
+            }
+            // ---- fix1203 review (opus #5) ---- the Mac's DNS cache is stuck: his tap clears it (macOS asks for his
+            // password or Touch ID); "Not now" or closing it only puts it away.
+            ui::UiAction::AgentNotice(ui::agent_notice::AgentNoticeAction::Answer { request_id, answers, .. })
+                if request_id.starts_with(crate::dns_clear::CARD_PREFIX) =>
+            {
+                self.ui(ui::UiUpdate::DismissAgentNotice(request_id.clone()));
+                let choice = answers.first().and_then(|a| a.labels.first()).cloned().unwrap_or_default();
+                if crate::dns_clear::wants_clear(&choice) { eprintln!("network: the user asked to clear the Mac's DNS cache"); crate::dns_clear::clear(); }
+            }
+            ui::UiAction::AgentNotice(ui::agent_notice::AgentNoticeAction::Dismiss { request_id })
+                if request_id.starts_with(crate::dns_clear::CARD_PREFIX) =>
+            {
+                self.ui(ui::UiUpdate::DismissAgentNotice(request_id.clone()));
             }
             // Nothing can cover (`emergency_local`): Yes switches to the local model, No waits for the quota.
             ui::UiAction::AgentNotice(ui::agent_notice::AgentNoticeAction::Answer { request_id, answers, .. })
@@ -670,8 +881,11 @@ pub(crate) fn app_owns_card(request_id: &str) -> bool {
         crate::emergency_recovery::RETURN_PREFIX,
         crate::emergency_local::CARD_PREFIX,
         crate::emergency_local::BACK_PREFIX,
+        crate::dns_clear::CARD_PREFIX,
         crate::voice_namer::CARD_PREFIX,
         crate::voice_suggest::CARD_PREFIX,
+        #[cfg(feature = "t3native")]
+        crate::persona::choice::PREFIX,
     ]
     .iter()
     .any(|p| request_id.starts_with(p))
@@ -713,4 +927,12 @@ pub(crate) fn connection_default(
         if let Some(m) = catalog_model(id).or_else(|| agent::provider::ApiModel::anthropic(id).filter(|_| p.id == agent::provider::ANTHROPIC)) { return Some(m); }
     }
     catalog?.into_iter().find(|m| m.unsupported().is_none())
+}
+
+// ---- t3native ----
+/// Whether Agent and Model's Automatic can run `model` (Heimdall T3, review F29): Automatic starts with Claude, so a
+/// Claude account must offer it; true while T3's catalog is not known.
+pub(crate) fn automatic_runs(catalog: &crate::relay_catalog::RelayCatalog, model: &str) -> bool {
+    let (_, accounts) = catalog.lists();
+    accounts.is_empty() || accounts.iter().any(|a| a.id.to_ascii_lowercase().starts_with("claude") && catalog.offers(&a.id, model))
 }

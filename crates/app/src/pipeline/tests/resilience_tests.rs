@@ -299,6 +299,7 @@ fn settle(a: &mut Pipeline) {
 }
 
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
 fn wrong_runtime_version_keeps_agent_off_and_newer_off_wins() {
     use agent::delivery::StopReason;
     let (t,mut a)=app();crate::bridge::test_harness(Some(fake_pi(t.path(),"1.0.2")));
@@ -417,3 +418,102 @@ fn the_archive_catching_up_restarts_a_screen_that_gave_up() {
     a.archive_caught_up();
     assert!(a.take_recovery().is_none(), "Seeing off: nothing to restart");
 }
+
+// ---- night1126 mic-neon-cards ----
+fn notes(a: &Pipeline) -> Vec<String> {
+    a.hooks.ui.lock().unwrap().iter().filter_map(|u| match u { ui::UiUpdate::Transcript(l) => Some(l), _ => None })
+        .flat_map(|l| l.segments.iter().filter_map(|s| match s { ui::Segment::Note(n) => Some(n.clone()), _ => None }))
+        .collect()
+}
+fn mics_seen(devices: &[&capture::SourceInfo], chosen: &str) -> capture::MicrophoneState {
+    let devices: Vec<_> = devices.iter().filter_map(|i| match &i.kind {
+        capture::SourceKind::InputDevice { name, uid } => Some(capture::InputDevice { uid: uid.clone(), name: name.clone(), built_in: false, default: false }),
+        _ => None,
+    }).collect();
+    capture::MicrophoneState { devices, chosen: Some(chosen.into()), in_use: Some(chosen.into()), extras: vec![], open: vec![chosen.into()] }
+}
+
+/// Bug note 2026-11-24T13-33-01: the user picked the Continuity iPhone Microphone; it delivered nothing, the restart failed
+/// ("HAL discovery startup failed: Err(Timeout)"), listening sat at "input: none open", and two picks during the
+/// recovery did nothing. Now the next start opens the last mic that worked (said in a note), a failed start is tried
+/// again, a pick with no capture is kept and said, and a pick or a Listening toggle ends the fallback.
+#[test]
+fn a_picked_mic_that_delivers_nothing_falls_back_to_the_last_working_one_and_a_pick_is_never_lost() {
+    let (_t, mut a) = app();
+    let (tx, _rx) = crossbeam_channel::bounded(8);
+    a.listening_starting();
+    let shure = crate::fake_source("mic", 0, 1); // replay-0, "Replay mic 1"
+    let iphone = crate::fake_source("mic", 1, 2); // replay-1, "Replay mic 2"
+    let both = mics_seen(&[&shure, &iphone], "replay-0");
+    a.settings.choose_microphone("replay-0", &both);
+    a.microphone_state(&both);
+    a.capture_event(capture::CaptureEvent::SourceAdded(shure.clone())).unwrap();
+    audio(&mut a, &shure, 1_000);
+    assert_eq!(a.mic_fallback.last_working.as_deref(), Some("replay-0"));
+
+    // The iPhone is picked and opens, but never delivers.
+    a.settings.choose_microphone("replay-1", &both);
+    a.microphone_picked(true);
+    assert_eq!(a.microphones_in_force().0.as_deref(), Some("replay-1"));
+    a.microphone_state(&mics_seen(&[&shure, &iphone], "replay-1"));
+    a.capture_event(capture::CaptureEvent::SourceRemoved { source_id: shure.id.clone(), host_ns: 2_000, reason: "microphone switched off".into() }).unwrap();
+    a.capture_event(capture::CaptureEvent::SourceAdded(iphone.clone())).unwrap();
+    a.mic_audio.insert(iphone.id.0.clone(), ago(16));
+    a.health_tick(TICK, &tx);
+    assert!(matches!(a.take_recovery(), Some(Recovery::RestartCapture(_))));
+    // The restart (the live loop's `recover`) falls back, and its start fails: the Shure opens on the retry.
+    assert!(a.fall_back_from_silent_mic("no audio arrived"));
+    assert_eq!(a.microphones_in_force().0.as_deref(), Some("replay-0"), "the last working mic opens next");
+    let now = Instant::now();
+    a.capture_start_failed(&anyhow::anyhow!("HAL discovery startup failed: Err(Timeout)"), now);
+    assert_eq!(a.microphones_in_force().0.as_deref(), Some("replay-0"));
+    assert!(!a.capture_retry_due(true, false, now + Duration::from_secs(1)));
+    assert!(a.capture_retry_due(true, false, now + Duration::from_secs(2)), "a failed start is tried again, never left at none");
+    assert!(!a.capture_retry_due(true, true, now + Duration::from_secs(2)), "not while one runs or starts");
+    assert!(!a.capture_retry_due(false, false, now + Duration::from_secs(2)), "not with Listening off");
+    assert_eq!(a.settings.microphone.as_ref().map(|m| m.uid.as_str()), Some("replay-1"), "his pick stays saved");
+    assert!(notes(&a).iter().any(|n| n.starts_with("Replay mic 2 isn't sending audio") && n.contains("listening on Replay mic 1 instead")), "{:?}", notes(&a));
+
+    // A pick made during the recovery, with no capture and an empty device list: kept, said, and in force.
+    a.settings.choose_microphone("replay-1", &capture::MicrophoneState::default());
+    a.microphone_picked(false);
+    assert_eq!(a.settings.microphone.as_ref().map(|m| m.uid.as_str()), Some("replay-1"));
+    assert_eq!(a.microphones_in_force().0.as_deref(), Some("replay-1"));
+    assert!(a.capture_retry_due(true, false, Instant::now()), "a pick tries a failed start at once");
+    assert!(notes(&a).iter().any(|n| n == "Microphone set to Replay mic 2; it opens as soon as capture is back"), "{:?}", notes(&a));
+
+    // Falling back again, then Listening off and on: his pick is what opens.
+    assert!(a.fall_back_from_silent_mic("no audio arrived"));
+    a.listening_toggled();
+    assert_eq!(a.microphones_in_force().0.as_deref(), Some("replay-1"));
+    a.capture_start_succeeded();
+    assert!(!a.capture_retry_due(true, false, Instant::now() + Duration::from_secs(60)));
+
+    // The mic that worked stalling is restarted as itself: nothing better to fall back to.
+    a.settings.choose_microphone("replay-0", &both);
+    a.microphone_picked(true);
+    assert!(!a.fall_back_from_silent_mic("no audio arrived"));
+    assert_eq!(a.microphones_in_force().0.as_deref(), Some("replay-0"));
+
+    // A saved extra picked while capture lists nothing becomes the primary, not the built-in mic.
+    a.settings.extra_microphones.push(crate::settings::MicrophoneChoice { uid: "replay-2".into(), name: "Replay mic 3".into() });
+    a.settings.choose_microphone("replay-2", &capture::MicrophoneState::default());
+    assert_eq!(a.settings.microphone.as_ref().map(|m| m.uid.as_str()), Some("replay-2"));
+    assert!(a.settings.extra_microphones.is_empty());
+}
+
+/// A launch whose first capture start fails (a slow HAL) keeps his saved mic and only tries again: nothing has worked
+/// yet and he picked nothing, so there is nothing to fall back to.
+#[test]
+fn a_failed_first_start_retries_the_saved_mic() {
+    let (_t, mut a) = app();
+    a.settings.microphone = Some(crate::settings::MicrophoneChoice { uid: "usb".into(), name: "USB".into() });
+    let now = Instant::now();
+    a.capture_start_failed(&anyhow::anyhow!("HAL discovery startup failed"), now);
+    assert_eq!(a.microphones_in_force().0.as_deref(), Some("usb"));
+    assert!(a.capture_retry_due(true, false, now + Duration::from_secs(2)));
+    a.capture_start_failed(&anyhow::anyhow!("again"), now);
+    assert!(!a.capture_retry_due(true, false, now + Duration::from_secs(3)), "4 s after the second failure");
+    assert_eq!(crate::pipeline::mic_fallback::capture_retry_delay(9), Duration::from_secs(30));
+}
+// ---- end night1126 mic-neon-cards ----

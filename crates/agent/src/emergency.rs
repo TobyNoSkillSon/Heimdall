@@ -125,7 +125,7 @@ pub fn classify(error: &str) -> Option<Failure> {
         let digit = |b: Option<&u8>| b.is_some_and(u8::is_ascii_digit);
         !digit(i.checked_sub(1).and_then(|j| lower.as_bytes().get(j))) && !digit(lower.as_bytes().get(i + c.len()))
     });
-    if code("401") || (code("403") && lower.contains("forbidden")) || ["unauthorized", "invalid api key", "invalid x-api-key", "authentication_error", "authentication failed", "failed to authenticate", "sign in again", "signed out", "invalid_api_key", "--provider-token"]
+    if code("401") || (code("403") && lower.contains("forbidden")) || ["unauthorized", "invalid api key", "invalid x-api-key", "authentication_error", "authentication failed", "failed to authenticate", "could not authenticate", "sign in again", "signed out", "invalid_api_key", "--provider-token"]
         .iter().any(|p| lower.contains(p)) {
         return Some(Failure::Auth);
     }
@@ -325,6 +325,25 @@ pub fn relay_accounts(catalog: &Value) -> Vec<(String, String)> {
         .filter_map(|p| { let id = p["providerInstanceId"].as_str()?; Some((id.to_owned(), p["displayName"].as_str().unwrap_or(id).to_owned())) })
         .collect()
 }
+// ---- t3native ----
+/// The relay-only Agent and Model list: every T3 agent account that can run as the relay (any harness: Claude Code,
+/// Codex, Grok…; not disabled, full access offered), in T3's order, as (instance id, display name, its models as
+/// (id, name)).
+pub fn relay_routes(catalog: &Value) -> Vec<(String, String, Vec<(String, String)>)> {
+    catalog["providers"].as_array().into_iter().flatten()
+        .filter(|p| p["canRunChildTask"].as_bool() != Some(false))
+        .filter(|p| !p["constraints"].as_array().into_iter().flatten().any(|c| c.as_str().is_some_and(|c| c.to_ascii_lowercase().contains("disabled"))))
+        .filter(|p| p["runtimeModes"].as_array().is_none_or(|m| m.iter().any(|x| x == "full-access")))
+        .filter_map(|p| {
+            let id = p["providerInstanceId"].as_str()?;
+            let models: Vec<(String, String)> = p["models"].as_array().into_iter().flatten()
+                .filter_map(|m| { let mid = m["id"].as_str()?; Some((mid.to_owned(), m["label"].as_str().or(m["name"].as_str()).unwrap_or(mid).to_owned())) })
+                .collect();
+            (!models.is_empty()).then(|| (id.to_owned(), p["displayName"].as_str().unwrap_or(id).to_owned(), models))
+        })
+        .collect()
+}
+// ---- end t3native ----
 /// The default order, both editions: Claude, then Codex, then the rest. The relay is Heimdall's main assistant, not a
 /// delegate:, allows Claude → Codex (and back) for it when no account of the failed provider works
 /// (Assistant/Plans/relay-account-routing-2026-10-30.md). Delegates stay Claude only (27 Oct 03:25: "do not spawn
@@ -346,12 +365,43 @@ pub fn harness_error_reply(reply: &str) -> bool {
     let lower = reply.trim().to_ascii_lowercase().replace('\u{2019}', "'");
     let after_error = lower.strip_prefix("error:").map(str::trim_start);
     let shape = after_error.unwrap_or(lower.as_str());
-    lower.len() < 400 && (["api error", "claude ai usage limit", "credit balance is too low", "invalid api key", "please run /login",
+    // T3's sign-in text names two folders, so it can pass the length limit; it is matched whole.
+    own_sign_in_error(reply) || lower.len() < 400 && (["api error", "claude ai usage limit", "credit balance is too low", "invalid api key", "please run /login",
         "you've hit your", "you have hit your", "usage limit reached", "stream disconnected", "unexpected status", "stream error"]
         .iter().any(|p| shape.starts_with(p))
         || after_error.is_some_and(|s| ["connect ", "getaddrinfo", "request timed out", "connection error", "exceeded retry limit",
             "quota exceeded", "fetch failed", "socket hang up", "read econnreset", "econnrefused", "econnreset", "etimedout"]
             .iter().any(|p| s.starts_with(p))))
+}
+/// Whether `reply` is, whole, Claude Code's own sign-in error (bug note 2026-11-29T07-16-27): one line, a known error and
+/// at most its known advice. A reply that quotes or discusses one ("Failed to authenticate: … was this morning's
+/// error") is a reply.
+pub fn own_sign_in_error(reply: &str) -> bool {
+    let t = reply.trim().to_ascii_lowercase().replace('`', "").replace('\u{2019}', "'");
+    if t.contains('\n') { return false; }
+    let t = t.strip_prefix("run failed: ").unwrap_or(&t);
+    let t = t.strip_prefix("provider error: ").unwrap_or(t);
+    // T3 Code's own text for a refused Claude sign-in, whole; the folders it names are the only part that varies.
+    if let Some(rest) = t.strip_prefix("claude could not authenticate. for subscription login, run claude auth login on this environment's machine") {
+        let Some(middle) = rest.trim_end_matches('.').strip_suffix(", then start a new thread. for api-key authentication, check this instance's configured credentials") else { return false };
+        let folders = || {
+            let m = middle.strip_prefix(" from \"")?.strip_suffix('"')?;
+            let (cwd, dir) = m.split_once("\", with claude_config_dir set to \"")?;
+            Some(!cwd.contains('"') && !dir.contains('"'))
+        };
+        return middle.is_empty() || folders() == Some(true);
+    }
+    let advice = |rest: &str| ["", "please run /login", "run claude auth login to sign in again",
+        "run claude auth login to sign in again, or use claude setup-token and set claude_code_oauth_token for unattended jobs"]
+        .contains(&rest.trim_matches(|c: char| c == '.' || c == '\u{b7}' || c.is_whitespace()));
+    if let Some(rest) = t.strip_prefix("failed to authenticate. api error: 401") {
+        let rest = rest.trim();
+        let rest = rest.strip_prefix("invalid authentication credentials").unwrap_or(rest).trim();
+        return advice(rest) || (rest.starts_with('{') && serde_json::from_str::<Value>(rest).is_ok());
+    }
+    ["failed to authenticate: this login reached its time limit and cannot be renewed", "failed to authenticate: oauth session expired and could not be refreshed",
+     "failed to authenticate: oauth token revoked", "oauth token revoked"]
+        .iter().any(|p| t.strip_prefix(p).is_some_and(advice))
 }
 /// The CLI's grant: 256 random bits as hex (two v4 UUIDs).
 pub fn new_token() -> String {
@@ -424,6 +474,13 @@ pub const OPENING: &str = "This is Heimdall's emergency protocol. Heimdall's age
 pub const OPENING_RELAY: &str = "You are Heimdall's agent now.";
 /// The relay opening's second sentence (`{user}`: the configured name, `identity::tokens`).
 const RELAY_CHOICE: &str = "{user} chose to run Heimdall through you, a T3 Code thread, instead of his built-in agent.";
+// ---- t3native ---- Heimdall T3 has no built-in agent (parity gaps 14-15, 21 Nov): its relay is told so, never to wait
+// for a switch back; a cover thread hands back to the relay's account, not to a built-in agent.
+const RELAY_CHOICE_T3: &str = "Heimdall has no built-in agent: you, a T3 Code thread, are its agent for as long as it runs.";
+/// The relay-only agent (no built-in agent to hand back to): Heimdall T3 and the public edition from 0.2. Its name is
+/// plain "Heimdall" in both since the rename of 4 Dec.
+const T3: bool = cfg!(feature = "relay-only");
+const APP: &str = "Heimdall";
 /// The delimiters around the system prompt at the top of the first message.
 pub const PROMPT_START: &str = "<system_prompt>";
 pub const PROMPT_END: &str = "</system_prompt>";
@@ -448,19 +505,25 @@ impl Brief<'_> {
         // The fixed words name the user as Personalise does; the context, tail and plan are data and are not filled.
         let names = crate::identity::current();
         let user = crate::identity::user_of(&names);
-        let end = if emergency { " Hand back early with emergency_end; Heimdall checks his agent first and tells you if it still fails." } else { "" };
+        let end = match (emergency, T3) {
+            (true, false) => " Hand back early with emergency_end; Heimdall checks his agent first and tells you if it still fails.".to_owned(),
+            // ---- t3native ---- a cover thread hands back to the relay-only agent's relay, not to a built-in agent.
+            (true, true) => format!(" Hand back early with emergency_end; {APP} checks the relay's account first and tells you if it still fails."),
+            _ => String::new(),
+        };
         let now: String = if emergency {
-            "Now: find in the context what {user} and Heimdall were doing and left unfinished, pick it up, and tell {user} in one \
+            let wrap = if T3 { format!(" {APP} checks the relay's account by itself and tells you here when to wrap up.") } else { " Heimdall checks his agent by himself and tells you here when to wrap up.".to_owned() };
+            format!("Now: find in the context what {{user}} and Heimdall were doing and left unfinished, pick it up, and tell {{user}} in one \
 short message (your reply to this message): what broke, that you have it, and what you are continuing. After that, speak \
-only when he talks to you or must act. Heimdall checks his agent by himself and tells you here when to wrap up.".into()
+only when he talks to you or must act.{wrap}")
         } else if let Some((what, by_owner)) = self.switched {
             let who = if by_owner { "{user} asked for this switch" } else { "Heimdall's settings were switched to this relay (not by {user}'s click)" };
+            let until = if T3 { "Then act for Heimdall." } else { "Then act for Heimdall until {user} switches back; you will be told here." };
             format!("Now: read the context. {who} and it just completed: reply to this message with \
-one short line confirming it, naming the model or account you now run on ({what}). Then act for Heimdall until {user} \
-switches back; you will be told here.")
+one short line confirming it, naming the model or account you now run on ({what}). {until}")
         } else {
-            "Now: read the context. Reply NO_REPLY to this message unless something in the context needs {user} now. \
-You act for Heimdall until {user} switches back; you will be told here.".into()
+            let until = if T3 { "You act for Heimdall for as long as it runs." } else { "You act for Heimdall until {user} switches back; you will be told here." };
+            format!("Now: read the context. Reply NO_REPLY to this message unless something in the context needs {{user}} now. {until}")
         };
         let now = crate::identity::tokens(&now, &names);
         let text = format!("{opening}{cause}
@@ -470,15 +533,17 @@ Your system prompt is above, Heimdall's own with the relay's notes: you are that
 Heimdall, so where it names a tool, use his MCP tools. Then read your context, in pages: {context} (Heimdall's recent \
 conversation, oldest first, the last 100,000 tokens of it; the open plan; the T3 tasks he follows).
 
-How to act: Heimdall's own tools, every one his built-in agent has, as mcp__heimdall__<tool> (speak, island_notice, \
+How to act: Heimdall's own tools, {every}, as mcp__heimdall__<tool> (speak, island_notice, \
 plan_edit, delegate_task ...); emergency_status says who you are, since when, and the next check.{end} Without \
 mcp__heimdall__ tools in your list, run the same tools from bash: `{cli} tools` lists them, `{cli} call <tool> '<json>'` \
 runs one by its name (images come back as file paths).
 
-Everything that would wake Heimdall arrives here as a message headed [For Heimdall, …]: {user_s} said, typed or clicked, a
+Everything that would wake Heimdall arrives here: what {user_s} said as bare transcript lines, the rest as a message headed [For Heimdall, …]: typed or clicked, a
 task finished, a T3 thread asks, a scheduled wake, {user} pressed Stop. Answer it as Heimdall would. Your final reply to
 each message is spoken to {user} in Heimdall's voice and shown on the island, exactly like his own replies: short spoken
-words, no markdown, never what you already said with `speak`. Reply NO_REPLY when nothing should be said. Everything you
+words, no markdown, never what you already said with `speak`. Reply NO_REPLY when nothing should be said. Never tell
+{user} again what he already heard: the context's task lines and its \"Already told\" list say what reached him and when,
+and a task notice says so too (bug note 2026-11-14T09-16-42). Everything you
 do with his tools is written into Heimdall's conversation, so he knows it when he is back. Protocol: {docs}
 
 {now}
@@ -488,7 +553,8 @@ Heimdall's recent conversation, the last part (the whole context is in the file)
 
 Plan:
 {plan}",
-            opening = if emergency { OPENING.to_string() } else { format!("{OPENING_RELAY} {}", crate::identity::tokens(RELAY_CHOICE, &names)) },
+            opening = if emergency { OPENING.to_string() } else { format!("{OPENING_RELAY} {}", crate::identity::tokens(if T3 { RELAY_CHOICE_T3 } else { RELAY_CHOICE }, &names)) },
+            every = if T3 { "every one Heimdall has" } else { "every one his built-in agent has" },
             user_s = crate::identity::user_start(),
             context = self.context, docs = self.docs,
             tail = if self.tail.trim().is_empty() { "(nothing recent)" } else { self.tail },
@@ -497,7 +563,10 @@ Plan:
         // The prompt has its names already (`harness::fill_prompt`).
         let text = crate::identity::names_only(&text, &crate::identity::current());
         let text = if emergency { text + &format!("\n\nDown since {}.", clock(self.since_ms)) } else { text };
-        format!("{PROMPT_START}\n{}\n{PROMPT_END}\n\n{text}", self.prompt.trim_end())
+        let message = format!("{PROMPT_START}\n{}\n{PROMPT_END}\n\n{text}", self.prompt.trim_end());
+        // ---- t3native ---- Heimdall T3's server is `heimdall_t3`: its tools are `mcp__heimdall_t3__*`, in the prompt and
+        // the brief alike; after a switchover it keeps the installed Heimdall's `mcp__heimdall__*` (`mcp::worded`).
+        if cfg!(feature = "t3-identity") { heimdall_emergency::mcp::worded(&message) } else { message }
     }
 }
 /// The takeover's context file (0600 in the 0700 folder): the cause, the conversation, the plan and the tasks.
@@ -526,7 +595,7 @@ pub fn tail_bytes(text: &str, max: usize) -> String {
 }
 
 /// One input the hold relayed to the cover thread instead of waking the agent (`Bridge::hold_turns`).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Relayed {
     pub id: String,
     /// `wake` (the user's voice), `typed`, or a notice kind (`answer`, `question`, `event`, `result`, `scheduled`).
@@ -713,6 +782,22 @@ mod tests {
         assert!(shares_subscription(crate::provider::CHATGPT, "codex"));
     }
 
+    // ---- t3native ----
+    #[test]
+    fn heimdall_t3_lists_every_t3_agent_that_can_run_with_its_models() {
+        let catalog = serde_json::json!({"providers":[
+            {"providerInstanceId":"codex","driverKind":"codex","displayName":"Codex","models":[{"id":"gpt-6.2-sol"}],"constraints":[],"canRunChildTask":true},
+            {"providerInstanceId":"cursor","driverKind":"cursor","displayName":"Cursor","models":[],"constraints":["Provider instance is disabled."],"canRunChildTask":false},
+            {"providerInstanceId":"grok","driverKind":"grok","displayName":"Grok","models":[{"id":"grok-4.7","label":"Grok 4.7"}],"runtimeModes":["approval-required","auto","full-access"],"constraints":[]},
+            {"providerInstanceId":"fx","driverKind":"fx","displayName":"fx","models":[{"id":"default"}],"runtimeModes":["approval-required","auto"],"constraints":[]},
+            {"providerInstanceId":"claudeAgent","driverKind":"claudeAgent","displayName":"Claude","models":[{"id":"claude-opus-5-5","label":"Claude Opus 5.5"}],"constraints":[]}
+        ]});
+        let routes = relay_routes(&catalog);
+        let names: Vec<&str> = routes.iter().map(|r| r.1.as_str()).collect();
+        assert_eq!(names, ["Codex", "Grok", "Claude"], "disabled, no full access, or no models: left out");
+        assert_eq!(routes[1].2, vec![("grok-4.7".to_string(), "Grok 4.7".to_string())]);
+        assert_eq!(routes[0].2[0].1, "gpt-6.2-sol", "a model without a label is named by its id");
+    }
     #[test]
     fn relay_accounts_are_the_claude_instances_that_can_run() {
         let mut c = catalog();
@@ -768,6 +853,21 @@ mod tests {
         remove_connection(dir.path()).unwrap();
     }
 
+    /// ---- t3native ---- parity gaps 14-15 (21 Nov): Heimdall T3's relay brief never speaks of a built-in agent or a
+    /// switch back (a cover thread still hands back with emergency_end); the other editions' brief is unchanged.
+    #[test]
+    fn the_relay_brief_has_no_built_in_agent_in_heimdall_t3() {
+        let b = |reason, switched| Brief { reason, cause: None, since_ms: 0, cli: "c", docs: "d", prompt: "P", context: "f", tail: "", plan: "", switched }.text();
+        for text in [b(Reason::Chosen, None), b(Reason::Chosen, Some(("claude-opus-5-5", true))), b(Reason::Emergency, None)] {
+            if T3 {
+                for gone in ["built-in agent has", "switches back", "checks his agent", "instead of his built-in agent"] { assert!(!text.contains(gone), "{gone}: {text}"); }
+            } else {
+                assert!(text.contains("built-in agent"), "{text}");
+            }
+        }
+        if T3 { assert!(b(Reason::Chosen, None).contains(&format!("{APP} has no built-in agent"))); }
+    }
+
     #[test]
     fn the_first_message_carries_the_whole_prompt_then_the_protocol_the_context_and_every_tool() {
         let cause = Cause::Quota { reset_ms: None, line: Some("ChatGPT's five-hour limit is used up; it resets at 03:04.".into()) };
@@ -776,9 +876,9 @@ mod tests {
         let text = brief(Reason::Emergency, "# Heimdall's relay\nPROMPT BODY", "User: are you there?", "To do: ship it");
         assert!(text.starts_with(&format!("{PROMPT_START}\n# Heimdall's relay\nPROMPT BODY\n{PROMPT_END}\n\n{OPENING}")), "{text}");
         assert!(after(&text).starts_with(OPENING));
-        // The user, 19:50: the takeover continues the work in flight and tells the user once, in one short message.
+        // The takeover continues the work in flight and tells the user once, in one short message.
         assert!(text.contains("left unfinished, pick it up, and tell the user in one\nshort message") || text.contains("left unfinished, pick it up, and tell the user in one short message"), "{text}");
-        for part in ["ChatGPT's five-hour limit is used up", "mcp__heimdall__<tool>", "emergency_status", "emergency_end", "/A/heimdall-emergency tools", "/A/heimdall-emergency call", "/V/docs/emergency.md", "/D/emergency/context.md", "NO_REPLY", "User: are you there?", "To do: ship it"] {
+        for part in ["ChatGPT's five-hour limit is used up", format!("{}<tool>", heimdall_emergency::mcp::PREFIX).as_str(), "emergency_status", "emergency_end", "/A/heimdall-emergency tools", "/A/heimdall-emergency call", "/V/docs/emergency.md", "/D/emergency/context.md", "NO_REPLY", "User: are you there?", "To do: ship it"] {
             assert!(text.contains(part), "{part}");
         }
         let relay = after(&brief(Reason::Chosen, "P", "", ""));
@@ -802,7 +902,8 @@ mod tests {
         let plan = "To do: a plan item with a few words in it\n".repeat(PLAN_BYTES / 42 + 1);
         let plan = tail_bytes(&plan, PLAN_BYTES);
         let full = brief(Reason::Emergency, &prompt, &tail, &plan);
-        assert!(full.contains(prompt.trim_end()));
+        // Heimdall T3's first message names its own server (`heimdall_t3`) in the prompt too.
+        assert!(full.contains(prompt.trim_end().replace("mcp__heimdall__", heimdall_emergency::mcp::PREFIX).as_str()));
         eprintln!("relay prompt {} chars; first message with max tail and plan {} chars", prompt.chars().count(), full.chars().count());
         assert!(full.chars().count() < FIRST_MESSAGE_CHARS, "{} chars: over T3's first-message cap", full.chars().count());
         let dir = tempfile::tempdir().unwrap();
@@ -835,5 +936,27 @@ mod tests {
         assert_eq!(error_gist("Attention Required — “blocked” … 403 | Cloudflare"), "403 from Cloudflare");
         assert_eq!(error_gist("Überlastet – bitte später"), "Überlastet – bitte später");
         assert_eq!(short_cause(&Cause::Quota { reset_ms: None, line: None }), None);
+    }
+
+    /// Re-check 29 Nov: T3's own text for a refused Claude sign-in (with and without its folders, which take it past the
+    /// length limit) and Claude Code's bare 401 are the account's error, whole; talk about them is a reply.
+    #[test]
+    fn every_sign_in_error_seen_is_the_accounts_own_and_talk_about_it_is_a_reply() {
+        const HEAD: &str = "Claude could not authenticate. For subscription login, run `claude auth login` on this environment's machine";
+        const TAIL: &str = ", then start a new thread. For API-key authentication, check this instance's configured credentials.";
+        let long = format!("/Users/me/{}", "a folder/".repeat(20));
+        let folders = format!("{HEAD} from \"{long}\", with CLAUDE_CONFIG_DIR set to \"/Users/me/.claude-account2\"{TAIL}");
+        assert!(folders.len() > 400);
+        for own in [format!("{HEAD}{TAIL}"), folders.clone(), "Failed to authenticate. API Error: 401 Invalid authentication credentials".to_owned()] {
+            for prefix in ["", "Provider error: ", "run failed: Provider error: "] {
+                let text = format!("{prefix}{own}");
+                assert!(own_sign_in_error(&text) && harness_error_reply(&text), "{text}");
+                assert!(matches!(cause_of(&text), Some(Cause::Auth(_))), "{text}");
+            }
+        }
+        for talk in [format!("{HEAD}{TAIL} That was this morning's error."), format!("{folders} It is fixed now."), format!("{HEAD}, which I did{TAIL}"),
+            format!("The log says: {HEAD}{TAIL}"), "Failed to authenticate. API Error: 401 Invalid authentication credentials was the error.".to_owned()] {
+            assert!(!own_sign_in_error(&talk), "{talk}");
+        }
     }
 }

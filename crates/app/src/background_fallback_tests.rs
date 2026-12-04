@@ -30,6 +30,7 @@ fn pick_of(steps: &[Step], w: &World, missing: &'static [&'static str], spent: &
 /// The user's order (30 Oct 07:37): the other Claude Code account, Codex, OpenCode Go, the local engine, API keys last.
 #[test]
 #[cfg_attr(feature = "public", ignore = "the table is the personal edition's: two Claude accounts, the second the default; the public edition has one")]
+#[cfg_attr(feature = "relay-only", ignore = "the personal edition's non-T3 steps (ChatGPT, OpenCode Go, engine, API key); Heimdall T3's chain: heimdall_t3_falls_back_only_to_another_claude_account")]
 fn the_fallback_order_table() {
     let w = world();
     let steps = chain(&m(ACCT2, HAIKU), false, &w);
@@ -61,6 +62,7 @@ fn the_fallback_order_table() {
 /// Review 30 Oct: the paid step (the Anthropic API key) only when the user allowed it; a custom provider (maybe on this Mac
 /// or the private network) never falls back; the quota is read only when the choice depends on it.
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "the personal edition's non-T3 steps (ChatGPT, OpenCode Go, engine, API key); Heimdall T3's chain: heimdall_t3_falls_back_only_to_another_claude_account")]
 fn the_paid_step_is_opt_in_and_custom_picks_stay_put() {
     let free = World { paid: false, ..world() };
     let steps = chain(&m(ACCT2, HAIKU), false, &free);
@@ -82,6 +84,7 @@ fn the_paid_step_is_opt_in_and_custom_picks_stay_put() {
 
 /// Suggestions runs a tool loop: no T3 step, even when its pick or the shared model is on T3.
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "the personal edition's non-T3 steps (ChatGPT, OpenCode Go, engine, API key); Heimdall T3's chain: heimdall_t3_falls_back_only_to_another_claude_account")]
 fn a_tool_loop_skips_every_t3_backend() {
     let w = World { shared: m(ACCT2, HAIKU), ..world() };
     let steps = chain(&m(ACCT2, HAIKU), true, &w);
@@ -137,6 +140,7 @@ fn app_state(t3: Arc<dyn bt3::Calls>) -> Arc<Mutex<Vec<Vec<(Task, String, String
 /// The app's path: a spent account moves the task, the sign lists it, and the first call after the reset is on its
 /// pick again (the sign sent again, empty).
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "the personal edition's non-T3 steps (ChatGPT, OpenCode Go, engine, API key); Heimdall T3's chain: heimdall_t3_falls_back_only_to_another_claude_account")]
 fn a_spent_pick_moves_the_task_and_it_returns_after_the_reset() {
     let seen = app_state(Arc::new(Quiet));
     let now = agent::now_ms();
@@ -166,6 +170,7 @@ fn a_spent_pick_moves_the_task_and_it_returns_after_the_reset() {
 
 /// Suggestions with the shared model on T3: its calls never go to T3 (a tool loop), and a T3 pick is refused.
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "the personal edition's non-T3 steps (ChatGPT, OpenCode Go, engine, API key); Heimdall T3's chain: heimdall_t3_falls_back_only_to_another_claude_account")]
 fn suggestions_never_run_on_t3() {
     app_state(Arc::new(Quiet));
     crate::background_model::publish(&m(ACCT2, HAIKU), &[]);
@@ -238,6 +243,7 @@ fn the_sign_clears_without_waiting_for_the_next_call() {
 
 /// The accounts' quota reading at the app's path: account 1 shows spent, so a task off account 2 skips it too.
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "the personal edition's non-T3 steps (ChatGPT, OpenCode Go, engine, API key); Heimdall T3's chain: heimdall_t3_falls_back_only_to_another_claude_account")]
 fn the_quota_reading_skips_a_spent_account() {
     struct Never;
     impl agent::accounts::QuotaSource for Never {
@@ -332,3 +338,98 @@ fn the_public_default_t3_instance_is_t3s_standard_claude() {
     assert_eq!(ui::ISLANDS_DEFAULT.0, "t3:claudeAgent");
     assert_eq!(CLAUDE_ACCOUNTS, ["claudeAgent"]);
 }
+
+// ---- t3native ----
+/// Review F28: Heimdall T3 has no ChatGPT sign-in, OpenCode Go, engine or API key, so a task falls back only to another
+/// Claude Code account through T3, whatever the world says; a tool loop (Suggestions) has nowhere to run.
+#[test]
+#[cfg(all(feature = "relay-only", not(feature = "public")))]
+fn heimdall_t3_falls_back_only_to_another_claude_account() {
+    let w = world();
+    let steps = chain(&m(ACCT2, HAIKU), false, &w);
+    assert_eq!(names(&steps), [format!("{ACCT2}/{HAIKU}"), format!("{ACCT1}/{HAIKU}")]);
+    assert_eq!(pick_of(&steps, &w, &[], &[ACCT2]), Some(format!("{ACCT1}/{HAIKU}")), "account 2 spent: account 1");
+    assert_eq!(pick_of(&steps, &w, &[], &[ACCT2, ACCT1]), None, "both spent: no call");
+    assert!(chain(&m(ACCT2, HAIKU), true, &w).is_empty(), "a tool loop: nowhere to run");
+}
+
+/// The app's path: Suggestions in Heimdall T3 (shared model on T3) runs on that T3 instance
+/// (`suggester::t3`), falls back to the other Claude account like any task, and a T3 pick for it is accepted.
+#[test]
+#[cfg(all(feature = "relay-only", not(feature = "public")))]
+fn heimdall_t3_suggestions_run_on_t3() {
+    app_state(Arc::new(Quiet));
+    crate::background_model::publish(&m(ACCT2, HAIKU), &[]);
+    let e = crate::background_model::task_endpoint(Task::Suggestions);
+    assert_eq!((e.provider, e.key.is_some(), e.model.as_deref()), (ACCT2, true, Some(HAIKU)));
+    assert!(routes().is_empty(), "on its pick: no sign");
+    assert!(crate::background_model::task_accepts(Task::Suggestions, &m(ACCT1, HAIKU)));
+    assert!(!crate::background_model::tool_task(Task::Suggestions));
+}
+
+// ---- public-t3 (t3pub/edition, 28 Nov) ----
+/// Without a Claude account, the public edition's background jobs have T3's other agents, each on its small model.
+#[test]
+fn public_t3_background_jobs_can_run_on_another_t3_agent() {
+    let model = |id: &str| ui::T3Model { id: id.into(), name: id.into(), efforts: vec![], default_effort: None };
+    let inst = |i: &str, models: Vec<ui::T3Model>| ui::T3Instance { instance: i.into(), name: i.into(), driver: i.into(), models };
+    let steps = other_agents(&[inst("claudeAgent", vec![model("claude-haiku-5-5")]), inst("codex", vec![model("gpt-6.2-sol"), model("gpt-6-luna")]),
+        inst("grok", vec![model("grok-5")]), inst("empty", vec![])]);
+    let got: Vec<(String, String)> = steps.into_iter().map(|s| (s.model.provider, s.model.id)).collect();
+    assert_eq!(got, [("t3:codex".to_string(), "gpt-6-luna".to_string()), ("t3:grok".into(), "grok-5".into())]);
+}
+
+// ---- night1130 accounts-routing ----
+/// Background jobs failed on the second account's lapsed payment every pass, and nobody was told: the lapsed payment
+/// pauses the account's jobs, a job with another allowed account moves there, one with nowhere to go makes no call and
+/// the agent hears it once, and the account is skipped by every choice until a try works.
+#[test]
+#[cfg_attr(feature = "public", ignore = "the personal edition's two Claude accounts, the second the default pick; the public edition has one")]
+fn a_lapsed_payment_pauses_the_job_and_tells_the_agent_once() {
+    const PAST_DUE: &str = "Claude Code can't use your Claude subscription, usually because a payment is past due";
+    agent::accounts::isolate_this_thread();
+    app_state(Arc::new(Quiet));
+    crate::background_model::publish_engine(false);
+    let told = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let t = told.clone();
+    set_notice_sink(Arc::new(move |id, text| t.lock().unwrap().push((id, text))));
+    let now = agent::now_ms();
+    let fault = crate::background_gate::fault(None, PAST_DUE);
+    assert_eq!(fault, Some(crate::background_gate::Fault::Gone(agent::accounts::GoneReason::Billing)));
+    crate::background_gate::mark_fault(ACCT2, fault, None, PAST_DUE, now);
+    assert!(agent::accounts::gone("claudeAgent_2", now).is_some(), "skipped by every account choice");
+    assert!(crate::background_gate::quota_check(ACCT2, now + 1).is_err(), "no call on it until a try is due");
+    // The main account is allowed and answers: the job moves there.
+    assert_eq!(crate::background_model::task_endpoint(Task::Islands).provider, ACCT1);
+    assert!(told.lock().unwrap().is_empty(), "moved, not paused: nothing to decide");
+    // The user allows only account 2 (their list): nowhere else to go; no call, one notice.
+    agent::accounts::set_allowed(Some(vec!["claudeAgent_2".into()]));
+    for _ in 0..3 { assert!(crate::background_model::task_endpoint(Task::Islands).key.is_none()); }
+    let got = told.lock().unwrap().clone();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].0.starts_with("background-paused:islands:"));
+    assert!(got[0].1.starts_with("Background job Island Agent is paused: Claude code 2 cannot answer: its payment is past due"), "{}", got[0].1);
+    assert!(got[0].1.contains("settings background_task, item islands, false"), "{}", got[0].1);
+    // Paid again, a try works: the job runs on its pick, and a later pause is news again.
+    crate::background_gate::quota_back(ACCT2);
+    assert!(agent::accounts::gone_record("claudeAgent_2").is_none());
+    assert_eq!(crate::background_model::task_endpoint(Task::Islands).provider, ACCT2);
+}
+
+/// A job never falls back onto an account the user did not allow, and one whose own pick is off their list moves to an
+/// allowed account.
+#[test]
+#[cfg_attr(feature = "public", ignore = "the personal edition's two Claude accounts, the second the default pick; the public edition has one")]
+fn background_jobs_use_only_allowed_accounts() {
+    agent::accounts::isolate_this_thread();
+    app_state(Arc::new(Quiet));
+    crate::background_model::publish_engine(false);
+    let now = agent::now_ms();
+    agent::accounts::set_allowed(Some(vec!["claudeAgent".into()]));
+    assert_eq!(crate::background_model::task_endpoint(Task::Islands).provider, ACCT1, "its pick (account 2) is off the list");
+    assert_eq!(routes(), [(Task::Islands, ACCT1.to_string(), HAIKU.to_string())]);
+    agent::accounts::set_allowed(Some(vec!["claudeAgent_2".into()]));
+    crate::background_gate::quota_spent(ACCT2, Some(now + 3_600_000), now);
+    assert!(crate::background_model::task_endpoint(Task::Islands).key.is_none(), "spent, and the main account not allowed: no call");
+}
+// ---- end night1130 accounts-routing ----

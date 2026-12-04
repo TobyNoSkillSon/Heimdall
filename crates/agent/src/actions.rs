@@ -33,15 +33,43 @@ pub struct AskOption {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AskGrant {
+    /// Exact paths, as the hook keeps them (absolute, normalised; a name given inside `folder` is joined to it).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub delete: Vec<String>,
+    /// The one folder every path lies right inside, when the agent named one (bug note 2026-11-17T12-10-53): the card
+    /// shows it once above the names. It grants nothing itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub login_items: Vec<String>,
     /// One new keychain file to make and fill for signing (bug note 2026-11-04T23-01-22,
     /// `heimdall_emergency::grants::grant_keychain`): `security` create, unlock, import and partition-list on it only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keychain: Option<String>,
+    // ---- night1201 system ----
+    /// One of the user's own launch agents to remove (bug note 2026-11-30T15-01-46,
+    /// `heimdall_emergency::grants::LaunchAgent`): his click allows `launchctl bootout gui/<uid>/<label>` and the plist's
+    /// `rm`, once each, for the session the card was for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_agent: Option<AskLaunchAgent>,
+    /// The prune of archived transcripts (bug note 2026-11-30T13-19-30, `heimdall_emergency::prune`): "once", or
+    /// "daily" (once now, and every morning from then on).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prune_transcripts: Option<String>,
+    // ---- end night1201 system ----
 }
+// ---- night1201 system ----
+/// A launch agent on a card: its label, its plist (as the hook keeps it: absolute, normalised) and the T3 thread that
+/// will remove it (none: the relay's own, filled in at the click).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskLaunchAgent {
+    pub label: String,
+    pub plist: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<String>,
+}
+// ---- end night1201 system ----
 /// One question of an `ask` card (24 Oct: "one adaptive card"). The legacy `question` + `options` call is one item with
 /// id `q1`, no header, single select and Other on.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +81,10 @@ pub struct AskItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header: Option<String>,
     pub question: String,
+    /// One quiet line under the question: what it decides and what happens next (bug note 2026-11-23T21-16-48: the user
+    /// answered a card "not important rn" without seeing it decided whether his job answers went out).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
     #[serde(default)]
     pub multi_select: bool,
     #[serde(default = "allow_other")]
@@ -70,6 +102,7 @@ impl AskItem {
             id: "q1".into(),
             header: None,
             question: question.into(),
+            context: None,
             multi_select: false,
             allow_other: true,
             options: labels.iter().map(|l| AskOption { label: (*l).into(), description: None, grant: None }).collect(),
@@ -103,9 +136,19 @@ pub fn parse_ask(args: &serde_json::Value) -> Result<Vec<AskItem>> {
         })
         .collect::<Result<Vec<_>>>()?;
     let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-    let item = AskItem::one(question, &refs);
+    let mut item = AskItem::one(question, &refs);
+    item.context = ask_context(args, "context")?;
     check_options(&item, "options")?;
     Ok(vec![item])
+}
+/// A question's context line (bug note 2026-11-23T21-16-48): absent or blank is none; one line, its spaces and breaks
+/// folded, up to `CONTEXT_CHARS`.
+fn ask_context(row: &serde_json::Value, at: &str) -> Result<Option<String>> {
+    use crate::mcp_contract::CONTEXT_CHARS;
+    let Some(v) = row.get("context").filter(|v| !v.is_null()) else { return Ok(None) };
+    let text = v.as_str().with_context(|| format!("{at}: text"))?.split_whitespace().collect::<Vec<_>>().join(" ");
+    ensure!(text.chars().count() <= CONTEXT_CHARS, "{at}: one line of up to {CONTEXT_CHARS} characters");
+    Ok((!text.is_empty()).then_some(text))
 }
 /// One item of the `questions` form (`n` is its one-based place in the call).
 fn ask_item(row: &serde_json::Value, n: usize) -> Result<AskItem> {
@@ -147,25 +190,56 @@ fn ask_item(row: &serde_json::Value, n: usize) -> Result<AskItem> {
         id: format!("q{n}"),
         header,
         question: question.to_owned(),
+        context: ask_context(row, &at("context"))?,
         multi_select: row["multiSelect"].as_bool().unwrap_or(false),
         allow_other: row["allowOther"].as_bool().unwrap_or(true),
         options,
     };
     check_options(&item, &at("options"))?;
-    let lines: usize = item.options.iter().flat_map(|o| o.grant.iter()).flat_map(|g| g.delete.iter().chain(&g.login_items).chain(&g.keychain)).map(|s| s.chars().count().div_ceil(GRANT_LINE_CHARS)).sum();
-    ensure!(lines <= GRANT_LINES, "ASK_BAD_GRANT: {}: the grants of one question fill at most {GRANT_LINES} lines of {GRANT_LINE_CHARS} characters on the card (these need {lines}); split them over several asks", at("options"));
+    let lines: usize = item.options.iter().flat_map(|o| o.grant.iter()).map(grant_lines).sum();
+    ensure!(lines <= GRANT_LINES, "ASK_BAD_GRANT: {}: the grants of one question fill at most {GRANT_LINES} lines of {GRANT_LINE_CHARS} characters on the card (these need {lines}); put one batch of paths on one option, or split them over several asks", at("options"));
     Ok(item)
 }
 /// How much a question's grants may fill on the island, so every one is drawn above the window's bottom (review 4 Nov
 /// evening; the island also refuses a click on a grant drawn past it): lines of SF Mono 12, at fewer characters a line
-/// than the card's well holds.
-const GRANT_LINES: usize = 8;
+/// than the card's well holds. A delete list scrolls inside its well (bug note 2026-11-17T12-10-53), so it counts as
+/// its summary line and at most `GRANT_LIST_LINES` lines however many paths it holds.
+const GRANT_LINES: usize = 18;
 const GRANT_LINE_CHARS: usize = 56;
+/// The most lines a grant's delete list shows at once (the island's `GRANT_LIST_LINES`); more scroll.
+const GRANT_LIST_LINES: usize = 12;
+fn whole(s: &str) -> usize { s.chars().count().div_ceil(GRANT_LINE_CHARS).max(1) }
+/// A delete list's lines as the card draws them (`ui` grant well): each batch's folder (two lines at most, here) and
+/// its names, and each loose path, whole; and whether it scrolls (one batch whose names pass `GRANT_LIST_LINES`: only
+/// those names scroll, its folder and the loose paths stay in sight).
+fn delete_lines(b: &heimdall_emergency::grants::Batch) -> (usize, bool) {
+    let names: usize = b.folders.iter().flat_map(|(_, n)| n).map(|n| whole(n)).sum();
+    let pinned = 2 * b.folders.len() + b.loose.iter().map(|p| whole(&p.to_string_lossy())).sum::<usize>();
+    let scroll = b.folders.len() == 1 && names > GRANT_LIST_LINES;
+    (pinned + if scroll { GRANT_LIST_LINES } else { names }, scroll)
+}
+/// The lines one option's grant fills on the card: login items and the keychain whole, and its delete list.
+fn grant_lines(g: &AskGrant) -> usize {
+    // The count and size, then the list (`delete_lines`); every path whole when it cannot be grouped here.
+    let deletes = if g.delete.is_empty() { 0 } else {
+        let (home, vault) = grant_roots();
+        1 + heimdall_emergency::grants::grant_batch(g.folder.as_deref(), &g.delete, &home, &vault)
+            .map_or_else(|_| 2 + g.delete.iter().map(|p| whole(p)).sum::<usize>(), |b| delete_lines(&b).0)
+    };
+    // night1201 system: a launch agent is its label and its plist; the prune one line (two when daily).
+    let night1201 = g.launch_agent.as_ref().map_or(0, |a| whole(&a.label) + whole(&a.plist)) + g.prune_transcripts.as_ref().map_or(0, |m| if m == "daily" { 2 } else { 1 });
+    deletes + g.login_items.iter().chain(&g.keychain).map(|s| whole(s)).sum::<usize>() + night1201
+}
+/// The home folder and the Vault, as the hook reads grants.
+fn grant_roots() -> (std::path::PathBuf, std::path::PathBuf) {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_else(|| "/var/empty".into());
+    (home, heimdall_home::home_dir())
+}
 /// An option's grant, checked as the hook will keep it (`heimdall_emergency::grants`). The island draws every path and
 /// login item in full under the option (`ui` ask card, 4 Nov evening), so the question and description need not repeat
 /// them.
 fn ask_grant(g: &serde_json::Value, field: &str) -> std::result::Result<AskGrant, String> {
-    use heimdall_emergency::grants::{grant_keychain, grant_login_item, grant_path, MAX_LOGIN_ITEMS, MAX_PATHS};
+    use heimdall_emergency::grants::{grant_batch, grant_keychain, grant_login_item, MAX_LOGIN_ITEMS, MAX_PATHS};
     let list = |key: &str| -> std::result::Result<Vec<String>, String> {
         match g.get(key) {
             None => Ok(vec![]),
@@ -173,20 +247,56 @@ fn ask_grant(g: &serde_json::Value, field: &str) -> std::result::Result<AskGrant
                 .map(|s| s.as_str().map(|s| s.trim().to_owned()).ok_or(format!("{field}.grant.{key}: text"))).collect(),
         }
     };
-    ensure_str(g.is_object() && g.as_object().unwrap().keys().all(|k| matches!(k.as_str(), "delete" | "loginItems" | "keychain")), format!("{field}.grant: {{delete: [exact paths]}}, {{loginItems: [names]}} and/or {{keychain: one new file path}}"))?;
+    ensure_str(g.is_object() && g.as_object().unwrap().keys().all(|k| matches!(k.as_str(), "delete" | "folder" | "loginItems" | "keychain" | "launchAgent" | "pruneTranscripts")), format!("{field}.grant: {{delete: [exact paths]}} (with {{folder}} for a batch), {{loginItems: [names]}}, {{keychain: one new file path}}, {{launchAgent: {{label, plist, thread?}}}} and/or {{pruneTranscripts: \"once\" or \"daily\"}}"))?;
     let (delete, login_items) = (list("delete")?, list("loginItems")?);
+    let folder = match g.get("folder") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(f) => Some(f.as_str().ok_or(format!("{field}.grant.folder: one folder path, as text"))?.trim().to_owned()),
+    };
+    ensure_str(folder.is_none() || !delete.is_empty(), format!("{field}.grant.folder: name the paths inside it in grant.delete"))?;
     // Exactly one path, as text (never a list): the hook covers one new file per grant.
     let keychain = match g.get("keychain") {
         None => None,
         Some(k) => Some(k.as_str().ok_or(format!("{field}.grant.keychain: one new file path, as text"))?.trim().to_owned()),
     };
-    ensure_str(!delete.is_empty() || !login_items.is_empty() || keychain.is_some(), format!("{field}.grant: name a path to delete, a login item or a new keychain"))?;
+    // ---- night1201 system ----
+    let (home_dir, _) = grant_roots();
+    let launch_agent = match g.get("launchAgent") {
+        None => None,
+        Some(a) => {
+            let text = |k: &str| a.get(k).and_then(|v| v.as_str()).map(|s| s.trim().to_owned());
+            ensure_str(a.is_object() && a.as_object().unwrap().keys().all(|k| matches!(k.as_str(), "label" | "plist" | "thread")), format!("{field}.grant.launchAgent: {{label, plist, thread?}}"))?;
+            let (Some(label), Some(plist)) = (text("label"), text("plist")) else { return Err(format!("{field}.grant.launchAgent: label and plist, as text")) };
+            let agent = heimdall_emergency::grants::LaunchAgent::new(&label, &plist, &home_dir).map_err(|e| format!("{field}.{e}"))?;
+            let thread = text("thread").filter(|t| !t.is_empty());
+            ensure_str(thread.as_ref().is_none_or(|t| t.chars().count() <= 1024 && !t.chars().any(char::is_control)), format!("{field}.grant.launchAgent.thread: one T3 thread id"))?;
+            Some(AskLaunchAgent { label: agent.label, plist: agent.plist.display().to_string(), thread })
+        }
+    };
+    let prune_transcripts = match g.get("pruneTranscripts") {
+        None => None,
+        Some(v) => match v.as_str() {
+            Some(m @ ("once" | "daily")) => Some(m.to_owned()),
+            _ => return Err(format!("{field}.grant.pruneTranscripts: \"once\" or \"daily\"")),
+        },
+    };
+    // ---- end night1201 system ----
+    ensure_str(!delete.is_empty() || !login_items.is_empty() || keychain.is_some() || launch_agent.is_some() || prune_transcripts.is_some(), format!("{field}.grant: name a path to delete, a login item, a new keychain, a launch agent or the transcript prune"))?;
     ensure_str(delete.len() <= MAX_PATHS && login_items.len() <= MAX_LOGIN_ITEMS, format!("{field}.grant: at most {MAX_PATHS} paths and {MAX_LOGIN_ITEMS} login items"))?;
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_else(|| "/var/empty".into());
-    let vault = heimdall_home::home_dir();
-    for p in &delete {
-        grant_path(p, &home, &vault)?;
+    let (home, vault) = grant_roots();
+    // Exact paths, at most `MAX_LOOSE` outside a batch of one narrow folder's children (bug note 2026-11-17T12-10-53).
+    if !delete.is_empty() {
+        let batch = grant_batch(folder.as_deref(), &delete, &home, &vault).map_err(|e| format!("{field}.{e}"))?;
+        // Only one batch's names may scroll on the card (review 18 Nov): with several folders every line is drawn,
+        // so their list must fit the window.
+        let (lines, _) = delete_lines(&batch);
+        ensure_str(batch.folders.len() <= 1 || lines <= GRANT_LIST_LINES, format!("{field}.grant.delete: {} batch folders and {} other paths fill {lines} lines; only one folder's names may scroll on the card, so a list mixing several folders fits {GRANT_LIST_LINES} lines: put each folder's batch on its own option or ask", batch.folders.len(), batch.loose.len()))?;
     }
+    // Kept as written (a name inside the folder joined to it), so the hook and the card read the same paths.
+    let delete: Vec<String> = match &folder {
+        Some(f) => delete.iter().map(|p| if p.starts_with('/') || p.starts_with("~/") { p.clone() } else { format!("{}/{p}", f.trim_end_matches('/')) }).collect(),
+        None => delete,
+    };
     let login_items = login_items.iter().map(|n| grant_login_item(n)).collect::<std::result::Result<Vec<_>, _>>()?;
     if let Some(k) = &keychain {
         // The hook's own rules (one new `<name>.keychain-db` right inside ~/Library/Keychains or a Vault project,
@@ -196,7 +306,7 @@ fn ask_grant(g: &serde_json::Value, field: &str) -> std::result::Result<AskGrant
     }
     let unique = |v: &[String]| v.iter().enumerate().all(|(i, a)| !v[..i].contains(a));
     ensure_str(unique(&delete) && unique(&login_items), format!("{field}.grant: name each path and login item once"))?;
-    Ok(AskGrant { delete, login_items, keychain })
+    Ok(AskGrant { delete, folder, login_items, keychain, launch_agent, prune_transcripts })
 }
 fn ensure_str(ok: bool, why: String) -> std::result::Result<(), String> {
     if ok { Ok(()) } else { Err(why) }
@@ -391,6 +501,8 @@ impl Actions {
         *self.sink.lock().unwrap() = Some(sink);
     }
     pub fn detach(&self) { self.sink.lock().unwrap().take(); }
+    /// The attached channel, for a second ledger that shows its notices through the same body (the app's Loki).
+    pub fn attached(&self) -> Option<Arc<dyn ActionSink>> { self.sink.lock().unwrap().clone() }
     fn sink(&self) -> Result<Arc<dyn ActionSink>> {
         self.sink.lock().unwrap().clone().context(
             "UI_UNAVAILABLE: action channel is not attached; open the agent after integration",
@@ -618,7 +730,12 @@ impl Actions {
                 Ok(())
             })();
             match r {
-                Ok(()) => db.execute_batch("COMMIT")?,
+                Ok(()) => {
+                    db.execute_batch("COMMIT")?;
+                    // ---- t3native: journal (card answer, once committed) ----
+                    #[cfg(feature = "relay-only")]
+                    heimdall_journal::hook::notice(id, "answer", &delivered);
+                }
                 Err(e) => {
                     let _ = db.execute_batch("ROLLBACK");
                     return Err(e);
@@ -803,10 +920,15 @@ impl Actions {
     /// `enqueue` with the short form delivered instead if the agent rejects `text` as too long (`MessageRejected`).
     pub fn enqueue_with_short(&self, id: &str, text: &str, short: Option<&str>, permit: &DeliveryPermit) -> Result<()> {
         permit.with(|| {
-            self.db.lock().unwrap().execute(
+            let added = self.db.lock().unwrap().execute(
                 "INSERT OR IGNORE INTO outbox(id,text,delivered,epoch,short) VALUES(?1,?2,0,?3,?4)",
                 params![id, text, permit.generation() as i64, short],
             )?;
+            // ---- t3native: journal (notice outbox: once stored, never a duplicate) ----
+            #[cfg(feature = "relay-only")]
+            if added > 0 { heimdall_journal::hook::notice(id, "outbox", text); }
+            #[cfg(not(feature = "relay-only"))]
+            let _ = added;
             Ok(())
         })
     }

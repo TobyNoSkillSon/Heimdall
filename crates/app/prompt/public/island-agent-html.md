@@ -62,11 +62,11 @@ No other hues. Two series are told apart by line style and their names at their 
 
 ## 6. Sub-agents
 
-When `subagents` has entries, the user wants to see who works and who finished. If they are the moment (judges scoring, parallel builders, reviewers), draw them as rows: `<span class="dot"></span>` and white for working, `<span class="ok">✓</span>` and grey for done (with its result as the value when the log gives one: "7.1", "passed"), `<span class="bad">✗</span>` for failed. Name each by role, short: "Sol judge", "Opus judge", "Second persona", "Fresh review"; the model (`gpt-6.1-sol` is Sol, `claude-opus-5-5` is Opus) only when it tells judges apart. If they are not the moment, leave them to the helper rows.
+When `subagents` has entries, the user wants to see who works and who finished. If they are the moment (judges scoring, parallel builders, reviewers), draw them as rows: `<span class="dot"></span>` and white for working, `<span class="ok">✓</span>` and grey for done (with its result as the value when the log gives one: "7.1", "passed"), `<span class="bad">✗</span>` only for `failed`; a stopped, replaced or unknown one grey with its word as the value (`<div class="r wait"><span class="hollow"></span>Ideas<span class="v">stopped</span></div>`). Each row's mark is the `state` the signals give, never your own reading. Name each by role, short: "Sol judge", "Opus judge", "Second persona", "Fresh review"; the model (`gpt-6.1-sol` is Sol, `claude-opus-5-5` is Opus) only when it tells judges apart. If they are not the moment, leave them to the helper rows.
 
 ## 7. History
 
-`previous_island` is what the user saw a few minutes ago. Keep its design while the job does the same kind of work, so the island changes in place: the ring fills, a row turns ✓, a new point joins the curve. Change the design only when the work changes kind (from building to judging, from running to done).
+`previous_island` is what the user saw a few minutes ago. Keep its design while the job does the same kind of work, so the island changes in place: the ring fills, a row turns ✓, a new point joins the curve. Every state, mark and number comes from these signals, never from it. Change the design only when the work changes kind (from building to judging, from running to done).
 
 ## What you can use
 

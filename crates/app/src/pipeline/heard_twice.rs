@@ -71,6 +71,27 @@ impl HeardTwice {
         self.recent.push_back(MicFinal { source: source.into(), gated, id: id.into(), start, end, words: heard });
         None
     }
+    // ---- night 1128 phone mic wins (lane E, pipeline/phone_wins.rs) ----
+    /// The earlier final from another microphone (not gated) this one repeats, without remembering this one: a Mac
+    /// final held for the phone's copy must not become the first that wins over it.
+    pub(crate) fn earlier(&self, source: &str, start: u64, end: u64, text: &str) -> Option<String> {
+        let heard = words(text);
+        self.recent.iter().find(|f| f.source != source && !f.gated && same_speech(f, start, end, &heard)).map(|f| f.id.clone())
+    }
+    // ---- night 1128 review fixes (phone copy keeps the Mac's voice verdict, pipeline/phone_wins.rs) ----
+    /// Every earlier final from another microphone (gated or not) that is the same speech, newest last.
+    pub(crate) fn same_speech_ids(&self, source: &str, start: u64, end: u64, text: &str) -> Vec<String> {
+        let heard = words(text);
+        self.recent.iter().filter(|f| f.source != source && same_speech(f, start, end, &heard)).map(|f| f.id.clone()).collect()
+    }
+    // ---- end night 1128 review fixes ----
+    // ---- end night 1128 phone mic wins ----
+}
+
+/// Same speech between two finals' spans and texts (`same_speech`, for `phone_wins`).
+pub(super) fn same_line(a: (u64, u64, &str), b: (u64, u64, &str)) -> bool {
+    let first = MicFinal { source: String::new(), gated: false, id: String::new(), start: a.0, end: a.1, words: words(a.2) };
+    same_speech(&first, b.0, b.1, &words(b.2))
 }
 
 impl Pipeline {

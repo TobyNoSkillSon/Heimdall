@@ -16,6 +16,13 @@ required-features = ["lab"]
 [features]
 # The public edition (app's `public` feature, docs/editions.md): no Bug Notes menu row.
 public = []
+# ---- t3native ---- Heimdall T3 (app's `t3native` feature, docs/editions.md): its own names beside the other editions.
+t3native = ["relay-only", "t3-identity", "t3-coexist"]
+# The parts of t3native (docs/editions.md): (a) relay-only: T3 models and accounts in the menu, no Engine, Setup
+# without Providers and with Connect T3 Code; (b) t3-identity; (c) t3-coexist. The public edition takes (a) only.
+relay-only = []
+t3-identity = []
+t3-coexist = []
 # The offscreen render and check harnesses (`render_*`, the demo bin's flags): lab and test builds only, never linked
 # into Heimdall.app. `cargo build -p ui --features lab --bin heimdall-ui-demo`; the crate's own tests turn it on
 # through the dev-dependency below.

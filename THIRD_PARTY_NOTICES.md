@@ -1,6 +1,6 @@
 # Third-party notices
 
-Scope: the Heimdall Alpha public edition, as built from `scripts/bundle_models.py` (public), the speakers, listen, decide, speak, night and archive crates, and the agent runtime. The personal-only pieces are listed at the end and are not in the public build.
+Scope: the Heimdall Alpha public edition, as built from `scripts/bundle_models.py` (public), the speakers, listen, decide, speak, night and archive crates. The agent runs in T3 Code, which Heimdall downloads from its makers and never bundles. The personal-only pieces are listed at the end and are not in the public build.
 
 Full licence texts are in `licenses/`. Each file names its source URL, retrieval date (2026-10-27) and SHA-256 at the top. The root `LICENSE` is Apache-2.0. `NOTICE` carries the attribution text and the Apache-2.0 NOTICE files.
 
@@ -8,9 +8,6 @@ Obligation keys: **attribution** (credit in NOTICE), **notice kept** (copyright 
 
 ## Bundled engines and runtimes
 
-- **Node.js 26.8.1**. Licence: Node.js licence (MIT-style, with bundled-dependency notices). Text: `licenses/Node.js-LICENSE.txt`. Obligation: licence copy.
-- **Pi agent packages 1.4.0**: `@earendil-works/pi-coding-agent`, `pi-agent-core`, `pi-ai`, `pi-codemode`, `pi-mcp`, `pi-telemetry`, `pi-tui`. Licence: MIT, Copyright (c) 2025 Mario Zechner. Text: `licenses/Pi-MIT.txt`. Obligation: licence copy, notice kept.
-- **Splash native inference engine 1.4.1** (`splash` engine binary and `splash.metallib`, from `incoai/splash`). Licence: Apache-2.0. Text: `licenses/Apache-2.0.txt`; the Splash LICENSE is byte-identical. Notices: `licenses/Splash-THIRD_PARTY_NOTICES.txt` (llama.cpp/ggml among them). Obligation: licence copy, notice kept. Bundled in `Contents/Resources/splash/engine`; Splash's Python server is not shipped (Heimdall's Rust `heimdall-splash` replaces it), so none of its Python, Tcl or Tk components ship.
 - **ONNX Runtime** (statically linked through `ort` 2.0.0-rc.13). Licence: MIT, Copyright (c) Microsoft Corporation. Text: `licenses/ONNX-Runtime-MIT.txt`. Version not verified. Obligation: notice kept.
 - **ort** 2.0.0-rc.13 and ort-sys. Licence: MIT OR Apache-2.0. Texts: `licenses/Apache-2.0.txt` and `licenses/ONNX-Runtime-MIT.txt`. Obligation: licence copy for the chosen option.
 - **llama.cpp and ggml** (the ggml CPU and Metal backends in `crates/speakers/vendor/ggml`). Licence: MIT, Copyright (c) 2023-2026 The ggml authors. Text: `licenses/llama.cpp-ggml-MIT.txt`. Obligation: notice kept.
@@ -31,13 +28,12 @@ Obligation keys: **attribution** (credit in NOTICE), **notice kept** (copyright 
 - **Silero VAD** (`silero_vad.onnx`, `snakers4/silero-vad` at `1e261b03`). Licence: MIT, Copyright (c) 2020-present Silero Team. Text: `licenses/Silero-VAD-MIT.txt`. Obligation: notice kept.
 - **Smart Turn v3.2 CPU** (`pipecat-ai/smart-turn-v3` at `f766f81d`, stock model; the personal `owner-turn` variant is excluded from the public build). Licence: BSD-2-Clause, Copyright (c) 2024-2025 Daily. Text: `licenses/SmartTurn-BSD-2-Clause.txt`. Obligation: notice kept.
 - **Phonon 31m English** (`gradium/phonon-31m-en` at `541f5752`) and **Phonon voice presets** (`gradium/phonon-voices` at `da6c9ec0`), by Gradium. Licence: Apache-2.0. Text: `licenses/Apache-2.0.txt`. Obligation: licence copy. The model card's responsible-use section (no impersonation, no cloning without consent) is a use term, not a licence condition.
-- **Decider V6** (`d1/d1-2B-heimdall-v6-8bit`, published as https://huggingface.co/Toby-NoSkillSon/heimdall-d1-v6 `int8/`, a fine-tune of `LiquidAI/d1-2B` at `cfe5760f`). Downloaded by `scripts/fetch_decider.sh` and bundled in the app; never in this repository. Licence: LFM Open License v1.0, Copyright Liquid AI, Inc. Text: `licenses/LFM-Open-License-1.0.txt`. Obligation: **licence copy**, mark modified files, **notice kept**, and **terms**: commercial use is licensed only where the licensee's annual revenue is under USD 10,000,000 (the Threshold).
+- **Decider V8** (`d1/d1-2B-heimdall-v8-4bit`, published as https://huggingface.co/Toby-NoSkillSon/heimdall-d1-v8 `int4/` at `f724f0e7`, a fine-tune of Decider V7, which was fine-tuned from V6, all from `LiquidAI/d1-2B` at `cfe5760f`). Downloaded at Setup from Hugging Face, each file checked against a pinned SHA-256 (`scripts/fetch_decider.sh` fetches it for a build from source); never in this repository or the app. The optional 8-bit and 16-bit deciders are Decider V6 (https://huggingface.co/Toby-NoSkillSon/heimdall-d1-v6), under the same licence. Licence: LFM Open License v1.0, Copyright Liquid AI, Inc. Text: `licenses/LFM-Open-License-1.0.txt`. Obligation: **licence copy**, mark modified files, **notice kept**, and **terms**: commercial use is licensed only where the licensee's annual revenue is under USD 10,000,000 (the Threshold).
 - **ReDimNet2-B6 speaker embedding** (`speakers/ReDimNet2B6.onnx`, from `soniqo/ReDimNet2-B6-ONNX-FP32`, upstream `PalabraAI/ReDimNet2`). Licence: MIT, Copyright (c) 2026 Palabra.ai. Text: `licenses/ReDimNet-MIT.txt`. Obligation: notice kept.
 - **Nemotron 3 Diarization** (`speakers/Nemotron-3-Diarization.q8_0.gguf`, `nvidia/Nemotron-3-Diarization` at `f667ed73`). Licence: OpenMDW-1.1, copyright NVIDIA. Text: `licenses/OpenMDW-1.1.txt`, read from https://openmdw.ai/license/1-1/. Obligation: **licence copy** (the full agreement) and **notice kept**. The OpenMDW terms impose no use, field, revenue or output restriction.
 - **MossFormer2 speech separation** (`night/model.int8.onnx`, `ipsilondev/MossFormer2-SS-16K-ONNX` at `abd8b126`; upstream `alibabasglab/MossFormer2_SS_16K`). Licence: Apache-2.0 for the ONNX export; MIT for the upstream code. Texts: `licenses/Apache-2.0.txt`, `licenses/MossFormer2-MIT.txt`. Obligation: licence copy, notice kept.
 - **EmbeddingGemma 2** (`google/embeddinggemma-2` at `914f7f89`, memory-search embedding). Licence: Apache-2.0 (model card label; the Gemma 4 licence page states Apache License 2.0). Text: `licenses/EmbeddingGemma-Apache-2.0.txt`. Obligation: licence copy. The card says deployments must adhere to the Gemma Prohibited Use Policy: https://ai.google.dev/gemma/prohibited_use_policy (URL resolves, checked 2026-10-27).
 - **Qwen3-Reranker-0.6B** (`Qwen/Qwen3-Reranker-0.6B` at `e61197ed`, memory-search reranker, BF16 as published). Licence: Apache-2.0, Copyright 2024 Alibaba Cloud (model card label; the text is the LICENSE of its base model `Qwen/Qwen3-0.6B-Base`). Text: `licenses/Qwen3-Reranker-Apache-2.0.txt`. Heimdall downloads it from Hugging Face at first run; it is not bundled. Obligation: licence copy; show the licence and copyright in the download flow.
-- **Qwen3.8 27B UD-Q4_K_M GGUF** (`unsloth/Qwen3.8-27B-GGUF`, quantised from `Qwen/Qwen3.8-27B`). Licence: Apache-2.0, Copyright 2026 Alibaba Cloud. Text: `licenses/Qwen3.8-Apache-2.0.txt`. Heimdall downloads this model through Splash; it is not bundled. Obligation: show the licence and copyright in the download flow.
 
 ## Vendored source
 
@@ -55,16 +51,9 @@ Obligation keys: **attribution** (credit in NOTICE), **notice kept** (copyright 
 - Copyleft options: none in the app's shipping set. `mach-sys` (GPL-3.0 OR Apache-2.0) is in the Decider engine (`crates/decide/engine-v5/Cargo.lock`) and is used under Apache-2.0. `attohttpc` and `self_cell` come only from the personal iroh stack.
 - Obligation: MIT, BSD and ISC crates need their copyright notice shipped with the app. Apache-2.0 crates need their licence and any NOTICE. Only one registry crate has a NOTICE file (cfg_aliases, MIT). A generated per-crate notice bundle does not exist yet. See Open items.
 
-## npm packages (summary)
-
-- `crates/agent/runtime/package-lock.json`: 121 locked packages, all production (no dev or optional). The root package is `heimdall-pi-runtime` 1.0.0 (private).
-- Declared licences: MIT 59, Apache-2.0 38, BSD-3-Clause 13, ISC 7, BlueOak-1.0.0 2, Unlicense 1, 0BSD 1.
-- All 121 tarballs were downloaded from the lockfile URLs and matched their sha512 integrity. None contains a NOTICE file.
-- Apache-2.0 packages (38 lock entries; obligation: `licenses/Apache-2.0.txt`, licence copy): `@aws-sdk/*` (21 entries, including two nested `@smithy/node-http-handler` copies), `@smithy/*` (6 top-level), `@aws/lambda-invoke-store`, `@google/genai`, `@silvia-odwyer/photon-node`, `ecdsa-sig-formatter`, `gaxios`, `gcp-metadata`, `google-auth-library`, `google-logging-utils`, `grok-mermaid`, `long`, `openai`.
-- MIT, BSD, ISC and other packages: obligation is notice kept. Per-package notices are not yet copied into the app. See Open items.
-
 ## Not in the public build
 
+- Removed in 0.2.0, when T3 Code replaced the built-in agent and the local language engine: Node.js 26.8.1, the Pi agent packages 1.4.0 and their 121 npm dependencies (`crates/agent/runtime/package-lock.json`, kept in source for the personal edition), and the Splash native inference engine 1.4.1 with the Qwen3.8 27B model it downloaded. Their licence texts stay in `licenses/`.
 - Drama 3 model and runtime, and Supertonic 3 assets: personal edition only (`scripts/bundle_models.py`, `scripts/check_public_bundle.py`).
 - Smart Turn `owner-turn` variant: personal only.
 - iroh peer-to-peer stack (`friends` crate): personal only.
@@ -76,10 +65,11 @@ Obligation keys: **attribution** (credit in NOTICE), **notice kept** (copyright 
 
 - **Wake cue**: the app plays macOS's system sound `Tink` by name (`NSSound.soundNamed`, `crates/app/src/bridge/speech_policy.rs`). No audio file is shipped and none appears in git history. Apple's system sound terms are not read.
 - **Provider marks** (Anthropic, OpenAI/ChatGPT, OpenCode) shown in `crates/ui/assets/providers/`: third-party trademarks. No licence or permission is recorded in the repo. Kept as they are.
+- **Provider marks added 4 Dec 2026** (xAI's Grok, Google's Gemini, Google Antigravity) in the same folder: third-party trademarks, sources and the brand terms read so far in `crates/ui/assets/providers/SOURCES.md`. Open: xAI's terms were not read first-hand, Google's point to written approval for its logos.
 
 ## Open items
 
-- **Decider**: the public alpha bundles Decider V6 in 8-bit only; its LFM terms (licence copy, notice, USD 10M revenue threshold) pass on to anyone using it commercially.
-- **Decider training data**: described on the model card at https://huggingface.co/Toby-NoSkillSon/heimdall-d1-v6.
-- **Per-package notices for Rust crates and npm packages**: not generated. A build step should produce the full bundle from the lockfiles.
-- **Unverified**: ONNX Runtime version; mlx C++ version inside mlx-swift 0.32.3; which Swift packages are linked into the worker; the parakeet.cpp licence stated in the NeMo tree; the full Node.js bundled-dependency texts beyond what is in `licenses/`.
+- **Decider**: the public app downloads Decider V8 at 4 bits (Decider V6 at 8 and 16 bits) at Setup; their LFM terms (licence copy, notice, USD 10M revenue threshold) pass on to anyone using it commercially.
+- **Decider training data**: described on the model cards at https://huggingface.co/Toby-NoSkillSon/heimdall-d1-v8 and https://huggingface.co/Toby-NoSkillSon/heimdall-d1-v6.
+- **Per-package notices for Rust crates**: not generated. A build step should produce the full bundle from the lockfiles.
+- **Unverified**: ONNX Runtime version; mlx C++ version inside mlx-swift 0.32.3; which Swift packages are linked into the worker; the parakeet.cpp licence stated in the NeMo tree.

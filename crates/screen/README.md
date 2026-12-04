@@ -21,6 +21,10 @@ Behaviour, limits and procedures: [docs/screen.md](../../docs/screen.md).
 - `src/commands.rs`: `SCREEN_PHRASES`, `PhraseMatcher`, `PhraseMatch`, `set_name_words`, `Shot`, `ShotKind`,
   `Action`, `ScreenActionEvent`; `TimedWord` from `listen::Word` behind feature `listen-adapter`.
 - `src/lib.rs`: `Still`, `EXCLUDED_WINDOW_TITLES`, `is_excluded_window`.
+- `src/input.rs`: Seeing's input journal, platform-free: `Journaler` (pointer `Coalescer` at most ten a second, scroll
+  sums, clicks with their target, active-window changes, batches), `run` (the journal thread's loop), `Probe`.
+- `src/input_mac.rs`: `InputJournal` (started by `ScreenCapture::start_recording`, stopped on drop), the mouse-only
+  NSEvent monitors (`MOUSE_ONLY`), the active-app observer and `MacProbe` (CGWindowList lookups).
 - `src/bin/heimdall-screen-probe.rs`: cost probe for a build that already holds Screen Recording.
 - `examples/island_exclusion.rs`: checks that Heimdall's own windows stay out of its captures.
 

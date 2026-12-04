@@ -11,6 +11,36 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("timeline") => return heimdall_archive::event_timeline::cli(&args[1..]),
+        // Incoming images' OCR and captions (bug note 2026-11-26T02-52-21, image_text.rs). `caption` is the night
+        // batch: it runs PROGRAM ARGS... IMAGE_PATH per image (a local vision model) until LIMIT images or MINUTES.
+        Some("image-text") => return image_text_cli(&args[1..]),
+        // Seeing's input journal by wall-clock range, one JSON record a line (the training export reads it).
+        Some("input") => {
+            ensure!((4..=5).contains(&args.len()), "input ARCHIVE_ROOT FROM_WALL_NS TO_WALL_NS [pointer,click,scroll,window]");
+            let root = Path::new(&args[1]);
+            let (from, to): (u64, u64) = (args[2].parse().context("FROM_WALL_NS")?, args[3].parse().context("TO_WALL_NS")?);
+            let kinds: Vec<&str> = args.get(4).map(|k| k.split(',').filter(|k| !k.is_empty()).collect()).unwrap_or_default();
+            let db = store::read_index(root)?;
+            use std::io::Write;
+            let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+            for record in heimdall_archive::input::range(&db, from, to, &kinds)? {
+                writeln!(out, "{}", serde_json::to_string(&record)?)?;
+            }
+            out.flush()?;
+            return Ok(());
+        }
+        // Seeing's gaze track by wall-clock range: samples, gaps, calibration clicks and face counts, one JSON line each.
+        Some("gaze") => {
+            ensure!(args.len() == 4, "gaze ARCHIVE_ROOT FROM_WALL_NS TO_WALL_NS");
+            let root = Path::new(&args[1]);
+            let (from, to): (u64, u64) = (args[2].parse().context("FROM_WALL_NS")?, args[3].parse().context("TO_WALL_NS")?);
+            let db = store::read_index(root)?;
+            use std::io::Write;
+            let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+            heimdall_archive::gaze::dump(&db, from, to, &mut out)?;
+            out.flush()?;
+            return Ok(());
+        }
         Some("embedding-fixtures") => {
             ensure!(args.len()==4,"embedding-fixtures LAB_ARCHIVE_ROOT OUTPUT_DIR ITEMS_PER_KIND_ROLE");
             let root=Path::new(&args[1]).canonicalize()?;
@@ -421,5 +451,49 @@ fn audio_cost(root: &Path, from: i64, to: i64) -> Result<()> {
         println!("{}", serde_json::json!({"kind":kind,"class":if *low {"non-speech"} else {"speech"},"seconds":t[0],"old_bytes":t[1],"native_bytes":t[2],"shipped_bytes":t[3],"identical_stereo_seconds":t[4]}));
     }
     println!("{}", serde_json::json!({"cpu_seconds":started.elapsed().as_secs_f64()}));
+    Ok(())
+}
+
+fn image_text_cli(args: &[String]) -> Result<()> {
+    use heimdall_archive::image_text;
+    const USAGE: &str = "image-text ARCHIVE_ROOT status | ocr [LIMIT] | caption LIMIT MINUTES MODEL_NAME PROGRAM [ARGS...] | search WORDS...";
+    ensure!(args.len() >= 2, "{USAGE}");
+    let root = Path::new(&args[0]);
+    ensure!(store::exists(root), "no archive at {}", root.display());
+    match args[1].as_str() {
+        "status" => {
+            let db = store::read_index(root)?;
+            let n = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0));
+            println!("{}", serde_json::json!({
+                "incoming": n("SELECT count(*) FROM image_text")?,
+                "ocr_waiting": n("SELECT count(*) FROM image_text WHERE ocr_wall_ns IS NULL")?,
+                "ocr_failed": n("SELECT count(*) FROM image_text WHERE ocr_error IS NOT NULL")?,
+                "caption_waiting": image_text::caption_todo(&db, 1 << 30)?.len(),
+                "caption_failed_for_good": n(&format!("SELECT count(*) FROM image_text WHERE caption_wall_ns IS NULL AND caption_tries>={}", image_text::CAPTION_TRIES))?,
+            }));
+        }
+        "ocr" => {
+            let limit = args.get(2).map(|l| l.parse()).transpose()?.unwrap_or(1000);
+            let ocr = image_text::platform_ocr().context("no OCR on this platform")?;
+            println!("{}", serde_json::to_string(&image_text::run_ocr(root, ocr.as_ref(), limit)?)?);
+        }
+        "caption" => {
+            ensure!(args.len() >= 6, "{USAGE}");
+            let (limit, minutes): (usize, u64) = (args[2].parse().context("LIMIT")?, args[3].parse().context("MINUTES")?);
+            let captioner = image_text::CommandCaptioner { program: args[5].clone().into(), args: args[6..].to_vec(), model: args[4].clone(), timeout: std::time::Duration::from_secs(300) };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(minutes * 60);
+            let b = image_text::run_captions(root, &captioner, limit, &mut || std::time::Instant::now() < deadline)?;
+            println!("{}", serde_json::to_string(&b)?);
+        }
+        "search" => {
+            ensure!(args.len() >= 3, "{USAGE}");
+            let db = store::read_index(root)?;
+            let words: Vec<String> = args[2..].iter().flat_map(|a| a.split_whitespace().map(str::to_owned)).collect();
+            for h in image_text::search(&db, image_text::Match::Words(&words), None, None, 20)? {
+                println!("{}", serde_json::to_string(&h)?);
+            }
+        }
+        other => anyhow::bail!("unknown image-text command {other}: {USAGE}"),
+    }
     Ok(())
 }

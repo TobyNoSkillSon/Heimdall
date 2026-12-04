@@ -349,6 +349,25 @@ pub fn svg_silhouette(svg: &str, size: f64, color: &NSColor, scale: f64) -> Opti
     b.image()
 }
 
+/// An image file (SVG, PNG, anything NSImage reads) drawn in its own colours, aspect fit into a `px`-pixel square.
+pub fn image_file_fit(path: &Path, px: usize) -> Option<Image> {
+    let img = NSImage::initWithContentsOfFile(NSImage::alloc(), &ns(&path.to_string_lossy()))?;
+    let s = img.size();
+    if s.width <= 0.0 || s.height <= 0.0 {
+        return None;
+    }
+    let b = Bitmap::new(px, px)?;
+    let k = (px as f64 / s.width).min(px as f64 / s.height);
+    let fit = CGRect::new(
+        CGPoint::new(px as f64 / 2.0 - s.width * k / 2.0, px as f64 / 2.0 - s.height * k / 2.0),
+        CGSize::new(s.width * k, s.height * k),
+    );
+    b.with_appkit(false, || {
+        let _: () = unsafe { msg_send![&*img, drawInRect: fit] };
+    });
+    b.image()
+}
+
 use objc2::AllocAnyThread;
 
 #[link(name = "CoreGraphics", kind = "framework")]

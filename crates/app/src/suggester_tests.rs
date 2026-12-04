@@ -189,7 +189,7 @@ fn the_handoff_carries_the_suggestion_the_pick_and_the_talk() {
     assert!(text.contains("[10:02 Sam] the CAD file"));
     assert!(!text.contains("do not speak"), "no call, no call line");
     let during = handoff(&s, &pick, NOW, true, "");
-    assert!(during.contains("The user is on a call: answer as usual; speech waits for a pause in the others' talk unless it matters now."));
+    assert!(during.contains("The user is on a call: answer as usual; speech is said at once, as off a call."));
     let typed = vec![ui::agent_notice::QuestionAnswer { question_id: "q1".into(), labels: vec![], other: Some("the Dropbox one".into()) }];
     assert!(handoff(&s, &typed, NOW, false, "").contains("(typed: the Dropbox one)"));
 }

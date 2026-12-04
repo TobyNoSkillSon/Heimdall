@@ -104,6 +104,8 @@ struct Epoch {
     width: u32,
     height: u32,
     fps: u32,
+    /// `video::forget_generation` when it began: a forget since then may have closed it (`heimdall_archive::forget`).
+    forgotten: u64,
     #[cfg(target_os = "macos")]
     encoder: Option<video::native::Encoder>,
 }
@@ -438,11 +440,15 @@ impl ScreenBuffer {
             return Ok(());
         }
         let writer = video::Writer::open(&self.session)?;
+        // Read before the epoch's first row: a forget after this makes the next frame start another epoch.
+        let forgotten = self.forget_generation();
         let new = self.epochs.get(&id).is_none_or(|e| {
             ns - e.start >= video::SEGMENT_NS
                 || e.width != frame.width
                 || e.height != frame.height
                 || e.fps != self.config.fps
+                // A forget closed or cut epochs since this one began: start a new one with a keyframe.
+                || e.forgotten != forgotten
         });
         if new {
             if let Some(e) = self.epochs.remove(&id) {
@@ -475,6 +481,7 @@ impl ScreenBuffer {
                         width: frame.width,
                         height: frame.height,
                         fps: self.config.fps,
+                        forgotten,
                         encoder: Some(encoder),
                     },
                 );
@@ -514,6 +521,7 @@ impl ScreenBuffer {
                     width: frame.width,
                     height: frame.height,
                     fps: self.config.fps,
+                    forgotten,
                     #[cfg(target_os = "macos")]
                     encoder: None,
                 },
@@ -523,14 +531,28 @@ impl ScreenBuffer {
         let mut detector = self.detectors.get(&id).cloned().unwrap_or_default();
         let mut observation = detector.observe(ns, frame.width, frame.height, &frame.rgb, context.clone())?;
         if new && observation.is_none() { observation = Some(Observation {context, change: heimdall_archive::timeline::ScreenChange::Unchanged}); }
-        let epoch = self.epochs.get_mut(&id).unwrap();
-        writer.append_screen(epoch.id, &sample, observation.as_ref())?;
+        let (epoch_id, began) = self.epochs.get(&id).map(|e| (e.id, e.forgotten)).unwrap();
+        if let Err(e) = writer.append_screen(epoch_id, &sample, observation.as_ref()) {
+            // A forget closed this epoch between the check above and the write: the frame goes, and the next one
+            // starts a new epoch. Any other failure is the stream's, as before.
+            if began != self.forget_generation() {
+                self.epochs.remove(&id);
+                self.detectors.remove(&id);
+                return Ok(());
+            }
+            return Err(e);
+        }
         self.detectors.insert(id, detector);
+        let epoch = self.epochs.get_mut(&id).unwrap();
         epoch.end = ns + coverage;
         epoch.last = ns;
         self.newest.insert(id, ns);
         self.displays.insert(id, frame.display);
         Ok(())
+    }
+    /// This store's forget generation (`video::forget_generation`).
+    fn forget_generation(&self) -> u64 {
+        store::locate(&self.session).map_or(0, |(root, _)| video::forget_generation(&root))
     }
     /// False while `id`'s epoch waits for a busy archive: its frame is dropped and the stream kept. The wait ends when
     /// the writer has reached the begin it gave up on, or after `ARCHIVE_RETRY` (one more try).
@@ -555,6 +577,13 @@ impl ScreenBuffer {
         Ok(())
     }
     pub(crate) fn repeat_idle(&mut self, id: u32, ns: u64) -> Result<()> {
+        // An epoch a forget closed takes no more coverage; the next changed frame starts a new one.
+        let forgotten = self.forget_generation();
+        if self.epochs.get(&id).is_some_and(|e| e.forgotten != forgotten) {
+            self.epochs.remove(&id);
+            self.detectors.remove(&id);
+            return Ok(());
+        }
         if let Some(e) = self.epochs.get(&id) {
             if ns.saturating_sub(e.start) >= video::SEGMENT_NS {
                 let prior = e.last;
@@ -896,6 +925,30 @@ mod tests {
             &*b.select(400_000_000, 1_000_000_000).frames[0].rgb,
             &[3; 6]
         );
+    }
+    /// A forget that closes the epoch being recorded (`heimdall_archive::forget`, 17 Nov): an idle callback on it is
+    /// dropped, the next frame begins a new epoch, and nothing fails (a failure would restart the stream).
+    #[test]
+    fn a_forget_closing_the_open_epoch_makes_the_next_frame_begin_a_new_one() {
+        let mut b = ScreenBuffer::new(Default::default()).unwrap();
+        b.push(frame(1, 0, 8)).unwrap();
+        b.push(frame(1, 200_000_000, 9)).unwrap();
+        let (root, name) = store::locate(&b.session).unwrap();
+        // Both frames in the past (the second is stamped 200 ms after the epoch's wall start): a forget reads an end
+        // after now as now, and a frame after the range would be kept as an epoch of its own.
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let now = heimdall_archive::wall_ns();
+        let request = heimdall_archive::forget::Request::new(now - 60_000_000_000, now + 1, &[], "test").unwrap();
+        let report = heimdall_archive::forget::run(&root, &request, true).unwrap();
+        assert_eq!((report.open_epochs_closed, report.rows("video_samples")), (1, 2), "{report:?}");
+        b.repeat_idle(1, 300_000_000).unwrap();
+        b.push(frame(1, 400_000_000, 10)).unwrap();
+        let db = store::read_index(&root).unwrap();
+        let session = store::find_session(&db, &name).unwrap().unwrap();
+        let segments = video::segments(&root, session).unwrap();
+        assert_eq!(segments.len(), 1, "the forgotten epoch went and a new one began");
+        assert!(!segments[0].closed && segments[0].start_ns == 400_000_000);
+        assert_eq!(b.frame_count(), 1);
     }
     #[test]
     fn idle_coverage_is_durable_without_duplicate_blobs_and_segments_rotate() {

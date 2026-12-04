@@ -285,6 +285,7 @@ mod tests {
         assert!(time_label(now - 30 * 86_400, now).split(' ').count() == 3);
     }
 
+    #[cfg_attr(feature = "public", ignore = "personal edition: bug notes and approval grants are off in public")]
     #[test]
     fn the_tool_files_one_note_per_call_and_the_menu_counts_the_store() {
         let t = tempfile::tempdir().unwrap();

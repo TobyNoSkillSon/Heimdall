@@ -74,6 +74,7 @@ mod tests {
     /// Review 23 Oct, finding 3: an ack waiting out the user's 2.5 s already wants the unit, so it is up when the ack
     /// plays, not after it ended. Echo cancellation switched off (settings `echo_cancel_off`, the shipped default
     /// tonight): never.
+    #[cfg_attr(feature = "public", ignore = "personal edition: acks are Jarvis's recorded lines; public speaks with Phonon only")]
     #[test]
     fn a_waiting_ack_warms_the_unit_unless_echo_cancellation_is_off() {
         use crate::voice_bank::tests::{add_clip, probe, tools, wait_idle};
@@ -81,7 +82,7 @@ mod tests {
         let clip = add_clip(&tools, "on it", 1600);
         let _log = probe(&tools, std::time::Duration::from_millis(1));
         assert!(!super::heimdall_sounding_soon(&tools), "quiet");
-        crate::voice_bank::play_ack_after(&tools, clip, "u1", true, std::time::Duration::from_millis(400), |_| {}).unwrap();
+        crate::voice_bank::play_ack_after(&tools, clip, "u1", true, std::time::Duration::from_millis(400), crate::bridge::speech_gate::record(crate::bridge::speech_gate::Line::Ack), |_| {}).unwrap();
         assert!(tools.voice_bank.ack_waiting() && !tools.voice_bank.line_playing(), "still waiting");
         assert!(super::heimdall_sounding_soon(&tools), "the waiting ack did not ask for the unit");
         tools.speech_policy.set_echo_cancel_off(true);

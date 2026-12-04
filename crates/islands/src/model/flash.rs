@@ -51,6 +51,10 @@ pub fn news(old: Option<&Island>, new: &Island) -> Option<News> {
     if asks_more(old, new) {
         return Some(News::Ask);
     }
+    // The Crew island: crewmates start and finish all day; only one newly failed or waiting on the user is news.
+    if new.preset() == "note" && new.parts().iter().any(|p| super::crew::Crew::parse(p).is_some()) {
+        return super::crew::news(&old.parts(), &new.parts()).map(|failed| if failed { News::Result } else { News::Waiting });
+    }
     let changed = |k: &str| old.raw.get(k) != new.raw.get(k);
     let reply = match new.preset() {
         "viewer" => old.path() != new.path() || changed("updated"),

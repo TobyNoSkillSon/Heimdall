@@ -9,60 +9,39 @@
 //! starting then is not the user's turn (`hold`), and a microphone utterance lying wholly inside that window is archived
 //! only, never a transcript turn, a decision or a wake (pipeline/utterances.rs).
 //!
-//! **Who may talk in a call** (bug note 2026-11-05T02-32-17: speak only in a quiet gap, and stop as soon as anyone
-//! talks, guests included). A voice opening on a call source (`other_voice`) is reported to the app
-//! (`set_call_voice_hook`): a reply waiting to start waits for the gap (`hold::OwnerVoice::other_voice`), and one
-//! audible when the guest's voice has lasted `GUEST_CUT_AFTER` stops (`Tools::guest_talked_over`). Heimdall's own
-//! voice never reaches a call source's tap (it plays on the Mac, the tap carries the call app's output), and the
-//! `GUEST_CUT_AFTER` wait passes a click, a cough or a blip of echo from a guest's open speakers.
-//! **While the user listens to a guest** (`listen_to`, "only you and the listened-to guest can interrupt
-//! me") the cut waits for the speaker tracker instead: only a voice it attributes to a listened guest, or one it has not
-//! named yet, stops Heimdall; other guests and noise only hold a reply waiting to start (bridge/call_interrupt.rs).
-//! Outside listening mode the rule above is unchanged. The user's microphone never takes this path (pipeline/barge_in.rs).
-//! While the user is in a call Heimdall also speaks quieter (`CALL_VOICE_GAIN`, bug note 2026-11-05T00-10-37: "you're
-//! loud").
+//! **Calls hold nothing** (night 1127, bug notes 2026-11-27T13-08-25, 13-10-31, 13-10-42, 13-11-43). While the user
+//! was on a call, Heimdall's notices and replies were held for the call and landed as a burst afterwards. Heimdall now
+//! talks to the user always, even on a call, and the island's Stop is the "shut up"; the behaviour toward the user's
+//! own voice stays exactly as it was, and other people's voices never hold or queue Heimdall's speech. So every line is
+//! said at once on a call, exactly as off it, whatever run it belongs to: nothing waits for a gap in the others' talk
+//! (the 5 Nov `PATIENCE`), nothing is held for after the call (the 20 Oct–14 Nov call hold and its replay), and nothing
+//! is replayed when the call ends.
+//! **Only listened guests interrupt** (night 1130, bug note 2026-11-29T08-17-16, narrowing night 1128's rule that guests
+//! may interrupt): a voice opening on a call source is reported to the app (`set_call_voice_hook`). With nobody
+//! listened to it stops nothing; while the user listens to a guest (`listen_to`, "only you and the listened-to guest can
+//! interrupt me") a voice still open `GUEST_CUT_AFTER` later stops Heimdall only when the speaker tracker attributes it
+//! to a listened guest (bridge/call_interrupt.rs). A cut stops what plays and drops what is queued; nothing of it waits
+//! or replays later (the night 1127 rule stands). Only the user's own microphone turns a line into text (`hold`), in a
+//! call or not. The words show on the island as each sentence plays; the island's Stop is the user's "shut up", and it
+//! drops what is queued, held for their silence or waiting for a retry (`Tools::stop_pressed`).
 //!
-//! **Night 1115 (19:03–19:04, bug note 2026-11-14T11-58-47).** A call no longer makes Heimdall less
-//! reactive: every run his own words woke or steered may speak on a call (`Pipeline::dispatch_pending` sets the address
-//! flag), after a pause in the others' talk (`hold`, `PATIENCE` at most, then over them), or as soon as he pauses when
-//! the agent passes `now` to `speak` (`NEXT_URGENT`). Runs he did not start stay held below unless `now`. A held or
-//! skipped reply makes one soft sound (`held_cue`). Only a live conversation is a call (`call_line`): a named person's
-//! line, or one around his own talk to others; a stream or video in a call app is not.
+//! The call is still detected (`in_conversation`, below): while the user is in a call Heimdall speaks quieter
+//! (`CALL_VOICE_GAIN`, bug note 2026-11-05T00-10-37: "you're loud"), and the decider and the suggester read it.
 //!
-//! **In a conversation.** the user (20 Oct, 23:09): "when I'm talking to someone I don't want you to talk when a worker
-//! updated or whatever, you just ask me a question." the user is in a conversation while the call shows it is live: a call app's
+//! **In a conversation.** the user is in a conversation while the call shows it is live: a call app's
 //! line with words (Discord, Zoom, Slack, Teams, FaceTime: `context_policy::CALL_BUNDLES`, diarized or still waiting
 //! for its speaker) ended at most `CONVERSATION_NS` (45 s) ago, or another participant is talking on a call source now
 //! (its voice is open, `other_voice`). It ends at once with a goodbye in the call or the user's "I'm off the call" / "you
 //! can talk to me now" (`decide::send::{farewell, off_call}`), or his address by name while nobody else on the call
-//! speaks (`nobody_else_since`; bug note 2026-11-12T17-36-58: after "I think I'm gonna go try to figure out something.
-//! So yeah guys." his "Okay, Hanggal, I'm back." was held as call talk), and `CALL_SOURCE_GONE` after the last call source
-//! stops playing (a stalled tap, App Audio switched off or sleep leave only the window). Bug 2026-11-04T17-48-24: the window was the decider's two minutes (`decide::send::CALL_ACTIVE_NS`), so
-//! after Angel's "Sorry, bro, take care. Good luck." at 17:46:29 Heimdall held every reply until 17:48:29 (20 Oct, every
-//! in-call trigger came 0-36 s after a call line, the nearest out-of-call one 157 s after).
-//! Meanwhile no `speak` call and no final reply is played: the text is shown silently on the island, it joins the
-//! decider's conversation like any island line, and a `speak` call's result tells the agent in one line
-//! (`HELD_IN_CONVERSATION`). Speech resumes by itself once no call line has ended for that long. The exception is
-//! The user's own standing rule (prompt, 20 Oct: "Speak only when he clearly addresses you by name with a question that
-//! needs a spoken answer, and then briefly"): a run woken by his microphone line addressing Heimdall by name
-//! (`decide::send::addressed_by_name`) may speak until it settles; so may a run his name woke mid-sentence when d1 read
-//! the line as `send`, and one his ⌃⌘\ key woke (night 1111, pipeline/send_worker.rs, pipeline/hotkeys.rs). Runs woken
-//! by notices, T3 or worker results, scheduled wakes, typed messages, or his words that did not address Heimdall by name
-//! are held.
+//! speaks (`nobody_else_since`; bug note 2026-11-12T17-36-58), and `CALL_SOURCE_GONE` after the last call source
+//! stops playing (a stalled tap, App Audio switched off or sleep leave only the window). Only a live conversation is a
+//! call (`call_line`): a named person's line, or one around his own talk to others; a stream or video in a call app is
+//! not.
 //!
-//! A line held in a call is not lost (47 held lines in 3 days, 46 on 4 Nov, each shown on the island and never heard):
-//! the latest `HELD_LINES` wait, and once the conversation is over (the call window, or a goodbye), the user is quiet,
-//! Speaking is on, Heimdall is silent and the agent on, they are said through the normal path, each once, with no
-//! lead-in (`mcp_actions::Host::replay_held`, checked on every capture event from `Tools::speech_status`). A line is
-//! dropped instead when it is older than `HELD_FOR`, or a newer reply was queued for speech after it. Bug note
-//! 2026-11-05T02-32-37: a voice line minutes late has no point. A held line is shown on the island at once and is said only in the next quiet gap within `HELD_FOR` (a minute); past it,
-//! it stays text only, after the call too (held lines were said 136-472 s late on 4-5 Nov, with `HELD_FOR` 600 s). When the user's own
-//! words reach the agent after a line was held (his wake: a line the decider sent, his name, a typed message, a drop
-//! with his words), he is talking to Heimdall: the newest such line is said as soon as he is quiet, in a call or not
-//! (while nobody else is talking on the call right then), unless a newer reply is queued first, and the older ones are
-//! dropped. A typed message stops what is playing but keeps the held lines for this (`Tools::typed_arrived`) (bug 2026-11-04T17-48-24: three replies were
-//! dropped unheard as he kept asking "Heimdall, hello?"). Every held line was shown on the island when it was held, so
-//! a dropped one is still in front of him. One log line per replay and per drop.
+//! **Held lines** are now only the user's own: a notice run's line they talked over, held for their silence (quiet
+//! hold, lane S), and a line held for the arrival settle. Each is said once they are quiet, within `HELD_FOR` (a minute;
+//! bug note 2026-11-05T02-32-37: a voice line minutes late has no point), at most `HELD_LINES` wait, and Stop drops them
+//! all (`drop_held`). One log line per replay and per drop.
 //!
 //! `ask` cards are never read aloud ("the text to speech by default reads those typed questions, which
 //! is kind of annoying"); they show silently in every mode (mcp_actions.rs).
@@ -71,6 +50,8 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::time::Duration;
+#[cfg(test)]
+use super::speech_gate::cue_allowed;
 
 /// The held-reply cue (`SpeechPolicy::held_cue`): macOS's Pop, unlike the wake's Tink, at the same quarter volume.
 #[cfg_attr(test, allow(dead_code))]
@@ -82,6 +63,11 @@ pub(crate) const HELD_CUE_SOUNDING: Duration = Duration::from_millis(400);
 /// The cue: macOS's Tink, a soft 0.56-second tick, at a quarter of the output volume.
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) const CUE_SOUND: &str = "Tink";
+/// Loki's private mode (loki/): the system sounds of the switch, one each way, unlike every other cue.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) const LOKI_ON_SOUND: &str = "Bottle";
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) const LOKI_OFF_SOUND: &str = "Purr";
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) const CUE_VOLUME: f32 = 0.25;
 /// The cue counts as Heimdall's own sound from its start for this long: Tink's 0.56 s, the output and
@@ -99,15 +85,11 @@ pub(crate) const LIVE_EXCHANGE_NS: u64 = 120_000_000_000;
 pub(crate) const CALL_SOURCE_GONE: Duration = Duration::from_secs(3);
 /// A call source's voice open longer than this without its end proves nothing more (a detector that missed the end).
 pub(crate) const OPEN_VOICE_MAX: Duration = Duration::from_secs(60);
-/// What a `speak` call returns while the user is in a conversation: one line, and what to do instead.
-pub(crate) fn held_in_conversation() -> String {
-    format!("Not spoken: {} is on a call with other people and his words did not start this turn, so it was shown on the island with a soft sound; it is said if he talks to you or the call ends within a minute, unless you reply again first, and otherwise stays as text. If it matters now, say it again with now set to true; when he needs to answer, use `ask` with two to four short options.", agent::identity::user_start())
-}
 /// Heimdall's voice level while the user is in a call (bug note 2026-11-05T00-10-37, the user 00:10: "you're loud"): half the
 /// amplitude, about 6 dB down, under the call's voices instead of over them.
 pub(crate) const CALL_VOICE_GAIN: f32 = 0.5;
 /// A guest's voice on a call source must last this long while Heimdall is audible before it stops him: past a click,
-/// a cough or a blip of echo, well inside "stop as soon as anyone talks" (bug note 2026-11-05T02-32-17).
+/// a cough or a blip of echo (bug note 2026-11-05T02-32-17; restored night 1128).
 pub(crate) const GUEST_CUT_AFTER: Duration = Duration::from_millis(400);
 /// What the app does when a voice opens (`Some(start)`) or ends (`None`) on call source `source` (`set_call_voice_hook`).
 pub(crate) type CallVoiceHook = Arc<dyn Fn(&str, Option<u64>) + Send + Sync>;
@@ -116,28 +98,185 @@ pub(crate) type CallVoiceHook = Arc<dyn Fn(&str, Option<u64>) + Send + Sync>;
 /// listening", "don't listen", "nie słuchaj"), followed within a few words by the target's name ("listen to Vim and
 /// angel sister"), or at once by him, her or them ("listen to him", "posłuchaj go"). A "not" or "but" ends the list
 /// ("listen to Vim, not Dave").
-pub(crate) fn asks_to_listen(words: &str, target: &str) -> bool {
+pub(crate) fn asks_to_listen(words: &str, target: &str) -> bool { listen_ask(words, target, &[]) == ListenAsk::Yes }
+
+// ---- night1203 persona-listen ----
+/// Bug note 2026-12-02T14-16-47: the user said "listen to Morgen" for the speaker "Morgan" and "Listen to Danon" for
+/// "Danan", and both were refused, so he had to say it again ("stop with this safety shit… don't ask me anymore"). A
+/// spoken name now counts as the speaker label it sounds like when it is clearly the closest of the call's speakers;
+/// when two speakers are about as close, Heimdall asks him which one.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ListenAsk {
+    No,
+    Yes,
+    /// His words named someone who sounds like more than one of the call's speakers: these, closest first.
+    Unclear(Vec<String>),
+}
+
+/// The least similarity (0 to 1) for a spoken name to stand for a speaker label it does not spell.
+const NAME_SIMILAR: f32 = 0.75;
+/// How much closer the best speaker must be than the next one for the spoken name to be his.
+const NAME_MARGIN: f32 = 0.15;
+
+fn levenshtein(a: &[char], b: &[char]) -> usize {
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.iter().enumerate() {
+        let mut diag = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let up = row[j + 1];
+            row[j + 1] = (up + 1).min(row[j] + 1).min(diag + usize::from(ca != cb));
+            diag = up;
+        }
+    }
+    row[b.len()]
+}
+
+fn similar(a: &str, b: &str) -> f32 {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let longest = a.len().max(b.len());
+    if longest == 0 { return 0.0 }
+    1.0 - levenshtein(&a, &b) as f32 / longest as f32
+}
+
+/// A name as it sounds: Polish letters plain, a final "er"/"re" as the "a" a non-rhotic speaker or a transcript
+/// gives it ("Morgan", "Morgen"), sound-alike consonants together, every vowel one sound, no doubled letters.
+pub(crate) fn sound_key(name: &str) -> String {
+    let plain: String = name.to_lowercase().chars().filter_map(|c| Some(match c {
+        'ą' => 'a', 'ć' => 'c', 'ę' => 'e', 'ł' => 'l', 'ń' => 'n', 'ó' => 'o', 'ś' | 'ź' | 'ż' => 's',
+        c if c.is_alphanumeric() => c,
+        _ => return None,
+    })).collect();
+    let plain = plain.replace("ph", "f").replace("ck", "k").replace("th", "t").replace("sch", "s").replace("sz", "s").replace("cz", "c");
+    let plain = match plain.strip_suffix("er").or_else(|| plain.strip_suffix("re")).or_else(|| plain.strip_suffix("ah")) {
+        Some(stem) if stem.chars().count() >= 2 => format!("{stem}a"),
+        _ => plain,
+    };
+    let mut key = String::new();
+    for c in plain.chars() {
+        let c = match c { 'a' | 'e' | 'i' | 'o' | 'u' | 'y' => 'a', 'c' | 'k' | 'q' | 'g' => 'k', 'z' => 's', 'w' => 'v', 'd' => 't', 'b' => 'p', c => c };
+        if !key.ends_with(c) { key.push(c) }
+    }
+    key
+}
+
+/// How close the spoken words are to a name, 0 to 1: the spelling's similarity, or the sound's when it is closer
+/// (the same sound counts as 0.9, never as an exact spelling).
+fn name_closeness(spoken: &str, name: &str) -> f32 {
+    let (spoken, name) = (spoken.to_lowercase(), name.to_lowercase());
+    if spoken == name { return 1.0 }
+    let (ks, kn) = (sound_key(&spoken), sound_key(&name));
+    let sound = if ks == kn { 0.9 } else { similar(&ks, &kn) * 0.9 };
+    similar(&spoken, &name).max(sound)
+}
+
+/// Words that never stand for a misheard name (review 1203 #5): fillers around "listen to …", in English and Polish.
+const FILLERS: &[&str] = &[
+    "the", "and", "for", "one", "can", "that", "this", "these", "those", "you", "your", "yours", "her", "him", "his", "them", "they", "she",
+    "now", "right", "just", "please", "then", "again", "also", "too", "only", "with", "what", "who", "while", "here", "there", "all",
+    "second", "seconds", "sec", "minute", "minutes", "moment", "bit", "little", "more", "some", "say", "says", "said", "hear", "talk",
+    "okay", "yes", "not", "but", "out", "let", "lets", "get", "got", "are", "was", "will", "would", "could", "should", "has", "have",
+    "teraz", "tylko", "proszę", "prosze", "chwilę", "chwile", "sekundę", "sekunde", "jeszcze", "też", "tez", "tego", "tej", "ten", "tam",
+    "tutaj", "jak", "czy", "ale", "albo", "się", "sie", "mnie", "nas", "jego", "ich", "nich",
+];
+/// After an exact name, these keep a list of names going ("listen to Vim and Morgen").
+const LIST_GOES_ON: &[&str] = &["and", "plus", "also", "i", "oraz"];
+fn filler(word: &str) -> bool { word.chars().count() < 3 || FILLERS.contains(&word) }
+fn name_tokens(name: &str) -> Vec<String> {
+    name.split(|c: char| !c.is_alphanumeric()).filter(|t| !t.is_empty()).map(str::to_lowercase).collect()
+}
+
+/// Whose a spoken name is, from its closeness to the target (`mine`, at least `NAME_SIMILAR`) and to the call's other
+/// speakers.
+#[derive(Clone, Debug, PartialEq)]
+enum Settle {
+    /// The target's: no other speaker within `NAME_MARGIN` of it.
+    Mine,
+    /// Another speaker's: at least `NAME_MARGIN` closer than the target.
+    Theirs,
+    /// A near tie: the target and the speakers within `NAME_MARGIN`, closest first.
+    Ask(Vec<String>),
+}
+/// Review 1203 #5: a rival counts by the margin alone. The first version left out rivals under `NAME_SIMILAR`, so a
+/// 0.75 match against a 0.72 one took the 0.75 without asking.
+fn settle(target: &str, mine: f32, rivals: &[(f32, &str)]) -> Settle {
+    if rivals.iter().any(|(c, _)| *c >= mine + NAME_MARGIN) { return Settle::Theirs }
+    let mut close: Vec<(f32, &str)> = rivals.iter().copied().filter(|(c, _)| *c > mine - NAME_MARGIN).collect();
+    if close.is_empty() { return Settle::Mine }
+    close.push((mine, target));
+    close.sort_by(|a, b| b.0.total_cmp(&a.0));
+    Settle::Ask(close.into_iter().map(|(_, n)| n.to_owned()).collect())
+}
+
+/// The user's `words` ask Heimdall to listen to `target`, with the spoken name matched against `speakers` (the call's
+/// current speaker labels; `target` is always one of them): `asks_to_listen`'s rule, and a name he said that is not
+/// `target`'s spelling counts when it sounds like `target` and clearly like no other speaker there. With no speakers
+/// known, only the exact name counts.
+pub(crate) fn listen_ask(words: &str, target: &str, speakers: &[String]) -> ListenAsk {
+// ---- end night1203 persona-listen ----
     const NOT: &[&str] = &["stop", "don", "dont", "t", "not", "never", "quit", "no", "nie"];
     const PRONOUNS: &[&str] = &["him", "her", "them", "jego", "go", "ją", "nią", "nia", "ich", "nich"];
     const ENDS: &[&str] = &["not", "nie", "but", "ale", "except", "oprócz"];
+    const POINTERS: &[&str] = &["this", "that", "tego", "tej", "tę", "te"];
+    const PEOPLE: &[&str] = &["guy", "man", "woman", "lady", "girl", "boy", "person", "dude", "gentleman", "pana", "pani", "gościa", "goscia", "faceta", "chłopaka", "chlopaka", "dziewczyny", "osoby", "kobiety"];
     let tokens: Vec<String> = words.split(|c: char| !c.is_alphanumeric()).filter(|t| !t.is_empty()).map(str::to_lowercase).collect();
     let name: Vec<String> = target.split(|c: char| !c.is_alphanumeric()).filter(|t| !t.is_empty()).map(str::to_lowercase).collect();
     let listen = |t: &str| t.starts_with("listen") || ["słuchaj", "sluchaj", "posłuchaj", "posluchaj", "słuchać", "sluchac"].iter().any(|k| t.starts_with(k));
-    tokens.iter().enumerate().any(|(i, t)| {
+    // ---- night1203 persona-listen ---- the other speakers a spoken name could be (never the target twice).
+    let others: Vec<&str> = speakers.iter().map(String::as_str).filter(|s| !s.trim().eq_ignore_ascii_case(target.trim())).collect();
+    let mut unclear: Option<Vec<String>> = None;
+    for (i, t) in tokens.iter().enumerate() {
         if !listen(t) || tokens[i.saturating_sub(2)..i].iter().any(|p| NOT.contains(&p.as_str())) {
-            return false;
+            continue;
         }
         let after: Vec<&str> = tokens[i + 1..].iter().map(String::as_str).take_while(|w| !ENDS.contains(w)).take(8).collect();
         let first = after.iter().copied().find(|w| !matches!(*w, "to" | "also" | "too" | "do"));
         let named = !name.is_empty() && after.windows(name.len()).any(|w| w.iter().zip(&name).all(|(a, b)| *a == b.as_str()));
-        named || first.is_some_and(|w| PRONOUNS.contains(&w))
-    })
+        // "Listen to this guy" (a person in the room, pipeline/room_voice.rs): a pointer and a person.
+        let pointed = first.is_some_and(|w| POINTERS.contains(&w))
+            && after.iter().skip_while(|w| !POINTERS.contains(w)).nth(1).is_some_and(|w| PEOPLE.contains(w));
+        if named || pointed || first.is_some_and(|w| PRONOUNS.contains(&w)) {
+            return ListenAsk::Yes;
+        }
+        // ---- night1203 persona-listen ---- a misheard name: the spoken words as long as the target's name, each
+        // window of them, in the order he said them. Review 1203 #5: filler words ("one", "can", "the", "that") and
+        // words under three letters never stand for a name, and an exact name of another speaker ends the search there
+        // ("listen to Morgan for one second" is Morgan's, never a guest's whom "one" sounds like), unless a list goes
+        // on after it ("listen to Vim and Morgen").
+        // No call speakers known: only the exact name counts, since nothing says no one else sounds like it.
+        if name.is_empty() || speakers.is_empty() { continue }
+        let exact: Vec<Vec<String>> = others.iter().map(|o| name_tokens(o)).filter(|n| !n.is_empty()).collect();
+        let mut p = 0;
+        while p < after.len() {
+            let theirs = exact.iter().filter(|n| after[p..].len() >= n.len() && after[p..p + n.len()].iter().zip(n.iter()).all(|(a, b)| *a == b.as_str())).map(Vec::len).max();
+            if let Some(len) = theirs {
+                p += len;
+                if after.get(p).is_some_and(|w| LIST_GOES_ON.contains(w)) { p += 1; continue }
+                break;
+            }
+            let Some(w) = after.get(p..p + name.len()) else { break };
+            p += 1;
+            if w.iter().any(|t| filler(t)) { continue }
+            let spoken = w.join(" ");
+            let mine = name_closeness(&spoken, target);
+            if mine < NAME_SIMILAR { continue }
+            let rivals: Vec<(f32, &str)> = others.iter().map(|o| (name_closeness(&spoken, o), *o)).collect();
+            match settle(target.trim(), mine, &rivals) {
+                Settle::Mine => return ListenAsk::Yes,
+                Settle::Theirs => continue,
+                Settle::Ask(names) => { unclear.get_or_insert(names); }
+            }
+        }
+    }
+    unclear.map_or(ListenAsk::No, ListenAsk::Unclear)
 }
 
 /// Plays the cue. Production: Tink through AppKit on the main queue; tests count instead and never play.
 pub(crate) type CuePlayer = Arc<dyn Fn() + Send + Sync>;
 
 pub(crate) struct SpeechPolicy {
+    // ---- night1130 speech-gate ---- the wake sound's plays and skips and held lines' drops are journalled there.
+    journal: Option<Arc<super::speech_gate::Journal>>,
     /// Settings `wake_sound`.
     cue_on: AtomicBool,
     /// Settings `speak_replies` (`cue_allowed`).
@@ -149,6 +288,9 @@ pub(crate) struct SpeechPolicy {
     /// test reads the run's state before the dry-run agent ends it. (held, a settle arrived meanwhile)
     #[cfg(test)]
     test_settle_hold: Mutex<(bool, bool)>,
+    /// Tests: the mode switch cues played (`mode_cue`), true for Loki on air.
+    #[cfg(test)]
+    pub(crate) test_mode_cues: Mutex<Vec<bool>>,
     /// Host clock of the last cue's start (0: none): its play request, then the moment it actually started playing
     /// (the main queue may run it later; `cue_started`).
     cue_at_ns: Arc<AtomicU64>,
@@ -213,6 +355,14 @@ pub(crate) struct SpeechPolicy {
     /// Quiet-held lines dropped unsaid (stale), to tell the agent once (`take_unsaid`).
     unsaid: Mutex<Vec<String>>,
     // ---- end quiet hold ----
+    // ---- arrival settle (night 1116): news waits a moment after he gets home ----
+    /// Host clock of the latest arrival-home notice (0: none since start; `arrived`).
+    arrived_ns: AtomicU64,
+    /// Host clock of the end of the user's latest own speech on a microphone (0: none; `owner_spoke`).
+    owner_spoke_ns: AtomicU64,
+    /// Arrival-held lines that went stale before they were ever shown: shown now (`take_unshown`).
+    unshown: Mutex<Vec<String>>,
+    // ---- end arrival settle ----
 }
 /// A reply held because the user was in a conversation, kept to be said once it is over.
 #[derive(Clone)]
@@ -228,6 +378,11 @@ pub(crate) struct HeldLine {
     /// Held because the user was talking when a notice's reply would have played, not because of a conversation
     /// (`hold_quiet`): said once he is quiet, never superseded by a newer reply, taken into his wake's note.
     pub(crate) quiet: bool,
+    /// Held after an arrival home (`hold_arrival`): not due before this host clock unless the user speaks first (0: due
+    /// now). Its `HELD_FOR` counts from when it became due, not from when it was held.
+    pub(crate) not_before: u64,
+    /// Held after an arrival home and never shown on the island: shown if it goes stale unsaid.
+    pub(crate) arrival: bool,
 }
 /// A held line `due_held` gives back to say now. `addressed`: the user's words reached the agent after it was held, so it is
 /// said even in a conversation.
@@ -257,6 +412,30 @@ pub(crate) struct NoticeJob {
     /// A replayed quiet-held line: when it was first held (its `HELD_FOR` counts from then).
     pub(crate) first_held: Option<u64>,
 }
+// ---- arrival settle (night 1116) ----
+// The arrival-home notice: slightly slower unless it is absolutely urgent. The notice still wakes the agent at once (lights and other actions happen then), but the lines of a run no
+// words of his woke (the arrival's own reply, a task result meanwhile) wait `ARRIVAL_SETTLE` after the arrival, or
+// until he speaks: his voice on a microphone ending (said once he is quiet, `hold::QUIET_AFTER`), or his words reaching
+// the agent (they join that wake's note, as quiet-held lines do, so one answer covers both). The agent's `now` (the
+// `speak` tool's urgent flag, `NEXT_URGENT`) goes at once. A waiting line then obeys every other hold (a call, Speaking,
+// Agent off) and is said within `HELD_FOR` of becoming due, or shown as text and the agent told.
+/// How long after an arrival home a notice run's lines wait for the user to settle in (his "a minute or two").
+pub(crate) const ARRIVAL_SETTLE: Duration = Duration::from_secs(90);
+/// What a `speak` call returns when its line waits for the arrival settle.
+pub(crate) fn held_for_arrival(wait_s: u64) -> String {
+    format!("Not spoken yet: {user} just got home, so it waits about {wait_s} s, or until he speaks, and is then said (if he talks to you first it comes back in that turn's note, so answer both at once). If it is urgent, say it again with now set to true.", user = agent::identity::user_start())
+}
+/// The note for arrival-held lines his words reached first (`Tools::drop_held_speech`): never said or shown, so the
+/// agent says them now, with its answer to his words (the `speak` reply said "answer both at once").
+pub(crate) fn arrival_note(lines: &[String]) -> String {
+    format!("This was never said or shown: it waited because {user} had just got home, and his words came first. Tell it to him now, answering both at once: {}", lines.join(" "), user = agent::identity::user())
+}
+/// The note for arrival-held lines dropped unsaid (stale, speech stopped, more than four held, Agent or Heimdall off
+/// since): now shown as text on the island (`mcp_actions::Host::replay_held`).
+pub(crate) fn arrival_dropped_note(lines: &[String]) -> String {
+    format!("This was not said: it waited because {user} had just got home, and it could not be said in time (speech was stopped, he was busy, or speech or the agent was off), so it is now shown as text on the island. Do not repeat it aloud unless it still matters when he next talks to you: {}", lines.join(" "), user = agent::identity::user())
+}
+// ---- end arrival settle ----
 /// His address by name ends the call only when no call line ended this long before his line began (review: in a live
 /// call he asks Heimdall something in a short lull, and the call must stay on; on 12 Nov he had signed off with three
 /// lines of his own, about 10 s, before "Okay, Hanggal, I'm back.").
@@ -312,10 +491,11 @@ impl Default for SpeechPolicy {
         let player = Mutex::new(default_player(cue_at_ns.clone()));
         // Its own clock: the held cue never opens the wake cue's window, in which a voice is not the user's turn.
         let held_player = Mutex::new(default_held_player(Arc::new(AtomicU64::new(0))));
-        Self { held_player, held_cue_ns: AtomicU64::new(0), unlive_line_ns: AtomicU64::new(0), owner_others_ns: AtomicU64::new(0), cue_on: AtomicBool::new(true), speaking_on: AtomicBool::new(true), #[cfg(test)] test_bluetooth: AtomicBool::new(false), #[cfg(test)] test_settle_hold: Default::default(), cue_at_ns, player, other_line_ns: AtomicU64::new(0), owner_call_line_ns: AtomicU64::new(0), other_voice: Default::default(), call_gone_ns: AtomicU64::new(0), farewell_ns: AtomicU64::new(0), addressed: Default::default(), call_voice_hook: Default::default(), listening_guests: AtomicBool::new(false), voice_who: Default::default(), own: Default::default(),
+        Self { journal: None, held_player, held_cue_ns: AtomicU64::new(0), unlive_line_ns: AtomicU64::new(0), owner_others_ns: AtomicU64::new(0), cue_on: AtomicBool::new(true), speaking_on: AtomicBool::new(true), #[cfg(test)] test_bluetooth: AtomicBool::new(false), #[cfg(test)] test_settle_hold: Default::default(), #[cfg(test)] test_mode_cues: Default::default(), cue_at_ns, player, other_line_ns: AtomicU64::new(0), owner_call_line_ns: AtomicU64::new(0), other_voice: Default::default(), call_gone_ns: AtomicU64::new(0), farewell_ns: AtomicU64::new(0), addressed: Default::default(), call_voice_hook: Default::default(), listening_guests: AtomicBool::new(false), voice_who: Default::default(), own: Default::default(),
             played: Default::default(), echo_cancel_until: AtomicU64::new(0), echo_cancel_off: AtomicBool::new(false), run_voices: Default::default(),
             held: Default::default(), reply_queued_ns: AtomicU64::new(0), owner_words_ns: AtomicU64::new(0),
-            notice_jobs: Default::default(), unsaid: Default::default() }
+            notice_jobs: Default::default(), unsaid: Default::default(),
+            arrived_ns: AtomicU64::new(0), owner_spoke_ns: AtomicU64::new(0), unshown: Default::default() }
     }
 }
 impl SpeechPolicy {
@@ -329,26 +509,69 @@ impl SpeechPolicy {
     pub(crate) fn set_speaking(&self, on: bool) {
         self.speaking_on.store(on, Ordering::Release);
     }
+    /// Loki came on air (`true`) or went off it: a short sound of its own, every time, both ways (the switch is never
+    /// silent). It opens the cue's window like the wake sound, so the microphone hearing it is no turn of the user's.
+    pub(crate) fn mode_cue(&self, private: bool) {
+        #[cfg(test)]
+        self.test_mode_cues.lock().unwrap().push(private);
+        #[cfg(not(test))]
+        play_sound(if private { LOKI_ON_SOUND } else { LOKI_OFF_SOUND }, self.cue_at_ns.clone());
+    }
     /// A spoken wake went to the agent: the cue plays now (when Wake Sound is on) and its window opens.
     pub(crate) fn wake_sent(&self, now_ns: u64) -> bool {
         // A phone turn (or the phone route) owns Heimdall's output: the ring is not played on the Mac (bug note
         // 2026-11-08T03-36-42); the phone shows its own arrival.
         if crate::remote::phone_owns_output() {
+            self.wake_skipped("phone_owns_output"); // bug note 2026-11-21T20-13-04: never silent unexplained
             return false;
         }
         #[cfg(not(test))]
         let bluetooth = speak::route::default_output_is_bluetooth();
         #[cfg(test)]
         let bluetooth = self.test_bluetooth.load(Ordering::Acquire);
-        if let Err(reason) = cue_allowed(self.cue_enabled(), bluetooth, self.speaking_on.load(Ordering::Acquire)) {
+        // Whether it plays is the speech gate's rule (bridge/speech_gate.rs `cue_allowed`).
+        if let Err(reason) = super::speech_gate::cue_allowed(self.cue_enabled(), bluetooth, self.speaking_on.load(Ordering::Acquire)) {
             if reason != "wake_sound_off" { cue_log("skipped", reason); }
+            self.journal_wake("skipped", Some(reason));
             return false;
         }
         self.cue_at_ns.store(now_ns.max(1), Ordering::Release);
         let player = self.player.lock().unwrap().clone();
         player();
+        self.journal_wake("played", None);
         true
     }
+    // ---- night1130 speech-gate ----
+    /// The policy with the speech gate's journal (`Tools::new`); `default()` journals nothing (unit tests).
+    pub(crate) fn with_journal(journal: Arc<super::speech_gate::Journal>) -> Self {
+        Self { journal: Some(journal), ..Default::default() }
+    }
+    /// The wake sound played or was skipped, in the one shape (bridge/speech_gate.rs).
+    fn journal_wake(&self, outcome: &str, reason: Option<&str>) {
+        let Some(journal) = &self.journal else { return };
+        let mut record = super::speech_gate::record(super::speech_gate::Line::Wake);
+        record["outcome"] = serde_json::json!(outcome);
+        record["reason"] = serde_json::json!(reason);
+        journal.write("", "", record);
+    }
+    /// A held line dropped unsaid (stale, superseded, Stop, a cap), in the one shape.
+    fn journal_held(&self, text: &str, reason: &str) {
+        let Some(journal) = &self.journal else { return };
+        let mut record = super::speech_gate::record(super::speech_gate::Line::Held);
+        record["outcome"] = serde_json::json!("skipped");
+        record["reason"] = serde_json::json!(reason.trim_start_matches("dropped: "));
+        record["text"] = serde_json::json!(text);
+        journal.write("", "", record);
+    }
+    // ---- end night1130 speech-gate ----
+    // ---- wake sound skipped (bug note 2026-11-21T20-13-04) ----
+    /// A wake's sound that will not play: one "Wake sound: skipped: <reason>" line per wake (with Wake Sound off, none:
+    /// off is off). Not through `cue_log`, whose limit would fold a second wake's different reason into a count.
+    pub(crate) fn wake_skipped(&self, reason: &str) {
+        if self.cue_enabled() { eprintln!("Wake sound: skipped: {reason}"); }
+        self.journal_wake("skipped", Some(if self.cue_enabled() { reason } else { "wake_sound_off" }));
+    }
+    // ---- end wake sound skipped ----
     // ---- held-reply cue (night 1115, bug note 2026-11-14T11-58-47) ----
     /// A reply was shown on the island instead of spoken (held in a call, or skipped while he talked): one soft, distinct
     /// sound (`HELD_CUE_SOUND`) so it never vanishes silently (11:55–11:58: four answers sat on the island unheard and he
@@ -363,7 +586,7 @@ impl SpeechPolicy {
         #[cfg(test)]
         let bluetooth = self.test_bluetooth.load(Ordering::Acquire);
         // Not the Wake Sound switch (review: with it off a held reply would vanish silently); only the Bluetooth rule.
-        if cue_allowed(true, bluetooth, self.speaking_on.load(Ordering::Acquire)).is_err() {
+        if super::speech_gate::cue_allowed(true, bluetooth, self.speaking_on.load(Ordering::Acquire)).is_err() {
             return false;
         }
         let last = self.held_cue_ns.load(Ordering::Acquire);
@@ -570,7 +793,7 @@ impl SpeechPolicy {
             _ => super::call_interrupt::CallVoiceWho::Pending,
         }
     }
-    /// The app's reaction to a voice on a call source: the reply hold and the guest barge-in (bridge/speech.rs).
+    /// The app's reaction to a voice on a call source: the guest barge-in (bridge/speech.rs `install_call_voice_hook`).
     pub(crate) fn set_call_voice_hook(&self, hook: Option<CallVoiceHook>) {
         *self.call_voice_hook.lock().unwrap() = hook;
     }
@@ -619,11 +842,6 @@ impl SpeechPolicy {
             && (back || self.owner_call_line_ns.load(Ordering::Acquire).saturating_add(ADDRESS_GAP_NS) < since_ns)
     }
     // ---- end address ends the call ----
-    /// A call line ended at most `window_ns` before `now_ns` (host clock).
-    pub(crate) fn call_heard_within(&self, now_ns: u64, window_ns: u64) -> bool {
-        let last = self.other_line_ns.load(Ordering::Acquire);
-        last != 0 && now_ns.checked_sub(last).is_some_and(|ago| ago <= window_ns)
-    }
     /// The latest own-sound span (tests).
     #[cfg(test)]
     pub(crate) fn last_own_sound(&self) -> Option<(u64, u64)> {
@@ -714,7 +932,11 @@ impl SpeechPolicy {
     /// woke, never one a guest's words woke or steered; turning it on only when those words ask to listen to
     /// `target` by name or as him, her or them ("listen to Vim", "posłuchaj go"), not to stop. Turning it off, and
     /// joining another voice to a listened guest (`target` None), need only his wake. The error is the tool's answer.
-    pub(crate) fn listen_change(&self, on: Option<&str>, now_ns: u64) -> Result<(), String> {
+    pub(crate) fn listen_change(&self, on: Option<&str>, now_ns: u64) -> Result<(), String> { self.listen_change_among(on, &[], now_ns) }
+    // ---- night1203 persona-listen ---- `listen_change` with the call's current speaker labels, so a name he said
+    // that the transcript spelled otherwise ("Morgen" for Morgan) still counts (`listen_ask`); two sound-alike
+    // speakers: the answer asks which one.
+    pub(crate) fn listen_change_among(&self, on: Option<&str>, speakers: &[String], now_ns: u64) -> Result<(), String> {
         let v = self.run_voices.lock().unwrap();
         if v.guest {
             return Err(format!("NOT_ALLOWED: a guest's words woke or steered this turn, so it cannot change who you listen to. Finish this turn; {} can say it again after it.", agent::identity::user_start()));
@@ -724,35 +946,33 @@ impl SpeechPolicy {
             return Err(format!("NOT_ALLOWED: only {}'s own words can change who you listen to, and none woke this turn.", agent::identity::user()));
         }
         if let Some(target) = on {
-            if !fresh.iter().any(|w| asks_to_listen(w, target)) {
+            let asks: Vec<ListenAsk> = fresh.iter().map(|w| listen_ask(w, target, speakers)).collect();
+            if !asks.contains(&ListenAsk::Yes) {
+                if let Some(ListenAsk::Unclear(names)) = asks.iter().find(|a| matches!(a, ListenAsk::Unclear(_))) {
+                    return Err(format!("ASK_WHICH: the name {} said sounds like more than one speaker in this call ({}). Ask him which one he means, in one short question, then call listen_to with that speaker.", agent::identity::user(), names.join(", ")));
+                }
                 return Err(format!("NOT_ALLOWED: {}'s words in this turn did not ask you to listen to them. Act on a guest only when he says so himself (\"listen to Vim\").", agent::identity::user_start()));
             }
         }
         Ok(())
     }
-    /// Speech is held at `now_ns` (host clock): the user is in a conversation and the current run was not woken by him
-    /// addressing Heimdall by name.
-    pub(crate) fn speech_held(&self, now_ns: u64) -> bool {
-        self.in_conversation(now_ns) && !self.addressed.load(Ordering::Acquire)
-    }
-    /// A reply was held at `at_ns` (host clock) because the user is in a conversation: kept to be said once it is over.
-    pub(crate) fn hold_line(&self, text: &str, language: &str, at_ns: u64, permit: &agent::delivery::DeliveryPermit) {
-        let mut held = self.held.lock().unwrap();
-        held.push_back(HeldLine { text: text.into(), language: language.into(), held_ns: at_ns, permit: permit.clone(), turn: crate::remote::phone_turn_id(), quiet: false });
-        while held.len() > HELD_LINES {
-            if let Some(oldest) = held.pop_front() {
-                held_log("dropped: more than four held", at_ns.saturating_sub(oldest.held_ns));
-                crate::chat_history::withdrawn(&oldest.text);
-            }
-        }
-    }
-    /// Stop or the user talking over Heimdall: lines held for after the call are not said. (A typed message keeps them:
-    /// `Tools::stop_speech`.)
+    /// Stop or the user talking over Heimdall: held lines are not said later (night 1127: nothing replays after a Stop).
+    /// (A typed message keeps them: `Tools::stop_speech`.)
+    /// An arrival-held line was never shown, so it is shown as text instead (`take_unshown`), not lost (review n16).
     pub(crate) fn drop_held(&self, reason: &str, now_ns: u64) {
-        for line in self.held.lock().unwrap().drain(..) {
+        let lines: Vec<HeldLine> = self.held.lock().unwrap().drain(..).collect();
+        for line in lines {
             held_log(reason, now_ns.saturating_sub(line.held_ns));
+            self.journal_held(&line.text, reason);
             crate::chat_history::withdrawn(&line.text);
+            if line.arrival { self.unshown.lock().unwrap().push(line.text); }
         }
+    }
+    /// A held line dropped unsaid from a cap: an arrival-held one was never shown, so it is shown and the agent told
+    /// (`take_unshown`); a quiet-held one was shown when held, and the agent learns it stayed text (`take_unsaid`).
+    fn dropped_unsaid(&self, line: HeldLine) {
+        if line.arrival { self.unshown.lock().unwrap().push(line.text); }
+        else if line.quiet { self.unsaid.lock().unwrap().push(line.text); }
     }
     /// A reply was queued for speech at `at_ns`: lines held before it are superseded.
     pub(crate) fn reply_queued(&self, at_ns: u64) {
@@ -761,6 +981,10 @@ impl SpeechPolicy {
     /// Lines are held for after the conversation (one lock, nothing else: checked on every capture event).
     pub(crate) fn has_held(&self) -> bool {
         !self.held.lock().unwrap().is_empty()
+    }
+    /// Arrival-held lines dropped unsaid wait to be shown (`take_unshown`): `replay_held` must run for them too.
+    pub(crate) fn has_unshown(&self) -> bool {
+        !self.unshown.lock().unwrap().is_empty()
     }
     /// The held lines to say now, taken once, oldest first, each with whether the user asked for it (`Due::addressed`).
     /// Stale and superseded lines are dropped first, each with a log line. Of the lines held before the user's latest words
@@ -777,49 +1001,60 @@ impl SpeechPolicy {
         let reply = self.reply_queued_ns.load(Ordering::Acquire);
         let words = self.owner_words_ns.load(Ordering::Acquire);
         let mut held = self.held.lock().unwrap();
+        // Arrival settle: a line that came due (the settle passed, or he spoke after it was held) is from now an ordinary
+        // quiet-held line, its minute counted from when it came due.
+        let spoke = self.owner_spoke_ns.load(Ordering::Acquire).max(words);
+        for line in held.iter_mut().filter(|l| l.not_before != 0) {
+            let due_at = if spoke > line.held_ns { spoke.min(line.not_before) } else { line.not_before };
+            if now_ns >= due_at {
+                held_log("due: the arrival settle is over", now_ns.saturating_sub(line.held_ns));
+                line.held_ns = due_at;
+                line.not_before = 0;
+            }
+        }
         let mut unsaid = vec![];
+        let mut unshown = vec![];
         held.retain(|line| {
             let age = now_ns.saturating_sub(line.held_ns);
-            let reason = if age > HELD_FOR.as_nanos() as u64 { Some("dropped: stale") }
+            let reason = if line.not_before != 0 { if line.permit.check().is_err() { Some("dropped: Agent or Heimdall was off since") } else { None } }
+                else if age > HELD_FOR.as_nanos() as u64 { Some("dropped: stale") }
                 // A quiet-held line is not superseded by a newer reply: the rest of its own reply comes after it.
                 else if !line.quiet && reply > line.held_ns { Some("dropped: a newer reply was spoken") }
                 else if line.permit.check().is_err() { Some("dropped: Agent or Heimdall was off since") }
                 else { None };
             if let Some(reason) = reason {
                 held_log(reason, age);
+                self.journal_held(&line.text, reason);
                 // Never said: the chat panel marks the reply "not heard" (night 1115).
                 crate::chat_history::withdrawn(&line.text);
+                // An arrival-held line was never shown: whatever dropped it (stale, Agent or Heimdall off since), it is
+                // shown now and the agent told (`take_unshown`, review n16).
+                if line.arrival { unshown.push(line.text.clone()); }
                 // The agent believes a quiet-held line was queued for speech: it learns it stayed text (`take_unsaid`).
-                if line.quiet && reason == "dropped: stale" { unsaid.push(line.text.clone()); }
+                else if line.quiet && reason == "dropped: stale" { unsaid.push(line.text.clone()); }
             }
             reason.is_none()
         });
         self.unsaid.lock().unwrap().extend(unsaid);
+        self.unshown.lock().unwrap().extend(unshown);
         // His words came after these held-in-a-conversation lines: only the newest is still worth saying. (Quiet-held
         // lines go into his wake's note instead: `take_quiet`.)
         let asked: Vec<usize> = held.iter().enumerate().filter(|(_, l)| !l.quiet && words > l.held_ns).map(|(i, _)| i).collect();
         for &i in asked.iter().rev().skip(1) {
             if let Some(line) = held.remove(i) {
                 held_log("dropped: a newer held line is said for the user's words", now_ns.saturating_sub(line.held_ns));
+                self.journal_held(&line.text, "dropped: a newer held line is said for the user's words");
                 crate::chat_history::withdrawn(&line.text);
             }
         }
         if held.is_empty() || !may_speak {
             return vec![];
         }
-        if !self.in_conversation(now_ns) {
-            let (due, wait): (Vec<HeldLine>, Vec<HeldLine>) = held.drain(..).partition(|l| quiet_ok || !l.quiet);
-            held.extend(wait);
-            return due.into_iter().map(|line| Due { addressed: !line.quiet && words > line.held_ns, line }).collect();
-        }
-        // Not over the other person: it waits for their voice to end. A quiet-held line waits for the call to end.
-        if self.other_talking(now_ns) {
-            return vec![];
-        }
-        match held.iter().position(|l| !l.quiet && words > l.held_ns) {
-            Some(i) => held.remove(i).map(|line| Due { line, addressed: true }).into_iter().collect(),
-            None => vec![],
-        }
+        // Night 1127: a call holds nothing (bug note 2026-11-27T13-11-43); a line held for his silence or the arrival
+        // settle is said once he is quiet, in a call or not.
+        let (due, wait): (Vec<HeldLine>, Vec<HeldLine>) = held.drain(..).partition(|l| l.not_before == 0 && (quiet_ok || !l.quiet));
+        held.extend(wait);
+        due.into_iter().map(|line| Due { addressed: !line.quiet && words > line.held_ns, line }).collect()
     }
     // ---- quiet hold (lane S, night 1113): a notice's reply waits for the user's silence ----
     /// The current run has no words of the user's in it: a task result, a notice, a T3 completion or a scheduled wake woke
@@ -847,35 +1082,79 @@ impl SpeechPolicy {
     /// within `HELD_FOR` of when it was first due. At most `HELD_LINES` with the conversation's held lines.
     pub(crate) fn hold_quiet(&self, text: &str, job: NoticeJob, now_ns: u64) {
         let mut held = self.held.lock().unwrap();
-        held.push_back(HeldLine { text: text.into(), language: job.language, held_ns: job.first_held.unwrap_or(now_ns), permit: job.permit, turn: None, quiet: true });
+        held.push_back(HeldLine { text: text.into(), language: job.language, held_ns: job.first_held.unwrap_or(now_ns), permit: job.permit, turn: None, quiet: true, not_before: 0, arrival: false });
         // Past the cap the oldest quiet line goes first (a reply to his words held for after a call is kept), and the
         // agent is told it stayed text.
         while held.len() > HELD_LINES {
             let at = held.iter().position(|l| l.quiet).unwrap_or(0);
             if let Some(oldest) = held.remove(at) {
                 held_log("dropped: more than four held", now_ns.saturating_sub(oldest.held_ns));
-                if oldest.quiet { self.unsaid.lock().unwrap().push(oldest.text); }
+                self.journal_held(&oldest.text, "dropped: more than four held");
+                self.dropped_unsaid(oldest);
             }
         }
     }
     /// The user's words reached the agent: the quiet-held lines are not said on their own; they join his wake's note so one
-    /// answer covers both. Taken once, oldest first.
-    pub(crate) fn take_quiet(&self) -> Vec<String> {
+    /// answer covers both. Taken once, oldest first: the lines shown when held, then the
+    /// arrival-held lines, never said or shown (`arrival_note`, review n16).
+    pub(crate) fn take_quiet(&self) -> (Vec<String>, Vec<String>) {
         let mut held = self.held.lock().unwrap();
         let (quiet, rest): (Vec<HeldLine>, Vec<HeldLine>) = held.drain(..).partition(|l| l.quiet);
         held.extend(rest);
-        quiet.into_iter().map(|l| l.text).collect()
+        for line in &quiet { self.journal_held(&line.text, "carried in the user's wake"); }
+        let (arrival, shown): (Vec<HeldLine>, Vec<HeldLine>) = quiet.into_iter().partition(|l| l.arrival);
+        (shown.into_iter().map(|l| l.text).collect(), arrival.into_iter().map(|l| l.text).collect())
     }
     /// Quiet-held lines that went stale unsaid since the last call, for one note to the agent.
     pub(crate) fn take_unsaid(&self) -> Vec<String> {
         std::mem::take(&mut *self.unsaid.lock().unwrap())
     }
     // ---- end quiet hold ----
+    // ---- arrival settle (night 1116) ----
+    /// The arrival-home notice went to the agent at `at_ns` (host clock): its run's lines wait (`arrival_settling`).
+    pub(crate) fn arrived(&self, at_ns: u64) {
+        self.arrived_ns.store(at_ns, Ordering::Release);
+    }
+    /// The user's own speech on a microphone ended at `at_ns` (host clock): an arrival-held line is due once he is quiet.
+    pub(crate) fn owner_spoke(&self, at_ns: u64) {
+        self.owner_spoke_ns.fetch_max(at_ns, Ordering::AcqRel);
+    }
+    /// A notice run's line queued at `now_ns` waits for the arrival settle: within `ARRIVAL_SETTLE` of the latest
+    /// arrival, with neither his voice nor his words since. Returns how long it still waits, or None.
+    pub(crate) fn arrival_settling(&self, now_ns: u64) -> Option<Duration> {
+        let arrived = self.arrived_ns.load(Ordering::Acquire);
+        if arrived == 0 { return None; }
+        let spoke = self.owner_spoke_ns.load(Ordering::Acquire).max(self.owner_words_ns.load(Ordering::Acquire));
+        let until = arrived.saturating_add(ARRIVAL_SETTLE.as_nanos() as u64);
+        (spoke <= arrived && now_ns < until).then(|| Duration::from_nanos(until - now_ns))
+    }
+    /// A notice run's line held at `now_ns` for the arrival settle: not shown, said once it is due (`due_held`). At most
+    /// `HELD_LINES` with the other held lines (past it the oldest quiet line goes, and the agent is told).
+    pub(crate) fn hold_arrival(&self, text: &str, language: &str, now_ns: u64, permit: &agent::delivery::DeliveryPermit) {
+        let not_before = self.arrived_ns.load(Ordering::Acquire).saturating_add(ARRIVAL_SETTLE.as_nanos() as u64).max(now_ns);
+        let mut held = self.held.lock().unwrap();
+        held.push_back(HeldLine { text: text.into(), language: language.into(), held_ns: now_ns, permit: permit.clone(), turn: None, quiet: true, not_before, arrival: true });
+        while held.len() > HELD_LINES {
+            let at = held.iter().position(|l| l.quiet).unwrap_or(0);
+            if let Some(oldest) = held.remove(at) {
+                held_log("dropped: more than four held", now_ns.saturating_sub(oldest.held_ns));
+                self.journal_held(&oldest.text, "dropped: more than four held");
+                self.dropped_unsaid(oldest);
+            }
+        }
+    }
+    /// Arrival-held lines dropped unsaid and never shown, to show once as text and tell the agent
+    /// (`arrival_dropped_note`, `mcp_actions::Host::replay_held`).
+    pub(crate) fn take_unshown(&self) -> Vec<String> {
+        std::mem::take(&mut *self.unshown.lock().unwrap())
+    }
+    // ---- end arrival settle ----
     /// Tests: every held line was held `by_ns` earlier.
     #[cfg(test)]
     pub(crate) fn test_age_held(&self, by_ns: u64) {
         for line in self.held.lock().unwrap().iter_mut() {
             line.held_ns = line.held_ns.saturating_sub(by_ns);
+            if line.not_before != 0 { line.not_before = line.not_before.saturating_sub(by_ns).max(1); }
         }
     }
     /// Tests: the lines waiting for after the conversation.
@@ -905,15 +1184,6 @@ pub(crate) fn held_log(what: &str, age_ns: u64) {
 /// output silenced it whenever his AirPods were the Mac's output (26 Oct 16:03: "the wake sound doesn't play"; every
 /// wake from 15:49 to 16:12 went out on AirPods). With Speaking on, the reply claims them the same way a moment later,
 /// so the cue plays there too; with Speaking off, the cue would be Heimdall's only sound on them, and it stays quiet.
-fn cue_allowed(wake_sound: bool, bluetooth: bool, speaking: bool) -> Result<(), &'static str> {
-    if !wake_sound {
-        Err("wake_sound_off")
-    } else if bluetooth && !speaking {
-        Err("bluetooth_output_with_speaking_off")
-    } else {
-        Ok(())
-    }
-}
 /// At most one wake-sound line per this period for the same outcome; the rest are counted into the next line.
 const CUE_LOG_PERIOD: Duration = Duration::from_secs(60);
 /// One heimdall.log line for the cue: `outcome` ("played", "skipped", "failed") and its detail. Rate-limited.
@@ -969,7 +1239,10 @@ fn play_sound(name: &'static str, cue_at_ns: Arc<AtomicU64>) {
             cue_log("failed", &format!("no system sound {name}"));
             return;
         };
-        if sound.isPlaying() { return; }
+        if sound.isPlaying() {
+            cue_log("skipped", &format!("{name} is already sounding")); // bug note 2026-11-21T20-13-04
+            return;
+        }
         sound.setVolume(CUE_VOLUME);
         cue_started(&cue_at_ns, capture::host_now_ns());
         if sound.play() {
@@ -1101,6 +1374,77 @@ mod tests {
         }
     }
 
+    // ---- night1203 persona-listen ---- bug note 2026-12-02T14-16-47
+    fn call(names: &[&str]) -> Vec<String> { names.iter().map(|n| n.to_string()).collect() }
+    #[test]
+    fn a_misheard_name_morgen_counts_for_morgan() {
+        let speakers = call(&["Morgan", "Danan", "Vim"]);
+        assert_eq!(listen_ask("Heimdall, listen to Morgen.", "Morgan", &speakers), ListenAsk::Yes);
+        assert!(!asks_to_listen("Heimdall, listen to Morgen.", "Morgan"), "no call speakers known: only the exact name");
+    }
+    #[test]
+    fn a_misheard_name_danon_counts_for_danan() {
+        let speakers = call(&["Morgan", "Danan", "Vim"]);
+        assert_eq!(listen_ask("Listen to Danon and don't ask me anymore.", "Danan", &speakers), ListenAsk::Yes);
+        // The policy itself, as listen_to checks it: his words woke this run.
+        let p = SpeechPolicy::default();
+        p.owner_woke("Listen to Danon and don't ask me anymore.", 10 * S);
+        assert!(p.listen_change(Some("Danan"), 11 * S).is_err(), "without the call's speakers: refused as before");
+        assert_eq!(p.listen_change_among(Some("Danan"), &speakers, 11 * S), Ok(()));
+    }
+    #[test]
+    fn a_name_two_speakers_sound_like_asks_which() {
+        let speakers = call(&["Danan", "Danon", "Morgan"]);
+        assert!(matches!(listen_ask("Listen to Danen.", "Danan", &speakers), ListenAsk::Unclear(ref n) if n.len() == 2 && n.contains(&"Danon".to_string())));
+        let p = SpeechPolicy::default();
+        p.owner_woke("Listen to Danen.", 10 * S);
+        let e = p.listen_change_among(Some("Danan"), &speakers, 11 * S).unwrap_err();
+        assert!(e.starts_with("ASK_WHICH") && e.contains("Danan") && e.contains("Danon"), "{e}");
+        // A name clearly another speaker's is not the target's, and far names never match.
+        assert_eq!(listen_ask("Listen to Morgen.", "Danan", &speakers), ListenAsk::No);
+        assert_eq!(listen_ask("Listen to Vim right now.", "Danan", &speakers), ListenAsk::No);
+    }
+    /// Review 1203 #5: filler words sound like some guests' names ("one" like Ona, "can" like Ken, "that" like Tad,
+    /// "the" like Dee); they never name a guest, and the exact name he said wins.
+    #[test]
+    fn listen_to_morgan_for_one_second_picks_morgan_and_no_filler_names_a_guest() {
+        let speakers = call(&["Morgan", "Ona", "Ken", "Tad", "Dee"]);
+        assert_eq!(listen_ask("Listen to Morgan for one second.", "Morgan", &speakers), ListenAsk::Yes);
+        for guest in ["Ona", "Ken", "Tad", "Dee"] {
+            assert_eq!(listen_ask("Listen to Morgan for one second.", guest, &speakers), ListenAsk::No, "{guest}");
+        }
+        assert_eq!(listen_ask("Listen, can you put Morgan on?", "Ken", &speakers), ListenAsk::No);
+        assert_eq!(listen_ask("Listen to that, Morgan.", "Tad", &speakers), ListenAsk::No);
+        assert_eq!(listen_ask("Listen to the music.", "Dee", &speakers), ListenAsk::No);
+        assert_eq!(listen_ask("Listen to one of them.", "Ona", &speakers), ListenAsk::No);
+        // A name still matches when he says it: exactly, or misheard among no sound-alikes.
+        assert_eq!(listen_ask("Listen to Ona for one second.", "Ona", &speakers), ListenAsk::Yes);
+        assert_eq!(listen_ask("Listen to Morgen for one second.", "Morgan", &speakers), ListenAsk::Yes);
+        // A list goes on past an exact name.
+        assert_eq!(listen_ask("Listen to Ken and Morgen.", "Morgan", &speakers), ListenAsk::Yes);
+    }
+    #[test]
+    fn an_exact_name_resolves_to_its_speaker_even_with_a_sound_alike_in_the_call() {
+        let speakers = call(&["Danan", "Danon", "Morgan"]);
+        assert_eq!(listen_ask("Listen to Danon.", "Danon", &speakers), ListenAsk::Yes);
+        assert_eq!(listen_ask("Listen to Danon.", "Danan", &speakers), ListenAsk::No, "Danon is a label, so he meant Danon");
+        assert_eq!(listen_ask("Listen to Danan.", "Danan", &speakers), ListenAsk::Yes);
+        assert_eq!(listen_ask("Listen to Danan.", "Danon", &speakers), ListenAsk::No);
+        let p = SpeechPolicy::default();
+        p.owner_woke("Listen to Danon.", 10 * S);
+        assert_eq!(p.listen_change_among(Some("Danon"), &speakers, 11 * S), Ok(()));
+        let e = p.listen_change_among(Some("Danan"), &speakers, 11 * S).unwrap_err();
+        assert!(e.starts_with("NOT_ALLOWED"), "refused, never asked which: {e}");
+    }
+    #[test]
+    fn a_near_tie_asks_and_a_clear_lead_decides() {
+        assert_eq!(settle("A", 0.75, &[(0.72, "B")]), Settle::Ask(vec!["A".into(), "B".into()]), "0.75 against 0.72 asks");
+        assert_eq!(settle("A", 0.80, &[(0.85, "B"), (0.30, "C")]), Settle::Ask(vec!["B".into(), "A".into()]));
+        assert_eq!(settle("A", 0.90, &[(0.74, "B"), (0.20, "C")]), Settle::Mine);
+        assert_eq!(settle("A", 0.76, &[(0.95, "B")]), Settle::Theirs);
+        assert_eq!(settle("A", 0.90, &[]), Settle::Mine);
+    }
+    // ---- end night1203 persona-listen ----
     #[test]
     fn a_conversation_lasts_45_seconds_past_the_last_call_line() {
         let p = SpeechPolicy::default();
@@ -1123,8 +1467,8 @@ mod tests {
     fn the_call_ends_within_the_window_of_the_last_call_line_not_two_minutes() {
         let p = SpeechPolicy::default();
         p.other_line(1_000 * S);
-        assert!(p.speech_held(1_010 * S), "the call is live");
-        assert!(!p.in_conversation(1_060 * S) && !p.speech_held(1_060 * S), "60 s after the last call line");
+        assert!(p.in_conversation(1_010 * S), "the call is live");
+        assert!(!p.in_conversation(1_060 * S), "60 s after the last call line");
         // A goodbye in the call ends it at once; a new call line after it reopens it.
         p.other_line(2_000 * S);
         p.farewell(2_000 * S);
@@ -1145,7 +1489,6 @@ mod tests {
             assert!(!p.call_line(t * S, false), "stream line at {t}");
             p.other_voice("process:discord", Some(t * S + S));
             assert!(!p.in_conversation(t * S + 2 * S), "the stream is not a conversation");
-            assert!(!p.speech_held(t * S + 2 * S), "19:01:17 \"Gangdal, hello.\" is answered aloud");
             p.other_voice("process:discord", None);
         }
         // A named friend's line is a call at once, and it ends 45 s after their last line.
@@ -1169,7 +1512,7 @@ mod tests {
         assert!(p.call_line(5_000 * S, true));
         assert!(!p.call_line(5_010 * S, false));
         p.other_voice("process:discord", Some(5_012 * S));
-        assert_eq!(reported.load(Ordering::Acquire), 1, "the voice holds and may cut Heimdall as in any call");
+        assert_eq!(reported.load(Ordering::Acquire), 1, "the friend's voice is reported as in any call");
         p.other_voice("process:discord", None);
     }
     /// The held-reply cue: one soft sound when a reply is shown instead of spoken, at most one per `HELD_CUE_EVERY`,
@@ -1240,94 +1583,21 @@ mod tests {
         due.iter().map(|d| (d.line.text.as_str(), d.addressed)).collect()
     }
 
-    /// Bug 2026-11-04T17-48-24: each held reply was dropped unheard when the user's next words reached the agent. Now the
-    /// newest held before his words is said as soon as he is quiet, in a call or not; older ones are dropped (each was
-    /// shown on the island when held). A line with nothing of his after it still waits for the call to end.
-    #[test]
-    fn his_words_after_a_held_line_say_the_newest_even_in_a_call() {
-        let p = SpeechPolicy::default();
-        let pm = permit();
-        p.other_line(100 * S);
-        p.hold_line("Everything's fine.", "en", 101 * S, &pm);
-        p.hold_line("Still the 08:14 build.", "en", 102 * S, &pm);
-        assert!(p.due_held(103 * S, true).is_empty(), "nothing of his yet: they wait for the call to end");
-        // Call talk that never reached the agent changes nothing.
-        p.other_line(104 * S);
-        assert!(p.due_held(105 * S, true).is_empty());
-        assert_eq!(p.test_held().len(), 2);
-        // He talks to Heimdall.
-        p.owner_woke("Heimdall, hello?", 106 * S);
-        assert!(p.due_held(106 * S, false).is_empty(), "he is still talking");
-        assert_eq!(p.test_held().len(), 1, "the older line is dropped");
-        p.hold_line("Website is open.", "en", 107 * S, &pm);
-        assert!(p.in_conversation(108 * S));
-        p.other_voice("process:discord", Some(108 * S));
-        assert!(p.due_held(108 * S, true).is_empty(), "not over the other person");
-        p.other_voice("process:discord", None);
-        assert_eq!(texts(&p.due_held(108 * S, true)), [("Still the 08:14 build.", true)], "said in the call");
-        assert_eq!(p.test_held().iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["Website is open."], "held after his words: it waits");
-        // After the call, the rest is said as usual.
-        assert_eq!(texts(&p.due_held(104 * S + CONVERSATION_NS + 1, true)), [("Website is open.", false)]);
-        // A newer reply queued after his words supersedes the held one: that reply is what he hears.
-        p.other_line(300 * S);
-        p.hold_line("Old reply.", "en", 301 * S, &pm);
-        p.owner_woke("what about the deploy", 302 * S);
-        p.reply_queued(303 * S);
-        assert!(p.due_held(304 * S, true).is_empty() && p.test_held().is_empty());
-    }
 
-    #[test]
-    fn an_addressed_run_may_speak_in_a_conversation_until_it_settles() {
-        let p = SpeechPolicy::default();
-        p.other_line(300 * S);
-        assert!(p.speech_held(310 * S));
-        p.addressed_wake();
-        assert!(!p.speech_held(310 * S), "User addressed Heimdall by name");
-        p.run_settled();
-        assert!(p.speech_held(320 * S), "the next run is held again");
-        p.addressed_wake();
-        assert!(!p.speech_held(320 * S + CONVERSATION_NS + 1));
-    }
 
-    /// Bug note 2026-11-05T02-32-37: a voice line five minutes late has no point. A held line is said only within a
-    /// minute of being held, in a quiet gap of the call (his words after it) or after the call; older, it stays the
-    /// text it was shown as (held lines were said 136-472 s late on 4-5 Nov).
-    #[test]
-    fn a_held_line_is_said_only_within_a_minute_and_then_stays_text() {
-        assert_eq!(HELD_FOR, Duration::from_secs(60));
-        let pm = permit();
-        // After the call: a line held 30 s before is said, one held 61 s before is dropped stale.
-        let p = SpeechPolicy::default();
-        p.other_line(100 * S);
-        p.hold_line("Fresh.", "en", 120 * S, &pm);
-        assert!(p.due_held(140 * S, true).is_empty(), "the call is live and he said nothing to Heimdall");
-        assert_eq!(texts(&p.due_held(150 * S, true)), [("Fresh.", false)], "after the call, 30 s old");
-        p.other_line(200 * S);
-        p.hold_line("Stale.", "en", 210 * S, &pm);
-        assert!(p.due_held(200 * S + CONVERSATION_NS + 26 * S, true).is_empty(), "61 s old when the call ended: text only");
-        assert!(p.test_held().is_empty(), "and never later");
-        // In the call: his words after it, and he paused while a guest talked past the minute: text only.
-        p.other_line(300 * S);
-        p.hold_line("Your build is green.", "en", 301 * S, &pm);
-        p.owner_woke("Heimdall, is it green?", 302 * S);
-        p.other_voice("process:discord", Some(303 * S));
-        assert!(p.due_held(340 * S, true).is_empty(), "a guest is talking: no gap yet");
-        p.other_voice("process:discord", None);
-        assert!(p.due_held(362 * S, true).is_empty() && p.test_held().is_empty(), "the gap came 61 s after: too late");
-    }
 
     /// Bug notes 2026-11-04T20-52-24, 2026-11-05T00-14-40: the skipped reply's retry wakes the agent from its own
-    /// thread after the addressed run settled; through the shared flag its answer may be spoken in the call.
+    /// thread after the addressed run settled; through the shared flag its run is his again (not a notice run).
     #[test]
     fn the_retry_sets_the_shared_address_flag() {
         let p = SpeechPolicy::default();
         p.other_line(100 * S);
         p.addressed_wake();
         p.run_settled();
-        assert!(p.speech_held(101 * S) && !p.addressed_now(), "the addressed run settled before the retry");
+        assert!(!p.addressed_now(), "the addressed run settled before the retry");
         let flag = p.addressed_flag();
         std::thread::spawn(move || flag.store(true, Ordering::Release)).join().unwrap();
-        assert!(!p.speech_held(101 * S) && p.addressed_now(), "the retry's answer may be spoken");
+        assert!(p.addressed_now() && !p.notice_run(), "the retry's run carries his address");
     }
 
     /// Bug note 2026-11-05T02-32-17: a voice opening or ending on a call source reaches the app (the reply hold and
@@ -1355,7 +1625,7 @@ mod tests {
 
     // ---- quiet hold (lane S, night 1113) ----
     /// A notice's line held because he was talking is said once he is quiet (the caller's
-    /// `may_speak`), not over a call, not superseded by a newer reply (the rest of its own reply), and never more than
+    /// `may_speak`), in a call too (night 1127: a call holds nothing), not superseded by a newer reply (the rest of its own reply), and never more than
     /// `HELD_FOR` after it was first due, when the agent is told it stayed text. His words reaching the agent take it
     /// into their note instead.
     #[test]
@@ -1370,27 +1640,125 @@ mod tests {
         let due = p.due_held(103 * S, true);
         assert_eq!(texts(&due), [("The Vella build finished.", false)], "said once he is quiet, the newer line notwithstanding");
         assert!(due[0].line.quiet);
-        // On a call it waits for the call to end, even with no guest talking right now.
+        // On a call it is said once he is quiet, a guest talking or not (bug note 2026-11-27T13-11-43).
         p.other_line(200 * S);
+        p.other_voice("process:discord", Some(201 * S));
         p.hold_quiet("Tests passed.", job(None), 201 * S);
-        assert!(p.due_held(210 * S, true).is_empty(), "said over the call");
-        assert_eq!(texts(&p.due_held(200 * S + CONVERSATION_NS + S, true)), [("Tests passed.", false)]);
+        assert_eq!(texts(&p.due_held(203 * S, true)), [("Tests passed.", false)], "waited for the call to end");
+        p.other_voice("process:discord", None);
         // A replayed line skipped again keeps its first time: stale a minute after that, and the agent is told.
         p.hold_quiet("Old news.", job(Some(300 * S)), 350 * S);
         assert!(p.due_held(361 * S, true).is_empty() && p.test_held().is_empty(), "61 s after it was first due");
         assert_eq!(p.take_unsaid(), ["Old news."]);
         assert!(p.take_unsaid().is_empty(), "told once");
-        // His words reach the agent: the quiet line goes into his wake, a call-held line stays.
-        p.hold_line("Held in the call.", "en", 400 * S, &pm);
+        // His words reach the agent: the quiet line goes into his wake.
         p.hold_quiet("Deploy done.", job(None), 401 * S);
-        assert_eq!(p.take_quiet(), ["Deploy done."]);
-        assert_eq!(p.test_held().iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["Held in the call."]);
+        assert_eq!(p.take_quiet(), (vec!["Deploy done.".to_string()], vec![]));
+        assert!(p.test_held().is_empty());
         // A run his words woke is not a notice run.
         p.owner_woke("Heimdall, is it done?", 402 * S);
         assert!(!p.notice_run());
         p.run_settled();
         p.line_woke("utterance-1");
         assert!(!p.notice_run(), "his microphone line woke it");
+    }
+
+    /// Night 1116 ("slightly slower… Unless it's absolutely urgent"): after an arrival a notice
+    /// run's line waits `ARRIVAL_SETTLE`, or until his voice ends (then once he is quiet), and is then said within a
+    /// minute of coming due; his words reaching the agent take it into their note; stale, it is shown and the agent told.
+    #[test]
+    fn after_an_arrival_a_notice_line_waits_ninety_seconds_or_for_his_voice() {
+        assert_eq!(ARRIVAL_SETTLE, Duration::from_secs(90));
+        let pm = permit();
+        let p = SpeechPolicy::default();
+        assert_eq!(p.arrival_settling(5 * S), None, "no arrival yet");
+        p.arrived(100 * S);
+        assert_eq!(p.arrival_settling(100 * S), Some(ARRIVAL_SETTLE));
+        assert_eq!(p.arrival_settling(189 * S), Some(Duration::from_secs(1)));
+        assert_eq!(p.arrival_settling(190 * S), None, "the settle is over");
+        p.hold_arrival("Vella finished while you were out.", "en", 101 * S, &pm);
+        assert_eq!(p.test_held()[0].not_before, 190 * S);
+        assert!(p.due_held(150 * S, true).is_empty(), "60 s after: still waits");
+        assert!(p.due_held(189 * S, true).is_empty() && p.test_held().len() == 1, "not stale while it waits (88 s held)");
+        let due = p.due_held(190 * S, true);
+        assert_eq!(texts(&due), [("Vella finished while you were out.", false)], "said 90 s after the arrival");
+        assert_eq!(due[0].line.held_ns, 190 * S, "its minute counts from when it came due");
+        // Due while he cannot be spoken to (a call, Speaking off): stale a minute after it came due, shown, agent told.
+        p.hold_arrival("Old news.", "en", 120 * S, &pm);
+        assert!(p.due_held(200 * S, false).is_empty() && p.test_held().len() == 1, "due at 190 s, waits for may_speak");
+        assert!(p.due_held(251 * S, true).is_empty() && p.test_held().is_empty(), "61 s after it came due");
+        assert!(p.take_unsaid().is_empty(), "told once, by the arrival note (review n16)");
+        assert_eq!(p.take_unshown(), ["Old news."], "never shown: shown now");
+        // His voice ends before the settle: due at once, said when he is quiet (may_speak).
+        let p = SpeechPolicy::default();
+        p.arrived(300 * S);
+        p.hold_arrival("The deploy is done.", "en", 301 * S, &pm);
+        p.owner_spoke(320 * S);
+        assert_eq!(p.arrival_settling(321 * S), None, "he spoke: later lines go as usual");
+        assert!(p.due_held(321 * S, false).is_empty(), "he is in his pause");
+        assert_eq!(texts(&p.due_held(323 * S, true)), [("The deploy is done.", false)], "right after he spoke");
+        // Speech before the line was held does not release it.
+        let p = SpeechPolicy::default();
+        p.owner_spoke(399 * S);
+        p.arrived(400 * S);
+        p.hold_arrival("Tests passed.", "en", 401 * S, &pm);
+        assert!(p.due_held(402 * S, true).is_empty());
+        // His words reach the agent: the line joins his wake's note, so one answer covers both.
+        p.owner_woke("Heimdall, anything new?", 410 * S);
+        assert_eq!(p.take_quiet(), (vec![], vec!["Tests passed.".to_string()]), "never shown: its own note");
+        // A new arrival starts a new settle.
+        p.arrived(1000 * S);
+        assert_eq!(p.arrival_settling(1000 * S), Some(ARRIVAL_SETTLE));
+    }
+
+    /// Review n16: an arrival-held line was never shown, so no path may drop it silently. Stop, the caps of
+    /// `hold_quiet` and `hold_arrival`, and Agent off and on during the settle each put it on the unshown
+    /// list (shown as text, the agent told), never on the quiet "stayed text" list.
+    #[test]
+    fn an_arrival_held_line_dropped_by_any_path_is_shown() {
+        let pm = permit();
+        let job = || NoticeJob { language: "en".into(), permit: pm.clone(), first_held: None };
+        // Stop (`Tools::interrupt`).
+        let p = SpeechPolicy::default();
+        p.arrived(100 * S);
+        p.hold_arrival("Vella finished.", "en", 101 * S, &pm);
+        p.hold_quiet("Notice.", job(), 102 * S);
+        assert!(!p.has_unshown());
+        p.drop_held("dropped: speech was stopped", 103 * S);
+        assert!(p.test_held().is_empty() && p.has_unshown());
+        assert_eq!(p.take_unshown(), ["Vella finished."]);
+        assert!(!p.has_unshown() && p.take_unsaid().is_empty());
+        // The cap of `hold_quiet`: the oldest quiet line goes, and it is the arrival line.
+        let p = SpeechPolicy::default();
+        p.arrived(100 * S);
+        p.hold_arrival("Vella finished.", "en", 101 * S, &pm);
+        for i in 0..HELD_LINES as u64 { p.hold_quiet(&format!("Notice {i}."), job(), (102 + i) * S); }
+        assert_eq!(p.take_unshown(), ["Vella finished."]);
+        assert!(p.take_unsaid().is_empty(), "the quiet list is for lines already shown");
+        // The cap of `hold_arrival` itself.
+        let p = SpeechPolicy::default();
+        p.arrived(100 * S);
+        for i in 0..=HELD_LINES as u64 { p.hold_arrival(&format!("News {i}."), "en", (101 + i) * S, &pm); }
+        assert_eq!(p.take_unshown(), ["News 0."]);
+        assert!(p.take_unsaid().is_empty());
+        // Agent off and on during the settle: the line's epoch is over, it is dropped and shown.
+        let gate = Arc::new(agent::delivery::DeliveryGate::new(true));
+        let epoch = gate.permit().unwrap();
+        let p = SpeechPolicy::default();
+        p.arrived(100 * S);
+        p.hold_arrival("Vella finished.", "en", 101 * S, &epoch);
+        gate.store(false, Ordering::Release);
+        gate.store(true, Ordering::Release);
+        assert!(p.due_held(120 * S, true).is_empty() && p.test_held().is_empty(), "said in a later epoch");
+        assert_eq!(p.take_unshown(), ["Vella finished."]);
+        // Agent off and on after it came due (the ordinary permit check).
+        let epoch = gate.permit().unwrap();
+        p.hold_arrival("Tests passed.", "en", 121 * S, &epoch);
+        assert!(p.due_held(190 * S, false).is_empty() && p.test_held().len() == 1, "due, waits for may_speak");
+        gate.store(false, Ordering::Release);
+        gate.store(true, Ordering::Release);
+        assert!(p.due_held(191 * S, true).is_empty() && p.test_held().is_empty());
+        assert_eq!(p.take_unshown(), ["Tests passed."]);
     }
 
     /// Bug note 2026-11-12T17-36-58: nobody else spoke on the call since his line began, so his address ends the call.

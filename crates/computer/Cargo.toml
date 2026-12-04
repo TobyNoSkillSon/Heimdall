@@ -5,6 +5,12 @@ edition.workspace = true
 license.workspace = true
 description = "The agent's computer tool: acts on other apps through the Accessibility API (bug note 2026-10-22T19-16-01)."
 
+[features]
+# ---- hands (g1122/hand-motions) ---- Heimdall T3's hand motions (src/controls.rs): scroll events, the Space keys and
+# Accessibility's element under his gaze, pressed. No other edition links them.
+hand-bar = []
+# ---- end hands ----
+
 [dependencies]
 anyhow = "1"
 serde_json = "1"

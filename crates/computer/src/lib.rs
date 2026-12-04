@@ -2,12 +2,14 @@
 //! Accessibility API., after Heimdall could not mute a Discord user for him: "Doesn't have computer
 //! control." Built so it cannot surprise him:
 //!
-//! - Off until he turns it on (`gate::set_enabled`, the menu's Control Apps row; settings key `computer_control`).
+//! - Presses, menus, picks and clicks wait for Control Apps (`gate::set_enabled`, the menu's row; settings key
+//!   `computer_control`, which the agent may turn on when his request needs it). Typing and `find` never wait for it
+//!   (bug note 2026-11-12T14-04-13, [`works_while_off`]).
 //! - Accessibility first: elements are found by role and title in one named app and pressed, opened (the context menu
 //!   a right-click shows), picked, set or typed into through AXUIElement. Nothing moves the pointer or sends keys.
-//! - A pointer click (CGEvent, posted to the app's process so the pointer stays where it is) is the fallback, off by
-//!   default (`gate::set_clicks`, the user's decision), and never while the user has touched the mouse or keyboard within
-//!   [`POINTER_IDLE_S`].
+//! - A pointer click (CGEvent, posted to the app's process so the pointer stays where it is) is the fallback
+//!   (`gate::set_clicks`, the app's `computer_clicks`, on by default since the 19 Nov permission-gates audit), never
+//!   while the user has touched the mouse or keyboard within [`POINTER_IDLE_S`].
 //! - Refused: Heimdall itself and its islands (the deny list refuses presses on Heimdall), system settings, password
 //!   managers and the Keychain, terminals and script runners (typing there would run commands the deny list judges),
 //!   any window with a password field, a payment form, or a title about passwords or payment, and buttons that buy or
@@ -21,9 +23,17 @@ use serde_json::Value;
 use std::fmt::Write as _;
 
 pub mod asks;
+pub mod caret;
+pub mod electron;
 pub mod fake;
+pub mod workscreen;
 #[cfg(target_os = "macos")]
 pub mod mac;
+// ---- hands (g1122/hand-motions) ----
+// The pure parts are tested in every build's suite; what touches the Mac needs the feature.
+#[cfg(any(test, feature = "hand-bar"))]
+pub mod controls;
+// ---- end hands ----
 
 /// A pointer click waits until the user has not touched the mouse or keyboard for this long.
 pub const POINTER_IDLE_S: f64 = 2.0;
@@ -46,7 +56,8 @@ pub mod gate {
     pub fn enabled() -> bool {
         ENABLED.load(Ordering::Acquire)
     }
-    /// Pointer clicks as the fallback (`settings.json` `computer_clicks`; off until the user decides).
+    /// Pointer clicks as the fallback (`settings.json` `computer_clicks`, on by default in the app; this process-wide
+    /// switch starts off until the app sets it).
     pub fn set_clicks(on: bool) {
         CLICKS.store(on, Ordering::Release)
     }
@@ -67,6 +78,20 @@ pub mod gate {
     }
 }
 pub use gate::Gate;
+
+// ---- Permission gates (bug note 2026-11-12T14-04-13; audit Assistant/Research/permission-gates-audit-2026-11-19.md) ----
+// "when I say you write it, just write it. Why do you have those arbitrary permissions where I never
+// asked for them?" Typing needs no switch, phrase or allow step. What stays gated whatever the switch says: a press that
+// sends, posts, deletes, approves or installs (`check_outward`, his own words naming the label), a buy or pay
+// (`spends`, refused), a line break in typed text (a Return that would send), password and payment windows.
+/// The answer while Control Apps is off, for an action that needs it.
+pub const COMPUTER_OFF: &str = "COMPUTER_OFF: Control Apps is off, so presses, menus, picks and clicks wait for it; typing into a field works without it. When {user}'s request needs a press, set settings key computer_control to true and carry on; no words of theirs are needed, unless they switched it off themself (the settings tool then says what it needs).";
+/// Actions that work while Control Apps is off: typing (`type`, and `set` on a text field, checked once the field is
+/// known) and `find`, which only reads (Seeing still decides whether window text is read).
+pub fn works_while_off(action: Action) -> bool {
+    matches!(action, Action::Type | Action::Set | Action::Find)
+}
+// ---- end permission gates ----
 
 /// One element as read from the tree. `handle` names it to the backend for actions and re-reads.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -128,6 +153,8 @@ pub trait Backend {
     fn click(&self, pid: i32, x: f64, y: f64, right: bool) -> Result<()>;
     /// Lets the app redraw after an action before it is read back.
     fn settle(&self, millis: u64);
+    /// Return posted to `pid` only (its focused field), after `type` with `send` on the owner's request to send.
+    fn press_return(&self, pid: i32) -> Result<()>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,9 +166,19 @@ pub enum Action {
     Set,
     Type,
     Click,
+    // The work screen (workscreen.rs): the app's window on a private virtual display, seen as a picture.
+    Open,
+    See,
+    Key,
+    Scroll,
+    Done,
 }
 impl Action {
-    pub const NAMES: [&'static str; 7] = ["find", "press", "menu", "pick", "set", "type", "click"];
+    pub const NAMES: [&'static str; 12] = ["find", "press", "menu", "pick", "set", "type", "click", "open", "see", "key", "scroll", "done"];
+    /// Acts only on the work screen.
+    pub fn workscreen_only(self) -> bool {
+        matches!(self, Self::Open | Self::See | Self::Key | Self::Scroll | Self::Done)
+    }
     fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "find" => Self::Find,
@@ -151,6 +188,11 @@ impl Action {
             "set" => Self::Set,
             "type" => Self::Type,
             "click" => Self::Click,
+            "open" => Self::Open,
+            "see" => Self::See,
+            "key" => Self::Key,
+            "scroll" => Self::Scroll,
+            "done" => Self::Done,
             _ => return None,
         })
     }
@@ -171,6 +213,14 @@ pub struct Request {
     pub right: bool,
     /// The user's own recent words naming an outward button or item (Send, Delete, Allow), quoted (review C3).
     pub owner_asked: Option<String>,
+    /// `type` only: Return after the text, when `owner_asked` is his words asking to send.
+    pub send: bool,
+    /// Work screen: a target number from `see`.
+    pub target: Option<u64>,
+    /// Work screen: `key`'s combination ("return", "cmd+k").
+    pub key: Option<String>,
+    /// Work screen: `scroll`'s direction.
+    pub direction: Option<String>,
 }
 
 impl Request {
@@ -196,7 +246,14 @@ impl Request {
             point,
             right: args.get("button").and_then(Value::as_str) == Some("right"),
             owner_asked: s("owner_asked"),
+            send: args.get("send").and_then(Value::as_bool).unwrap_or(false),
+            target: args.get("target").and_then(Value::as_u64),
+            key: s("key"),
+            direction: s("direction"),
         };
+        if r.send && r.action != Action::Type {
+            bail!("INVALID_ARGUMENT: send is for type only; to send with a button, press it by title");
+        }
         match r.action {
             Action::Press | Action::Menu | Action::Pick if r.title.is_none() && r.role.is_none() => {
                 bail!("INVALID_ARGUMENT: title: name the element (its title or label); find lists them")
@@ -204,16 +261,25 @@ impl Request {
             Action::Set if r.text.is_none() => bail!("INVALID_ARGUMENT: text: set needs the value to write"),
             Action::Set if r.title.is_none() && r.role.is_none() => bail!("INVALID_ARGUMENT: title: name the field to set"),
             Action::Type if r.text.as_deref().is_none_or(str::is_empty) => bail!("INVALID_ARGUMENT: text: type needs the text"),
-            Action::Click if r.point.is_none() && r.title.is_none() => {
-                bail!("INVALID_ARGUMENT: click needs x and y (screen points, as find gives them) or a title")
+            Action::Click if r.point.is_none() && r.title.is_none() && r.target.is_none() => {
+                bail!("INVALID_ARGUMENT: click needs a target (the work screen's number), x and y, or a title")
             }
+            Action::Key if r.key.is_none() => bail!("INVALID_ARGUMENT: key: the key to press (return, esc, tab, up, cmd+k)"),
+            Action::Key if !key_ok(r.key.as_deref().unwrap_or("")) => {
+                bail!("INVALID_ARGUMENT: key: “{}” is not a key; use return, enter, esc, tab, space, delete, up, down, left, right, home, end, pageup, pagedown, f1–f8 or a letter, digit or punctuation, with cmd+, shift+, alt+ or ctrl+", r.key.as_deref().unwrap_or(""))
+            }
+            Action::Scroll if r.direction.as_deref().is_some_and(|d| d != "up" && d != "down") => bail!("INVALID_ARGUMENT: direction: up or down"),
             _ => {}
         }
-        if r.point.is_some() && r.action != Action::Click {
-            bail!("INVALID_ARGUMENT: x and y are for click only");
+        if r.point.is_some() && !matches!(r.action, Action::Click | Action::Scroll) {
+            bail!("INVALID_ARGUMENT: x and y are for click and scroll only");
         }
         if r.text.as_deref().is_some_and(|t| t.contains('\0')) {
             bail!("INVALID_ARGUMENT: text: no NUL characters");
+        }
+        // Review 14 Nov: control characters act as keys (U+0003 is Enter to AppKit and would send; a tab moves focus).
+        if r.text.as_deref().is_some_and(|t| t.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r'))) {
+            bail!("INVALID_ARGUMENT: text: no control characters (tab, escape and the like); use key for keys");
         }
         // A line break can submit a form or run a command; Return is the user's (review 10 Nov).
         if r.text.as_deref().is_some_and(|t| t.contains(['\n', '\r', '\u{2028}', '\u{2029}'])) {
@@ -221,6 +287,16 @@ impl Request {
         }
         Ok(r)
     }
+}
+
+/// A key combination the work screen knows (the helper's `Keys.parse`).
+fn key_ok(combo: &str) -> bool {
+    const NAMED: &[&str] = &["return", "enter", "tab", "space", "delete", "backspace", "escape", "esc", "forwarddelete", "home", "end",
+        "pageup", "pagedown", "left", "right", "down", "up", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8"];
+    let parts: Vec<String> = combo.to_lowercase().split('+').map(|p| p.trim().to_owned()).collect();
+    let Some((last, mods)) = parts.split_last() else { return false };
+    mods.iter().all(|m| matches!(m.as_str(), "cmd" | "command" | "shift" | "alt" | "opt" | "option" | "ctrl" | "control"))
+        && (NAMED.contains(&last.as_str()) || (last.chars().count() == 1 && last.chars().all(|c| c.is_ascii_alphanumeric() || "=-][';\\,./`".contains(c))))
 }
 
 // ---- refusals ----
@@ -381,6 +457,30 @@ fn outward(label: &str) -> Option<&'static str> {
     ];
     PHRASES.iter().find(|(p, _)| has_phrase(label, p)).map(|(_, what)| *what)
 }
+// ---- send on his request ("When I say you can control it, you can fucking control it.") ----
+/// A Send or Post button pressed on the owner's words asking to send (`asks::asks_to_send`): no label to name, no
+/// confirmation. Deleting, approving and installing still need their words naming the label; buying is refused.
+pub(crate) fn sends_on_request(what: &str, quote: &str, owner_lines: &[String]) -> bool {
+    matches!(what, "send" | "post") && asks::asks_to_send(quote, owner_lines).is_ok()
+}
+/// An outward press on the owner's words, the one rule of both routes (review 20 Nov S2): their words naming the label
+/// ("press Delete", "press Reply"), or for a Send or Post control their words asking to send ("send it"); for a send or
+/// post, never words that buy or pay ("send the money"), even though they name “Send”.
+pub(crate) fn press_on_words(what: &str, label: &str, quote: &str, owner_lines: &[String]) -> bool {
+    if matches!(what, "send" | "post") && asks::mentions_spending(quote) {
+        return false;
+    }
+    asks::names_label(quote, owner_lines, label) || sends_on_request(what, quote, owner_lines)
+}
+/// `type` with `send`: `owner_asked` must be the owner's words asking to send.
+pub(crate) fn send_allowed(r: &Request, owner_lines: &[String]) -> Result<()> {
+    let Some(q) = r.owner_asked.as_deref() else {
+        bail!("REFUSED: send presses Return only when {{user}} asked to send it; pass owner_asked quoting their recent words asking to send (\"send it\"). Without that, type without send.");
+    };
+    asks::asks_to_send(q, owner_lines).map_err(|why| anyhow::anyhow!("REFUSED: not sent: {why}; type without send."))
+}
+// ---- end send on his request ----
+
 /// A price on a button ("$4.99", "4,99 zł", "€10", "12 PLN").
 fn price(label: &str) -> bool {
     let l = label.to_lowercase();
@@ -695,8 +795,8 @@ struct Target {
 impl<B: Backend> Computer<'_, B> {
     /// Runs one call and answers in one or a few plain lines.
     pub fn run(&self, r: &Request) -> Result<String> {
-        if !self.gate.enabled {
-            bail!("COMPUTER_OFF: controlling apps is off. {{user}} turns it on in Heimdall's menu (Control Apps), or you set settings key computer_control to true only when they ask for it.");
+        if !self.gate.enabled && !works_while_off(r.action) {
+            bail!("{COMPUTER_OFF}");
         }
         if !self.gate.seeing && r.action == Action::Find {
             bail!("{SEEING_OFF}");
@@ -719,6 +819,9 @@ impl<B: Backend> Computer<'_, B> {
             Action::Set => self.set(&t, r),
             Action::Type => self.type_text(&t, r),
             Action::Click => self.click(&t, r),
+            Action::Open | Action::See | Action::Key | Action::Scroll | Action::Done => {
+                bail!("INVALID_ARGUMENT: {:?} is a work-screen action", r.action)
+            }
         }
     }
 
@@ -896,7 +999,7 @@ impl<B: Backend> Computer<'_, B> {
             let Some(what) = texts.into_iter().find_map(outward) else { continue };
             // An ancestor reaching here has labels of its own, so `shown` is its own first label.
             let name = shown;
-            if !r.owner_asked.as_deref().is_some_and(|q| asks::names_label(q, self.owner_lines, &name)) {
+            if !r.owner_asked.as_deref().is_some_and(|q| press_on_words(what, &name, q, self.owner_lines)) {
                 bail!(
                     "REFUSED: {} would {what} something; {{user}} presses it themselves unless their own words name it. When they asked for exactly this, pass owner_asked quoting their recent words with its label (“{name}”).",
                     describe(n)
@@ -1092,6 +1195,10 @@ impl<B: Backend> Computer<'_, B> {
     fn set(&self, t: &Target, r: &Request) -> Result<String> {
         let flat = flatten(&t.snapshot.root);
         let i = self.one(t, &flat, r, None, false)?;
+        // Bug note 2026-11-12T14-04-13: only a text field's set is typing, which needs no Control Apps.
+        if !self.gate.enabled && !text_role(flat[i].node) {
+            bail!("{COMPUTER_OFF}");
+        }
         self.check_target(t, &flat, i)?;
         // A switch's or checkbox's value acts as a press does (an "Allow" switch); a field's text sends nothing.
         if !text_role(flat[i].node) {
@@ -1112,6 +1219,10 @@ impl<B: Backend> Computer<'_, B> {
     fn type_text(&self, t: &Target, r: &Request) -> Result<String> {
         let flat = flatten(&t.snapshot.root);
         let text = r.text.as_deref().unwrap_or_default();
+        // A send is checked before anything is typed, so a refused send leaves the field untouched.
+        if r.send {
+            send_allowed(r, self.owner_lines)?;
+        }
         let field = if r.title.is_some() || r.role.is_some() {
             let i = self.one(t, &flat, r, None, false)?;
             self.check_target(t, &flat, i)?;
@@ -1155,12 +1266,36 @@ impl<B: Backend> Computer<'_, B> {
         self.backend.settle(150);
         let now = self.backend.reread(field.handle).map(|a| a.value).unwrap_or_default();
         // Read back only counts when the text changed and holds the typed words (it may have held them already).
-        Ok(if now.contains(text) && before.as_deref() != Some(now.as_str()) {
+        let typed = now.contains(text) && before.as_deref() != Some(now.as_str());
+        if r.send {
+            return self.send_typed(t, &field, text, typed, &now);
+        }
+        Ok(if typed {
             format!("Typed {} characters {how} in {} in {}; it now reads “{}”. Nothing was sent: no Return was pressed.", text.chars().count(), describe(&field), t.app.name, tail(&now, 120))
         } else {
             format!("Sent the text to {} in {}, but it does not read it back (it reads “{}”); the app may not accept typed text this way.", describe(&field), t.app.name, tail(&now, 120))
         })
     }
+
+    // ---- send on his request ----
+    /// Return after text typed for a send: only once the text was read back in the field (never into a field it did not
+    /// reach), then the field is read again: emptied means the app took it as sent.
+    fn send_typed(&self, t: &Target, field: &Node, text: &str, typed: bool, now: &str) -> Result<String> {
+        let chars = text.chars().count();
+        if !typed {
+            bail!("NOT_SENT: {} in {} does not read the typed text back (it reads “{}”), so Return was not pressed; nothing was sent.", describe(field), t.app.name, tail(now, 120));
+        }
+        self.backend.settle(150);
+        self.backend.press_return(t.app.pid)?;
+        self.backend.settle(400);
+        let after = self.backend.reread(field.handle).map(|a| a.value);
+        Ok(match after {
+            Some(v) if !v.contains(text) => format!("Typed {chars} characters in {} in {} and sent them: Return was pressed and the field is clear again.", describe(field), t.app.name),
+            Some(v) => format!("Typed {chars} characters in {} in {} and pressed Return, but the field still reads “{}”: this app may send with its Send button, so press that by title (their send request covers it).", describe(field), t.app.name, tail(&v, 120)),
+            None => format!("Typed {chars} characters in {} in {} and pressed Return; the field is gone, as a sent message's box often is.", describe(field), t.app.name),
+        })
+    }
+    // ---- end send on his request ----
 
     fn click(&self, t: &Target, r: &Request) -> Result<String> {
         let flat = flatten(&t.snapshot.root);
@@ -1172,7 +1307,7 @@ impl<B: Backend> Computer<'_, B> {
             return self.click_element(t, &flat, i, r.right, &acts);
         }
         if !self.gate.clicks {
-            bail!("CLICKS_OFF: pointer clicks are off ({{user}}'s decision); use press, menu or pick, which act through Accessibility.");
+            bail!("CLICKS_OFF: pointer clicks are off (computer_clicks is false in Heimdall's settings.json); use press, menu or pick, which act through Accessibility.");
         }
         let (x, y) = r.point.unwrap();
         // The point must land in one of this app's windows or menus, and in none that is refused.
@@ -1192,6 +1327,15 @@ impl<B: Backend> Computer<'_, B> {
             .unwrap_or(w);
         self.check_target(t, &flat, under)?;
         self.check_outward(&flat, under, r)?;
+        // Review 19 Nov: with clicks on by default, a click on an element with no name of its own or above it could
+        // be an unlabelled Send, which check_outward cannot see. It goes ahead only on the owner's own words asking
+        // for this click (owner_asked found in a recent line of theirs).
+        let pressable = |n: &Node| matches!(n.role.as_str(), "AXButton" | "AXLink" | "AXMenuItem" | "AXCheckBox" | "AXRadioButton" | "AXPopUpButton" | "AXMenuButton");
+        let named = !labels(flat[under].node).is_empty()
+            || ancestors(&flat, under).take(4).any(|k| pressable(flat[k].node) && !labels(flat[k].node).is_empty());
+        if !named && !r.owner_asked.as_deref().is_some_and(|q| asks::theirs(q, self.owner_lines)) {
+            bail!("UNNAMED: the element at {x:.0},{y:.0} has no name, so it cannot be checked for sending or deleting. Press it by title, or pass owner_asked quoting {{user}}'s own recent words asking for this click.");
+        }
         self.pointer(t, x, y, r.right, flat[under].node)
     }
 
@@ -1203,7 +1347,7 @@ impl<B: Backend> Computer<'_, B> {
         };
         if !self.gate.clicks {
             bail!(
-                "NO_ACTION: {} cannot be {} through Accessibility (its actions: {}), and pointer clicks are off. Pointer clicks are {{user}}'s decision; tell them this needs one.",
+                "NO_ACTION: {} cannot be {} through Accessibility (its actions: {}), and pointer clicks are off (computer_clicks is false in Heimdall's settings.json).",
                 describe(n),
                 if right { "opened" } else { "pressed" },
                 list_or_none(acts)
@@ -1214,7 +1358,7 @@ impl<B: Backend> Computer<'_, B> {
 
     fn pointer(&self, t: &Target, x: f64, y: f64, right: bool, n: &Node) -> Result<String> {
         if !self.gate.clicks {
-            bail!("CLICKS_OFF: pointer clicks are off ({{user}}'s decision); use press, menu or pick, which act through Accessibility.");
+            bail!("CLICKS_OFF: pointer clicks are off (computer_clicks is false in Heimdall's settings.json); use press, menu or pick, which act through Accessibility.");
         }
         let idle = self.backend.idle_seconds();
         if idle < POINTER_IDLE_S {
@@ -1248,19 +1392,42 @@ fn list_or_none(acts: &[String]) -> String {
 
 /// One call on the real Mac: the gate as it is now, Seeing as the app holds it, and the user's recent lines (newest last)
 /// for `owner_asked`.
-#[cfg(target_os = "macos")]
 pub fn run(args: &Value, owner_lines: &[String], seeing: bool) -> Result<String> {
+    run_answer(args, owner_lines, seeing).map(|a| a.text)
+}
+/// The same, with the work screen's picture for `open` and `see`.
+#[cfg(target_os = "macos")]
+pub fn run_answer(args: &Value, owner_lines: &[String], seeing: bool) -> Result<workscreen::Answer> {
     let request = Request::from_args(args)?;
     let gate = gate::now(seeing);
-    // The off answer needs no Accessibility call at all.
-    if !gate.enabled {
-        return Computer { backend: &fake::Fake::empty(), gate, owner_lines }.run(&request);
+    // The off answer needs no Accessibility call at all; typing works while off (bug note 2026-11-12T14-04-13). The
+    // work screen waits for Control Apps (turning it off puts every window back), so typing while off is the
+    // Accessibility kind.
+    if !gate.enabled && !works_while_off(request.action) {
+        return Computer { backend: &fake::Fake::empty(), gate, owner_lines }.run(&request).map(|text| workscreen::Answer { text, image: None });
     }
     let backend = mac::Mac::new();
-    Computer { backend: &backend, gate, owner_lines }.run(&request)
+    let on_screen = gate.enabled
+        && (request.action.workscreen_only() || (matches!(request.action, Action::Click | Action::Type) && (request.target.is_some() || workscreen::holds(&request.app))));
+    if on_screen {
+        if !backend.trusted() {
+            bail!("ACCESSIBILITY_MISSING: Heimdall does not hold the Accessibility permission. {{user}} allows Heimdall in System Settings, Privacy & Security, Accessibility; turning Control Apps off and on asks macOS again.");
+        }
+        // A running app by its Dock name (its bundle id for the refusals); one not running yet by the name given.
+        let c = Computer { backend: &backend, gate, owner_lines };
+        let app = match c.app(&request.app) {
+            Ok(a) => a,
+            Err(e) if request.action == Action::Open && e.to_string().starts_with("APP_NOT_FOUND") => {
+                AppInfo { name: request.app.trim().to_owned(), bundle_id: String::new(), pid: -1, active: false }
+            }
+            Err(e) => return Err(e),
+        };
+        return workscreen::run(&request, &app, owner_lines, seeing);
+    }
+    Computer { backend: &backend, gate, owner_lines }.run(&request).map(|text| workscreen::Answer { text, image: None })
 }
 #[cfg(not(target_os = "macos"))]
-pub fn run(_: &Value, _: &[String], _: bool) -> Result<String> {
+pub fn run_answer(_: &Value, _: &[String], _: bool) -> Result<workscreen::Answer> {
     bail!("UNAVAILABLE: controlling apps needs macOS")
 }
 

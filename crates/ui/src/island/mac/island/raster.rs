@@ -192,8 +192,9 @@ pub(crate) fn draw(content: &Content, size: (f64, f64), scale: f64, notes: &Hash
             for m in marks {
                 draw_mark(m);
             }
+            let faint = color(crate::island::object::Rgba([c.0[0], c.0[1], c.0[2], (c.0[3] as f64 * 0.58) as u8]));
             for row in lines {
-                draw_line(&row.text, if row.strong { &strong } else { &f }, &ink, row.x, row.y + line_h / 2.0);
+                draw_line(&row.text, if row.strong { &strong } else { &f }, if row.dim { &faint } else { &ink }, row.x, row.y + line_h / 2.0);
             }
             for p in placed {
                 note_header(p, w);
@@ -223,7 +224,8 @@ pub(crate) fn draw(content: &Content, size: (f64, f64), scale: f64, notes: &Hash
             let ink = color(*c);
             // A question's lines share their element's left edge (islands climb, 11 Nov: a centred multi-line question
             // over left-aligned rows switched alignment mid-card); other lines stay centred in their element.
-            let left = matches!(font, Font::Question);
+            // A question's context (bug note 2026-11-23T21-16-48) likewise: card descriptions are the only Describe text.
+            let left = matches!(font, Font::Question | Font::Describe);
             let block = lines.iter().map(|l| width(l, &f)).fold(0.0, f64::max);
             for (i, line) in lines.iter().enumerate() {
                 let lw = width(line, &f);
@@ -329,6 +331,19 @@ pub(crate) fn draw(content: &Content, size: (f64, f64), scale: f64, notes: &Hash
                 arc.stroke();
             }
         }
+        // ---- hands (n1122/gestures): the hand bar's slider ----
+        Content::Slider { percent, watch } => {
+            fill_capsule(rect(PAD, PAD, w, h), &NSColor::colorWithWhite_alpha(1.0, if percent.is_some() { 0.2 } else { 0.12 }));
+            if let Some(p) = percent.filter(|p| *p > 0) {
+                // Clipped to the track, so a small value is the track's own rounded end, never a dot outside it.
+                NSGraphicsContext::saveGraphicsState_class();
+                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect(PAD, PAD, w, h), h / 2.0, h / 2.0).addClip();
+                color(if *watch { Rgba::white(0.4) } else { Rgba::WHITE }).setFill();
+                NSBezierPath::bezierPathWithRect(rect(PAD, PAD, w * f64::from(p.min(100)) / 100.0, h)).fill();
+                NSGraphicsContext::restoreGraphicsState_class();
+            }
+        }
+        // ---- end hands ----
         Content::Tick => fill_capsule(rect(cx - 1.0, cy - 4.5, 2.0, 9.0), &color(Rgba::RED)),
         // A rounded rectangle: its fill, then its ring inset by half its width so the stroke stays inside the rect.
         Content::Panel { fill, ring, radius } => {
@@ -344,6 +359,34 @@ pub(crate) fn draw(content: &Content, size: (f64, f64), scale: f64, notes: &Hash
                 color(*c).setStroke();
                 p.stroke();
             }
+        }
+        // G1122 [secret glow]: the halo is the rim's shadow, kept outside the shape (an even-odd clip), so the field
+        // inside stays as readable as ever; inside, a hairline rim and a faint wash of the same colour.
+        Content::Glow { color: c, radius, spread } => {
+            let shape = rect(PAD + spread, PAD + spread, (w - 2.0 * spread).max(1.0), (h - 2.0 * spread).max(1.0));
+            let outline = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(shape, *radius, *radius);
+            NSGraphicsContext::saveGraphicsState_class();
+            let outside = NSBezierPath::bezierPathWithRect(rect(0.0, 0.0, w + 2.0 * PAD, h + 2.0 * PAD));
+            outside.appendBezierPath(&outline);
+            outside.setWindingRule(objc2_app_kit::NSWindingRule::EvenOdd);
+            outside.addClip();
+            let halo = objc2_app_kit::NSShadow::new();
+            halo.setShadowColor(Some(&color(c.with_alpha(0.8))));
+            // A shadow's blur is in device pixels (it ignores the bitmap's scale): in points it is `spread * 0.8`.
+            halo.setShadowBlurRadius(spread * 0.8 * scale);
+            halo.setShadowOffset(NSSize::new(0.0, 0.0));
+            halo.set();
+            color(*c).setFill();
+            // Twice: one pass of a Gaussian halo is faint past its first few points over black.
+            outline.fill();
+            outline.fill();
+            NSGraphicsContext::restoreGraphicsState_class();
+            color(c.with_alpha(0.10)).setFill();
+            outline.fill();
+            let rim = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect(shape.origin.x + 0.5, shape.origin.y + 0.5, shape.size.width - 1.0, shape.size.height - 1.0), radius - 0.5, radius - 0.5);
+            rim.setLineWidth(1.0);
+            color(c.with_alpha(0.72)).setStroke();
+            rim.stroke();
         }
         // A native text field: the window places and draws it (`paint.rs`); nothing to rasterise.
         Content::Field { .. } => {}

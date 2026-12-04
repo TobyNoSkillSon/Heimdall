@@ -31,3 +31,14 @@ __pycache__/
 /lab/decider-v5/quant/
 /lab/decider-v6/.venv/
 /lab/worktree-leftovers/
+
+# Work screen (14 Nov): evidence holds screenshots of the user's apps, never in git; the Swift build output.
+/lab/2026-11-14-virtual-screen-control/evidence/
+/lab/2026-11-14-virtual-screen-control/stress/runs/
+/crates/computer/workscreen/.build/
+/lab/2026-11-14-virtual-screen-control/stress/bin/
+/lab/2026-11-14-virtual-screen-control/vm/guest/
+/lab/2026-11-14-virtual-screen-control/vm/run/
+
+# Journal salvage (20 Nov): copies of Pi's session and relay threads, and the salvaged journal; never in git.
+/lab/journal-salvage/private/

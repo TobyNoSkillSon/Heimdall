@@ -26,7 +26,12 @@ impl Failure {
         }
     }
 }
+/// What the relay-only pre-flight reports (Heimdall T3, the public edition from 0.2): it has no runtime to check (its agent is the T3 relay thread).
+pub const RELAY_OK: &str = "T3 relay (no built-in runtime)";
+
 pub fn check(_data: &Path, fixture: Option<PathBuf>) -> Result<String, Failure> {
+    // ---- relay-only ---- nothing of Pi's ships in a relay-only build: Agent on needs no runtime check.
+    if crate::edition::RELAY_ONLY { return Ok(RELAY_OK.into()); }
     if let Some(exe) = fixture {
         if !exe.is_file() {
             return Err(Failure::Missing);
@@ -51,7 +56,9 @@ pub fn check(_data: &Path, fixture: Option<PathBuf>) -> Result<String, Failure> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(feature = "relay-only"))]
     use std::os::unix::fs::PermissionsExt;
+    #[cfg(not(feature = "relay-only"))]
     fn fake(dir: &Path, body: &str) -> PathBuf {
         let p = dir.join("pi");
         std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -59,6 +66,13 @@ mod tests {
         p
     }
     #[test]
+    #[cfg(feature = "relay-only")]
+    fn heimdall_t3_turns_its_agent_on_without_a_runtime() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(check(d.path(), None), Ok(RELAY_OK.to_string()));
+    }
+    #[test]
+    #[cfg(not(feature = "relay-only"))]
     fn exact_version_only() {
         let d = tempfile::tempdir().unwrap();
         assert_eq!(

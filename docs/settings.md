@@ -47,7 +47,8 @@ flowchart LR
 
 `computer_control` and `computer_clicks` are the exception: a file edit can turn them off but never on while Heimdall
 runs (`computer_from_file`). The value stays off and the file is rewritten.
-Why: any shell can write that file, and an edit would skip the `owner_asked` check the tool and menu enforce.
+Why: any shell can write that file, and the deny list does not judge writes to it; the menu and the `settings` tool
+are the ways in.
 
 ## Switches and user settings
 
@@ -87,7 +88,7 @@ Probe-only environment switches remain for the standalone parity and measurement
 | `parakeet_backend` | `metal`, `coreml` (`metal`) | A candidate recognizer is built on the listen inference thread, then only the recognizer is replaced. Every source's audio, VAD, transcript and timestamp state stay. A failed candidate keeps the old model. |
 | `turn_backend` | `metal`, `cpu` (personal `metal`, public `cpu`) | Same transaction, replacing only the Smart Turn detector. Metal needs the bundled matching assets (the public edition ships the stock model, which runs on the CPU); missing assets keep CPU and name the failure in Reload. Why Metal where it can: measured 9.2 vs 21.4 ms and 0.030 vs 0.110 J per decision, with 7 flips in 8,338 held-out pauses, all within 0.006 of the threshold (not exact parity). A file from before the Metal default holds `"cpu"` only as the old default (there is no menu for it), so launch migrates it to `metal` once and records `turn_backend_migrated: true`; a later deliberate `"cpu"` sticks. |
 | Silero VAD | not selectable | One pinned native CPU kernel. Its per-source state survives recognizer and turn swaps. |
-| `decider_model` | `v6`, `v5` (`v6`) | Which trained decider runs. `v5` is the rollback; set it in the file (the `settings` tool has no key for it). Honoured at every load; a live change hot-swaps the decider like a precision change, at the same precision. If the chosen version has no folder on this Mac the other loads, and the log and the Decider section say so. An unknown value runs V6. The log names what loaded: `decider: d1-2B-heimdall-v6-4bit (Decider V6, 4-bit) loaded in 0.4 s`. |
+| `decider_model` | `v6`, `v5`, `v7`, `v8` (`v8`) | Which trained decider runs. `v8` (Decider V8, `lab/decider-v8`) is the default in every edition since 4 Dec 2026, at the default 4-bit; a file without the field runs V8 4-bit, and a file that names `v7`, `v6` or `v5` keeps it (the personal bundle's rollbacks; `v7` is the one to go back to). V8 ships in 4-bit only: V8 at 8 or 16 bits runs its 4-bit, and the Decider section lights the 4-bit. The public edition sets it from the precision (V8 at 4 bits, V6 at 8 and 16: its downloads). Set it in the file (the `settings` tool has no key for it). Honoured at every load; a live change hot-swaps the decider like a precision change, at the same precision. If the chosen version has no folder on this Mac another loads (V8 missing: V7; V7 missing: V6), and the log and the Decider section say so. An unknown value runs V8. The log names what loaded: `decider: d1-2B-heimdall-v8-4bit (Decider V8, 4-bit) loaded in 0.4 s`. |
 | `decider_precision` | `16bit`, `8bit`, `4bit` (`4bit`) | Menu Decider section (click, then Confirm), Setup's Decider step or the file. The decider owner finishes the decision in flight, drops the old instance, loads the new folder and asks it one short decision before the menu stops spinning (`pipeline/decider.rs`, `decider_swap.rs`). Sentences arriving meanwhile wait in its queue. A failed load goes back to the previous precision, writes it back and shows the reason under the section header. A missing folder loads the nearest present one and says so. An unknown value runs 4-bit. `HEIMDALL_D1_LIBRARY` and the transport override are launch-only developer inputs. [decision-chain.md](decision-chain.md). |
 | `tts_backend` | `auto`, `metal`, `cpu` (`auto`) | Interrupts and drains the speech queue, then builds the chosen synthesizer for the next reply. |
 | `--models`, debug traces, tensor captures | launch inputs | Not settings. |
@@ -104,7 +105,7 @@ No menu row; set them in the file. Fields not listed here are documented at thei
 |---|---|---|
 | `memory_rerank` | `100` (`DEFAULT_CANDIDATES`) | How many of a memory search's best worded hits the reranker reorders; `0` turns reranking off; at most 400 (`MAX_CANDIDATES`). Read at each search. [chunk-index.md](chunk-index.md). |
 | `ack_delay_ms` | `0` (`DEFAULT_ACK_DELAY_MS`) | Quiet after the user's last voiced audio before the spoken acknowledgement ("On it.") and the island's send arrow and thinking dots; one setting for both (`pipeline/ack.rs`). `0`: they come as the turn ends. Never delays the wake itself. At most 10000 (`MAX_ACK_DELAY_MS`). Read at each wake. [decision-chain.md](decision-chain.md). |
-| `computer_clicks` | `false` | The `computer` tool's pointer-click fallback. Applied with every settings change; a file edit can turn it off, never on. [mcp.md](mcp.md). |
+| `computer_clicks` | `true` | The `computer` tool's pointer-click fallback (on since the 19 Nov permission-gates audit; written only when false). Applied with every settings change; a file edit can turn it off, never on. [mcp.md](mcp.md). |
 | `echo_cancel_off` | `true` | `true` keeps Apple's echo cancellation off on speakers (the text echo guard stays). Writing `false` turns it on, live. [capture.md](capture.md). |
 | `floating_islands_off` | `false` | `true` stops Heimdall launching the bundled Floating Islands helper; the tools and the watcher stay. |
 | `free_space_floor_bytes` | 10 GiB | Shared floor for the raw writer, transcript writer and screenshot and speech guards; a change invalidates raw-writer capacity credit. At least 1 GiB. |
@@ -172,7 +173,7 @@ order, and a test keeps the two equal).
 | `agent_relay` | Agent | `true` or `false`; `false` returns to `agent_model` |
 | `agent_relay_model` | Agent | a Claude model T3 lists (id or name); also turns the relay on |
 | `agent_relay_account` | Agent | `automatic`, or a Claude account T3 lists (instance id or name); also turns the relay on |
-| `computer_control` | Agent | `true` or `false`; `true` needs `owner_asked` that asks for it (below) |
+| `computer_control` | Agent | `true` or `false`; no words of the user's needed, unless they switched it off themself (below) |
 | `name`, `user_name` | Personalisation | text, at most 32 characters (`NAME_CHARS`) |
 | `icon` | Personalisation | `helmet`, an SF Symbol name, an absolute PNG/PDF/SVG path, or SVG source (saved under `<data>/identity/`) |
 | `speaking_model` | Personalisation | `phonon` or `own_engine` (`SPEAKING_MODELS` also lists voices this edition routes to Phonon S) |
@@ -192,8 +193,14 @@ order, and a test keeps the two equal).
   least three words found in one of the user's last 30 lines, spoken or typed (`agent_off_check`,
   `Tools::recent_user_lines`). An allowed one is logged (`record_agent_off`) and answers that the agent is switching off;
   no read-back follows, because the agent's own delivery gate closes.
-- `computer_control` true needs `owner_asked` quoting a recent line that asks for control as a verb and its object
-  ("turn on computer control"), with no "don't" or "if" just before (`heimdall_computer::asks`). Off always passes.
+- `computer_control` needs no words of the user's either way (bug note 2026-11-12T14-04-13): the agent turns it on
+  when a request needs a press, also after the user switched it off themself (gates-1123; the menu still records that
+  off as `computer_control_off_by_user`). Typing works without it.
+- `camera` and `camera_device` (personal edition) are switches like any other: on, off or another camera as the user
+  asks, with no quoted words (gates-1123). An on switch means on.
+- Only turning the agent itself off needs the user's words. Everything a setting changes is local and undone by
+  setting it back, so no other key asks. The rule and the list of every gate kept and removed:
+  [contributing.md](contributing.md#no-ceremony-gates) and `lab/gates-1123.md`.
 - A new `name` or `user_name` answers "end the turn now": Pi reloads after the turn with the new prompt and keeps the
   conversation. Never quit, kill or restart Heimdall for a setting.
 

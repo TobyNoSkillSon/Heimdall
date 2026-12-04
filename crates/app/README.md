@@ -16,6 +16,7 @@ Code: `crates/app/src/`; the crate map of the whole workspace is [architecture.m
 |---|---|---|
 | `setup …` | a coding agent drives Setup through the running app | `setup_cli.rs`, [setup.md](../../docs/setup.md) |
 | `--schedule-wake …` | writes one wake into the data folder's schedule | `agent::wakes`, [mcp.md](../../docs/mcp.md) |
+| `--forget-range …` | forgets a window of a lab store, or hands the job to the running app on the real profile (`--via-app`); prints counts | `forget.rs`, [archive.md](../../docs/archive.md#forget-a-range) |
 | `--background-probe [raw]` | one small real call on the background model | `background_probe.rs`, [background-call.md](../../docs/background-call.md) |
 | `--suggest-replay …`, `--suggest-export …` | the suggester's offline replay and label export | `suggester_replay.rs`, [suggester.md](../../docs/suggester.md) |
 
@@ -38,7 +39,7 @@ Other binaries: `speech-split-replay` (`src/speech-split-replay.rs`), and the la
 |---|---|---|
 | Live loop | `live_loop.rs` (capture run, permissions, settings reload, Listening and Seeing switches), `replay_modes.rs` | [capture.md](../../docs/capture.md), [screen.md](../../docs/screen.md) |
 | Conductor | `pipeline/` | [src/pipeline/README.md](src/pipeline/README.md) |
-| Agent glue | `bridge/`, `mcp_actions.rs`, `mcp_timeline.rs`, `mcp_frames.rs`, `mcp_clip.rs`, `pi_session.rs`, `preflight.rs`, `context_policy.rs` | [src/bridge/README.md](src/bridge/README.md), [mcp.md](../../docs/mcp.md) |
+| Agent glue | `bridge/`, `mcp_actions.rs`, `mcp_timeline.rs`, `mcp_frames.rs`, `mcp_clip.rs`, `forget.rs`, `pi_session.rs`, `preflight.rs`, `context_policy.rs` | [src/bridge/README.md](src/bridge/README.md), [mcp.md](../../docs/mcp.md) |
 | Settings | `settings.rs`, `settings_tool.rs`, `identity.rs` | [settings.md](../../docs/settings.md), [personalise.md](../../docs/personalise.md) |
 | Models and providers | `api_providers.rs`, `inference_engine.rs`, `inference_engine/`, `model_store.rs`, `relay_catalog.rs` | [models.md](../../docs/models.md), [inference-engine.md](../../docs/inference-engine.md) |
 | Background jobs | `background_call.rs`, `background_model.rs`, `background_gate.rs`, `background_t3.rs`, `background_fallback.rs`, `background_wire.rs`, `night_runtime.rs` | [background-call.md](../../docs/background-call.md) |

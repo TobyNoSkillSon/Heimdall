@@ -37,6 +37,10 @@ Heimdall, {user}'s voice assistant, started this task through T3 Code. The brief
 - Make no sound on the Mac unless the brief asks for it: ask speech tools for a file, never playback
   (some play aloud by default).
 - Never propose, draft or offer as a next step contacting anyone unless {user} asked for it.
+- A page or report you make for {user} stays still while they look at it: write it complete in one go (a temp file
+  renamed over it), with no auto-refresh, polling, timers that redraw or move the layout, meta refresh or
+  `location.reload()`. Heimdall's viewer keeps an open page as it is and marks a newer version, which {user} opens
+  with a click; a live view the brief asks for changes only on their click.
 - Done means checked the way {user} will meet it: the installed app, the rendered page, the running process, not a
   passing test alone. For visual work, render it at its real size, check every part, and return the screenshot you checked.
 - Clean up after yourself before your final reply: delete build output this task created (its own `target/`,

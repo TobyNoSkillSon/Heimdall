@@ -21,6 +21,9 @@ pub struct ThreadRaw {
     pub child_reads: Vec<(String, Value)>,
     /// The sub-agent lookup answered (`children` is the whole truth).
     pub listed: bool,
+    /// The thread's native sub-agents: its `subagent` items as last read (the open ones re-read by id each pass), with
+    /// `seenAt` when the binding first saw each (`helpers::read`).
+    pub native: Vec<Value>,
 }
 
 /// A bound thread for one pass: its recent activity as plain lines, the pictures it produced (real image files,
@@ -41,10 +44,18 @@ pub struct ThreadInput {
     pub ended_recently: bool,
 }
 
-/// Still working: changed within `CHILD_QUIET_S`, or changed within the hour and its latest item (thinking and
-/// checkpoints aside) is not a closing message: it is waiting on something it started.
+/// How recently an idle sub-agent thread must have changed for this digest to call it working.
+const CHILD_QUIET_S: i64 = 4 * 60;
+
+/// Still working, as this activity digest reads it: changed within `CHILD_QUIET_S`, or changed within the hour and its
+/// latest item (thinking and checkpoints aside) is not a closing message. The digest is no longer on an island's path
+/// (the island agent reads `helpers`, islands audit 17 Nov); this quiet-time rule stays only for it.
 fn child_working(k: &Value, read: Option<&Value>, now: chrono::DateTime<chrono::Utc>) -> bool {
     if crate::islands::binding::child_working(k, now) { return true }
+    let quiet = k["settled"].as_bool() != Some(true) && matches!(k["status"].as_str().unwrap_or(""), "idle" | "")
+        && k["updatedAt"].as_str().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+            .is_some_and(|t| (now - t.with_timezone(&chrono::Utc)).num_seconds() < CHILD_QUIET_S);
+    if quiet { return true }
     let Some(r) = read.filter(|_| crate::islands::binding::recent_child(k, now)) else { return false };
     let last = r["items"].as_array().into_iter().flatten().rev().find(|it| !matches!(it["type"].as_str(), Some("reasoning" | "checkpoint")));
     last.is_some_and(|it| it["type"] != "assistant_message")
@@ -237,7 +248,7 @@ pub fn render_thread(raw: &ThreadRaw, now: chrono::DateTime<chrono::Utc>) -> Thr
     let mut h = DefaultHasher::new();
     (status, pending, t["itemCount"].as_u64()).hash(&mut h);
     for (k, w) in &kids { (k["threadId"].as_str(), k["itemCount"].as_u64(), *w).hash(&mut h); }
-    ThreadInput { text: lines.join("\n"), pictures, working, stamp: h.finish(), status: status.to_owned(), asking: status == "waiting" || pending > 0, listed: raw.listed, ended_recently }
+    ThreadInput { text: lines.join("\n"), pictures, working, stamp: h.finish(), status: status.to_owned(), asking: (status == "waiting" && !t3::threads::waits_on_own_work(t)) || pending > 0, listed: raw.listed, ended_recently }
 }
 
 /// At most `n` characters, with an ellipsis when cut.
@@ -270,6 +281,7 @@ mod tests {
             children: children.as_array().cloned().unwrap_or_default(),
             child_reads: vec![],
             listed: true,
+            native: vec![],
         }
     }
 

@@ -139,7 +139,8 @@ where
     let mut lines: Vec<String> = vec![];
     // Why these hits are not what was asked for (a meaning search paused for memory answered by words).
     if let Some(n) = v["notice"].as_str().filter(|n| !n.is_empty()) { lines.push(n.to_owned()); }
-    if hits.is_empty() {
+    let images = v["images"].as_array().cloned().unwrap_or_default();
+    if hits.is_empty() && images.is_empty() {
         lines.push("No hits.".into());
     }
     for h in &hits {
@@ -169,6 +170,16 @@ where
         } else {
             lines.push(format!("{} · [{handle}] {}{more}", head.join(" · "), text.replace('\n', " ")).trim_end().to_owned());
         }
+    }
+    // Incoming images found by their OCR text or caption (bug note 2026-11-26T02-52-21): one line each, the archive id
+    // shows the image (island_notice detail image).
+    for i in &images {
+        let mut head = vec![i["arrived"].as_str().map(|t| short_time_in(t, zone)).unwrap_or_default(), "Image".to_owned()];
+        if let Some(o) = i["origin"].as_str().filter(|o| !o.is_empty()) { head.push(format!("from {o}")); }
+        let mut line = format!("{} · [archive_id {}]", head.join(" · "), i["archive_id"].as_str().unwrap_or(""));
+        if let Some(c) = i["caption"].as_str() { line.push_str(&format!(" {c}")); }
+        if let Some(t) = i["text"].as_str() { line.push_str(&format!(" · text: {t}")); }
+        lines.push(line);
     }
     if let Some(c) = v["next_cursor"].as_str() {
         lines.push(format!("More: cursor {c}"));
@@ -267,6 +278,8 @@ mod tests {
         assert_eq!(timeline(&json!({"search_mode":"literal","hits":[],"next_cursor":null}), &cet()), "No hits.");
         let paused = json!({"search_mode":"literal_fallback","notice":"Meaning search is paused.","hits":[],"next_cursor":null});
         assert_eq!(timeline(&paused, &cet()), "Meaning search is paused.\nNo hits.", "the notice comes first");
+        let images = json!({"search_mode":"literal","hits":[],"images":[{"archive_id":"ab12","arrived":"2026-11-12T11:56:32Z","origin":"sent","caption":"Two monitors on a desk.","text":"MSI"},{"archive_id":"cd34","arrived":"2026-11-13T11:00:00Z","origin":"sent","text":"iiyama ProLite"}],"next_cursor":null});
+        assert_eq!(timeline(&images, &cet()), "12 Nov 13:56 · Image · from sent · [archive_id ab12] Two monitors on a desk. · text: MSI\n13 Nov 13:00 · Image · from sent · [archive_id cd34] · text: iiyama ProLite", "image hits alone: no \"No hits.\"");
         let pending = json!({"search_mode":"semantic","hits":[{"h":"h1","start":"2026-10-19T10:00:00Z","label":"Mic · User","text":"just said","pending_embedding":true}],"next_cursor":null});
         assert_eq!(timeline(&pending, &cet()), "19 Oct 12:00 · Mic · User · recent, literal match (not yet searchable by meaning) · [h1] just said");
     }

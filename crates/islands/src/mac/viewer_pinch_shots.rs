@@ -255,6 +255,7 @@ fn open_page(run: Rc<Run>, page: String, seqs: Vec<Value>) {
             run.done();
         };
         run.check("the page says pinch=page", v.page_takes_pinch(), String::new());
+        v.allow_one_reload();
         add_probe(&web);
         let r = run.clone();
         sys::after(2.5, move || opened(r, v, web, size, seqs));

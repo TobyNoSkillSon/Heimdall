@@ -41,7 +41,7 @@
 //!   stays Messages-only, and every job's endpoint (`background_model::endpoint`) stays Anthropic's.
 //! - A harness T3 runs (`background_t3`, provider "t3:<instance>": the Claude subscription through T3, no key): `ask`
 //!   is one short-lived T3 thread per call, unpriced, one ledger line at $0. Tool loops are not offered there
-//!   (`background_t3::NoToolsOnT3`).
+//!   (`background_t3::NoToolsOnT3`); the suggester runs there as two `ask` calls instead (`suggester::t3`).
 //! - Background Tasks ▸ Model's thinking level for the chosen model (`background_model::effort_for`, the user's pick from
 //!   that model's own list) replaces each job's default effort on every format that takes one (`with_effort`): Messages'
 //!   `output_config.effort`, Responses' and chat completions' reasoning effort (through `wire`'s mapping to what the
@@ -490,6 +490,8 @@ async fn post(e: &Endpoint, key: &str, c: &Call<'_>, hash: u64, body: &Value, wo
     // plan limit or credit is spent (the quota episode, audit 27 Oct F8).
     // Setup's agent check asks while Agent is still off (Start turns it on); it is the user's own choice, made in Setup.
     if c.job != crate::pipeline::setup_ready::AGENT_CHECK_JOB { crate::background_gate::check()?; }
+    // Review 1201 #1: only while this endpoint's own provider's host is down; a local engine never waits.
+    crate::background_gate::network_check(&e.base)?;
     crate::background_gate::quota_check(e.provider, agent::now_ms())?;
     let client = reqwest::Client::builder()
         .user_agent(concat!("heimdall/", env!("CARGO_PKG_VERSION")))
@@ -525,7 +527,14 @@ async fn post(e: &Endpoint, key: &str, c: &Call<'_>, hash: u64, body: &Value, wo
         // Nothing listens (the local engine off, a server down): this backend is skipped by the next calls until a
         // probe is due (`background_gate::backend_down`, `background_fallback`).
         Err(err) => {
-            if err.is_connect() { crate::background_gate::backend_down(e.provider, "no connection", agent::now_ms()); }
+            // ---- night1201 network (bug note 2026-11-30T16-06-00) ---- a cloud host that cannot be resolved or reached
+            // is the network, not the backend: the watcher checks it (`agent::net`) and every job waits for it
+            // (`background_gate::check`), with no backend marked. A local engine that does not answer is down, as before.
+            // Review 1201 #1: the endpoint's own provider's host is checked; a cloud host of no known provider is a
+            // backend down as before.
+            let net = agent::net::for_name(base).filter(|_| err.is_connect() && crate::background_gate::offline(base, &format!("{err:#}")));
+            if let Some(net) = net { net.suspect(agent::now_ms()); }
+            else if err.is_connect() { crate::background_gate::backend_down(e.provider, "no connection", agent::now_ms()); }
             bail!("request failed: {}", err.without_url())
         }
     };

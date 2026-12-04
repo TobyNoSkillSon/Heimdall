@@ -36,7 +36,7 @@ fn claude_s_handshake_works_and_another_thread_gets_nothing() {
         json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}),
         json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"speak","arguments":{"text":"hi"}}}),
     ]);
-    assert_eq!(a[0]["result"]["serverInfo"]["name"], "heimdall");
+    assert_eq!(a[0]["result"]["serverInfo"]["name"], heimdall_emergency::mcp::NAME);
     assert_eq!(a[0]["result"]["capabilities"]["tools"]["listChanged"], true);
     assert_eq!(a[1]["result"]["tools"], json!([]));
     assert_eq!((a[2]["id"].clone(), a[2]["result"]["isError"].clone()), (json!(2), json!(true)));

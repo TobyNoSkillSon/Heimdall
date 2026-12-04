@@ -32,10 +32,23 @@ struct Case {
     click: Option<usize>,
     /// A size the user gave it by its edges (night 1107, bug note 2026-11-07T01-40-23): the content reflows to it.
     size: Option<Size>,
+    /// Zoomed before the render (zoom like in the browser).
+    zoom: Option<ZoomTo>,
+}
+
+/// How a case is zoomed before its render.
+#[derive(Clone, Copy)]
+enum ZoomTo {
+    /// The viewer's own zoom (⌘+ / ⌘−; a page's page zoom), about the middle.
+    Value(f64),
+    /// A picture at this many times its 100 % (one picture pixel on one screen pixel).
+    Native(f64),
+    /// A page magnified as a pinch does (WebKit's magnification), about the middle.
+    Pinch(f64),
 }
 
 fn case(name: &'static str, title: &'static str, file: &'static str) -> Case {
-    Case { name, title, file, actions: vec![], click: None, size: None }
+    Case { name, title, file, actions: vec![], click: None, size: None, zoom: None }
 }
 
 /// The viewer of `file` at a size given by its edges, as `Ctl` lays it out after a resize.
@@ -74,6 +87,10 @@ pub fn run_viewer_shots(out: &str, fixtures: &str) -> ! {
     app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
     let out = PathBuf::from(out);
     let _ = std::fs::create_dir_all(&out);
+    // The zoom cases remember their zoom: never in the real islands folder.
+    if std::env::var_os("FLOATING_ISLANDS_DIR").is_none() {
+        std::env::set_var("FLOATING_ISLANDS_DIR", out.join("islands-data"));
+    }
     let cases = vec![
         case("markdown", "Cleanup plan", "plan.md"),
         case("code", "sizes.rs", "sizes.rs"),
@@ -92,9 +109,31 @@ pub fn run_viewer_shots(out: &str, fixtures: &str) -> ! {
         resized("html-resized-wide", "Latency", "page.html", Size::new(1300.0, 820.0)),
         // A page that asks for its size (13 Nov): two documents side by side, 1500 × 1000 asked.
         case("html-asks-wide", "Review", "wide.html"),
+        // An inline SVG with no width in a narrow grid column (bug note 2026-11-30T09-58-03): drawn at its column's
+        // 26 pt, as in Chromium, never across the page.
+        case("html-svg-sizes", "Old rules", "svg-sizes.html"),
     ];
-    // `VIEWER_SHOTS_PAGE=/abs/page.html`: one more page, as the viewer would open it (lab: a real page at its size).
     let mut cases = cases;
+    // Zoomed (24 Nov): a picture at 100 % and 300 % of its own pixels, a page at ⌘+ 150 % and pinched to 2×.
+    let zoomed = |name, title, file, z| Case { zoom: Some(z), ..case(name, title, file) };
+    cases.push(zoomed("image-100", "Dusk", "dusk.png", ZoomTo::Native(1.0)));
+    cases.push(zoomed("image-300", "Dusk", "dusk.png", ZoomTo::Native(3.0)));
+    cases.push(zoomed("html-zoom-150", "Latency", "page.html", ZoomTo::Value(1.5)));
+    cases.push(zoomed("html-pinch-200", "Latency", "page.html", ZoomTo::Pinch(2.0)));
+    // Pinched out to half and in to 8× ("as much as I want"; WebKit's own pinch held 1×–3×).
+    cases.push(zoomed("html-pinch-050", "Latency", "page.html", ZoomTo::Pinch(0.5)));
+    cases.push(zoomed("html-pinch-800", "Latency", "page.html", ZoomTo::Pinch(8.0)));
+    cases.push(zoomed("image-1600", "Dusk", "dusk.png", ZoomTo::Native(16.0)));
+    // `VIEWER_SHOTS_IMAGE=/abs/picture.png`: one big picture at its fit, 100 % and 300 % (lab: a real sheet).
+    if let Ok(img) = std::env::var("VIEWER_SHOTS_IMAGE") {
+        if !img.is_empty() {
+            let img: &'static str = Box::leak(img.into_boxed_str());
+            cases.push(zoomed("big-fit", "Sheet", img, ZoomTo::Value(1.0)));
+            cases.push(zoomed("big-100", "Sheet", img, ZoomTo::Native(1.0)));
+            cases.push(zoomed("big-300", "Sheet", img, ZoomTo::Native(3.0)));
+        }
+    }
+    // `VIEWER_SHOTS_PAGE=/abs/page.html`: one more page, as the viewer would open it (lab: a real page at its size).
     if let Ok(extra) = std::env::var("VIEWER_SHOTS_PAGE") {
         if !extra.is_empty() {
             cases.push(case("page", "Page", Box::leak(extra.into_boxed_str())));
@@ -142,10 +181,15 @@ fn next(run: Rc<Run>) {
             bridge_check(run.clone(), Box::new(move |lines| {
             let run = run3;
             run.report.borrow_mut().extend(lines);
+            let run4 = run.clone();
+            load_check(run.clone(), Box::new(move |lines| {
+            let run = run4;
+            run.report.borrow_mut().extend(lines);
             let text = run.report.borrow().join("\n") + "\n";
             let _ = std::fs::write(run.out.join("report.txt"), &text);
             print!("{text}");
             std::process::exit(0);
+        }));
         }));
         }));
         }));
@@ -187,6 +231,13 @@ fn next(run: Rc<Run>) {
             root.setFrame(cgr(Rect::new(20.0, 20.0, body.w, body.h)));
             v.layout(body.size());
         }
+        let zoom_note = c.zoom.map(|z| zoom_case(&v, z)).unwrap_or_default();
+        let settle = if c.zoom.is_some() && v.web_view().is_some() { 1.0 } else { 0.0 };
+        let run = run.clone();
+        let v = v.clone();
+        let clicked = clicked.clone();
+        sys::after(settle, move || {
+        let c = &run.cases[i];
         let r2 = run.clone();
         let v2 = v.clone();
         finish(&v, c.title, size, body, Box::new(move |img| {
@@ -199,6 +250,7 @@ fn next(run: Rc<Run>) {
             if let Some(a) = clicked.borrow().as_ref() {
                 line += &format!(" clicked={a}");
             }
+            line += &zoom_note;
             if img.is_none() {
                 line += " FAILED";
             }
@@ -206,7 +258,69 @@ fn next(run: Rc<Run>) {
             v2.teardown();
             next(r2);
         }));
+        });
     });
+}
+
+/// Zooms a case's viewer as the user would (a key, a double-click's 100 %, a pinch) and says what it shows.
+fn zoom_case(v: &Rc<FileViewer>, z: ZoomTo) -> String {
+    match z {
+        ZoomTo::Value(z) => {
+            v.set_zoom(z);
+        }
+        ZoomTo::Native(k) => {
+            let (native, _) = v.picture_native();
+            let anchor = anchor_check(v, native * k);
+            v.set_zoom(native * k);
+            return format!("{}{anchor}", shown_note(v));
+        }
+        // Pinched below the page zoom, the page zoom itself goes down (`FileViewer::web_pinch`).
+        ZoomTo::Pinch(m) if m < 1.0 => {
+            v.set_zoom(m);
+        }
+        ZoomTo::Pinch(m) => {
+            v.set_zoom(1.0);
+            if let Some(w) = v.web_view() {
+                let b = w.bounds();
+                // About the middle (WebKit's centre point is not the point that stays put: `zoom::webkit_center`).
+                let (cx, cy) = crate::model::zoom::webkit_center(b.size.width / 2.0, b.size.height / 2.0, m);
+                let _: () = unsafe { msg_send![&*w, setMagnification: m, centeredAtPoint: CGPoint::new(cx.round(), cy.round())] };
+            }
+        }
+    }
+    shown_note(v)
+}
+
+/// A pinch's anchor: zoomed from the fit to `m` about a point off the middle (as a pinch, ⌘-scroll or double-click
+/// does), the picture's point under it stays under it (AppKit's own magnify, checked against `zoom::anchored_origin`).
+fn anchor_check(v: &Rc<FileViewer>, m: f64) -> String {
+    let Some(sv) = v.picture_scroll() else { return " anchor=none".into() };
+    let Some(doc) = sv.documentView() else { return " anchor=none".into() };
+    let clip = sv.contentView();
+    v.set_zoom(1.0);
+    let b0 = clip.bounds();
+    let m0 = sv.magnification();
+    // A point a third in from the left, two fifths down, in the document.
+    let p = CGPoint::new(b0.origin.x + b0.size.width * 0.33, b0.origin.y + b0.size.height * 0.4);
+    let before = sv.convertPoint_fromView(p, Some(&doc));
+    sv.setMagnification_centeredAtPoint(m, p);
+    let after = sv.convertPoint_fromView(p, Some(&doc));
+    let b1 = clip.bounds();
+    let at = ((p.x - b0.origin.x) * m0, (p.y - b0.origin.y) * m0);
+    let want = crate::model::zoom::anchored_origin((b0.origin.x, b0.origin.y), at, m0, sv.magnification());
+    let drift = ((after.x - before.x).powi(2) + (after.y - before.y).powi(2)).sqrt();
+    let model = ((b1.origin.x - want.0).powi(2) + (b1.origin.y - want.1).powi(2)).sqrt();
+    format!(" anchor-drift={drift:.2}pt model-diff={model:.2}pt{}", if drift < 0.5 { " anchor=PASS" } else { " anchor=MOVED" })
+}
+
+fn shown_note(v: &Rc<FileViewer>) -> String {
+    let (native, max) = v.picture_native();
+    let shown = v.zoom_state().map(|(m, f)| m / f).unwrap_or(0.0);
+    let mut s = format!(" zoom={shown:.3}");
+    if v.kind() == ViewerKind::Image {
+        s += &format!(" native={native:.3} max={max:.2}");
+    }
+    s
 }
 
 pub(super) fn finish(v: &Rc<FileViewer>, title: &str, size: Size, body: Rect, done: Box<dyn FnOnce(Option<Image>)>) {
@@ -505,6 +619,64 @@ fn bridge_check(run: Rc<Run>, done: Box<dyn FnOnce(Vec<String>)>) {
         });
     });
 }
+
+// ---- load report (night 1120, `model::viewer_loaded`) ----
+/// The viewer's load report in real WebKit: a page with a missing picture, a sound outside its folder and a script
+/// error reports those (`viewer-load` lines); a clean page reports loaded with nothing failed; a markdown file reports
+/// at once.
+fn load_check(run: Rc<Run>, done: Box<dyn FnOnce(Vec<String>)>) {
+    use crate::model::viewer_loaded::Outcome;
+    let dir = run.out.join("load");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::create_dir_all(dir.join("page"));
+    let broken = dir.join("page/broken.html");
+    let clean = dir.join("page/clean.html");
+    let notes = dir.join("page/notes.md");
+    let _ = std::fs::write(&broken, "<!doctype html><body><p>Broken</p><img src=\"missing.png\"><audio src=\"../outside/a.mp3\" preload=\"auto\"></audio><script>throw new Error('boom')</script></body>");
+    let _ = std::fs::write(&clean, "<!doctype html><body><p>Clean</p></body>");
+    let _ = std::fs::write(&notes, "# Notes\n\nHello.");
+    let mut lines = vec![];
+    let md = FileViewer::new(&notes.to_string_lossy(), vec![]);
+    let got_md: Rc<RefCell<Vec<Outcome>>> = Rc::default();
+    let g = got_md.clone();
+    let m2 = Rc::downgrade(&md);
+    md.set_on_loaded(Rc::new(move || if let Some(o) = m2.upgrade().and_then(|m| m.load_outcome()) { g.borrow_mut().push(o) }));
+    show(&run, &md);
+    let o = got_md.borrow().last().cloned();
+    lines.push(format!("viewer-load {}: markdown reports at once {o:?}", if o.as_ref().is_some_and(|o| o.ok && o.kind == "markdown") { "PASS" } else { "FAIL" }));
+    md.teardown();
+    let watch = |page: &PathBuf| -> (Rc<FileViewer>, Rc<RefCell<Vec<Outcome>>>) {
+        let v = FileViewer::new(&page.to_string_lossy(), vec![]);
+        let got: Rc<RefCell<Vec<Outcome>>> = Rc::default();
+        let (g, w) = (got.clone(), Rc::downgrade(&v));
+        v.set_on_loaded(Rc::new(move || if let Some(o) = w.upgrade().and_then(|m| m.load_outcome()) { g.borrow_mut().push(o) }));
+        (v, got)
+    };
+    let (b, got_b) = watch(&broken);
+    let body = FileViewer::body_rect(b.island_size(SCREEN));
+    let rb = b.make_view(body.size());
+    rb.setFrame(cgr(Rect::new(20.0, 20.0, body.w, body.h)));
+    run.host.addSubview(&rb);
+    let (c, got_c) = watch(&clean);
+    let rc = c.make_view(body.size());
+    rc.setFrame(cgr(Rect::new(20.0, 20.0, body.w, body.h)));
+    run.host.addSubview(&rc);
+    sys::after(3.0, move || {
+        let ob = got_b.borrow().last().cloned();
+        let oc = got_c.borrow().last().cloned();
+        let names = ob.as_ref().map(|o| o.failed.iter().map(|u| u.rsplit('/').next().unwrap_or("").to_owned()).collect::<Vec<_>>()).unwrap_or_default();
+        let mut check = |name: &str, ok: bool, detail: String| lines.push(format!("viewer-load {}: {name} {detail}", if ok { "PASS" } else { "FAIL" }));
+        check("a broken page loads and names its missing picture", ob.as_ref().is_some_and(|o| o.ok && o.kind == "html") && names.iter().any(|n| n == "missing.png"), format!("{ob:?}"));
+        check("a sound outside the page's folder is named", names.iter().any(|n| n == "a.mp3"), format!("{names:?}"));
+        check("its script error is counted", ob.as_ref().is_some_and(|o| o.js_errors >= 1), String::new());
+        check("a clean page reports loaded with nothing failed", oc.as_ref().is_some_and(|o| o.ok && o.failed.is_empty() && o.js_errors == 0), format!("{oc:?}"));
+        b.teardown();
+        c.teardown();
+        let _ = std::fs::remove_dir_all(&dir);
+        done(lines);
+    });
+}
+// ---- end load report ----
 
 fn events_check(run: Rc<Run>, done: Box<dyn FnOnce(Vec<String>)>) {
     let lines: Rc<RefCell<Vec<String>>> = Rc::default();

@@ -58,7 +58,8 @@ pub(crate) fn paths_only(d: &Dropped) -> Message {
         .items
         .iter()
         .map(|item| match item.kind {
-            DropKind::Link => format!("- link: {}", item.url.as_deref().unwrap_or_default()),
+            _ if ui::drop::unreadable(item) => not_received(item),
+            DropKind::Link => link_line(item.url.as_deref().unwrap_or_default()),
             DropKind::Text => format!("- text:\n```\n{}\n```", item.text.as_deref().unwrap_or_default().trim_end()),
             k => format!("- {}: {}", k.tag(), item.path.as_deref().map(|p| p.display().to_string()).unwrap_or_default()),
         })
@@ -73,14 +74,22 @@ pub(crate) fn dataless(p: &Path) -> bool {
     std::fs::metadata(p).is_ok_and(|m| m.st_flags() & SF_DATALESS != 0)
 }
 
+/// A dropped file that never became readable (`ui::drop::unreadable`): said plainly, with no path to try.
+fn not_received(item: &DropItem) -> String {
+    format!("- {}: not received ({})", item.kind.tag(), item.text.as_deref().unwrap_or_default())
+}
+
 fn line(item: &DropItem, images: &mut Vec<Attachment>) -> String {
+    if ui::drop::unreadable(item) {
+        return not_received(item);
+    }
     let path = item.path.as_deref();
     let shown = path.map(|p| p.display().to_string()).unwrap_or_default();
     if path.is_some_and(dataless) {
         return format!("- {}: {shown} (in iCloud, not downloaded)", item.kind.tag());
     }
     match item.kind {
-        DropKind::Link => format!("- link: {}", item.url.as_deref().unwrap_or_default()),
+        DropKind::Link => link_line(item.url.as_deref().unwrap_or_default()),
         DropKind::Text => format!("- text:\n```\n{}\n```", item.text.as_deref().unwrap_or_default().trim_end()),
         DropKind::Image => {
             let mut facts = vec![];
@@ -97,7 +106,9 @@ fn line(item: &DropItem, images: &mut Vec<Attachment>) -> String {
             } else {
                 facts.insert(0, "not attached".into());
             }
-            let source = item.url.as_deref().map(|u| format!(", from {u}")).unwrap_or_default();
+            // P0 23 Nov 23:19: a browser image's url was its whole `data:` URI (92 KB of base64) and pushed the relay
+            // message past T3's limit. The file is saved and named by its path; only a short web address rides along.
+            let source = item.url.as_deref().and_then(source_url).map(|u| format!(", from {u}")).unwrap_or_default();
             format!("- image: {shown} ({}){source}", facts.join(", "))
         }
         DropKind::Video | DropKind::Audio => {
@@ -123,6 +134,31 @@ fn line(item: &DropItem, images: &mut Vec<Attachment>) -> String {
             out
         }
     }
+}
+
+/// Longest web address quoted in a drop's line; a longer one, or any inline `data:` URI, never goes into the text.
+pub(crate) const URL_MAX: usize = 2_000;
+
+/// A dropped image's source worth quoting: a short web address, never an inline `data:` URI or a blob.
+fn source_url(u: &str) -> Option<&str> {
+    let u = u.trim();
+    (!u.is_empty() && !is_data_uri(u) && u.len() <= URL_MAX).then_some(u)
+}
+
+fn is_data_uri(u: &str) -> bool { u.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")) }
+
+/// A dropped link's line. A `data:` URI or an overlong address is described (type, size), never inlined.
+fn link_line(u: &str) -> String {
+    let u = u.trim();
+    if is_data_uri(u) {
+        let kind = u[5..].split([';', ',']).next().filter(|k| !k.is_empty()).unwrap_or("data");
+        return format!("- link: an inline {kind} data URI ({}), not included", human_size(u.len() as u64));
+    }
+    if u.len() > URL_MAX {
+        let head: String = u.chars().take(200).collect();
+        return format!("- link: {head}… ({} long, cut)", human_size(u.len() as u64));
+    }
+    format!("- link: {u}")
 }
 
 fn paren(facts: &[String]) -> String {
@@ -271,6 +307,49 @@ mod tests {
         let mut out = vec![];
         img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
         out
+    }
+
+    /// Bug note 2026-11-18T23-51-26: a screenshot macOS never let Heimdall read is said plainly, with no path.
+    #[test]
+    fn an_unreadable_drop_is_said_plainly() {
+        let gone = item(DropKind::Image, None, None, Some("Screenshot 2026-11-18 at 23.50.33.png: macOS did not let Heimdall read it during the drop, so the file did not arrive"));
+        let d = Dropped { items: vec![gone], at_ms: 0 };
+        let m = describe(&d);
+        assert_eq!(m.lines, vec!["- image: not received (Screenshot 2026-11-18 at 23.50.33.png: macOS did not let Heimdall read it during the drop, so the file did not arrive)".to_string()]);
+        assert!(m.images.is_empty());
+        assert_eq!(m.label, "Could not read it");
+        assert_eq!(paths_only(&d).lines, m.lines);
+        assert!(!m.alone().contains("/private/var/folders"));
+    }
+
+    /// P0 23 Nov 23:19: an image dragged from a browser carried its `data:` URI as its url, and the relay message held
+    /// the whole base64 (T3 refused it as too long). The line names the saved file only.
+    #[test]
+    fn a_data_uri_never_goes_into_the_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let shot = dir.path().join("drop.png");
+        std::fs::write(&shot, png(16, 9)).unwrap();
+        let uri = format!("data:image/jpeg;base64,/9j/{}", "A".repeat(120_000));
+        let long = format!("https://example.com/?q={}", "x".repeat(URL_MAX));
+        let d = Dropped {
+            items: vec![
+                item(DropKind::Image, Some(shot.clone()), Some(&uri), None),
+                item(DropKind::Link, None, Some(&uri), None),
+                item(DropKind::Image, Some(shot.clone()), Some(&long), None),
+                item(DropKind::Link, None, Some(&long), None),
+            ],
+            at_ms: 0,
+        };
+        for m in [describe(&d), paths_only(&d)] {
+            let text = m.with_speech();
+            assert!(!text.contains("base64") && !text.contains("data:image"), "{}", &text[..text.len().min(400)]);
+            assert!(text.len() < 2_000, "{} chars", text.len());
+        }
+        let l = describe(&d).lines;
+        assert!(l[0].starts_with(&format!("- image: {} (attached", shot.display())) && !l[0].contains(" from "), "{}", l[0]);
+        assert_eq!(l[1], "- link: an inline image/jpeg data URI (120 KB), not included");
+        assert!(!l[2].contains(" from "), "{}", l[2]);
+        assert!(l[3].starts_with("- link: https://example.com/?q=") && l[3].ends_with("long, cut)"), "{}", l[3]);
     }
 
     #[test]

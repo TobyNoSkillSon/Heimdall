@@ -2,7 +2,7 @@
 # Builds the Decider V5 engine (crates/decide/engine-v5, Rust on MLX) and places its runtime where the app loads it:
 #   models/decide/runtime-v5/libd1v5_engine.dylib   the C ABI Heimdall's d1 loader opens (crates/decide/src/d1.rs)
 #   models/decide/runtime-v5/mlx.metallib           MLX's Metal kernels; MLX looks for it beside the dylib first
-# Low priority (nice 19, two jobs by default; HEIMDALL_JOBS overrides) and offline once its sources are here: MLX v0.32.2
+# Full parallelism (HEIMDALL_JOBS caps it if set) and offline once its sources are here: MLX v0.32.2
 # and its C++ dependencies come from crates/decide/engine-v5/target/deps-src (build/fetch-deps.sh fills it, from a local
 # MLX build when one exists, else from the network), and the Rust crates from the local cargo registry
 # (~/.cargo/registry; `cargo fetch` fills it on a fresh machine). Nothing vendored goes into git.
@@ -28,10 +28,10 @@ export CXXFLAGS="${CXXFLAGS:+$CXXFLAGS }-ffile-prefix-map=$project=/build/heimda
 # folder, as v0.1.0-alpha.1's build had, never a path under the builder's home.
 export MLX_RS_METAL_PATH=${MLX_RS_METAL_PATH:-/private/tmp/heimdall-d1v5-mlx-metal}
 cargo=${CARGO:-$HOME/.cargo/bin/cargo}
-jobs=${HEIMDALL_JOBS:-2}
+jobs=${HEIMDALL_JOBS:-$(sysctl -n hw.ncpu)}
 # A fresh registry lacks the engine's crates (mlx-rs and the rest): fetch them once; afterwards the build stays offline.
 $cargo fetch --locked --offline >/dev/null 2>&1 || $cargo fetch --locked
-CARGO_BUILD_JOBS=$jobs CMAKE_BUILD_PARALLEL_LEVEL=$jobs nice -n 19 $cargo build --release --offline
+CARGO_BUILD_JOBS=$jobs CMAKE_BUILD_PARALLEL_LEVEL=$jobs $cargo build --release --offline
 dylib=target/release/libd1v5_engine.dylib
 metallib=$MLX_RS_METAL_PATH/mlx.metallib
 [[ -f $dylib && -f $metallib ]] || { echo "engine build produced no dylib or metallib" >&2; exit 1; }

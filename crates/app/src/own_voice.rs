@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 /// OpenAI's built-in voice names, offered when the server does not list its own.
 pub const STANDARD_VOICES: [&str; 9] = ["alloy", "ash", "coral", "echo", "fable", "nova", "onyx", "sage", "shimmer"];
 /// The public edition has its own Keychain name, so it never reads the personal app's item; the personal name is unchanged.
-pub(crate) const KEYCHAIN_SERVICE: &str = if crate::edition::PUBLIC { "Heimdall Alpha voice provider: Own Engine" } else { "Heimdall voice provider: Own Engine" };
+pub(crate) const KEYCHAIN_SERVICE: &str = if crate::edition::T3_IDENTITY { "Heimdall T3 voice provider: Own Engine" } else if crate::edition::PUBLIC { "Heimdall Alpha voice provider: Own Engine" } else { "Heimdall voice provider: Own Engine" };
 const ACCOUNT: &str = "own-voice";
 /// A sentence's audio is read whole; nothing a sentence says is this large.
 const MAX_BYTES: u64 = 32 * 1024 * 1024;

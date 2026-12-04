@@ -57,6 +57,18 @@ Code: `crates/ui/src/island/object/` (platform-neutral model), `crates/ui/src/is
     stack and a dim hourglass rest in the ears until `Recovered` or `Clear` for its key. The same key with new words
     changes only the words in place. It ranks below a restart and an unacknowledged problem, above the pending command
     glyph and tokens; it never makes the helmet red.
+  - Persona mode (`Event::Persona`, from `UiUpdate::Persona`; `island/persona.rs`): Heimdall's own island in his
+    accent, nothing else changed ("exactly the same as the normal one with Heimdall, just different
+    colour schemes"). At rest Heimdall's helmet and waveform in his accent rest in the ears (the thinking dots in the
+    right while he prepares an answer); while he speaks, Heimdall's speaking row with Stop in his accent (his own lines
+    only, `Scene::Speaking { accent }`). Pulled down by the user, the panel is his: Heimdall's ears in his accent, tinted
+    (`persona::TINT`, the `persona.tint` panel, which never sizes the shape), his name and Back
+    (`Target::PersonaBack` → `UiAction::PersonaEnd`) at the top, his conversation alone, and the composer writes to
+    him (`UiAction::PersonaTyped`). The mode ending (`Persona(None)` or Back) brings Heimdall's conversation back in
+    the same panel. Nothing in the UI names anyone: the app sends the name and the accent (his persona.json's
+    `accent`, else `persona::accent_for` his key).
+    Renders: `lab/persona-notch-1126/` (personal; the gallery's `persona_*` cards take names from
+    `HEIMDALL_GALLERY_PERSONAS`).
   - Emergency (`Event::Emergency`, from `UiUpdate::AgentRelay`): the agent's glyph and an orange triangle rest in the
     ears; the emergency notice alone leaves nothing; chosen relay mode draws nothing at rest.
   - Nudge (`Event::Nudge`, from `crates/app/src/islands/nudge.rs`): one small pill (bell or question mark), bursts
@@ -64,6 +76,11 @@ Code: `crates/ui/src/island/object/` (platform-neutral model), `crates/ui/src/is
     `FrameModel::jiggle` marks those frames and the motion judge leaves them out of its width-reversal count.
 - `layout.rs`: the template, size classes and constants (`STOP`, `WIDE_W` 700, `SCREEN_MARGIN` 160, `ATTACH` 52,
   `ASK_RING_D` 20), `reply_max_w`, `composer_placeholder` (the composer's only placeholder words).
+  Display scaling (Morgan item 3): rows are placed for a 32 pt notch and move with the notch's real bottom edge
+  (about 24 pt at a 14" Larger Text, 38 pt at a 16" More Space), the veil included. Below the default scalings
+  (`Display::below_default`, under 982 pt) a shape is never deeper than `Display::shape_max_h` (the window less the
+  spring's overshoot) and a grant's list shows fewer names; at the defaults and taller the tuned bounds are unchanged.
+  `display_scaling_tests.rs` plays every gallery card at each scaling.
 - `measure.rs`: the `Measure` trait (`Approx` for the simulator, `Fuzz` adversarial widths); lines break on per-word
   widths, and a sum within `EDGE` (0.5 pt) of the fit is measured whole; `wrap_path` wraps a path whole.
 - `chat_layout.rs` (conversation rows laid out once, cached two generations), `prose.rs` (paragraph gaps, hanging list
@@ -85,7 +102,7 @@ Code: `crates/ui/src/island/object/` (platform-neutral model), `crates/ui/src/is
 - Countdown (`NoticeAction::Ask { countdown: true, .. }`): m:ss rounded up beside a ring of `ASK_RING_D` that empties
   clockwise; each second is a cut. A deadline per second only while such a card is on screen (`countdown_until`). The
   UI never expires it: at `0:00` it stays open for the controller to close or replace.
-- Grants (`GrantItem::Delete`, `LoginItem`, `Keychain`: trash, power, key glyphs): a recessed well in `Font::Path`
+- Grants (`GrantItem::Delete`, `LoginItem`, `Keychain`, `LaunchAgent`, `Prune`: trash, power, key, gearshape, archivebox glyphs): a recessed well in `Font::Path`
   wrapped by `measure::wrap_path`. A click grants only when press and release came from the HID system
   (`click_source`, `Event::HardwareClick`); those picks go out as `by_hand`.
 - An open card has no close X: its lip (`Target::AskTuck`) tucks it away unanswered (picks kept, digit keys gone); the
@@ -117,7 +134,10 @@ Code: `crates/ui/src/island/object/` (platform-neutral model), `crates/ui/src/is
   `copy::command_c`).
 - Secret field: the lock (`Target::ComposerLock`) swaps in an `NSSecureTextField` (`Target::ComposerSecret`); Return
   sends `Event::SecretSent` → `UiAction::Secret`, never a typed message, and unlocks; closing the pull-down unlocks and
-  wipes it. The app stores it (`crates/app/src/secrets.rs`).
+  wipes it. The app stores it (`crates/app/src/secrets.rs`). While locked, the whole composer glows
+  (`Content::Glow`, `SECRET_GLOW` system blue, halo `SECRET_GLOW_SPREAD` 10 pt past its edge, under its fill): it
+  arrives and leaves with the lock's motion and never pulses; unlocked, nothing is drawn. Renders:
+  `lab/secret-glow/renders/`.
 
 ## Drops (`drop.rs`, `mac/drop/`)
 

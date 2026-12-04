@@ -234,7 +234,8 @@ pub fn wrap(m: &dyn Measure, text: &str, font: Font, max_w: f64, max_lines: usiz
 }
 
 /// A path or login item (`Font::Path`) as lines of at most `max_w`, every character kept: joined, the lines are the
-/// text exactly. A line breaks after the last `/` that leaves it at least half full, else at the widest fit, never next
+/// text exactly. A line breaks after the last `/` that leaves it at least half full, else after the last `-`, `_` or
+/// `.` that does, else at the widest fit, never next
 /// to a space (so no space hides at a line's edge) and never before a combining mark (an accent stays on its letter).
 /// Never cut, never an ellipsis. The widest fit is found by halving, so a long path costs a few measures a line.
 pub fn wrap_path(m: &dyn Measure, text: &str, font: Font, max_w: f64) -> Vec<String> {
@@ -258,6 +259,9 @@ pub fn wrap_path(m: &dyn Measure, text: &str, font: Font, max_w: f64) -> Vec<Str
             let room = end - at;
             if let Some(slash) = (at + room.div_ceil(2)..=end).rev().find(|&k| k > at && chars[k - 1] == '/' && clean(k)) {
                 end = slash;
+            } else if let Some(k) = (at + room.div_ceil(2)..=end).rev().find(|&k| k > at && end < chars.len() && (matches!(chars[k - 1], '-' | '_') || (chars[k - 1] == '.' && !chars[k].is_ascii_digit())) && clean(k)) {
+                // A name breaks after a dash, underscore or dot rather than inside a word (`…-Instruct-` / `4bit`).
+                end = k;
             } else if let Some(k) = (at + 1..=end).rev().find(|&k| clean(k)) {
                 end = k;
             }

@@ -10,6 +10,13 @@ A bare name (`models.md`) is a page in this folder. Paths that start with `crate
 `skills/` are from the repository root; in the installed app the same files sit inside this folder. Each fact has one
 page; follow a page's link rather than restating it.
 
+## Install
+
+Heimdall is installed by a coding agent: give it [install-by-agent.md](install-by-agent.md). It checks the Mac,
+downloads and verifies the release, installs Heimdall and T3 Code, and tells you each click only you can make.
+
+- Install Heimdall and T3 Code, verify the download and finish Setup → [install-by-agent.md](install-by-agent.md)
+
 ## Start here
 
 - You want to know what Heimdall is and how the pieces fit → [architecture.md](architecture.md)
@@ -20,7 +27,7 @@ page; follow a page's link rather than restating it.
   still guards them → [harness-autonomy.md](harness-autonomy.md)
 - You want to know where Heimdall keeps its files, or move its home folder → [home.md](home.md)
 - You want to build the app from source, install it, roll back or uninstall → [install.md](install.md)
-- You want to update, or understand the in-app updater → [updates.md](updates.md)
+- You want to update (Homebrew or a new download; the in-app updater is off in this release) → [updates.md](updates.md)
 - You want to know what the public and personal editions contain → [editions.md](editions.md)
 - Something is wrong: a symptom, its cause, the fix, and where the logs are → [resilience.md](resilience.md)
 - You want to change the code: build, test, where code goes, the docs standard → [contributing.md](contributing.md)
@@ -37,8 +44,9 @@ page; follow a page's link rather than restating it.
 - Crewmates: permanent workers Heimdall owns, their tools, survival and the `heimdall --crew` command → [crew.md](crew.md)
 - The Agent window and the island's agent card → [agent-window.md](agent-window.md)
 - The agent as a T3 thread (relay mode) → [claude-relay.md](claude-relay.md)
+- The Custom provider (any OpenAI-compatible endpoint, through OpenCode in T3 Code) → [custom-provider.md](custom-provider.md)
 - What happens when the agent fails, and what the relay does then → [emergency.md](emergency.md)
-- How the Pi process is driven, owned and cleaned up → [crates/agent/README.md](../crates/agent/README.md)
+- The agent crate: the delivery ledger, the tool contract and process cleanup → [crates/agent/README.md](../crates/agent/README.md)
 - Where the app meets the agent → [crates/app/src/bridge/README.md](../crates/app/src/bridge/README.md)
 
 ## Settings and personal touches

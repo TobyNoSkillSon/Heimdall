@@ -146,7 +146,9 @@ pub(crate) fn notes(plan: &Plan, open: &[OpenCard], answered: bool) -> Vec<Strin
     let question = |id: &str| open.iter().find(|c| c.id == id).map(|c| c.question.clone()).unwrap_or_default();
     let mut lines = Vec::new();
     if let (Some((id, _)), false) = (&plan.close, answered) {
-        lines.push(format!("Your question {:?} ({id}) stays open: {} spoke, and only his click, Option and a digit, typed Other, or your ask_close answers it.", question(id), agent::identity::user()));
+        // Bug note 2026-11-21T20-25-31: said on every voice turn while a card was up (10 turns in a row on 21 Nov) with
+        // its rule each time; the `ask` tool's description states how a card closes (`mcp_contract::ASK`).
+        lines.push(format!("Your question {:?} ({id}) stays open.", question(id)));
     }
     if let Some(id) = &plan.kept {
         lines.push(format!("Your question {:?} ({id}) stays open: only his click approves it.", question(id)));
@@ -175,7 +177,13 @@ mod tests {
         assert_eq!(p.close, Some(("ask-widget".into(), "Yes, but let's keep it as a separate project for Heimdall, okay?".into())));
         let lines = notes(&p, &open, false);
         assert_eq!(lines.len(), 1);
-        assert!(lines[0].starts_with("Your question \"ask-widget?\" (ask-widget) stays open: the user spoke"), "{}", lines[0]);
+        assert_eq!(lines[0], "Your question \"ask-widget?\" (ask-widget) stays open.");
+        // As the supervisor sends it (the standing instruction, then this note), the relay gets the words and the note.
+        let wake = format!("Transcript:\n[18:45:00 Mic · User] Yes.\n{}{}\n{}", agent::identity::WAKE_MARKER, ui::agent_view::WAKE_INSTRUCTION, lines[0]);
+        assert_eq!(
+            agent::relay_envelope::text("[For Heimdall, the user said]", "wake", &wake),
+            "[18:45:00 Mic · User] Yes.\n\nYour question \"ask-widget?\" (ask-widget) stays open."
+        );
     }
 
     /// 18:44:25 "That would be really cool actually" ended before the 18:44:33 card: not an answer to it.

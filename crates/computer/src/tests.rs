@@ -133,13 +133,14 @@ fn press_reads_a_checkbox_back() {
 fn off_by_default_and_without_accessibility_nothing_is_touched() {
     let f = discord();
     assert!(!gate::enabled() && !gate::clicks(), "both switches start off");
-    let e = err(&f, Gate { enabled: false, clicks: true, seeing: true }, json!({"action":"find","app":"Discord"}));
+    let e = err(&f, Gate { enabled: false, clicks: true, seeing: true }, json!({"action":"press","app":"Discord","title":"Notifications"}));
     assert!(e.starts_with("COMPUTER_OFF:") && e.contains("Control Apps"), "{e}");
+    assert!(!f.calls().iter().any(|c| c.starts_with("AXPress")), "nothing pressed while off");
     let mut untrusted = discord();
     untrusted.trusted = false;
     let e = err(&untrusted, ON, json!({"action":"find","app":"Discord"}));
     assert!(e.starts_with("ACCESSIBILITY_MISSING:") && e.contains("Privacy & Security, Accessibility"), "{e}");
-    assert!(f.calls().is_empty() && untrusted.calls().is_empty(), "no tree was read");
+    assert!(untrusted.calls().is_empty(), "no tree was read");
 }
 
 #[test]
@@ -283,13 +284,31 @@ fn arguments_are_checked() {
         (json!({"action":"set","app":"Discord","title":"x"}), "INVALID_ARGUMENT: text"),
         (json!({"action":"type","app":"Discord"}), "INVALID_ARGUMENT: text"),
         (json!({"action":"click","app":"Discord"}), "INVALID_ARGUMENT: click needs"),
-        (json!({"action":"press","app":"Discord","title":"x","x":1,"y":2}), "INVALID_ARGUMENT: x and y are for click only"),
+        (json!({"action":"press","app":"Discord","title":"x","x":1,"y":2}), "INVALID_ARGUMENT: x and y are for click and scroll only"),
+        // The work screen (14 Nov).
+        (json!({"action":"key","app":"Discord"}), "INVALID_ARGUMENT: key"),
+        (json!({"action":"key","app":"Discord","key":"hyper+q"}), "INVALID_ARGUMENT: key"),
+        (json!({"action":"key","app":"Discord","key":"cmd+"}), "INVALID_ARGUMENT: key"),
+        (json!({"action":"scroll","app":"Discord","direction":"left"}), "INVALID_ARGUMENT: direction"),
+        // Review 14 Nov: U+0003 is Enter to AppKit, a tab moves focus.
+        (json!({"action":"type","app":"Discord","text":"hi\u{3}"}), "INVALID_ARGUMENT: text: no control"),
+        (json!({"action":"type","app":"Discord","text":"a\tb"}), "INVALID_ARGUMENT: text: no control"),
         (json!({"action":"click","app":"Discord","x":1}), "INVALID_ARGUMENT: x and y go together"),
         (json!({"action":"jump","app":"Discord"}), "INVALID_ARGUMENT: action"),
         (json!({"action":"find","app":" "}), "INVALID_ARGUMENT: app"),
     ] {
         let e = Request::from_args(&args).unwrap_err().to_string();
         assert!(e.starts_with(want), "{args}: {e}");
+    }
+    for ok in [
+        json!({"action":"click","app":"Discord","target":13}),
+        json!({"action":"key","app":"Discord","key":"return","owner_asked":"send a message"}),
+        json!({"action":"key","app":"Discord","key":"cmd+shift+k"}),
+        json!({"action":"scroll","app":"Discord","direction":"up","x":10,"y":20}),
+        json!({"action":"open","app":"Discord"}),
+        json!({"action":"done","app":"Discord"}),
+    ] {
+        Request::from_args(&ok).unwrap();
     }
     let f = discord();
     let e = err(&f, ON, json!({"action":"find","app":"Discord","role":"spaceship"}));
@@ -531,3 +550,142 @@ fn seeing_off_refuses_find_and_reads_back_only_the_acted_element() {
     let e = err(&f, BLIND, json!({"action":"menu","app":"Discord","role":"text"}));
     assert!(e.starts_with("AMBIGUOUS:") && !e.contains("morgan") && !e.contains("anna") && !e.contains("#general"), "{e}");
 }
+
+// ---- Permission gates (bug note 2026-11-12T14-04-13; "when I say you write it, just write it") ----
+const OFF: Gate = Gate { enabled: false, clicks: false, seeing: true };
+
+#[test]
+fn typing_works_with_control_apps_off_and_without_his_words() {
+    let f = discord();
+    // No owner lines, no owner_asked, Control Apps off: the text still goes in, and nothing is sent.
+    let out = run(&f, OFF, json!({"action":"type","app":"Discord","title":"Message #general","text":"hello"})).unwrap();
+    assert!(out.starts_with("Typed 5 characters") && out.contains("no Return was pressed"), "{out}");
+    // The focused field too.
+    let out = run(&f, OFF, json!({"action":"type","app":"Discord","text":" there"})).unwrap();
+    assert!(out.starts_with("Typed"), "{out}");
+    // A text field's set is typing; a checkbox's set is a press and still waits for the switch.
+    let out = run(&f, OFF, json!({"action":"set","app":"Discord","title":"Message #general","text":"new text"})).unwrap();
+    assert!(out.starts_with("Set text area"), "{out}");
+    let e = err(&f, OFF, json!({"action":"set","app":"Discord","title":"Notifications","text":"1"}));
+    assert!(e.starts_with("COMPUTER_OFF:") && e.contains("no words of theirs are needed"), "{e}");
+    // find only reads, so it works too.
+    run(&f, OFF, json!({"action":"find","app":"Discord","role":"field"})).unwrap();
+    // A line break (a Return that would send) is still refused.
+    assert!(Request::from_args(&json!({"action":"type","app":"Discord","text":"hi\n"})).is_err());
+}
+
+#[test]
+fn send_post_and_delete_presses_still_need_his_words_whatever_the_switch() {
+    let f = mail();
+    for gate in [OFF, ON] {
+        for title in ["Send", "Post", "Move to Trash"] {
+            let e = err(&f, gate, json!({"action":"press","app":"Mail","title":title}));
+            assert!(e.starts_with("REFUSED:") || e.starts_with("COMPUTER_OFF:"), "{title}: {e}");
+        }
+    }
+    // Switch on, no words naming the label: refused for sending, posting and deleting.
+    for (title, what) in [("Send", "send"), ("Post", "post"), ("Move to Trash", "delete")] {
+        let e = said(&f, ON, &["write see you then in the reply"], json!({"action":"press","app":"Mail","title":title,"owner_asked":"write see you then in the reply"})).unwrap_err().to_string();
+        assert!(e.starts_with("REFUSED:") && e.contains(&format!("would {what} something")), "{title}: {e}");
+    }
+    // Typing into the reply field never presses any of them.
+    run(&f, OFF, json!({"action":"type","app":"Mail","title":"Reply","text":"See you then"})).unwrap();
+    assert!(!f.calls().iter().any(|c| c.starts_with("AXPress")), "{:?}", f.calls());
+}
+/// Review 19 Nov: pointer clicks are on by default, so a click on an element with no name (an unlabelled Send in a chat
+/// app) goes ahead only on the owner's own words asking for it.
+#[test]
+fn a_click_on_an_unnamed_element_needs_their_words() {
+    let mut f = Fake::new();
+    let window = el(2, "AXWindow", "Chat").at(0.0, 0.0, 400.0, 400.0).with(vec![el(3, "AXGroup", "").at(300.0, 350.0, 40.0, 40.0)]);
+    f.app("Chat", "com.example.chat", 700, el(1, "AXApplication", "Chat").with(vec![window]));
+    let e = err(&f, CLICKS, json!({"action":"click","app":"Chat","x":320,"y":370}));
+    assert!(e.starts_with("UNNAMED:") && !e.contains("{{"), "{e}");
+    let e = said(&f, CLICKS, &["something else"], json!({"action":"click","app":"Chat","x":320,"y":370,"owner_asked":"click the arrow"})).unwrap_err().to_string();
+    assert!(e.starts_with("UNNAMED:"), "not their words: {e}");
+    assert!(!f.calls().iter().any(|c| c.starts_with("click")), "{:?}", f.calls());
+    let out = said(&f, CLICKS, &["ok click the arrow at the bottom"], json!({"action":"click","app":"Chat","x":320,"y":370,"owner_asked":"click the arrow"})).unwrap();
+    assert!(out.starts_with("Clicked"), "{out}");
+}
+// ---- end permission gates ----
+
+// ---- send on his request ("Should Heimdall press return to send a message it typed?… When I say
+// you can control it, you can fucking control it.") ----
+/// Discord whose message box clears when Return sends it.
+fn discord_sending() -> Fake {
+    let mut f = discord();
+    f.on(8, "Return", |root| {
+        root.children[0].children[1].value.clear();
+    });
+    f
+}
+
+#[test]
+fn typed_and_sent_in_one_call_on_his_request_to_send() {
+    let f = discord_sending();
+    let owner = ["write see you at eight in Discord and send it"];
+    let out = said(&f, OFF, &owner, json!({"action":"type","app":"Discord","title":"Message #general","text":"see you at eight","send":true,"owner_asked":"and send it"})).unwrap();
+    assert!(out.contains("and sent them") && out.contains("Return was pressed"), "{out}");
+    // One call: typed, then Return to Discord alone. No confirmation step, no second call.
+    let calls = f.calls();
+    let typed = calls.iter().position(|c| c.starts_with("set AXSelectedText 8 see you at eight")).expect("typed");
+    let ret = calls.iter().position(|c| c == &format!("return {DISCORD}")).expect("Return pressed");
+    assert!(typed < ret, "{calls:?}");
+    // "press enter" and Polish count as asking to send.
+    let f = discord_sending();
+    said(&f, ON, &["type ok and press enter"], json!({"action":"type","app":"Discord","title":"Message #general","text":"ok","send":true,"owner_asked":"press enter"})).unwrap();
+    let f = discord_sending();
+    said(&f, ON, &["napisz cześć i wyślij"], json!({"action":"type","app":"Discord","title":"Message #general","text":"cześć","send":true,"owner_asked":"i wyślij"})).unwrap();
+}
+
+#[test]
+fn a_send_without_his_request_is_refused_and_nothing_is_typed() {
+    for (owner, quote) in [
+        (&["write see you at eight in Discord"][..], Some("write see you at eight")),
+        (&["don't send it yet, just write it"][..], Some("send it yet")),
+        (&["send the money for the tickets"][..], Some("send the money")),
+        (&["send it"][..], Some("send it please")),
+        (&["send it"][..], None),
+    ] {
+        let f = discord_sending();
+        let mut args = json!({"action":"type","app":"Discord","title":"Message #general","text":"see you","send":true});
+        if let Some(q) = quote {
+            args["owner_asked"] = q.into();
+        }
+        let e = said(&f, ON, owner, args).unwrap_err().to_string();
+        assert!(e.starts_with("REFUSED:"), "{owner:?} {quote:?}: {e}");
+        assert!(!f.calls().iter().any(|c| c.starts_with("set ") || c.starts_with("return")), "{owner:?}: {:?}", f.calls());
+    }
+    // send is for type only.
+    assert!(Request::from_args(&json!({"action":"press","app":"Mail","title":"Send","send":true})).is_err());
+}
+
+#[test]
+fn return_is_pressed_only_after_the_text_is_read_back() {
+    let owner = ["write hi and send it"];
+    // A box that drops the text: not sent, no Return.
+    let mut f = discord_sending();
+    f.ignores_text.push(8);
+    let e = said(&f, ON, &owner, json!({"action":"type","app":"Discord","title":"Message #general","text":"hi","send":true,"owner_asked":"send it"})).unwrap_err().to_string();
+    assert!(e.starts_with("NOT_SENT:"), "{e}");
+    assert!(!f.calls().iter().any(|c| c.starts_with("return")), "{:?}", f.calls());
+    // A box that does not clear: Return was pressed, and the answer says to press the app's Send button.
+    let f = discord();
+    let out = said(&f, ON, &owner, json!({"action":"type","app":"Discord","title":"Message #general","text":"hi","send":true,"owner_asked":"send it"})).unwrap();
+    assert!(out.contains("pressed Return") && out.contains("Send button"), "{out}");
+}
+
+#[test]
+fn a_send_button_is_pressed_on_his_words_asking_to_send_without_naming_it() {
+    let f = mail();
+    // "send it" does not name “Send” word for word as a label check would, but it is his request to send.
+    let out = said(&f, ON, &["reply to Anna that I agree and send it"], json!({"action":"press","app":"Mail","title":"Send","owner_asked":"send it"})).unwrap();
+    assert!(out.starts_with("Pressed button “Send” in Mail"), "{out}");
+    said(&f, ON, &["post it"], json!({"action":"press","app":"Mail","title":"Post","owner_asked":"post it"})).unwrap();
+    // A send request never presses Delete, Approve or Order.
+    for title in ["Move to Trash", "Approve", "Order"] {
+        let e = said(&f, ON, &["send it"], json!({"action":"press","app":"Mail","title":title,"owner_asked":"send it"})).unwrap_err().to_string();
+        assert!(e.starts_with("REFUSED:"), "{title}: {e}");
+    }
+}
+// ---- end send on his request ----

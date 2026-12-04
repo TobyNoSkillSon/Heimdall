@@ -51,13 +51,14 @@ pub fn usage_limit(first_line: &str) -> Option<&'static str> {
 }
 
 /// The Claude account to move a limit-failed task to, if one has quota: not `failed`, not spent in the reading, not in
-/// `spent` (accounts whose limit Heimdall saw, with when it ends) before `now_ms`. Known quota before unknown (an
-/// account whose read failed), then the lowest use, then the reading's order.
-pub fn choose(failed: &str, accounts: &[AccountQuota], spent: &[(String, u64)], now_ms: u64) -> Option<String> {
+/// `spent` (accounts whose limit Heimdall saw, with when it ends) before `now_ms`, and one `may` allows (night1130
+/// accounts-routing: on the user's allowed list and not seen dead, `agent::accounts::routable`). Known quota before
+/// unknown (an account whose read failed), then the lowest use, then the reading's order.
+pub fn choose(failed: &str, accounts: &[AccountQuota], spent: &[(String, u64)], now_ms: u64, may: &dyn Fn(&str) -> bool) -> Option<String> {
     let mut list: Vec<(usize, &AccountQuota)> = accounts
         .iter()
         .enumerate()
-        .filter(|(_, a)| a.kind == Kind::Claude && a.instance != failed)
+        .filter(|(_, a)| a.kind == Kind::Claude && a.instance != failed && may(&a.instance))
         .filter(|(_, a)| spent_until(a, now_ms).is_none())
         .filter(|(_, a)| !spent.iter().any(|(i, until)| *i == a.instance && *until > now_ms))
         .collect();
@@ -118,19 +119,38 @@ pub fn account_name(instance: &str) -> String {
 /// The message that resumes a moved task (the relay's own words at 12:26, made general).
 pub fn resume_message(window: &str, from: &str, to: &str) -> String {
     let limit = if window == "usage" { "usage limit".to_owned() } else { format!("{window} limit") };
+    // ---- night1130 accounts-routing ---- a lapsed payment is no limit.
+    let stopped = if window == BILLING { format!("Your run stopped because {}'s payment is past due.", account_name(from)) } else { format!("Your run stopped when {} hit its {limit}.", account_name(from)) };
     format!(
-        "Your run stopped when {} hit its {limit}. Heimdall moved this thread to {}. Resume where you stopped: check what is \
+        "{stopped} Heimdall moved this thread to {}. Resume where you stopped: check what is \
          already done on disk (files, commits, background jobs) before you redo anything, then carry on with the brief and \
          every steer you were given.",
-        account_name(from),
         account_name(to)
     )
 }
 
+// ---- night1130 accounts-routing ----
+/// The "window" a task failed on when its account's payment lapsed (bug note 2026-11-30T09-43-35: "Claude Code can't use
+/// your Claude subscription, usually because a payment is past due"). Such a task moves like one on a usage limit, and
+/// the account is skipped (`agent::accounts::mark_gone`), never a target.
+pub const BILLING: &str = "billing";
+/// What stopped a task on `instance`, as the notices say it: "the main Claude account's weekly limit", or "Claude code
+/// 2's lapsed payment".
+pub fn stop_cause(window: &str, instance: &str) -> String {
+    let name = account_name(instance);
+    match window {
+        BILLING => format!("{name}'s lapsed payment"),
+        "usage" => format!("{name}'s usage limit"),
+        w => format!("{name}'s {w} limit"),
+    }
+}
+// ---- end night1130 accounts-routing ----
+
 /// Bug note 2026-11-08T02-03-49 (01:58:55): `delegate_task` without `target.providerInstanceId`, for a model that
 /// several T3 instances offer. When every candidate is a Claude account, the first in T3's order that has quota (not
 /// spent in the reading `accounts` nor by a limit Heimdall saw, `spent`) is the stable default; all spent: the first.
-/// `None`: some candidate is not a Claude account, so the caller has to say which (MODEL_AMBIGUOUS).
+/// `None`: some candidate is not a Claude account, so the caller has to say which (MODEL_AMBIGUOUS). The caller passes
+/// only the candidates Heimdall may pick (night1130 accounts-routing).
 pub fn default_account(candidates: &[&str], accounts: &[AccountQuota], spent: &[(String, u64)], now_ms: u64) -> Option<String> {
     if candidates.is_empty() || !candidates.iter().all(|c| is_claude(c, accounts)) {
         return None;
@@ -189,25 +209,25 @@ mod tests {
         let reset = NOW + 3 * 86_400_000;
         // 12:26 on 6 Nov: the main account at 100% weekly, account 2 at 0%.
         let live = vec![acct(MAIN, Some(100.0), Some(reset)), acct(TWO, Some(0.0), Some(reset + 1))];
-        assert_eq!(choose(MAIN, &live, &[], NOW).as_deref(), Some(TWO));
+        assert_eq!(choose(MAIN, &live, &[], NOW, &|_| true).as_deref(), Some(TWO));
         // Back the other way once account 2 runs out and the main one has room.
         let later = vec![acct(MAIN, Some(10.0), Some(reset)), acct(TWO, Some(100.0), Some(reset))];
-        assert_eq!(choose(TWO, &later, &[], NOW).as_deref(), Some(MAIN));
+        assert_eq!(choose(TWO, &later, &[], NOW, &|_| true).as_deref(), Some(MAIN));
         // Both spent: nothing to move to.
         let both = vec![acct(MAIN, Some(100.0), Some(reset)), acct(TWO, Some(100.0), Some(reset))];
-        assert_eq!(choose(MAIN, &both, &[], NOW), None);
+        assert_eq!(choose(MAIN, &both, &[], NOW, &|_| true), None);
         // A stale reading that still shows the other account free, but Heimdall saw it fail on its limit: not a target.
-        assert_eq!(choose(MAIN, &live, &[(TWO.into(), NOW + 60_000)], NOW), None);
+        assert_eq!(choose(MAIN, &live, &[(TWO.into(), NOW + 60_000)], NOW, &|_| true), None);
         // That record ends with its reset.
-        assert_eq!(choose(MAIN, &live, &[(TWO.into(), NOW - 1)], NOW).as_deref(), Some(TWO));
+        assert_eq!(choose(MAIN, &live, &[(TWO.into(), NOW - 1)], NOW, &|_| true).as_deref(), Some(TWO));
         // Codex is never a target, and known quota comes before an unread account.
         let mut unknown = acct("claudeAgent_three", None, None);
         unknown.error = Some("timed out".into());
         let codex = AccountQuota { instance: "codex".into(), kind: Kind::Codex, windows: vec![], reached: None, error: None };
-        assert_eq!(choose(MAIN, &[codex.clone(), unknown.clone(), acct(TWO, Some(60.0), None)], &[], NOW).as_deref(), Some(TWO));
-        assert_eq!(choose(MAIN, &[codex, unknown], &[], NOW).as_deref(), Some("claudeAgent_three"));
+        assert_eq!(choose(MAIN, &[codex.clone(), unknown.clone(), acct(TWO, Some(60.0), None)], &[], NOW, &|_| true).as_deref(), Some(TWO));
+        assert_eq!(choose(MAIN, &[codex, unknown], &[], NOW, &|_| true).as_deref(), Some("claudeAgent_three"));
         // A spent window whose reset has passed is quota again.
-        assert_eq!(choose(MAIN, &[acct(TWO, Some(100.0), Some(NOW - 1))], &[], NOW).as_deref(), Some(TWO));
+        assert_eq!(choose(MAIN, &[acct(TWO, Some(100.0), Some(NOW - 1))], &[], NOW, &|_| true).as_deref(), Some(TWO));
     }
 
     #[test]
@@ -220,6 +240,17 @@ mod tests {
         assert_eq!(back_ms(MAIN, &[], "Claude usage limit reached. This turn is paused until the 7-day limit resets in 72h 52m.", NOW), NOW + (72 * 60 + 52) * 60_000);
         assert_eq!(back_ms(MAIN, &[], "resets in 35m.", NOW), NOW + 35 * 60_000);
         assert_eq!(back_ms(MAIN, &[], "You've hit your weekly limit · resets Nov 9 at 1pm", NOW), NOW + DEFAULT_SPENT_MS);
+    }
+
+    /// night1130 accounts-routing: an account the user did not allow, or one seen dead, is never a target.
+    #[test]
+    fn a_target_must_be_allowed_and_alive() {
+        let live = vec![acct(MAIN, Some(100.0), None), acct(TWO, Some(0.0), None), acct("claudeAgent_three", Some(50.0), None)];
+        assert_eq!(choose(MAIN, &live, &[], NOW, &|i| i != TWO).as_deref(), Some("claudeAgent_three"));
+        assert_eq!(choose(MAIN, &live, &[], NOW, &|i| i == MAIN), None);
+        assert!(resume_message(BILLING, TWO, MAIN).starts_with("Your run stopped because Claude code 2's payment is past due. Heimdall moved this thread to the main Claude account."));
+        assert_eq!(stop_cause(BILLING, TWO), "Claude code 2's lapsed payment");
+        assert_eq!(stop_cause("weekly", MAIN), "the main Claude account's weekly limit");
     }
 
     #[test]

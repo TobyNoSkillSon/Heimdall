@@ -449,7 +449,7 @@ const NAME: &str = "heimdall";
 const ONE_WORD_BUDGET: usize = 2;
 const TWO_WORD_BUDGET: usize = 1;
 /// Observed spellings too far from the name for the budgets above.
-const KNOWN_ONE_WORD: &[&str] = &[
+pub const KNOWN_ONE_WORD: &[&str] = &[
     "heimda",
     "himdal",
     "hamdel",
@@ -479,6 +479,14 @@ const KNOWN_ONE_WORD: &[&str] = &[
     "hamdaljutara",
     "hamitol",
 ];
+/// Loki (Heimdall's private mode, docs/personal/loki.md): "Loki" has four letters, so the configured-name edit budget
+/// gives exact matches only. These spellings count as the name wherever the name rule allows (the app's `loki::route`).
+pub const KNOWN_LOKI: &[&str] = &["loki", "lokey", "loky", "loke", "lokie"];
+/// Loki's mishearings that are ordinary words ("low key", "lucky"): they count only inside a switch frame ("switch to
+/// low key", "lucky mode") or alone as the whole sentence ("Low key?"), never as a bare address ("Low key, I'm tired").
+pub const AMBIGUOUS_LOKI: &[&str] = &["low key", "lowkey", "locky", "lucky"];
+/// Heimdall's two-word mishearings, for the app's return check in Loki mode (only the strong ones count there).
+pub const KNOWN_HEIMDALL_TWO_WORDS: &[&str] = KNOWN_TWO_WORDS;
 /// Mishearings that are ordinary words: an address only when set off as one (`ambiguous_address`, a trailing vocative):
 /// "Do you hear me, Idol?" (13 Nov 12:25), "Hamilton checked the license" (12 Nov 17:13), "Handel".
 const AMBIGUOUS_ONE_WORD: &[&str] = &["idol", "handel", "hamilton"];
@@ -529,10 +537,14 @@ fn opens_with_wake(n: &Names, sentence: &str) -> bool {
         .take(8)
         .map(str::to_owned)
         .collect();
+    // Morgan item 5 (3 Dec): his "Uh, hei Kuza" never woke Kuzia; a filler and the greeting as other languages spell
+    // it ("hei", "hej", "hallo") lead the name too, three words at most.
     let skip = words
         .iter()
-        .take(2)
-        .take_while(|w| matches!(w.as_str(), "hey" | "hello" | "hi" | "ok" | "okay" | "yo" | "mr" | "mister"))
+        .take(3)
+        .take_while(|w| {
+            matches!(w.as_str(), "hey" | "hello" | "hi" | "ok" | "okay" | "yo" | "mr" | "mister" | "hei" | "hej" | "hallo" | "hiya" | "heya" | "uh" | "um" | "oh")
+        })
         .count();
     let start = &words[skip..];
     let Some(first) = start.first() else {

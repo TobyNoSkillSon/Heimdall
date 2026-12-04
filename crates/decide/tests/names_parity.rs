@@ -103,6 +103,39 @@ fn ivy_and_evelyn_read_their_own_names() {
     }
 }
 
+/// Morgan item 5 (3 Dec): renamed Kuzia, his lines as the recognizer wrote them on the call ("Uh hei kuzia",
+/// "Hey Kuza", "Hei Kuza") wake Kuzia; Heimdall's name no longer does, and talk about the cat does not.
+#[test]
+fn kuzia_wakes_on_the_spellings_heard_on_the_call() {
+    use decide::names::Names;
+    use decide::send::{explicit_trigger_for, Trigger};
+    let kuzia = Names::new("Kuzia", "Morgan");
+    let wake = |t: &str| explicit_trigger_for(&kuzia, t, true, 0, None);
+    assert_eq!(wake("Uh hei kuzia, can you please respond to me really concise."), Some(Trigger::Name));
+    assert_eq!(wake("Hey Kuza, please put four goals for tomorrow."), Some(Trigger::Name));
+    assert_eq!(wake("Hei Kuza, please put four goals for tomorrow."), Some(Trigger::Name));
+    assert_eq!(wake("Uh, hey Kuza, open the plan."), Some(Trigger::Name));
+    assert_eq!(wake("Hei Heimdall."), None, "the old name no longer wakes Kuzia");
+    assert_eq!(wake("I call it Kuza in the name of my cat."), None, "a name mid-sentence that is not her exact name");
+    assert_eq!(wake("Hello there, how are you?"), None);
+}
+
+/// Pub1204: the name in Morgan's settings was "Kuzya" ("Quit Kuzya", "Message Kuzya" in his menu on 3 Dec); every
+/// spelling the recognizers wrote on the call wakes it, with the lead words the spotter skips.
+#[test]
+fn kuzya_as_the_user_spelled_it_wakes_on_every_spelling_from_the_call() {
+    use decide::names::Names;
+    use decide::send::{explicit_trigger_for, Trigger};
+    let kuzya = Names::new("Kuzya", "morgan");
+    let wake = |t: &str| explicit_trigger_for(&kuzya, t, true, 0, None);
+    for said in ["Hey Kuzya, please put four goals for tomorrow.", "Uh hei kuzia, can you please respond to me really concise.",
+        "Hey Kuza, please put four goals for tomorrow.", "Ok, Kuzia."] {
+        assert_eq!(wake(said), Some(Trigger::Name), "{said}");
+    }
+    assert_eq!(wake("Hei Heimdall."), None, "the old name does not wake a renamed assistant");
+    assert_eq!(wake("Hello there, how are you?"), None);
+}
+
 /// Renaming only the user leaves Heimdall's spotter exactly as it was, misspellings included
 /// (review 26 Oct: the fuzzy matching for other names must not widen Heimdall's), and a hyphenated name is heard from
 /// a guest who writes it joined.

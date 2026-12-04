@@ -208,8 +208,9 @@ impl OpenTarget {
                 return Some(Target::File(percent_decode(rest.strip_prefix("localhost").unwrap_or(rest))));
             }
             // Web pages only: another scheme (`x-apple.systempreferences:`, `ssh:`, an app's own) would launch an app.
+            // One exception (bug note 2026-11-20T17-56-51): a T3 Code thread, which only opens that thread in T3.
             let web = t.starts_with("https://") || t.starts_with("http://");
-            return (web && valid_url(t)).then(|| Target::Url(t.to_owned()));
+            return ((web && valid_url(t)) || t3_thread_link(t)).then(|| Target::Url(t.to_owned()));
         }
         // Files by absolute or `~/` path only (review, 30 Oct: a relative path resolved against the home folder
         // gave a prompt in a thread one more way to point a click at a file).
@@ -288,6 +289,20 @@ impl OpenTarget {
             Target::Url(u) => u.clone(),
         }
     }
+}
+
+/// Bug note 2026-11-20T17-56-51: `t3code://threads/<environment>/<thread>`, the link that opens one thread in the T3 Code
+/// app (its own route, `promptLinkAppPath`): nothing else of that scheme, no query, no third segment, no `.` or `..`.
+pub fn t3_thread_link(t: &str) -> bool {
+    let Some(rest) = t.strip_prefix("t3code://threads/") else { return false };
+    let parts: Vec<&str> = rest.split('/').collect();
+    parts.len() == 2 && parts.iter().all(|p| !p.is_empty() && !matches!(*p, "." | "..") && p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '%' | '.')))
+}
+
+/// Whether opening `target` from an island records an "open" response. A job's T3 thread (its provider mark) does not:
+/// Heimdall reads "open" as the user opening the island's report, which would drop a finished job's kept report.
+pub fn records_open(target: &str) -> bool {
+    !t3_thread_link(target)
 }
 
 /// `URL(string:)` accepts it: no spaces or control characters.
@@ -433,6 +448,16 @@ impl Island {
 
     pub fn stage(&self) -> Option<String> {
         j::str(self.get("stage")).map(str::to_owned)
+    }
+
+    /// The agent behind a job island (`provider`, `model`; `model/provider.rs`): `None` when the file names neither.
+    pub fn provider(&self) -> Option<super::provider::Provider> {
+        super::provider::Provider::of(j::str(self.get("provider")), j::str(self.get("model")))
+    }
+
+    /// The job's meta row label: its model as people say it, else the provider's name.
+    pub fn model_label(&self) -> Option<String> {
+        super::provider::meta_label(j::str(self.get("provider")), j::str(self.get("model")))
     }
 
     pub fn path(&self) -> Option<String> {
@@ -667,5 +692,30 @@ pub fn viewer_path(raw: &str) -> String {
     } else {
         let cwd = std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_else(|_| "/".into());
         standardize(&format!("{cwd}/{p}"))
+    }
+}
+
+#[cfg(test)]
+mod t3_link_tests {
+    /// Bug note 2026-11-20T17-56-51: a click opens a T3 thread link through the system, and nothing else of that scheme.
+    #[test]
+    fn only_a_thread_link_of_t3_code_opens() {
+        use super::{t3_thread_link, OpenRoute, OpenTarget, Target};
+        let link = "t3code://threads/env-1/thread%3Adelegated-task%3Acommand%253Amcp%253A55e2";
+        assert!(t3_thread_link(link) && !OpenTarget::missing(link));
+        assert!(t3_thread_link("t3code://threads/env.1/t..2"), "dots inside a segment are fine");
+        assert!(matches!(OpenTarget::route(link), Some(OpenRoute::System(Target::Url(u))) if u == link));
+        for bad in ["t3code://pair?token=x", "t3code://new?prompt=rm", "t3code://threads/e", "t3code://threads/e/t?prompt=x", "t3code://threads/e/t/x", "ssh://host/a",
+            "t3code://threads/../t", "t3code://threads/e/..", "t3code://threads/./t", "t3code://threads/e/."] {
+            assert!(OpenTarget::route(bad).is_none() && !t3_thread_link(bad), "{bad}");
+        }
+    }
+
+    /// Review 23 Nov: the provider mark opens the thread without telling Heimdall a report was opened.
+    #[test]
+    fn opening_a_thread_records_no_open() {
+        use super::records_open;
+        assert!(!records_open("t3code://threads/env-1/thread-9"));
+        assert!(records_open("/tmp/report.html") && records_open("https://example.com/r"));
     }
 }

@@ -26,23 +26,481 @@ pub const VOICE: &str = "jarvis";
 pub fn strip_tags(text: &str) -> String {
     static TAGS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let tags = TAGS.get_or_init(|| regex::Regex::new(r"\[[^\]]*\]|<[^>]*>").unwrap());
-    let stripped = tags.replace_all(text, " ");
+    let text = without_addresses(text);
+    // A tag straight before a mark leaves no space: "<whisper>between us</whisper>." reads "between us." (21 Nov).
+    let mut stripped = String::with_capacity(text.len());
+    let mut last = 0;
+    for m in tags.find_iter(&text) {
+        stripped.push_str(&text[last..m.start()]);
+        if text[m.end()..].starts_with(['.', ',', '!', '?', ';', ':']) {
+            stripped.truncate(stripped.trim_end().len());
+        } else {
+            stripped.push(' ');
+        }
+        last = m.end();
+    }
+    stripped.push_str(&text[last..]);
     stripped.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+/// Web addresses are never said, by any voice, whoever wrote the line (voice-drop sweep 19 Nov, class "text never
+/// spoken": 17 Nov 17:29 a "Sources:" line of addresses reached the voice; Jarvis stalled on it for 64.7 s and the
+/// lighter voice then read "https www dot wnp dot pl rynki…" aloud; 16 Nov 21:47 "Sources https huggingface.co…").
+/// `agent::speakable` leaves them out of the agent's lines; this is the voice's own guard for every other line (worker
+/// results, notices) and for an address that rule does not know. Gone: `scheme://…`, `www.…`, a bare host with a path
+/// (`huggingface.co/ACE-Step/…`), and a "Sources:" heading left with nothing after it. A name with a dot and no path
+/// ("X.com", "T3.codes") stays.
+pub fn without_addresses(text: &str) -> String {
+    use regex::Regex;
+    use std::sync::OnceLock;
+    static RULES: OnceLock<[Regex; 3]> = OnceLock::new();
+    let [link, address, head] = RULES.get_or_init(|| {
+        [
+            // A markdown link to an address, words and all: the voice drops bracketed text anyway (`strip_tags`).
+            r"(?i)!?\[[^\]]*\]\(\s*<?(?:[a-z][a-z0-9+.-]*://|www\.|mailto:|[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}/)[^)]*\)",
+            r"(?i)<?\b(?:[a-z][a-z0-9+.-]*://|www\.|mailto:)[^\s<>]*>?|\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}/[^\s<>]*",
+            r"(?i)\b(?:sources?|references?|citations?|links?|further reading|read more)\s*:[\s,;()\[\]]*(?:[.!?]+|$)",
+        ]
+        .map(|r| Regex::new(r).unwrap())
+    });
+    if !text.contains("://") && !text.contains('/') && !text.to_ascii_lowercase().contains("www.") && !text.contains("mailto:") {
+        return text.to_owned();
+    }
+    let out = link.replace_all(text, " ");
+    let out = address.replace_all(&out, |c: &regex::Captures| {
+        // A sentence mark straight after the address stays: "see https://x.com/a." keeps its full stop.
+        let m = &c[0];
+        let tail: String = m.chars().rev().take_while(|c| ".,;:!?)".contains(*c)).collect::<Vec<_>>().into_iter().rev().filter(|c| ".!?".contains(*c)).collect();
+        format!(" {tail}")
+    });
+    let out = head.replace_all(&out, " ");
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 /// The sentences as written (commas and colons kept) when they line up with the spoken ones, else the spoken.
 pub fn display_sentences(text: &str) -> Vec<String> {
+    let text = &voice_breaks(text);
     let spoken = sentences(&normalize(text));
     let written = sentences(&strip_tags(text));
     if written.len() == spoken.len() { written } else { spoken }
 }
+/// Drama 3's delivery tags that reach Jarvis (library entry drama3-expressive-tags-2026-11, from
+/// the Drama 3 technical report). A point tag puts a sound or a pause where it stands ("Fine. [sighs] Go on."); a
+/// scoped tag sets the words it wraps ("<whisper>between us</whisper>"). Only these pass, written exactly so (any
+/// case, spaces trimmed); every other bracket is dropped before any voice as before (`normalize`). The workers check
+/// the same lists (`text.py` and drama-engine `text.rs`, `POINT_TAGS` and `SCOPED_TAGS`). 26 Nov (the user, 02:20: only
+/// tags Drama 3 was trained on, from its official list): the scoped tags are the docs page's "Supported tags" list
+/// (docs.fish.audio, Drama 3), and the point tags add the docs' own sound examples (`[shaky breath]`, `[small laugh]`,
+/// "a breath") to the report's seven. Nothing else is official.
+pub const POINT_TAGS: &[&str] = &["sighs", "laughs", "pause", "gasps", "clears throat", "hesitates", "coughs", "breath", "shaky breath", "small laugh"];
+pub const SCOPED_TAGS: &[&str] = &["whisper", "slow", "emphasis", "soft", "fast", "stress", "forceful"];
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(not(quoted_voices), allow(dead_code))]
+enum Tag {
+    Point(usize),
+    Open(usize),
+    Close(usize),
+    /// A quoted voice's span (`<voice name="someone" mood="intense">`, `quoted_voices`): personal edition only; the
+    /// public edition never parses one, so there it is plain markup every voice drops.
+    Voice { name: String, mood: Option<String> },
+    VoiceEnd,
+}
+/// A voice tag (`quoted_voices::parse_open`, `is_close`) as a `Tag`.
+#[cfg(quoted_voices)]
+fn voice_tag(span: &str) -> Option<Tag> {
+    if crate::quoted_voices::is_close(span) {
+        return Some(Tag::VoiceEnd);
+    }
+    crate::quoted_voices::parse_open(span).map(|v| Tag::Voice { name: v.name, mood: v.mood })
+}
+#[cfg(not(quoted_voices))]
+fn voice_tag(_span: &str) -> Option<Tag> {
+    None
+}
+/// Every voice tag out (`quoted_voices::without_voice_tags`); unchanged in the public edition.
+pub fn without_voice_tags(text: &str) -> String {
+    #[cfg(quoted_voices)]
+    return crate::quoted_voices::without_voice_tags(text);
+    #[cfg(not(quoted_voices))]
+    return text.to_owned();
+}
+/// One sentence as `voiced_sentences` gives it: its quoted voice (the first voice span in it) and the sentence with
+/// every voice tag taken out, the other delivery tags kept.
+#[cfg(quoted_voices)]
+pub fn sentence_voice(sentence: &str) -> (Option<crate::quoted_voices::VoiceTag>, String) {
+    let tag = bracket_spans().find_iter(sentence).find_map(|m| crate::quoted_voices::parse_open(m.as_str()));
+    if tag.is_none() && !crate::quoted_voices::has_voice_tags(sentence) {
+        return (None, sentence.to_owned());
+    }
+    (tag, tidy_tags(&crate::quoted_voices::without_voice_tags(sentence)))
+}
+/// The session voice hold (23 Nov): when every sentence of a request is in the same quoted voice (`voices`, the
+/// request's per-sentence references), the references of that voice's other moods to prepare ahead, from `store`
+/// (only those whose codes are current); None when any sentence is Jarvis's or two voices mix.
+#[cfg(quoted_voices)]
+pub fn held_voice_prepare(voices: &[Value], store: &[crate::quoted_voices::Voice], current: impl Fn(&crate::quoted_voices::Reference) -> bool) -> Option<Vec<Value>> {
+    let name = |v: &Value| v["key"].as_str().and_then(|k| k.split('/').next()).map(str::to_owned);
+    let first = name(voices.first()?)?;
+    if !voices.iter().all(|v| name(v).as_deref() == Some(first.as_str())) {
+        return None;
+    }
+    let used: Vec<&str> = voices.iter().filter_map(|v| v["key"].as_str()).collect();
+    let voice = store.iter().find(|v| v.name == first);
+    Some(voice.map(|v| v.references.iter()
+        .filter(|r| !used.contains(&format!("{first}/{}", r.mood).as_str()) && current(r))
+        .map(|r| json!({"key": format!("{first}/{}", r.mood), "transcript": r.transcript, "codes": r.codes}))
+        .collect()).unwrap_or_default())
+}
+/// `text` with each voice span made its own sentences (`quoted_voices::voice_breaks`); unchanged in the public edition.
+pub fn voice_breaks(text: &str) -> String {
+    #[cfg(quoted_voices)]
+    return crate::quoted_voices::voice_breaks(text);
+    #[cfg(not(quoted_voices))]
+    return text.to_owned();
+}
+/// The known delivery tag a bracket span (`[sighs]`, `<whisper>`, `</whisper>`) is, if any.
+fn delivery_tag(span: &str) -> Option<Tag> {
+    if let Some(tag) = voice_tag(span) {
+        return Some(tag);
+    }
+    let squash = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    if let Some(inner) = span.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        let inner = squash(inner);
+        return POINT_TAGS.iter().position(|t| *t == inner).map(Tag::Point);
+    }
+    let inner = span.strip_prefix('<')?.strip_suffix('>')?.trim();
+    let (close, name) = match inner.strip_prefix('/') {
+        Some(name) => (true, name),
+        None => (false, inner),
+    };
+    let k = SCOPED_TAGS.iter().position(|t| *t == squash(name))?;
+    Some(if close { Tag::Close(k) } else { Tag::Open(k) })
+}
+fn tag_text(tag: &Tag) -> String {
+    match tag {
+        Tag::Point(k) => format!("[{}]", POINT_TAGS[*k]),
+        Tag::Open(k) => format!("<{}>", SCOPED_TAGS[*k]),
+        Tag::Close(k) => format!("</{}>", SCOPED_TAGS[*k]),
+        Tag::Voice { name, mood: Some(mood) } => format!("<voice name=\"{name}\" mood=\"{mood}\">"),
+        Tag::Voice { name, mood: None } => format!("<voice name=\"{name}\">"),
+        Tag::VoiceEnd => "</voice>".into(),
+    }
+}
+fn bracket_spans() -> &'static regex::Regex {
+    static SPANS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    SPANS.get_or_init(|| regex::Regex::new(r"\[[^\[\]\n]*\]|<[^<>\n]*>").unwrap())
+}
+/// A style prefix at the very start of a line ("[dry, faintly amused] Fine."): Drama 3 reads it as how to say the
+/// line, and Heimdall sends it as the worker's delivery cue for every sentence of it (`render_directed`'s cue). Its
+/// words, and the text after it. Free wording, but only the shape of a delivery note: a lowercase letter first, then
+/// lowercase letters, spaces, commas and hyphens, 3 to 60 characters, at least one word that says how a line sounds
+/// (`DELIVERY_WORDS`) and none that says how work stands (`STATUS_WORDS`), and never a point tag ("[sighs] Fine." is a
+/// sigh). So a citation `[1]`, a checkbox `[x]`, a label `[Note]`, a link's words, or "[done] Installed", "[sic]" and
+/// "[draft]" are never taken for one (review 22 Nov S10: their words vanished everywhere).
+pub fn style_prefix(text: &str) -> Option<(String, &str)> {
+    let rest = text.trim_start().strip_prefix('[')?;
+    let end = rest.find(']')?;
+    let inner = rest[..end].trim();
+    let after = &rest[end + 1..];
+    let shape = inner.chars().next().is_some_and(char::is_lowercase)
+        && (3..=60).contains(&inner.chars().count())
+        && inner.chars().all(|c| c.is_lowercase() || " ,-".contains(c))
+        && delivery_tag(&format!("[{inner}]")).is_none();
+    let style = inner.split_whitespace().collect::<Vec<_>>().join(" ");
+    // "[see here](…)" is a link's words, not a note.
+    let link = after.starts_with('(');
+    (shape && !link && delivery_note(&style) && valid_direction(&style) && after.chars().any(char::is_alphanumeric)).then_some((style, after))
+}
+/// Words a delivery note is written with; a word also counts with "ly" on it.
+const DELIVERY_WORDS: &[&str] = &[
+    "dry", "dryly", "drily", "wry", "wryly", "deadpan", "sarcastic", "sarcastically", "ironic", "ironically", "amused", "amusement", "playful", "teasing", "teasingly", "mischievous",
+    "sly", "smirking", "smug", "cheerful", "happy", "happily", "joyful", "delighted", "excited", "excitedly", "enthusiastic", "enthusiastically", "warm", "affectionate", "kind", "friendly",
+    "gentle", "gently", "tender", "soft", "softly", "quiet", "hushed", "whisper", "whispered", "whispering", "murmured", "muttered", "breathy", "calm", "serene", "soothing",
+    "reassuring", "relaxed", "casual", "offhand", "flat", "monotone", "bored", "weary", "wearily", "tired", "sleepy", "sleepily", "resigned", "exasperated", "annoyed", "irritated",
+    "frustrated", "angry", "angrily", "furious", "cold", "icy", "stern", "firm", "grave", "solemn", "sombre", "somber", "serious", "earnest", "sincere", "apologetic", "sheepish",
+    "embarrassed", "nervous", "anxious", "worried", "concerned", "sad", "melancholy", "wistful", "disappointed", "sympathetic", "compassionate", "proud", "triumphant", "relieved",
+    "surprised", "astonished", "amazed", "awed", "impressed", "curious", "puzzled", "confused", "hesitant", "thoughtful", "pensive", "musing", "urgent", "urgently", "crisp", "brisk",
+    "slow", "slowly", "dramatic", "theatrical", "conspiratorial", "mock", "mocking", "butler", "laughing", "chuckling", "giggling", "smiling", "grinning", "sighing", "shouting",
+    "loud", "loudly", "bright", "brightly", "bemused", "unimpressed", "incredulous", "sceptical", "skeptical", "menacing", "ominous", "sinister", "confident", "emphatic",
+    "deliberate", "measured", "tone", "voice",
+    // A persona's mood marks, sent as directions since 26 Nov (one neutral reference per persona).
+    "intense", "choked", "tearful", "moved",
+    "spokojnie", "cicho", "ciepło", "sucho", "poważnie", "wesoło", "smutno", "powoli", "szeptem", "sarkastycznie", "czule", "stanowczo",
+];
+/// Words of a status label; one of them and it is no delivery note.
+const STATUS_WORDS: &[&str] = &[
+    "done", "pending", "draft", "sic", "todo", "wip", "blocked", "failed", "fixed", "skipped", "queued", "running", "installed", "merged", "paused", "redacted", "unverified", "priority",
+    "update", "mode", "hours", "test", "bug", "note", "error", "warning",
+];
+/// Whether `inner` (a bracket's lowercase words) is a delivery note.
+fn delivery_note(inner: &str) -> bool {
+    let words: Vec<&str> = inner.split([' ', ',', '-']).filter(|w| !w.is_empty()).collect();
+    let says_how = |w: &&str| DELIVERY_WORDS.contains(w) || w.strip_suffix("ly").is_some_and(|stem| DELIVERY_WORDS.contains(&stem));
+    !words.iter().any(|w| STATUS_WORDS.contains(w)) && words.iter().any(says_how)
+}
+/// `without_delivery_tags` for the next part of a text already begun (a long reply's mirrored part): its start is the
+/// middle of a line, so no bracket there is a style note.
+pub fn without_point_and_scope_tags(text: &str) -> String {
+    tags_out(text)
+}
+/// `text` as it is read: the known delivery tags and a leading style prefix taken out, every other character kept
+/// (lines, markers, links and other brackets stay as written). The island, the phone's text, the reply's pull-down and
+/// the journal show this; only the voice gets the tags (`voiced_sentences`).
+pub fn without_delivery_tags(text: &str) -> String {
+    if !text.contains(['[', '<']) {
+        return text.to_owned();
+    }
+    tags_out(match style_prefix(text) {
+        Some((_, rest)) => rest.trim_start(),
+        None => text,
+    })
+}
+/// The known point and scope tags taken out.
+fn tags_out(text: &str) -> String {
+    static AROUND: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let around = AROUND.get_or_init(|| regex::Regex::new(r"[ \t]*(?:\[[^\[\]\n]*\]|<[^<>\n]*>)[ \t]*").unwrap());
+    let mut out = String::new();
+    let mut last = 0;
+    for m in around.find_iter(text) {
+        if delivery_tag(m.as_str().trim_matches([' ', '\t'])).is_none() {
+            continue;
+        }
+        out.push_str(&text[last..m.start()]);
+        // One space where words met around the tag; none at a line's edge or before a mark.
+        let next = text[m.end()..].chars().next();
+        if !out.is_empty() && !out.ends_with('\n') && next.is_some_and(|c| c != '\n' && !".,!?;:)".contains(c)) {
+            out.push(' ');
+        }
+        last = m.end();
+    }
+    out.push_str(&text[last..]);
+    out
+}
+/// `strip_tags` that keeps the known delivery tags and the style prefix, for the speech queue (`Speech::speak`): every
+/// other tag goes before the line is queued, as before, and Jarvis's tags wait for `voiced_sentences`.
+pub fn strip_other_tags(text: &str) -> String {
+    let text = &voice_breaks(text);
+    let Some((style, marked, tags)) = marked(&without_addresses(text)) else { return strip_tags(text) };
+    let stripped = strip_tags(&marked);
+    let restored = marks().replace_all(&stripped, |c: &regex::Captures| {
+        let k = (c[1].as_bytes()[0] - b'a') as usize * 26 + (c[2].as_bytes()[0] - b'a') as usize;
+        tags.get(k).map(tag_text).unwrap_or_default()
+    });
+    let restored = tidy_tags(&restored);
+    match style {
+        Some(style) => format!("[{style}] {restored}"),
+        None => restored,
+    }
+}
+/// What a delivery tag stands as while the text goes through the speech contract (`normalize`, `strip_tags`): letters
+/// only, so no spelling rule touches it and no tag rule removes it, and spaced, so it never joins a word or a mark.
+const MARK: &str = "qzxv";
+fn marks() -> &'static regex::Regex {
+    static MARKS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    MARKS.get_or_init(|| regex::Regex::new(r"qzxv([a-z])([a-z])").unwrap())
+}
+/// `text` with its style prefix taken off and each known delivery tag replaced by its mark, and the tags in order.
+/// None when the text has no tag and no style, or already holds a mark.
+fn marked(text: &str) -> Option<(Option<String>, String, Vec<Tag>)> {
+    if !text.contains(['[', '<']) || text.to_lowercase().contains(MARK) {
+        return None;
+    }
+    let (style, body) = match style_prefix(text) {
+        Some((style, rest)) => (Some(style), rest),
+        None => (None, text),
+    };
+    let mut tags = vec![];
+    let mut out = String::new();
+    let mut last = 0;
+    for m in bracket_spans().find_iter(body) {
+        let Some(tag) = delivery_tag(m.as_str()) else { continue };
+        if tags.len() >= 26 * 26 {
+            return None;
+        }
+        out.push_str(&body[last..m.start()]);
+        let k = tags.len();
+        out.push_str(&format!(" {MARK}{}{} ", (b'a' + (k / 26) as u8) as char, (b'a' + (k % 26) as u8) as char));
+        tags.push(tag);
+        last = m.end();
+    }
+    out.push_str(&body[last..]);
+    (style.is_some() || !tags.is_empty()).then_some((style, out, tags))
+}
+/// The marked text through `form` (`normalize` or `strip_tags`), split into sentences with the tags back in place. A
+/// part of tags alone (a sigh after the last full stop) joins the sentence after it, or the one before at the end. A
+/// scoped tag that spans sentences is closed at the end of each and opened again at the start of the next, since each
+/// sentence is generated alone; a close with no open is dropped, and an empty scope goes.
+fn tagged_split(marked: &str, tags: &[Tag], form: fn(&str) -> String) -> Option<Vec<String>> {
+    let words = |p: &str| marks().replace_all(p, " ").chars().any(char::is_alphanumeric);
+    let mut merged: Vec<String> = vec![];
+    let mut carry = String::new();
+    for part in sentences(&form(marked)) {
+        if words(&part) {
+            merged.push(format!("{carry} {part}"));
+            carry.clear();
+        } else {
+            carry = format!("{carry} {part}");
+        }
+    }
+    if !carry.trim().is_empty() {
+        merged.last_mut()?.push_str(&carry);
+    }
+    let mut open: Vec<usize> = vec![];
+    // A quoted voice's span (`Tag::Voice`): outermost, never nested, reopened at each sentence it covers. Its close
+    // usually lands at the start of the next part (after the full stop `voice_breaks` put before it), where the reopened
+    // span has no words yet: then the span is taken off that sentence again.
+    let mut voice: Option<Tag> = None;
+    let has_words = |s: &str| bracket_spans().replace_all(s, " ").chars().any(char::is_alphanumeric);
+    let mut out = vec![];
+    for part in merged {
+        let mut s: String = voice.iter().map(|v| format!("{} ", tag_text(v))).collect();
+        s.extend(open.iter().map(|&k| format!("{} ", tag_text(&Tag::Open(k)))));
+        let mut last = 0;
+        for c in marks().captures_iter(&part) {
+            let whole = c.get(0)?;
+            let k = (c[1].as_bytes()[0] - b'a') as usize * 26 + (c[2].as_bytes()[0] - b'a') as usize;
+            let tag = tags.get(k)?.clone();
+            s.push_str(&part[last..whole.start()]);
+            match tag {
+                Tag::Point(_) => s.push_str(&tag_text(&tag)),
+                Tag::Open(k) => {
+                    open.push(k);
+                    s.push_str(&tag_text(&tag));
+                }
+                Tag::Close(k) if open.last() == Some(&k) => {
+                    open.pop();
+                    s.push_str(&tag_text(&tag));
+                }
+                Tag::Close(_) => {}
+                Tag::Voice { .. } => {
+                    if let Some(before) = voice.take() {
+                        if has_words(&s) {
+                            s.push_str(" </voice> ");
+                        } else {
+                            s = s.replacen(&tag_text(&before), "", 1);
+                        }
+                    }
+                    s.push_str(&format!(" {} ", tag_text(&tag)));
+                    voice = Some(tag);
+                }
+                Tag::VoiceEnd => {
+                    if let Some(before) = voice.take() {
+                        if has_words(&s) {
+                            s.push_str("</voice>");
+                        } else {
+                            s = s.replacen(&tag_text(&before), "", 1);
+                        }
+                    }
+                }
+            }
+            last = whole.end();
+        }
+        s.push_str(&part[last..]);
+        for &k in open.iter().rev() {
+            s.push_str(&format!(" {}", tag_text(&Tag::Close(k))));
+        }
+        if voice.is_some() {
+            s.push_str(" </voice>");
+        }
+        out.push(tidy_tags(&s));
+    }
+    Some(out)
+}
+/// Spaces around tags as written: none inside a scope's edges, none before a mark, no empty scope.
+fn tidy_tags(text: &str) -> String {
+    let mut s = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    loop {
+        let before = s.clone();
+        for name in SCOPED_TAGS {
+            let (open, close) = (format!("<{name}>"), format!("</{name}>"));
+            s = s.replace(&format!("{open} "), &open).replace(&format!(" {close}"), &close).replace(&format!("{open}{close}"), "");
+        }
+        for mark in [".", ",", "!", "?", ";", ":"] {
+            s = s.replace(&format!(" {mark}"), mark);
+        }
+        // A quoted voice's span: no space inside its edges, and an empty one goes.
+        if s.contains("<voice ") {
+            static VOICE: std::sync::OnceLock<[regex::Regex; 3]> = std::sync::OnceLock::new();
+            let [open, close, empty] = VOICE.get_or_init(|| {
+                [r#"(<voice [^<>]*>) "#, r#" </voice>"#, r#"<voice [^<>]*></voice>"#].map(|r| regex::Regex::new(r).unwrap())
+            });
+            s = open.replace_all(&s, "$1").into_owned();
+            s = close.replace_all(&s, "</voice>").into_owned();
+            s = empty.replace_all(&s, "").into_owned();
+        }
+        s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+        if s == before {
+            return s;
+        }
+    }
+}
+/// Every bracket span out and all whitespace gone: what two forms of one sentence must share word for word.
+fn bare(text: &str) -> String {
+    bracket_spans().replace_all(text, "").chars().filter(|c| !c.is_whitespace()).collect()
+}
+/// What Jarvis is given for each sentence of `text`, index for index with `sentences(&normalize(text))`: the plain
+/// words with the known delivery tags kept where they were written, and the line's style prefix (the worker's cue).
+/// None when the text has no tag and no style, or when the tagged split does not line up word for word with the plain
+/// one: then every sentence is said plain, as before. The word check, the duration floor, the island and the phone
+/// keep the plain words; only `engine.generate` sees these.
+pub fn voiced_sentences(text: &str) -> Option<(Option<String>, Vec<String>)> {
+    let text = &voice_breaks(text);
+    let (style, marked, tags) = marked(&without_addresses(text))?;
+    let plain = sentences(&normalize(text));
+    let voiced = tagged_split(&marked, &tags, normalize)?;
+    (voiced.len() == plain.len() && voiced.iter().zip(&plain).all(|(v, p)| bare(v) == bare(p))).then_some((style, voiced))
+}
+/// The island's sentences (`display_sentences`) with the known delivery tags kept, and the style prefix before each:
+/// what a line is handed to Jarvis as, sentence by sentence (`speak_line`, `SpeechFailure::remaining_source`), so the
+/// rest of a line after a voice switch keeps its tags. Each one, tags stripped (`strip_tags`), is exactly its island
+/// sentence; when no tagged split lines up so, the island's sentences themselves.
+pub fn tagged_display_sentences(text: &str) -> Vec<String> {
+    let text = &voice_breaks(text);
+    let shown = display_sentences(text);
+    let Some((style, marked, tags)) = marked(&without_addresses(text)) else { return shown };
+    let aligned = |split: Option<Vec<String>>| {
+        split.filter(|s| s.len() == shown.len() && s.iter().zip(&shown).all(|(v, w)| strip_tags(v) == *w))
+    };
+    let Some(tagged) = aligned(tagged_split(&marked, &tags, strip_tags)).or_else(|| aligned(tagged_split(&marked, &tags, normalize))) else {
+        return shown;
+    };
+    match style {
+        Some(style) => tagged.into_iter().map(|s| format!("[{style}] {s}")).collect(),
+        None => tagged,
+    }
+}
+/// Text voiced in Polish: enough of its words are Polish. A word counts when it carries a Polish letter or is a common
+/// Polish word that is not also English; Polish when they are at least a third of the words of two letters or more.
+/// One Polish name or unit in an English reply ("in Poznań", "10,813 złotych") stays English (night 1122: five T3
+/// replies labelled Polish for one word, and "$20" in such a reply would be said "20 dolarów").
+/// The same rule as `agent::reply::polish` (the reply's language label).
+pub fn polish(text: &str) -> bool {
+    const LETTERS: &str = "ąćęłńśźżĄĆĘŁŃŚŹŻ";
+    const WORDS: &[&str] = &["w", "z", "na", "nie", "jest", "się", "że", "dla", "jak", "ale", "tak", "od", "czy", "już", "mam", "ten", "są", "oraz", "jestem", "też", "albo", "gdzie", "kiedy", "teraz"];
+    let words: Vec<String> = text.split(|c: char| !c.is_alphabetic()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect();
+    let counted = words.iter().filter(|w| w.chars().count() >= 2).count();
+    let polish = words.iter().filter(|w| w.chars().any(|c| LETTERS.contains(c)) || WORDS.contains(&w.as_str())).count();
+    polish > 0 && polish * 3 >= counted.max(1)
+}
 /// Symbols spelled as the words they are said as, so both voices say them and the word check expects them (24 Oct
 /// 12:19: "40%" was stripped to "40", Jarvis said "40 percent", and all three takes were rejected for the added word).
 /// English thousands separators are dropped, so "18,500" is one number, not "18 500" (24 Oct 03:17 and 03:37: Jarvis
-/// read "3 100 dollars" as "300, 100"). Text with Polish letters is voiced in Polish (`agent::reply::language`), so its
+/// read "3 100 dollars" as "300, 100"). Polish text (`polish`) is voiced in Polish (`agent::reply::language`), so its
 /// symbols are Polish words and its commas stay decimal commas. This copy is the one source: every request is spelled
 /// here first (`english_house_numbers(&spell_symbols(..))`), so the engines' copies (drama-engine `text.rs`, the
 /// Python worker's `text.py`) only see spelled text. New spoken-form rules go here only.
 pub fn spell_symbols(text: &str) -> String {
+    let english;
+    let text = if polish(text) { text } else { english = english_place_names(text); english.as_str() };
+    spell_symbols_inner(text)
+}
+/// Warsaw said in an English line takes its English name (night pass 28 Nov voice-drop sweep: "Warszawa"
+/// in an English reply was said and heard "Washoa", "Wasoa", "Wa Showa", six takes rejected at 09:59). Whole words only.
+pub fn english_place_names(text: &str) -> String {
+    use std::sync::OnceLock;
+    static RULE: OnceLock<regex::Regex> = OnceLock::new();
+    let rule = RULE.get_or_init(|| regex::Regex::new(r"\b(Warszawa|Warszawie|Warszawy)\b").unwrap());
+    rule.replace_all(text, "Warsaw").into_owned()
+}
+fn spell_symbols_inner(text: &str) -> String {
     use regex::{Captures, Regex};
     use std::sync::OnceLock;
     static RULES: OnceLock<[Regex; 10]> = OnceLock::new();
@@ -61,7 +519,7 @@ pub fn spell_symbols(text: &str) -> String {
         ]
         .map(|r| Regex::new(r).unwrap())
     });
-    let polish = text.chars().any(|c| "ąćęłńśźżĄĆĘŁŃŚŹŻ".contains(c));
+    let polish = polish(text);
     // A unit after an amount, by its number: "1 dollar", "5 dollars"; in Polish "1 dolar", "2 dolary", "5 dolarów", and
     // "1,5 dolara" or "5 tysięcy dolarów".
     let counted = |amount: &str, magnitude: bool, en: &str, pl: [&str; 4]| -> String {
@@ -287,7 +745,7 @@ fn english_number(n: u32) -> String {
 pub fn normalize(text: &str) -> String {
     static TAGS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let tags = TAGS.get_or_init(|| regex::Regex::new(r"\[[^\]]*\]|<[^>]*>").unwrap());
-    let text = text.replace('’', "'");
+    let text = without_addresses(&text.replace('’', "'"));
     let stripped = tags.replace_all(&text, " ");
     let stripped = english_house_numbers(&spell_symbols(&stripped));
     let mapped: String = stripped
@@ -366,6 +824,8 @@ pub struct SpeechFailure {
     /// The unplayed sentences, index for index: what a voice says (plain) and what the island shows (as written).
     pub remaining_parts: Vec<String>,
     pub remaining_shown: Vec<String>,
+    /// The same sentences as Jarvis is handed them: as written, with their delivery tags (`tagged_display_sentences`).
+    pub remaining_source: Vec<String>,
     /// Jarvis is still loaded and gave up only on the first remaining sentence, after every retry.
     pub after_retries: bool,
     /// After every retry Jarvis said his best rejected take of a sentence (`coverage::keepable`) instead of switching
@@ -413,7 +873,7 @@ pub fn fallback_cause(reason: &str) -> &'static str {
         "word_check"
     } else if has(&["sidecar load", "runtime missing", "load failed"]) {
         "load_failed"
-    } else if has(&["sidecar exited", "sending half is closed", "broken pipe", "os error 32", "invalid sidecar protocol", "exit status"]) {
+    } else if has(&["sidecar exited", "drama 3 disconnected", "sending half is closed", "broken pipe", "os error 32", "invalid sidecar protocol", "exit status"]) {
         "sidecar_crash"
     } else if has(&["paused after repeated failures", "unavailable"]) {
         "load_failed"
@@ -442,7 +902,8 @@ fn memory_reason(reason: &str) -> bool {
 /// PCM to the user's speed on the way); the lighter voice says one plain sentence.
 pub trait Voices {
     /// Jarvis says `written` (`Service::stream`, or `stream_resumed` when `resumed` after other sentences of the
-    /// line), packets through `emit`; also whether playback refused a packet.
+    /// line), packets through `emit`; also whether playback refused a packet. `written` keeps the line's delivery tags
+    /// (`tagged_display_sentences`); the island's packets never carry them.
     fn jarvis(&mut self, service: &Service, written: &str, resumed: bool, cancel: &dyn Fn() -> bool,
         emit: &mut dyn FnMut(crate::SpeechPacket) -> Result<()>) -> (Result<Audio>, bool);
     /// The lighter voice says one plain sentence.
@@ -479,7 +940,9 @@ pub fn speak_line(
     let mut all = Audio { samples: vec![], sample_rate: 44100, first_audio_ms: 0., synthesis_ms: 0. };
     let mut plain = sentences(&normalize(written));
     let mut shown = display_sentences(written);
-    ensure!(plain.len() == shown.len(), "sentence split mismatch");
+    // Jarvis is handed the sentences with their delivery tags; the lighter voice and the island get them without.
+    let mut source = tagged_display_sentences(written);
+    ensure!(plain.len() == shown.len() && source.len() == shown.len(), "sentence split mismatch");
     let mut resumed = false;
     while !plain.is_empty() {
         ensure!(!cancel(), "speech interrupted");
@@ -491,7 +954,7 @@ pub fn speak_line(
             // After other sentences of this line, his first sentence is made whole before it plays (`buffered`): a
             // cut live first sentence restarts playback, which drops every unplayed packet of the line with it
             // (review 24 Oct). Its chunks still reach playback one at a time between the worker's messages.
-            let (result, refused) = voices.jarvis(service, &shown.join(" "), resuming, cancel, emit);
+            let (result, refused) = voices.jarvis(service, &source.join(" "), resuming, cancel, emit);
             match result {
                 Ok(audio) => {
                     voices.jarvis_said(&plain.join(" "), &audio);
@@ -505,9 +968,11 @@ pub fn speak_line(
                             voices.jarvis_said(&failure.played_text, &failure.played);
                             add(&mut all, &failure.played)?;
                         }
-                        ensure!(failure.remaining_parts.len() == failure.remaining_shown.len(), "sentence split mismatch");
+                        ensure!(failure.remaining_parts.len() == failure.remaining_shown.len()
+                            && failure.remaining_source.len() == failure.remaining_shown.len(), "sentence split mismatch");
                         plain = failure.remaining_parts;
                         shown = failure.remaining_shown;
+                        source = failure.remaining_source;
                         // A kept take: Jarvis goes on. After every retry the lighter voice says that one sentence and
                         // Jarvis goes on (if he unloaded meanwhile, the next turn logs its own switch for the rest).
                         // A stopped Jarvis leaves it the rest. The request logged the switch either way.
@@ -521,6 +986,7 @@ pub fn speak_line(
                 },
             }
         };
+        source.drain(..lighter).for_each(drop);
         for (sentence, written) in plain.drain(..lighter).zip(shown.drain(..lighter)) {
             ensure!(!cancel(), "speech interrupted");
             let audio = voices.lighter(&sentence, cancel)?;
@@ -567,20 +1033,26 @@ impl Drop for Process {
         // Reaping a worker that held a ~31 GB model takes seconds (24 Oct 23:13: Speaking off froze the live loop
         // 2.2 s). An exited child was already reaped; a live one is reaped off this thread.
         if let Ok(None) = self.child.try_wait() {
-            reap_detached(self.child.id() as libc::pid_t);
+            reap_detached_for(self.child.id() as libc::pid_t, owner(&self.pid));
         }
     }
 }
 /// Waits for the killed child `pid` on a thread of its own, so no zombie is left and the caller never waits. Until it
 /// is gone it is listed in `REAPING`, so the next load waits for its memory (`wait_reaped`).
+#[cfg(test)]
 fn reap_detached(pid: libc::pid_t) {
-    REAPING.0.lock().unwrap().push(pid);
+    reap_detached_for(pid, 0);
+}
+/// `reap_detached` for the worker of one service (`owner`), so its memory line knows its own worker is still leaving
+/// (`Service::own_worker_exiting`).
+fn reap_detached_for(pid: libc::pid_t, owner: usize) {
+    REAPING.0.lock().unwrap().push((pid, owner, Instant::now()));
     let reap = move || {
         unsafe {
             let mut status = 0;
             while libc::waitpid(pid, &mut status, 0) == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {}
         }
-        REAPING.0.lock().unwrap().retain(|p| *p != pid);
+        REAPING.0.lock().unwrap().retain(|p| p.0 != pid);
         REAPING.1.notify_all();
     };
     if std::thread::Builder::new().name("drama3-reaper".into()).spawn(reap).is_err() {
@@ -591,7 +1063,12 @@ fn reap_detached(pid: libc::pid_t) {
 /// Killed workers not yet gone. A killed worker keeps its ~26 GB until it has exited, and the engine refuses to load
 /// below 55 GB available: 9 Nov 12:38, the reload after an interruption spawned while the killed worker still held its
 /// memory, was refused ("Need 55 GB available before loading Drama 3") and Jarvis was out for a minute's memory hold.
-static REAPING: (Mutex<Vec<libc::pid_t>>, std::sync::Condvar) = (Mutex::new(Vec::new()), std::sync::Condvar::new());
+/// Each entry: the pid, the service it belonged to (`owner`, 0 for none) and when it was killed.
+static REAPING: (Mutex<Vec<(libc::pid_t, usize, Instant)>>, std::sync::Condvar) = (Mutex::new(Vec::new()), std::sync::Condvar::new());
+/// A service's identity in `REAPING`: the address of the pid cell its workers share.
+fn owner(pid: &Arc<AtomicI32>) -> usize {
+    Arc::as_ptr(pid) as usize
+}
 /// The longest a load waits for killed workers to leave (a ~31 GB teardown took 2.2 s on 24 Oct).
 const REAP_WAIT: Duration = Duration::from_secs(10);
 
@@ -647,6 +1124,9 @@ pub struct Service {
     rust_strikes: Mutex<VecDeque<Instant>>,
     /// The worker now resident is the Rust engine.
     rust_serving: AtomicBool,
+    /// Persona mode ended: the Rust worker is to drop every quoted voice's state (`forget_voices`), sent as soon as no
+    /// request holds the worker (memory note 23 Nov 23:26).
+    forget_voices: AtomicBool,
     /// The user's voice speed in percent (the app's `voice_speed`), sent as each request's `rate`: the Rust scheduler
     /// counts its lead in listening time.
     pace: Mutex<Option<Arc<std::sync::atomic::AtomicU16>>>,
@@ -663,7 +1143,17 @@ pub struct Service {
     /// Lines being spoken now (`speak_line`), and when the last one ended: he reloads only between replies.
     speaking: AtomicUsize,
     last_spoke: Mutex<Option<Instant>>,
+    /// Quoted voices (`quoted_voices`, personal edition): the store, None until the app sets it; and the problems
+    /// already logged (an unknown name, a reference without codes), each logged once per app run.
+    #[cfg_attr(not(quoted_voices), allow(dead_code))]
+    voice_store: Mutex<Option<VoiceStore>>,
+    #[cfg_attr(not(quoted_voices), allow(dead_code))]
+    voice_logged: Mutex<std::collections::HashSet<String>>,
 }
+#[cfg(quoted_voices)]
+type VoiceStore = Arc<crate::quoted_voices::Store>;
+#[cfg(not(quoted_voices))]
+type VoiceStore = ();
 impl Service {
     pub fn new(assets: PathBuf) -> Arc<Self> {
         Self::new_configured(assets, None)
@@ -696,6 +1186,7 @@ impl Service {
             rust_failed: AtomicBool::new(false),
             rust_strikes: Mutex::new(VecDeque::new()),
             rust_serving: AtomicBool::new(false),
+            forget_voices: AtomicBool::new(false),
             pace: Mutex::new(None),
             memory_gate: Mutex::new(None),
             giving_way: AtomicBool::new(false),
@@ -704,6 +1195,8 @@ impl Service {
             memory_announced: AtomicBool::new(false),
             speaking: AtomicUsize::new(0),
             last_spoke: Mutex::new(None),
+            voice_store: Mutex::new(None),
+            voice_logged: Mutex::new(Default::default()),
         })
     }
     /// The playback speed (percent) each request carries as `rate`.
@@ -776,6 +1269,12 @@ impl Service {
     pub fn resident(&self) -> bool {
         self.ready.load(Ordering::Acquire) || self.starting.load(Ordering::Acquire)
     }
+    /// A worker of this service was stopped less than `REAP_WAIT` ago and has not exited yet: its memory is still in
+    /// use, and it is his own.
+    fn own_worker_exiting(&self) -> bool {
+        let me = owner(&self.pid);
+        REAPING.0.lock().unwrap().iter().any(|&(_, of, at)| of == me && at.elapsed() < REAP_WAIT)
+    }
     /// A line is being spoken while the guard lives (`speak_line`).
     pub fn speaking(&self) -> Speaking<'_> {
         self.speaking.fetch_add(1, Ordering::AcqRel);
@@ -799,7 +1298,10 @@ impl Service {
             let resident = self.ready.load(Ordering::Acquire) || self.starting.load(Ordering::Acquire);
             let now = gate.now();
             let was_held = gate.policy.held().is_some();
-            let action = gate.tick(resident, self.quiet_for(), now);
+            // His own stopped worker still leaving (an interruption's cancel deadline, a timeout) holds his ~26 GB until
+            // it has exited: no hold is started on that reading (16 Nov 11:53 and 21:26, holds of 4 min and 2 min logged
+            // in the same millisecond as the kill). The reload waits for the exit (`wait_reaped`).
+            let action = gate.tick_exiting(resident, self.own_worker_exiting(), self.quiet_for(), now);
             let sample = gate.last().cloned();
             // A hold that began with no give-way (he was not loaded: Speaking just came on, or a load was refused) gets
             // its own line, so every hold says why and for how long (bug note 2026-11-08T02-03-45).
@@ -1357,6 +1859,109 @@ impl Service {
         self.note(None);
         Ok(())
     }
+    /// Quoted voices' store in the data folder `data` (`<data>/voices`); nothing in a build without them.
+    pub fn set_voice_data(&self, data: &std::path::Path) {
+        #[cfg(quoted_voices)]
+        self.set_voice_store(data.join(crate::quoted_voices::FOLDER));
+        #[cfg(not(quoted_voices))]
+        let _ = data;
+    }
+    /// Quoted voices (personal edition): the voice store, `<data>/voices` (`quoted_voices`). Without one, every voice
+    /// span is said by Jarvis.
+    #[cfg(quoted_voices)]
+    pub fn set_voice_store(&self, root: impl Into<PathBuf>) {
+        *self.voice_store.lock().unwrap() = Some(Arc::new(crate::quoted_voices::Store::new(root)));
+    }
+    /// The voices and moods the store holds now, as the speak tool lists them (`quoted_voices::summary`); empty
+    /// without a store or voices.
+    #[cfg(quoted_voices)]
+    pub fn voice_summary(&self) -> String {
+        let store = self.voice_store.lock().unwrap().clone();
+        store.map(|s| crate::quoted_voices::summary(&s.voices())).unwrap_or_default()
+    }
+    /// Takes each sentence's voice span off `tagged` (what Jarvis is given) and returns, index for index, the
+    /// reference to say it with (null: Jarvis), or None when no sentence has a usable voice. An unknown name, or a
+    /// reference without current codes, is said by Jarvis and logged once (`voice_unknown`, `voice_no_codes`).
+    #[cfg(quoted_voices)]
+    fn quoted_voices(&self, tagged: &mut [String]) -> Option<Vec<Value>> {
+        use crate::quoted_voices::{Resolved, VoiceTag};
+        let spans: Vec<Option<VoiceTag>> = tagged.iter_mut().map(|s| {
+            let (tag, rest) = sentence_voice(s);
+            *s = rest;
+            tag
+        }).collect();
+        if spans.iter().all(Option::is_none) {
+            return None;
+        }
+        let store = self.voice_store.lock().unwrap().clone();
+        let once = |key: String, event: Value| {
+            if self.voice_logged.lock().unwrap().insert(key) {
+                self.event(event);
+            }
+        };
+        let voices: Vec<Value> = spans.iter().map(|span| {
+            let tag = span.as_ref()?;
+            let Some(store) = &store else {
+                once("store".into(), json!({"event":"voice_unknown","name":tag.name,"reason":"no voice store"}));
+                return None;
+            };
+            match store.resolve(tag) {
+                Resolved::Voice { name, reference, mood_found } => {
+                    if !mood_found {
+                        once(format!("mood:{name}/{:?}", tag.mood), json!({"event":"voice_mood_missing","name":name,"mood":tag.mood,"used":reference.mood}));
+                    }
+                    Some(json!({"key": format!("{name}/{}", reference.mood), "transcript": reference.transcript,
+                                "codes": reference.codes}))
+                }
+                Resolved::Unknown => {
+                    once(format!("unknown:{}", tag.name), json!({"event":"voice_unknown","name":tag.name}));
+                    None
+                }
+                Resolved::NoCodes { name, mood } => {
+                    once(format!("codes:{name}/{mood}"), json!({"event":"voice_no_codes","name":name,"mood":mood,
+                        "fix":"crates/speak/drama3/encode_reference.py"}));
+                    None
+                }
+            }
+        }).map(|v| v.unwrap_or(Value::Null)).collect();
+        voices.iter().any(|v| !v.is_null()).then_some(voices)
+    }
+    #[cfg(not(quoted_voices))]
+    fn quoted_voices(&self, _tagged: &mut [String]) -> Option<Vec<Value>> {
+        None
+    }
+    /// Persona mode ended (memory note 23 Nov 23:26): the Rust worker puts Jarvis's reference back and frees every
+    /// quoted voice's prepared state. Never waits: with a request holding the worker, the line goes before the next one.
+    pub fn forget_voices(&self) {
+        self.forget_voices.store(true, Ordering::Release);
+        if let Ok(mut state) = self.process.try_lock() {
+            if let Some(p) = state.as_mut() {
+                self.send_forget(p);
+            }
+        }
+    }
+    /// Sends a pending `forget_voices` to the worker, if it is the Rust engine (the Python worker knows no such line
+    /// and would exit on it); a worker that is not running has nothing to free.
+    fn send_forget(&self, p: &mut Process) {
+        if !self.forget_voices.swap(false, Ordering::AcqRel) || !self.rust_serving.load(Ordering::Acquire) {
+            return;
+        }
+        let sent = writeln!(p.input, "{}", json!({"op": "forget_voices"})).and_then(|_| p.input.flush());
+        if let Err(e) = sent {
+            eprintln!("Drama 3: persona voices not freed: {e}");
+        }
+    }
+    /// For a request whose every sentence is in one quoted voice: that voice's other references with current codes (the
+    /// moods to prepare ahead); None for any other request (Jarvis's, or mixed).
+    #[cfg(quoted_voices)]
+    fn held_voice(&self, voices: &[Value]) -> Option<Vec<Value>> {
+        let store = self.voice_store.lock().unwrap().clone()?;
+        held_voice_prepare(voices, &store.voices(), |r| store.codes_current(r))
+    }
+    #[cfg(not(quoted_voices))]
+    fn held_voice(&self, _voices: &[Value]) -> Option<Vec<Value>> {
+        None
+    }
     /// Emit materialized chunks directly to the queue's playback callback. Buffered
     /// callers (voice-bank tooling) collect the same PCM via render().
     pub fn stream(
@@ -1365,7 +1970,7 @@ impl Service {
         cancel: &dyn Fn() -> bool,
         emit: &mut dyn FnMut(crate::SpeechPacket) -> Result<()>,
     ) -> Result<Audio> {
-        self.request(text, None, cancel, emit, false)
+        self.request(text, None, cancel, emit, false, true)
     }
     /// `stream` with the first sentence made whole before any of it plays, so it never restarts playback: for the
     /// rest of a line after other sentences of it (`speak_line`).
@@ -1375,7 +1980,7 @@ impl Service {
         cancel: &dyn Fn() -> bool,
         emit: &mut dyn FnMut(crate::SpeechPacket) -> Result<()>,
     ) -> Result<Audio> {
-        self.request(text, None, cancel, emit, true)
+        self.request(text, None, cancel, emit, true, true)
     }
     fn request(
         &self,
@@ -1384,6 +1989,7 @@ impl Service {
         cancel: &dyn Fn() -> bool,
         emit: &mut dyn FnMut(crate::SpeechPacket) -> Result<()>,
         buffered: bool,
+        voices_ok: bool,
     ) -> Result<Audio> {
         if let Some(d) = direction {
             ensure!(valid_direction(d), "invalid delivery direction {d:?}");
@@ -1398,7 +2004,22 @@ impl Service {
         };
         ensure!(self.ready(), "Drama 3 unloaded");
         let p = state.as_mut().context("Drama 3 process missing")?;
+        // A persona mode that ended while a request held the worker: its voices go before this request.
+        self.send_forget(p);
         let id = self.ids.fetch_add(1, Ordering::Relaxed) + 1;
+        // Quoted voices (`quoted_voices`): a voice span is its own sentences. Bank and ack takes (`render`, which is
+        // buffered and never streams) stay Jarvis's: their voice tags go.
+        let text = &voice_breaks(text);
+        let jarvis_only = !voices_ok;
+        // A live line (`stream`, `stream_resumed`), never a bank or ack take (`render`): only a live line keeps a flawed
+        // take rather than switch voices mid-reply; a stored take must pass.
+        let live = voices_ok;
+        let text = &if jarvis_only { without_voice_tags(text) } else { text.to_owned() };
+        // Drama 3's delivery tags: each sentence as Jarvis is given it, and the line's style
+        // prefix as the worker's cue. Every other field, the word check and the island keep the plain words.
+        let mut voiced = voiced_sentences(text);
+        // Each sentence's quoted voice, resolved against the store; the voice tags leave what Jarvis is given.
+        let voices = voiced.as_mut().and_then(|(_, tagged)| self.quoted_voices(tagged));
         writeln!(
             p.input,
             "{}",
@@ -1411,6 +2032,28 @@ impl Service {
                 }
                 if let Some(d) = direction {
                     request["direction"] = json!(d);
+                }
+                if let Some((style, tagged)) = &voiced {
+                    // A worker without tag support ignores both and says the plain words.
+                    if tagged.iter().zip(sentences(&normalize(text))).any(|(t, p)| *t != p) {
+                        request["voiced"] = json!(tagged);
+                    }
+                    if let (None, Some(style)) = (direction, style) {
+                        request["direction"] = json!(style);
+                    }
+                }
+                // Per sentence: null (Jarvis) or the reference to say it with. A worker without voice support (the
+                // Python one) ignores it and says every sentence as Jarvis.
+                if let Some(voices) = &voices {
+                    request["voices"] = json!(voices);
+                    // A request said wholly in one quoted voice (a persona's answer, stretch by stretch): the worker
+                    // keeps that voice after it (`hold`), so the next stretch starts with no swap, and prepares the
+                    // voice's other moods while this one plays (`prepare`), so a mood change mid-answer never stalls
+                    //. The next request in another voice, Jarvis included, swaps back first.
+                    if let Some(prepare) = self.held_voice(voices) {
+                        request["hold"] = json!(true);
+                        request["prepare"] = json!(prepare);
+                    }
                 }
                 request
             }
@@ -1426,6 +2069,7 @@ impl Service {
         };
         let parts = sentences(&normalize(text));
         let shown = display_sentences(text);
+        let source = tagged_display_sentences(text);
         let mut committed = 0usize;
         let mut first_complete = false;
         let mut pending_sentence = None;
@@ -1438,6 +2082,9 @@ impl Service {
         // every retry is spent (`coverage::keepable`): sentence, attempt, wrong words, audio.
         let mut rejected = (usize::MAX, Vec::<Value>::new());
         let mut best: Option<(usize, u64, usize, Vec<Audio>)> = None;
+        // Every checked take of the sentence being tried, the closest kept (`coverage::last_resort_score`): what Jarvis
+        // says when no take is `keepable`, so his voice never changes mid-reply (bug note 2026-11-27T13-08-22).
+        let mut closest: Option<(usize, u64, usize, Vec<Audio>, Value)> = None;
         let mut kept_take = false;
         let mut fallback_reason = None;
         let mut playback_started = None;
@@ -1559,7 +2206,8 @@ impl Service {
                             pending.push(chunk);
                         }
                     }
-                    "stall" | "batch" => self.event(v),
+                    // `voice`: a quoted voice's reference swap (its `swap_ms`) or its failure (Jarvis said it).
+                    "stall" | "batch" | "voice" => self.event(v),
                     "retry" if cancelled.is_none() => {
                         // The worker discards the attempt (including one whose verdict arrived after its deadline);
                         // the next attempt must be checked and played alone, never appended to the old take.
@@ -1654,6 +2302,11 @@ impl Service {
                             }
                         }
                         let accepted = evidence["accepted"].as_bool().unwrap_or(false);
+                        if let (false, Some(score)) = (pending.is_empty(), crate::coverage::last_resort_score(&evidence)) {
+                            if closest.as_ref().is_none_or(|c| c.0 != sentence || score < c.2) {
+                                closest = Some((sentence, attempt, score, pending.clone(), evidence.clone()));
+                            }
+                        }
                         self.event(json!({"event":"sentence_coverage","id":id,"sentence":sentence,"attempt":attempt,"check_ms":checking.elapsed().as_secs_f64()*1000.,"playback_slack_ms":slack_ms,"result":evidence}));
                         if accepted {
                             verified_sentence = Some(sentence);
@@ -1722,9 +2375,13 @@ impl Service {
                         audio.synthesis_ms = v["synthesis_ms"].as_f64().unwrap_or(0.);
                         fallback_reason = v["reason"].as_str().map(str::to_owned);
                         // An earlier rejected take was good enough: Jarvis says it rather than switch voices, and a
-                        // new request goes on with the rest.
-                        match best.take().filter(|b| b.0 == remaining && remaining > 0) {
-                            Some((sentence, attempt, errors, chunks)) => {
+                        // new request goes on with the rest. With none, the closest take he made of it (27 Nov: Drama 3
+                        // speaks every sentence; the voice never changes mid-reply).
+                        let last_resort = closest.take().filter(|c| c.0 == remaining && remaining > 0);
+                        let kept = best.take().filter(|b| b.0 == remaining && remaining > 0).map(|b| (b, false))
+                            .or_else(|| last_resort.map(|c| ((c.0, c.1, c.2, c.3), true)).filter(|_| live));
+                        match kept {
+                            Some(((sentence, attempt, errors, chunks), last_resort)) => {
                                 outbox.push_back(crate::SpeechPacket::Sentence(shown[sentence].clone()));
                                 for chunk in chunks {
                                     audio.samples.extend_from_slice(&chunk.samples);
@@ -1734,7 +2391,7 @@ impl Service {
                                 committed = sentence + 1;
                                 kept_take = true;
                                 self.event(json!({"event":"take_kept","id":id,"sentence":sentence,"attempt":attempt,"errors":errors,
-                                    "reason":fallback_reason.clone().unwrap_or_default()}));
+                                    "reason":fallback_reason.clone().unwrap_or_default(),"last_resort":last_resort}));
                                 requested_fallback = Some(committed);
                             }
                             None => requested_fallback = Some(remaining),
@@ -1830,6 +2487,7 @@ impl Service {
                 played: audio,
                 remaining_parts: parts[remaining..].to_vec(),
                 remaining_shown: shown[remaining..].to_vec(),
+                remaining_source: (if source.len() == shown.len() { &source } else { &shown })[remaining..].to_vec(),
                 after_retries,
                 kept_take,
                 reason: result.err().map(|e| e.to_string()).unwrap_or_else(retries_reason),
@@ -1840,12 +2498,12 @@ impl Service {
         Ok(audio)
     }
     pub fn render(&self, text: &str, cancel: &dyn Fn() -> bool) -> Result<Audio> {
-        self.request(text, None, cancel, &mut |_| Ok(()), true)
+        self.request(text, None, cancel, &mut |_| Ok(()), true, false)
     }
     /// `render` with a delivery direction ("crisp and urgent") that the worker puts as a cue before each sentence.
     /// Offline ack takes only: live replies stay plain text (ack deliveries asked for on 23 Oct).
     pub fn render_directed(&self, text: &str, direction: &str, cancel: &dyn Fn() -> bool) -> Result<Audio> {
-        self.request(text, Some(direction), cancel, &mut |_| Ok(()), true)
+        self.request(text, Some(direction), cancel, &mut |_| Ok(()), true, false)
     }
 }
 impl Drop for Service {
@@ -1915,3 +2573,9 @@ mod tests;
 #[cfg(test)]
 #[path = "drama3_tests/line_tests.rs"]
 mod line_tests;
+#[cfg(test)]
+#[path = "drama3_tests/tag_tests.rs"]
+mod tag_tests;
+#[cfg(all(test, quoted_voices))]
+#[path = "drama3_tests/voice_tag_tests.rs"]
+mod voice_tag_tests;

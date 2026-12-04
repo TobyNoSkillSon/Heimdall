@@ -18,8 +18,8 @@ flowchart LR
     SPK --> ARCH
     ENC --> ARCH
     ARCH --> CHUNK["Timeline chunks +<br/>45 s moments"] --> EMB["EmbeddingGemma<br/>vectors"]
-    LISTEN --> DEC{"Decider<br/>Heimdall D1 V6<br/>(MLX)"}
-    DEC -- send --> AG["Agent (Pi)<br/>supervised process"]
+    LISTEN --> DEC{"Decider<br/>Heimdall D1 V8<br/>(MLX)"}
+    DEC -- send --> AG["Agent thread<br/>in T3 Code"]
     AG <--> MCP["Local MCP server<br/>127.0.0.1"]
     MCP --> TTS["Local speech"]
     MCP --> ISL["Notch island +<br/>Floating Islands"]
@@ -34,8 +34,8 @@ flowchart LR
 | Capture | Microphone and per-app audio taps; every display at half native resolution, 5 fps, hardware HEVC | Mac |
 | Transcription | Silero VAD finds speech, Parakeet turns it into text with vocabulary biasing, Smart Turn detects the end of a turn; a separate worker assigns speakers and recognises known voices | Mac, no network |
 | Archive and search | One SQLite store (monthly packs, WAL); timeline chunks and 45-second moments that join speech, app sound, window names and representative frames; EmbeddingGemma vectors; Qwen3-Reranker-0.6B reorders the best hits | Mac |
-| Decider | Fine-tuned Heimdall D1 V6 (Decider V6 in the code) reads the recent conversation and chooses send, wait or not for Heimdall; also confirms the two spoken screen commands | Mac, MLX through a Rust engine |
-| Agent | Pi as a supervised child process, on the model the user picks | Process on the Mac; model local or in the cloud |
+| Decider | Fine-tuned Heimdall D1 V8 (Decider V8 in the code) reads the recent conversation and chooses send, wait or not for Heimdall; also confirms the two spoken screen commands | Mac, MLX through a Rust engine |
+| Agent | One agent thread in T3 Code (the relay), on the account and model the user picks there | T3 Code on the Mac; the agent's own provider |
 | Tools | One loopback MCP server: speak, look, search the archive, island notes and questions, pointing and drawing, scheduled wakes, T3 tasks | Mac |
 | Orchestration | Longer work goes to T3 Code as tasks, each a separate coding-agent thread | Mac (T3 Code), agents' own providers |
 
@@ -60,8 +60,9 @@ flowchart TD
   AG --> R["Reply by voice + island card"]
 ```
 
-- The decider is Heimdall D1 V6, fine-tuned from V5 with MLX and published on Hugging Face
-  ([heimdall-d1-v6](https://huggingface.co/Toby-NoSkillSon/heimdall-d1-v6)). It runs in 16-, 8- or 4-bit (4-bit by default); a missing model folder falls back to the nearest one instead of failing.
+- The decider is Heimdall D1 V8, fine-tuned from V7 with MLX and published on Hugging Face in 4-bit
+  ([heimdall-d1-v8](https://huggingface.co/Toby-NoSkillSon/heimdall-d1-v8)), the default. The 8- and 16-bit choices are
+  Decider V6 ([heimdall-d1-v6](https://huggingface.co/Toby-NoSkillSon/heimdall-d1-v6)); a missing model folder falls back to the nearest one instead of failing.
 - Every payload to the agent is written to the archive before it is sent, and the delivery ledger is durable, so a
   restart does not lose a turn.
 

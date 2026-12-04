@@ -8,7 +8,8 @@ Read this when: you want to put or update an island with `islands_put`, pick a p
 T3 thread, know why an island left or stayed, or read what is up with `islands_list`.
 Code: `crates/agent/src/mcp_contract.rs` (`islands_put`, `islands_list`, `islands_remove` schemas),
 `crates/app/src/islands/tools.rs`, `crates/app/src/islands/binding.rs`, `crates/app/src/islands/kept_report.rs`,
-`crates/app/src/islands/list.rs`, `crates/islands/src/mac/parts.rs` (the renderer).
+`crates/app/src/islands/list.rs`, `crates/app/src/islands/helpers.rs` (helper states),
+`crates/app/src/islands/journal.rs` (the islands journal), `crates/islands/src/mac/parts.rs` (the renderer).
 
 ## Two kinds of island
 
@@ -45,11 +46,17 @@ clears it). Rows marked *file* are not arguments: the app writes them into the i
 | `sent` | what the job was sent to do | one line, 110 characters; written once, never replaced |
 | `goal` | the Goals id it serves (`plan_edit show`) | a chip; lights that goal while it runs |
 | `progress` (*file*) | 0 to 1 | code's measured share; absent when there is no count |
-| `helpers` (*file*) | the island agent's short names for the thread's sub-agents | the band draws them |
+| `helpers` (*file*) | the island agent's short names for the thread's sub-agents, by helper id (`[{id, title}]`) | the band puts each on its helper's row |
+| `summaryAt` (*file*) | when the island agent's now line was first written | a line 10 min old draws dimmed with its age |
 | `attention` (*file*) | `waiting` or `question` | pulses the closed island every 6 s until opened |
+| `provider`, `model` (*file*) | who runs the bound thread: T3's `providerInstanceId` and the latest run's model | the header wears that provider's mark (Claude, Codex, Antigravity; a neutral mark else), the meta row names the model |
 
 Open, a job island shows its content and one bottom row: the open target's chip on the left; the stage, a live graphic
-and the duration on the right. A `kv` value that is a share (`7/12`, `42%`) gets a bar; a number the agent rewrites
+and the duration on the right. A thread's job island (with Heimdall's `band` part) is a status card instead
+(`crates/islands/src/mac/steps.rs`, 22 Nov): the now line first (what it is doing, the question it waits on, or why it
+failed, in its state's colour, up to three lines; night1130), then the graphic, a meta row (model, how long), a thin bar
+of its stages and the step list (newest at the bottom, past tense once finished, each with its length). Closed it is a
+one-line pill: the provider badge, the title and one word ("Failed", "Stopped", the stage or share). A `kv` value that is a share (`7/12`, `42%`) gets a bar; a number the agent rewrites
 (`41 GB`, `31 it/s`) grows a sparkline. The full file format: [islands/README.md](../islands/README.md).
 
 ## Bound to a thread
@@ -63,6 +70,58 @@ and the duration on the right. A `kv` value that is a share (`7/12`, `42%`) gets
 - A picture the work produced is copied into the islands folder (`pictures/`), since files in `/tmp` vanish.
 - A message sent to a task (`t3_thread_send`) that starts a new run brings its job island back.
 
+## States are code's
+
+Every state on a job island is computed in code from the job's real thread; the island agent writes only words (the
+now line, short names, the title, the graphic). Islands audit, 17 Nov (`lab/islands-audit/`): 74% of hand-checked
+updates were true, most others showed a wrong state, the worst being a stopped helper drawn as a red cross for hours.
+
+A **helper** (sub-agent) is in one of seven states (`islands::helpers::State`), read from T3's own words: the parent
+thread's `subagent` items (native sub-agents; the open ones re-read by id each pass) and its sub-agent list (delegated
+tasks, sub-agent threads). No clock decides one.
+
+| State | When | Band row |
+|---|---|---|
+| `working` | its item is running, or its thread's run is active | lit white dot |
+| `waiting` | it asks (a live request on its run; T3 `waiting` with its own work pending is working) | orange dot |
+| `finished` | completed (or settled idle) | grey tick |
+| `failed` | T3 says failed | red cross |
+| `stopped` | interrupted or cancelled | grey stop |
+| `replaced` | stopped, and a new helper started within 30 s of the stop (`REPLACED_WITHIN_S`) | grey swap |
+| `unknown` | the data cannot tell (a delegated helper idle between turns, a status T3 has not named) | grey question mark |
+
+When an item and a list entry name one helper, a question wins, an `unknown` word gives way, and between a working and
+an ended word the newer change wins. Helpers are numbered by start as letters (`a`, `b`, …) so an id never grounds a
+number on the island. The band draws four rows (at work first, then unknown, then the newest ended), and carries
+`working` and `counts` for every helper; the island writer gets every helper (no cap) and `helper_counts`.
+
+The **job** (`island_agent::job_of`): `working` while T3 runs its turn, a helper works or asks, or a background command
+it started is open; `waiting` on a question; `finished`, `failed` or `stopped` once over; `unknown` when nothing says
+(its turn ended and nothing is known to run). The island's own colour still follows the binding (`sync_patch`); a
+whole job interrupted still reads red "Stopped" until its next run starts (not changed by this round).
+
+The island agent: its `state` is ignored; a body with a failure mark (✗, `class="bad"`) where the signals say nothing
+failed is refused (one repair turn); its goal is the brief itself, never Heimdall's task preamble
+(`stages::brief_of`); the previous island comes with `age_min` and `old` (10 min), and the island draws an old now line
+dimmed with its age. It is woken by anything new the agent says, any helper's state changing, a stage, a picture, a
+question, the end, and every 10 min while the job works (never at rest).
+
+## The islands journal
+
+Every island state and every click, kept (`islands-journal.sqlite` in Heimdall's data folder, `islands/journal.rs`).
+
+- `states`: one row per state of an island: id, kind (`job`, `list`, or the islands app's preset), maker (its thread,
+  the island agent's run, who named it, as far as the payload says), the full payload (zstd JSON), `shown_at`,
+  `changed_at` (the next state replaced it), `closed_at` and `closed_how` (`click` when a close click on it came within
+  30 s, else `app`). A change of the clock alone (the band's segment lengths, `updated`, `ended`) is no new state.
+- `interactions`: one row per response (clicks, opens, ticks, closes, approvals) and per answer on the notch card,
+  with the state it was made on.
+- Written by the islands watcher (every island file, whoever wrote it, and every response it consumes) and the
+  binding's answer job. Append-only: rows are never deleted; a state row only gets its end stamped. Kept like the
+  archive. No screenshots yet.
+- Export: `Heimdall --islands-journal export [--since YYYY-MM-DD] [--out FILE]` writes JSON lines in time order
+  (`{"type": "state", …, "payload": {…}}`, `{"type": "interaction", …}`).
+
 ## When a job island leaves
 
 - At once when its thread is archived (`task_cancel`) or deleted in T3.
@@ -72,13 +131,24 @@ and the duration on the right. A `kv` value that is a share (`7/12`, `42%`) gets
   island's current run started does not count.
 - Done without a told result: after 2 min shown closed (`DONE_SHOWN_FOR`), or 30 s after the user opened and closed it
   (`DONE_AFTER_OPENED`). Hidden time does not count.
-- Failed and waiting islands stay.
+- Archived (self-close, `task_cancel`): a done island with no file leaves at once unless its result was told; told,
+  it keeps the grace above (bug note 2026-11-21T21-07-15).
+- Failed and waiting islands stay. Waiting means a question or approval found in T3, never T3's word "waiting" alone
+  (that is a finished turn holding its own background work); its "waits on you" bell opens the thread in T3 (`t3link`).
+- In every state, a click on a job island's provider mark opens its thread in T3 (`threadLink`, written by the binding;
+  `model/header.rs`); the mark lifts a faint disc and shows the pointing hand under the pointer.
 - A done island that delivered a file (its `open` target, else the page, document, picture or recording its final reply
   named, else its picture) turns in place into a report island (`kept_report.rs`): its title and icon, the green check
-  (`preset: "result"`), its open button, unbound. It stays until the user opens or closes it; at most 3
-  (`KEPT_AT_MOST`), the oldest going first. A file the user already opened from it after it finished, or a job with no
+  (`preset: "result"`), its open button, unbound. It stays until the user closes it or tells Heimdall to:
+  opening it keeps it, and no cap sends old ones away. A file the user already opened from it after it finished, or a job with no
   file, goes as before. Every such file is also written to Settled as its proof.
-- Viewers and report islands are never bound, so none of this closes them.
+- Viewers and report islands are never bound, so none of this closes them, and nothing else does: a document island
+  goes only when the user closes it or tells Heimdall to ("I want them to disappear only when I close
+  them or I tell you to close them. I don't want them to just vanish.").
+- The islands app's own backstop for jobs (night1130, `tidy.rs`): a closed done or failed job island whose file nobody
+  touched for 30 min or 2 h leaves by itself (`closed` response, action `aged`: Heimdall unbinds it and hands its
+  thread over as for a close, and says nothing). A failed island's pill says only "Failed"; the reason is the first
+  line of its open card.
 
 ## What is up: `islands_list`
 
@@ -94,7 +164,7 @@ job 'Voice isolation' (id task-voice-isolation, task mcp:…): done 23 min ago, 
 
 ## Parts
 
-The `islands_put` description names the first nine; the renderer also draws `progress`, `html`, `band` and `timeline`.
+The `islands_put` description names the first nine; the renderer also draws `progress`, `html`, `band`, `timeline` and `crew`.
 Consecutive buttons share a row, at most three.
 
 | Part | Shape | Use it for |
@@ -112,6 +182,7 @@ Consecutive buttons share a row, at most three.
 | `html` | a fragment with a `fallback` | a model-drawn body ([model-html.md](../islands/docs/model-html.md)) |
 | `band` (code only) | `{type, code: true, state, helpers: [{title, state}], segments: [{title, secs}]}` | a thread island's helper rows and stage ribbon |
 | `timeline` | `{type, from, now, blocks: [{start, end, kind, title, line}]}` | the Day Timeline (`crates/islands/src/model/timeline.rs`) |
+| `crew` (code only) | `{type, mates: [{name, role, state, next, last, icon}]}` | the Crew island (`crates/islands/src/model/crew.rs`, [crew.md](crew.md)) |
 
 Pick by what the work is: a count is a progress bar or a stat; a sequence is a timeline of steps; a result is an image
 or an open target; nothing repeats what another element shows.

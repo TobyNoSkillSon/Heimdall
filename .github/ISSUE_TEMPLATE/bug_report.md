@@ -6,6 +6,8 @@ labels: bug
 
 What happened, and what you expected instead:
 
-Steps or the request that caused it:
+What you said or did just before:
 
-App version and macOS version:
+Heimdall version, macOS version, and Homebrew, zip or source build:
+
+A screenshot or log, if you have one (check it shows nothing private):

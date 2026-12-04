@@ -14,3 +14,7 @@ tempfile = "3"
 [features]
 # The public edition (app's `public` feature via agent, docs/editions.md): its bundle is Heimdall Alpha.app.
 public = []
+# ---- t3native ---- Heimdall T3 (app's `t3native` feature, docs/editions.md): its own names beside the other editions.
+t3native = ["t3-identity"]
+# (b) Heimdall T3's side-by-side identity: its own Keychain names (docs/editions.md, "The parts of t3native").
+t3-identity = []

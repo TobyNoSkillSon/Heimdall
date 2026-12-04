@@ -9,8 +9,11 @@ use crate::agent_view::{failure_copy, typed, Row, Tone};
 use crate::model::*;
 
 /// A final text that means the agent chose not to answer (`NO_REPLY` runs).
+/// Bug note 2026-11-21T20-24-03: "\n\nNO_REPLY", "NO_REPLY." and a reason after it are silent too, as the agent's
+/// own rule reads them (`agent::reply::is_silent`: NO_REPLY as its first or last word).
 pub fn is_silent(text: &str) -> bool {
-    matches!(text.trim(), "NO_REPLY" | "No request." | "")
+    let words: Vec<&str> = text.split_whitespace().map(|w| w.trim_matches(|c: char| !(c.is_alphanumeric() || c == '_'))).filter(|w| !w.is_empty()).collect();
+    matches!(text.trim(), "No request." | "") || words.first() == Some(&"NO_REPLY") || words.last() == Some(&"NO_REPLY")
 }
 
 /// A provider rate-limit wait travels as a Compaction row (`agent::view`); it is not one.
@@ -678,5 +681,6 @@ mod tests {
         assert_eq!(clamp_lines("a\nb\nc\nd", 2), "a\nb\n… 2 more lines");
         assert_eq!(clamp_lines("a\nb", 2), "a\nb");
         assert!(is_silent(" NO_REPLY\n") && !is_silent("Done."));
+        assert!(is_silent("\n\nNO_REPLY") && is_silent("NO_REPLY.") && !is_silent("I said NO to the reply."));
     }
 }

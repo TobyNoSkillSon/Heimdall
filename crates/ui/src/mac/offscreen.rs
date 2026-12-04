@@ -1838,3 +1838,309 @@ pub(crate) fn islands_display(dir: &Path) -> Vec<String> {
     failures
 }
 // ---- end islands display ----
+
+// ---- Camera menu and the gaze marker (personal edition; bug notes 2026-11-20T13-35-29, 13-34-01) ----
+/// The cameras the renders list: the Mac's own and his iPhone through Continuity Camera.
+#[cfg(not(feature = "public"))]
+fn demo_cameras(caption: &str) -> crate::Cameras {
+    demo_cameras_running(caption, false)
+}
+/// The same, with the camera running or not (Calibrate Gaze… is enabled only while it runs).
+#[cfg(not(feature = "public"))]
+fn demo_cameras_running(caption: &str, running: bool) -> crate::Cameras {
+    let c = |id: &str, name: &str, built_in| crate::CameraChoice { id: id.into(), name: name.into(), built_in };
+    crate::Cameras { devices: vec![c("facetime", "MacBook Pro Camera", true), c("iphone", "User’s iPhone Camera", false)], caption: Some(caption.into()), can_calibrate: running }
+}
+
+/// Camera ▸ in its states, dark and light, the whole menu with Camera below Recording, and the gaze marker at real
+/// size over a dark and a light page; then the marker window's own checks (it is never put on screen here). Returns
+/// what failed.
+#[cfg(not(feature = "public"))]
+pub(crate) fn camera(dir: &Path) -> Vec<String> {
+    let mtm = MainThreadMarker::new().expect("renders run on the main thread");
+    NSApplication::sharedApplication(mtm).setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
+    std::fs::create_dir_all(dir).ok();
+    let mut failures = vec![];
+    let mut wrote = |path: &Path, ok: bool| {
+        eprintln!("render {} {}", path.display(), if ok { "ok" } else { "FAILED" });
+        if !ok {
+            failures.push(path.display().to_string());
+        }
+    };
+    // (name, camera on, eye tracking on, show gaze on, hand gestures on, picked, caption)
+    #[allow(clippy::type_complexity)]
+    let states: [(&str, bool, bool, bool, bool, Option<&str>, &str); 7] = [
+        ("default", false, false, false, false, None, "Not calibrated · 2 of 6 clicks"),
+        // The camera only records, with hand gestures and no eye tracking (Show Gaze and the
+        // calibration items dimmed).
+        ("records-only-hands", true, false, false, true, None, "Not calibrated · 2 of 6 clicks"),
+        ("on-gaze-shown", true, true, true, true, None, "Calibrated from 38 clicks · 9 in 10 within 120 pt"),
+        ("iphone-picked", true, true, false, false, Some("iphone"), "Gaze needs the camera above the screen"),
+        // Bug note 2026-11-20T17-12-13: Calibrate Gaze… and its readout as the grey line.
+        ("on-not-calibrated", true, true, false, false, None, "Not calibrated · 2 of 6 clicks"),
+        ("calibrating", true, true, false, false, None, "Calibrating · dot 14"),
+        ("calibrated", true, true, true, false, None, "Calibrated · 61 pt (1.9°) mean · 9 in 10 within 96 pt (3.0°)"),
+    ];
+    for (name, on, eye_tracking, show_gaze, hands, picked, caption) in states {
+        for (appearance, dark) in [("dark", true), ("light", false)] {
+            // Built again for each: the render takes the rows' views out of the menu.
+            let switches = super::menu::CameraSwitches { camera: on, eye_tracking, show_gaze, hands: cfg!(feature = "t3native").then_some(hands) }; // hands: Heimdall T3 only
+            let built = super::menu::camera_submenu(switches, &demo_cameras_running(caption, on), picked, None, mtm);
+            let path = dir.join(format!("menu-camera-{name}-{appearance}.png"));
+            wrote(&path, stack(&path, &built.menu, dark, mtm));
+        }
+    }
+    let whole = dir.join("menu-with-camera-dark.png");
+    wrote(&whole, full_menu(&whole, true, mtm, |s| s.cameras = demo_cameras("Not calibrated · 2 of 6 clicks")));
+    for (appearance, dark) in [("dark", true), ("light", false)] {
+        let path = dir.join(format!("gaze-marker-{appearance}.png"));
+        wrote(&path, gaze_marker_render(&path, 120.0, dark));
+    }
+    // ---- hands (g1122/hand-motions): the ring round what his gaze and pinch picked, at real size ----
+    for (appearance, dark) in [("dark", true), ("light", false)] {
+        for (state, pressed, watch) in [("picked", false, false), ("clicked", true, false), ("watch-only", false, true)] {
+            let path = dir.join(format!("hand-target-{state}-{appearance}.png"));
+            wrote(&path, hand_target_render(&path, pressed, watch, dark));
+        }
+    }
+    // ---- end hands ----
+    // Calibrate Gaze…'s overlay (bug note 2026-11-20T17-12-13) at the 16-inch display's real size, drawn offscreen from
+    // the overlay's own constants: the first dot as it appears (no gaze placed, no figure yet); the fifth half way
+    // through, his gaze placed beside it; and the open-ended run of 22 Nov, dot 23 in a corner with the running figure,
+    // and dot 31 at the bottom centre (the figure moves to the top); and dot 64 just after a skipped dot (he looked
+    // away), the skipped place's faint ring at its first frame and half way through its fade.
+    let display = [0, 0, 1728, 1117];
+    let states: [(&str, usize, [i32; 2], u64, Option<[i32; 2]>, Option<u32>, Option<[i32; 2]>); 6] = [
+        ("dot-1-start", 0, [173, 112], 0, None, None, None),
+        ("dot-5-mid-gaze", 4, [864, 559], 1000, Some([902, 531]), None, None),
+        ("dot-23-corner-figure", 22, [1692, 1081], 1200, Some([1661, 1052]), Some(29), None),
+        ("dot-31-bottom-figure-top", 30, [864, 1081], 600, Some([880, 1040]), Some(24), None),
+        ("dot-64-after-skip-start", 63, [1416, 558], 0, None, Some(34), Some([312, 1081])),
+        ("dot-64-after-skip-fading", 63, [1416, 558], 600, Some([1380, 590]), Some(34), Some([312, 1081])),
+    ];
+    for (name, index, [x, y], elapsed, look, figure, skipped) in states {
+        let dot = crate::CalibrationDot { frame: display, x, y, index, count: index, dwell_ms: 2000, figure_tenths: figure, skipped, target_tenths: 15, ..Default::default() };
+        let path = dir.join(format!("calibration-{name}.png"));
+        wrote(&path, gaze_calibration_render(&path, &dot, elapsed, look));
+    }
+    // night1202 calib-screen: the adaptive dots and the correction grid. The first grid, dot 6 of
+    // the nine, a first correction from five dots and the five measured dots' sectors read; a few adaptive dots in, dot 14 in the
+    // worst sector (top right, amber) with every sector measured and the grid stretched (the model reaches only 0.8 of
+    // the width and 0.7 of the height, as his 30 Nov positions did); and near the end, dot 120, every sector under
+    // target but one, the correction settled. The corrections are where the model's own corners land, global points.
+    let adaptive: [(&str, usize, [i32; 2], u64, Option<[i32; 2]>, Option<u32>, [Option<u32>; 9], Option<[[i32; 2]; 3]>); 3] = [
+        ("first-grid-dot-6", 5, [864, 112], 600, Some([880, 140]), Some(31), [Some(27), None, Some(34), None, Some(19), None, Some(22), None, Some(26)], Some([[-150, -120], [1880, -110], [-160, 1290]])),
+        ("adaptive-dot-14", 13, [1485, 166], 900, Some([1470, 190]), Some(24), [Some(12), Some(14), Some(31), Some(13), Some(9), Some(18), Some(21), Some(11), Some(16)], Some([[-216, -191], [1944, -170], [-236, 1404]])),
+        ("near-end-dot-120", 119, [243, 950], 1400, Some([256, 932]), Some(11), [Some(11), Some(12), Some(14), Some(10), Some(8), Some(12), Some(17), Some(11), Some(13)], Some([[-228, -204], [1958, -186], [-245, 1418]])),
+    ];
+    for (name, index, [x, y], elapsed, look, figure, sectors, warp) in adaptive {
+        let dot = crate::CalibrationDot { frame: display, x, y, index, count: index, dwell_ms: 2000, figure_tenths: figure, skipped: None, sectors, target_tenths: 15, warp };
+        let path = dir.join(format!("calibration-{name}.png"));
+        wrote(&path, gaze_calibration_render(&path, &dot, elapsed, look));
+    }
+    // The marker window: titled for Heimdall's capture filters, shared read-only with other apps' captures (his
+    // streams, bug note 2026-12-02T14-12-23), click-through, and nothing on screen while Show Gaze is off (the off
+    // path only: the on path would put a window on the screen of the Mac running this).
+    super::gaze_marker::install(mtm);
+    let panel = super::gaze_marker::panel().expect("installed");
+    let props = panel.title().to_string() == crate::GAZE_WINDOW_TITLE
+        // Review 1203 #4: made unshared; shared read-only once a point shows it and Heimdall's capture leaves it out.
+        && panel.sharingType() == objc2_app_kit::NSWindowSharingType::None
+        && super::gaze_marker::sharing(true) == objc2_app_kit::NSWindowSharingType::ReadOnly
+        && panel.ignoresMouseEvents()
+        && panel.styleMask().contains(objc2_app_kit::NSWindowStyleMask::NonactivatingPanel)
+        && !panel.canBecomeKeyWindow();
+    eprintln!("check gaze marker window: titled, in streams, click-through, non-activating: {}", if props { "ok" } else { "FAILED" });
+    if !props {
+        failures.push("gaze marker window properties".into());
+    }
+    super::gaze_marker::apply(false, Some(crate::GazeMark { x: 400, y: 300, radius: 120 }), mtm);
+    let off = !super::gaze_marker::visible();
+    eprintln!("check gaze marker off draws nothing: {}", if off { "ok" } else { "FAILED" });
+    if !off {
+        failures.push("gaze marker shown while Show Gaze is off".into());
+    }
+    // The overlay window: titled for the capture filters, unshared, above everything, takes the keyboard for Esc; and
+    // taken down it draws nothing (the shown path only puts it on screen, which a render never does).
+    super::gaze_calibration::install(std::rc::Rc::new(|| {}), mtm);
+    let panel = super::gaze_calibration::panel().expect("installed");
+    let props = panel.title().to_string() == crate::GAZE_CALIBRATION_WINDOW_TITLE
+        && panel.sharingType() == objc2_app_kit::NSWindowSharingType::None
+        && panel.canBecomeKeyWindow()
+        && panel.level() >= objc2_app_kit::NSScreenSaverWindowLevel
+        && panel.styleMask().contains(objc2_app_kit::NSWindowStyleMask::NonactivatingPanel);
+    eprintln!("check calibration overlay window: titled, unshared, above all, takes Esc: {}", if props { "ok" } else { "FAILED" });
+    if !props {
+        failures.push("calibration overlay window properties".into());
+    }
+    // Esc reaches the cancel with no click on the overlay first (review 20 Nov, Neon 1): sent to the window, never shown.
+    let before_fix = super::gaze_calibration::escape_cancels(false);
+    let esc = super::gaze_calibration::escape_cancels(true);
+    eprintln!("check calibration overlay Esc cancels without a click first: {} (with the panel itself first responder: {})", if esc { "ok" } else { "FAILED" }, if before_fix { "cancels" } else { "does not cancel" });
+    if !esc || !before_fix {
+        failures.push("calibration overlay Esc".into());
+    }
+    super::gaze_calibration::apply(None, mtm);
+    let down = !super::gaze_calibration::visible();
+    eprintln!("check calibration overlay taken down draws nothing: {}", if down { "ok" } else { "FAILED" });
+    if !down {
+        failures.push("calibration overlay visible after it was taken down".into());
+    }
+    super::hand_target::install(mtm);
+    let panel = super::hand_target::panel().expect("installed");
+    let props = panel.title().to_string() == crate::HAND_TARGET_WINDOW_TITLE
+        && panel.sharingType() == objc2_app_kit::NSWindowSharingType::None
+        && panel.ignoresMouseEvents()
+        && !panel.canBecomeKeyWindow();
+    eprintln!("check hand target window: titled, unshared, click-through: {}", if props { "ok" } else { "FAILED" });
+    if !props {
+        failures.push("hand target window properties".into());
+    }
+    super::hand_target::apply(None, mtm);
+    if super::hand_target::visible() {
+        failures.push("hand target shown with nothing picked".into());
+    }
+    failures
+}
+
+/// The calibration overlay over a whole display at 2×: the dark ground, the shrinking blue disc `elapsed_ms` into its
+/// dot, the white centre, his gaze's ring at `look` (global points) and the running figure (`gaze_calibration`'s
+/// constants and geometry).
+#[cfg(not(feature = "public"))]
+fn gaze_calibration_render(path: &Path, dot: &crate::CalibrationDot, elapsed_ms: u64, look: Option<[i32; 2]>) -> bool {
+    use super::gaze_calibration as g;
+    let (w, h) = (dot.frame[2] as f64, dot.frame[3] as f64);
+    let (x, y) = g::dot_in_view(dot);
+    let r = g::DISC * g::disc_scale(elapsed_ms, dot.dwell_ms);
+    helmet::png(path, w, h, 2.0, || {
+        NSColor::colorWithSRGBRed_green_blue_alpha(g::BACKGROUND.0, g::BACKGROUND.1, g::BACKGROUND.2, 1.0).setFill();
+        objc2_app_kit::NSBezierPath::fillRect(rect(0.0, 0.0, w, h));
+        // The ground: green at the bottom into blue at the top, as the overlay's gradient layer.
+        let colours = [g::GROUND_BOTTOM, g::GROUND_TOP].map(|(r, gg, b)| NSColor::colorWithSRGBRed_green_blue_alpha(r, gg, b, 1.0));
+        if let Some(ground) = objc2_app_kit::NSGradient::initWithColors(objc2_app_kit::NSGradient::alloc(), &objc2_foundation::NSArray::from_retained_slice(&colours)) {
+            ground.drawInRect_angle(rect(0.0, 0.0, w, h), 90.0);
+        }
+        // The model's own grid, then the corrected one.
+        for (segments, (r, gg, b), a) in [(g::grid_segments((w, h), None), g::RAW_GRID, g::RAW_GRID_ALPHA), (g::grid_segments((w, h), g::warp_in_view(dot)), g::WARP_GRID, g::WARP_GRID_ALPHA)] {
+            let lines = objc2_app_kit::NSBezierPath::bezierPath();
+            for [(x0, y0), (x1, y1)] in segments {
+                lines.moveToPoint(objc2_foundation::NSPoint::new(x0, y0));
+                lines.lineToPoint(objc2_foundation::NSPoint::new(x1, y1));
+            }
+            lines.setLineWidth(g::GRID_LINE);
+            NSColor::colorWithSRGBRed_green_blue_alpha(r, gg, b, a).setStroke();
+            lines.stroke();
+        }
+        // Each sector's error.
+        for (i, tenths) in dot.sectors.iter().enumerate() {
+            let Some(tenths) = *tenths else { continue };
+            let ((r, gg, b), a) = g::sector_colour(tenths, dot.target_tenths);
+            let text = super::util::attributed(&g::figure_text(tenths), &g::sector_font(), &NSColor::colorWithSRGBRed_green_blue_alpha(r, gg, b, a));
+            use objc2_app_kit::NSAttributedStringNSStringDrawing as _;
+            let size = text.size();
+            let (sx, sy) = g::sector_origin((w, h), i, (size.width, size.height), (x, y));
+            text.drawAtPoint(objc2_foundation::NSPoint::new(sx, sy));
+        }
+        NSColor::colorWithSRGBRed_green_blue_alpha(g::BLUE.0, g::BLUE.1, g::BLUE.2, 1.0).setFill();
+        objc2_app_kit::NSBezierPath::bezierPathWithOvalInRect(rect(x - r, y - r, 2.0 * r, 2.0 * r)).fill();
+        NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 1.0).setFill();
+        objc2_app_kit::NSBezierPath::bezierPathWithOvalInRect(rect(x - g::CENTRE, y - g::CENTRE, 2.0 * g::CENTRE, 2.0 * g::CENTRE)).fill();
+        if let Some((lx, ly)) = look.and_then(|p| g::look_in_view(dot, p)) {
+            // The layer's border is drawn inside its bounds.
+            let rr = g::LOOK_RADIUS - g::LOOK_LINE / 2.0;
+            let ring = objc2_app_kit::NSBezierPath::bezierPathWithOvalInRect(rect(lx - rr, ly - rr, 2.0 * rr, 2.0 * rr));
+            ring.setLineWidth(g::LOOK_LINE);
+            NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, g::LOOK_ALPHA).setStroke();
+            ring.stroke();
+        }
+        if let Some((sx, sy)) = g::skipped_in_view(dot) {
+            let rr = g::DISC - g::SKIP_LINE / 2.0;
+            let ring = objc2_app_kit::NSBezierPath::bezierPathWithOvalInRect(rect(sx - rr, sy - rr, 2.0 * rr, 2.0 * rr));
+            ring.setLineWidth(g::SKIP_LINE);
+            NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, g::skip_alpha(elapsed_ms)).setStroke();
+            ring.stroke();
+        }
+        if let Some(tenths) = dot.figure_tenths {
+            let text = super::util::attributed(&g::figure_text(tenths), &g::figure_font(), &NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, g::FIGURE_ALPHA));
+            use objc2_app_kit::NSAttributedStringNSStringDrawing as _;
+            let size = text.size();
+            let (fx, fy) = g::figure_origin((w, h), (size.width, size.height), (x, y));
+            text.drawAtPoint(objc2_foundation::NSPoint::new(fx, fy));
+        }
+    })
+}
+
+/// The hands' ring at its real size round a 96 × 36 pt Subscribe button on a video page (640 × 400 pt at 2×), as
+/// YouTube draws one: a white pill on the dark page, a black one on the light.
+#[cfg(not(feature = "public"))]
+fn hand_target_render(path: &Path, pressed: bool, watch: bool, dark: bool) -> bool {
+    use objc2_core_graphics::CGBitmapContextCreateImage;
+    let button = [300.0, 180.0, 96.0, 36.0];
+    let target = crate::hand_bar::HandTarget { frame: button.map(|v| v as i32), pressed, watch };
+    let Some(ctx) = super::hand_target::bitmap(&target, 2.0) else { return false };
+    let Some(image) = CGBitmapContextCreateImage(Some(&ctx)) else { return false };
+    let (w, h) = (640.0, 400.0);
+    let (rw, rh) = super::hand_target::size(button[2], button[3]);
+    let m = super::hand_target::GAP + super::hand_target::PAD;
+    helmet::png(path, w, h, 2.0, || {
+        grey(if dark { 15.0 } else { 255.0 }).setFill();
+        objc2_app_kit::NSBezierPath::fillRect(rect(0.0, 0.0, w, h));
+        // The channel row: an avatar, the name and the count as grey bars, then the button.
+        let y = h - button[1] - button[3];
+        grey(if dark { 70.0 } else { 210.0 }).setFill();
+        objc2_app_kit::NSBezierPath::bezierPathWithOvalInRect(rect(120.0, y - 2.0, 40.0, 40.0)).fill();
+        grey(if dark { 200.0 } else { 30.0 }).setFill();
+        objc2_app_kit::NSBezierPath::fillRect(rect(172.0, y + 20.0, 96.0, 9.0));
+        grey(if dark { 110.0 } else { 140.0 }).setFill();
+        objc2_app_kit::NSBezierPath::fillRect(rect(172.0, y + 6.0, 70.0, 7.0));
+        grey(if dark { 241.0 } else { 15.0 }).setFill();
+        objc2_app_kit::NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect(button[0], y, button[2], button[3]), 18.0, 18.0).fill();
+        use objc2_app_kit::NSStringDrawing;
+        let words = objc2_foundation::NSString::from_str("Subscribe");
+        let font = objc2_app_kit::NSFont::systemFontOfSize_weight(14.0, unsafe { objc2_app_kit::NSFontWeightSemibold });
+        let colour = grey(if dark { 15.0 } else { 241.0 });
+        let attributes = unsafe {
+            objc2_foundation::NSDictionary::<objc2_foundation::NSString, objc2::runtime::AnyObject>::from_slices(
+                &[objc2_app_kit::NSFontAttributeName, objc2_app_kit::NSForegroundColorAttributeName],
+                &[&*font as &objc2::runtime::AnyObject, &*colour as &objc2::runtime::AnyObject],
+            )
+        };
+        let size = unsafe { words.sizeWithAttributes(Some(&attributes)) };
+        unsafe { words.drawAtPoint_withAttributes(objc2_foundation::NSPoint::new(button[0] + (button[2] - size.width) / 2.0, y + (button[3] - size.height) / 2.0), Some(&attributes)) };
+        // The video below.
+        grey(if dark { 40.0 } else { 230.0 }).setFill();
+        objc2_app_kit::NSBezierPath::fillRect(rect(120.0, 20.0, 400.0, y - 50.0));
+        let rep = objc2_app_kit::NSBitmapImageRep::initWithCGImage(objc2_app_kit::NSBitmapImageRep::alloc(), &image);
+        let picture = objc2_app_kit::NSImage::initWithSize(objc2_app_kit::NSImage::alloc(), NSSize::new(rw, rh));
+        picture.addRepresentation(&rep);
+        picture.drawInRect(rect(button[0] - m, y - m, rw, rh));
+    })
+}
+
+/// The marker at its real size over a 640 × 400 pt page at 2×: a dark window, or a light one with grey text lines.
+#[cfg(not(feature = "public"))]
+fn gaze_marker_render(path: &Path, radius: f64, dark: bool) -> bool {
+    use objc2_core_graphics::CGBitmapContextCreateImage;
+    let Some(ctx) = super::gaze_marker::bitmap(radius, 2.0) else { return false };
+    let Some(image) = CGBitmapContextCreateImage(Some(&ctx)) else { return false };
+    let (w, h) = (640.0, 400.0);
+    let side = super::gaze_marker::side(radius);
+    helmet::png(path, w, h, 2.0, || {
+        let page = if dark { 30.0 } else { 250.0 };
+        grey(page).setFill();
+        objc2_app_kit::NSBezierPath::fillRect(rect(0.0, 0.0, w, h));
+        // Text lines, so the ring shows over content as it will on his screen.
+        grey(if dark { 90.0 } else { 175.0 }).setFill();
+        for i in 0..16 {
+            let y = 24.0 + i as f64 * 22.0;
+            let len = [520.0, 470.0, 560.0, 300.0][i % 4];
+            objc2_app_kit::NSBezierPath::fillRect(rect(40.0, y, len, 8.0));
+        }
+        // Through an NSImage, so it composites over the page as the window does (a rep alone draws as a copy).
+        let rep = objc2_app_kit::NSBitmapImageRep::initWithCGImage(objc2_app_kit::NSBitmapImageRep::alloc(), &image);
+        let picture = objc2_app_kit::NSImage::initWithSize(objc2_app_kit::NSImage::alloc(), NSSize::new(side, side));
+        picture.addRepresentation(&rep);
+        picture.drawInRect(rect((w - side) / 2.0 + 60.0, (h - side) / 2.0, side, side));
+    })
+}
+// ---- end camera menu and the gaze marker ----

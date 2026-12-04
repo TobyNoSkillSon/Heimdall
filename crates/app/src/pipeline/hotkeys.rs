@@ -47,7 +47,18 @@ pub(super) struct Hotkeys {
     suggest_waits: VecDeque<u64>,
     /// Lines a Stop already labelled `not_for_heimdall` (once per line, newest last, at most `KEPT`).
     stop_labelled: VecDeque<String>,
+    /// When words last went to the agent (`sent`): the wake key pressed just after confirms them.
+    sent_at_ns: u64,
 }
+// ---- wake key confirms (bug note 2026-11-21T20-13-04) ----
+/// The wake key this soon after words went out found nothing unsent because they already went: it confirms with the
+/// wake sound (22 Nov 00:58:37.981: the decider woke 243 ms before the key, and the key was silent).
+const JUST_SENT_NS: u64 = 5_000_000_000;
+impl Hotkeys {
+    pub(super) fn sent(&mut self, now_ns: u64) { self.sent_at_ns = now_ns.max(1); }
+    fn just_sent(&self, now_ns: u64) -> bool { self.sent_at_ns > 0 && now_ns.saturating_sub(self.sent_at_ns) <= JUST_SENT_NS }
+}
+// ---- end wake key confirms ----
 
 impl Pipeline {
     pub(crate) fn labels_path(&self) -> PathBuf {
@@ -92,6 +103,13 @@ impl Pipeline {
         let unsent: Vec<_> = snap.pending.iter().filter(|t| t.seq > self.dispatched_through).cloned().collect();
         let Some(last) = unsent.iter().max_by_key(|t| t.seq).cloned() else {
             eprintln!("hotkey: wake pressed with nothing said since the last wake");
+            // Bug note 2026-11-21T20-13-04: his words already went (the decider was quicker): the key says so with the
+            // sound (one Tink if it still sounds). With nothing sent there is nothing to confirm, and the log says why.
+            let now = capture::host_now_ns();
+            if !self.settings.dry_run {
+                if self.hotkeys.just_sent(now) { self.tools.speech_policy.wake_sent(now); }
+                else { self.tools.speech_policy.wake_skipped("the wake key found nothing to send"); }
+            }
             return Ok(());
         };
         // The line he meant: his latest unsent one, else the latest of anyone's.
@@ -103,7 +121,11 @@ impl Pipeline {
             .unwrap_or_default();
         let permit = self.agent.as_ref().and_then(|a| a.wake_permit(self.settings.dry_run).ok());
         let before = self.dispatched_through;
-        let ack = self.ack_plan(None);
+        // His key is his own deliberate wake (bug note 2026-11-21T20-13-04): the wake sound plays at once, never held
+        // for the decider's ack plan. `ack_plan(None)` was `AckPlan::Later` with every shipped decider, which deferred
+        // the sound to `defer_ack`'s timer, and that skipped it whenever he was still talking (he often is when he
+        // presses it). No ack line either: the sound is the answer to the key.
+        let ack = super::ack::AckPlan::Silent(super::ack::FORCED_WAKE);
         self.dispatch_pending(&source, &last.text, last.seq, &id_of(&last), agent::Speaker::Owner, permit, true, ack)?;
         let woke = self.dispatched_through > before;
         // His key is his address (bug note 2026-11-05T02-32-17, night 1111): on 9 Nov 14:16:14 and 14:23:36 the replies to his
@@ -136,6 +158,12 @@ impl Pipeline {
     /// with nothing playing, once per press).
     pub(super) fn stop_press(&mut self) -> Result<()> {
         let press = self.tools.stop_pressed();
+        // A persona's line (persona mode): the moment says nothing about Heimdall, so no label (review 23 Nov).
+        if press.persona {
+            self.index.evidence.event("hotkey", "heimdall", &[], capture::host_now_ns(),
+                json!({"schema":1,"key":"stop","speaking":press.playing,"labelled":false,"label_task":null,"persona":true}))?;
+            return Ok(());
+        }
         let line = press.run.as_ref().and_then(|r| r.line.clone()).filter(|_| press.playing);
         let fresh = line.as_ref().is_some_and(|l| !self.hotkeys.stop_labelled.contains(l));
         let woke = line.filter(|_| fresh)

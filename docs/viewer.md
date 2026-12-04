@@ -21,7 +21,10 @@ From the agent, call `islands_view` (schema in `crates/agent/src/mcp_contract.rs
 | `actions` | 1–4 `{label, action}` | buttons on top of the viewer; a click comes back as a notice |
 
 The island's id is `view-<file name>` (made safe by `files::safe_id`); pass it to `islands_remove` to close it. Calling
-`islands_view` again on the same path reuses the island and stamps `updated`, so the helper reads the file anew.
+`islands_view` again on the same path reuses the island and stamps `updated`: a viewer that is not open reads the file
+anew when it opens; an open one reads it at once (below). With every island hidden (Show Islands off, ⌃⌘,),
+`islands_view` turns Show Islands back on, so the viewer it opens can be seen (bug note 2026-11-30T23-00-00), and its
+answer says so.
 
 From a shell, the islands CLI does the same (a relative path or `~` is resolved; an `--action` with no `=` uses its
 label's slug as the action):
@@ -36,8 +39,13 @@ What the viewer does:
   ([settings.md](settings.md)).
 - It is never bound to a T3 thread: it stays up until the user closes it (its X; Esc or a click on the title row
   minimises it), so a job island that leaves takes no viewer with it.
-- It watches its file and the file's folder (a save by rename is seen; events coalesce over 150 ms) and draws the file
-  again, keeping the scroll position.
+- It watches its file and the file's folder (a save by rename is seen; events coalesce over 150 ms). An open viewer
+  reloads itself when its file changes, keeping the scroll position where the new page still reaches it, with nothing
+  to click (bug note 2026-12-01T12-45-20: "I want the islands to be by default automatically
+  reloaded. I don't want to click a button to reload an island."; this replaced night 1116's updated mark,
+  `model/viewer_refresh.rs`). Minimised, it reads the file when opened.
+- A page in it cannot reload itself once loaded (`location.reload()`, a meta refresh, a navigation to its own
+  address are refused, `viewer_refresh::self_navigation_allowed`); links the user clicks and `#fragments` go.
 - Closing it pauses audio and video; removing the island stops them.
 - ⌘C copies the selection and ⌘A selects all (the helper has no Edit menu, so the viewer sends them itself,
   `mac/viewer_edit.rs`). "Search With Google" in a context menu opens the default browser, not Safari.
@@ -63,6 +71,14 @@ widest the island gets by default (`FileViewer::max_width`):
 - Markdown and text show the first 200,000 bytes (`TEXT_READ_LIMIT`), then a "file truncated" line. Text over
   150,000 bytes (`SYNC_TEXT_LIMIT`), PDFs and waveforms load off the main thread; the island resizes when the real
   height arrives.
+
+### Pages render as in a browser
+
+The viewer's WebKit puts one default of the browser's ahead of every page's own styles (`model::viewer_kind::
+BROWSER_DEFAULTS_CSS`, zero specificity, so any rule of the page wins): an inline `<svg>` with no `width` keeps within
+its box (`max-width: 100%`), as Chromium sizes it. Bug note 2026-11-30T09-58-03: the Job hunt report's arrows, a
+`viewBox` and no size in a 26 px grid column, drew hundreds of points wide. Lab case `html-svg-sizes` (fixture
+`svg-sizes.html`).
 
 ### What an HTML page may load
 
@@ -118,11 +134,29 @@ drag made before the page asked anything, opens at the page's size (`hand_size_s
 ## Zoom
 
 - Pinch, ⌘+ / ⌘− / ⌘0 (once the viewer has the keyboard after a click), and ⌘ with a two-finger scroll or a mouse
-  wheel zoom about the pointer. Two fingers pan when zoomed.
-- ⌘+ and ⌘− walk browser steps: 0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4 (`zoom::STEPS`).
-- Markdown, text, PDF and HTML zoom from 0.5 to 4 (`zoom::MIN`, `zoom::MAX`). A picture zooms in to 4× and out to the
-  whole picture, never below 0.1 (`PICTURE_FLOOR`); a double-click on a picture zooms to 2× where clicked and back to
+  wheel zoom about the pointer. Two fingers pan when zoomed. No click is needed before a pinch.
+- The pinch is the viewer's own for every kind ("zoom in and zoom out by moving my fingers on the
+  trackpad ... as much as I want"): each magnify event scales by `1 + magnification` (`zoom::pinch_step`) about the
+  event's own point, within the range, as it comes; no steps, no spring back. Pictures and text: `PinchScroll`
+  (AppKit's live magnify anchored at the pointer it tracks and stretched past the range only to spring back). PDF: the
+  panel's `sendEvent:` hands the pinch to `pdf_magnify` before PDFKit (`viewer::pinch`; PDFKit's own went past the
+  range and sprang back to 4× on the next layout). A page without `pinch=page`: `web_pinch` (WebKit's own pinch held a
+  page between 1× and 3×); above the page zoom it magnifies about the fingers (`zoom::webkit_center` corrects
+  WebKit's centre point, which is not the point that stays put), below it the page zoom itself goes down (it reflows,
+  as ⌘−; a magnification under 1 left the rest of the view blank). A two-finger double-tap is still AppKit's,
+  PDFKit's or WebKit's smart zoom.
+- ⌘+ and ⌘− walk browser steps: 0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4, 5, 6, 8
+  (`zoom::STEPS`).
+- Markdown, text, PDF and HTML zoom from 0.5 to 8 (`zoom::MIN`, `zoom::MAX`). A picture zooms out to the whole
+  picture, never below 0.1 (`PICTURE_FLOOR`), and in to 16× its own pixels or 16× its fit, whichever is more, at most
+  512× its fit (`picture_range_native`, `PICTURE_OVER`, `PICTURE_CEIL`; A character sheet stayed too
+  small). Its 100 % (one picture pixel on one screen pixel, `picture_native`, from the display's backing scale) is a
+  stop for ⌘+ / ⌘− (it replaces a browser step within 10 % of it; past 8× the keys walk 10, 12, 16 … 512,
+  `HIGH_STEPS`). A
+  double-click on a picture zooms to its 100 % where clicked (2× when that is within a quarter of the fit) and back to
   the fit. In text, PDFs and pages a double-click selects a word.
+- The picture is decoded at its own pixels (up to 48 MP, `picture_load_side`), so 100 % is sharp and past it the real
+  pixels grow, as in Preview.
 - Audio, video and Quick Look files do not zoom.
 - The zoom is kept per file in `viewer-zoom.json` in the islands data folder (200 files, `zoom::KEEP`).
 
@@ -192,11 +226,25 @@ An HTML page in the viewer has `window.heimdall.send(action, value, label)`, def
   1.6 s; the buttons stay for another choice.
 - An open viewer of a file that exists shows the file's Finder icon in its title row. Dragged, it is a real file drag
   into chats, Mail, Finder or browser uploads; clicked, the file goes on the clipboard (a green check for 1.2 s).
-- An HTML page that loads files from its own folder goes as one self-contained copy with those files inlined as data
-  URIs (`model/share.rs`: 64 MB a file `MAX_ASSET`, 160 MB in all `MAX_TOTAL`), in a fresh folder under
-  `$TMPDIR/FloatingIslands-shares`; copies older than a day (`KEEP`) are swept. Files outside the page's folder, hidden
-  files and files of the wrong kind for their element are never inlined; a page directly in the home folder or at the
-  root is not bundled.
+- An HTML page goes as one self-contained copy named after the report (bug note 2026-11-21T17-14-13): styles,
+  scripts, pictures, fonts, media and the data its scripts load are inlined when it is copied (`model/share.rs`: 48 MB
+  a file `MAX_ASSET`, 96 MB in all `MAX_TOTAL`; what is bigger stays a reference and is logged), in a fresh folder
+  under `$TMPDIR/FloatingIslands-shares`; copies older than a day (`KEEP`) are swept.
+- It is made off the main thread: a click before it is done copies when it is (the icon pulses; a copy he made
+  meanwhile is left alone), a drag starts at the first move after it is, and a drag let go earlier copies nothing.
+  One document's scripts and data make at most 5,000 file lookups (`MAX_LOOKUPS`).
+- The copy leaves the Mac, so it carries less than a Vault page may read (`model/share_bounds.rs`):
+  - Not bundled (the page's file goes alone): a page in the home folder, the Vault or a folder directly in either, the
+    disk's and system roots, `Library` or an app's data folder, a hidden folder of the home.
+  - Scripts, documents and data: from a report's own folder and the sidecar folders beside it (`../data/`,
+    `../assets/`). In a folder that holds many things (`Assistant/Research`, `Projects/<name>`, a `lab`, a checkout)
+    only the page's own by name (`<page>-data.json`, `<page>_files/`; scripts also from `assets`, `js`, `lib`,
+    `vendor`; a page shown in a frame also). Never through a symlink out of the page's folder.
+  - Pictures, audio and video: from the page's folder and its project (`Projects/<name>`). Styles and fonts: from the
+    whole Vault.
+  - Never inlined: hidden files, names that say secret (`secrets/`, `credentials`, `connection.json`, `remote.json`;
+    `key`, `token`, `auth` in a script's, data's or document's name), text that holds a credential, files of the
+    wrong kind for their element.
 
 ## Check it
 
@@ -209,14 +257,24 @@ nice -n 19 cargo build --release -p islands --features lab -j 2
 - `FloatingIslands --viewer-shots <out> islands/lab/fixtures`: offscreen renders of every kind at real size, no window
   shown and no lab folder needed. It includes `html-asks-wide` (fixture `wide.html`), the report bridge (fixture
   `report-bridge.html`, `viewer-bridge` lines) and a live-refresh check (`viewer-refresh` lines) in `report.txt`.
-  `VIEWER_SHOTS_PAGE=/abs/page.html` adds one real page as `viewer-page.png`.
+  `VIEWER_SHOTS_PAGE=/abs/page.html` adds one real page as `viewer-page.png`. Zoomed cases: `image-100`, `image-300`
+  (with the pinch anchor checked: `anchor-drift` of a point off the middle, and AppKit against `zoom::anchored_origin`),
+  `html-zoom-150` (⌘+), `html-pinch-200`, `html-pinch-050`, `html-pinch-800` and `image-1600`. `VIEWER_SHOTS_IMAGE=/abs/picture.png` adds a big picture at its fit, 100 %
+  and 300 % (`big-*`; `lab/viewer-zoom-1124/make_sheet.py` makes a 2400 × 3400 test sheet). Run it with
+  `FLOATING_ISLANDS_DIR` set to a lab folder: the zoom cases write `viewer-zoom.json`.
 - `FLOATING_ISLANDS_DIR=<lab dir> FloatingIslands --viewer-pinch-shots <out> <page.html> <sequences.json>`: magnify
   gestures made in code go through the real web view; `islands/lab/pinch_parity.py` compares each step against the same
   page in Chromium. It also checks that a page with no meta, a throwing hook or no hook still magnifies whole.
 - `islands/lab/viewer_real.sh <out>`: the fixtures through `islands view` in real windows, each captured alone.
 - `islands/lab/share_check.sh <out>`: the drag handle's copy and a real drag session, offscreen.
-- `cargo test -p islands --test viewer --test viewer_size --test page_pinch --test zoom --test share`: the viewer,
+- `cargo test -p islands --test viewer --test viewer_size --test page_pinch --test zoom --test share --test share_selfcontained`: the viewer,
   size, pinch routing, zoom and share models.
+- `cargo test -p islands --test viewer_gestures` (`ONLY=picture|page|pdf|markdown`): a real island panel, ordered in
+  far off every screen at alpha 0 and never key, gets trackpad magnify events made as the window server makes them
+  (CGEvent fields 51 for the window and the window location) through its own `sendEvent:`; per kind it checks the
+  first change zooms, every change moves the zoom (none held, none jumps), the range is reached both ways, the point
+  under the fingers stays put and a layout keeps the zoom. A window never ordered in drops gestures in `sendEvent:`.
+  The real trackpad, cursor and screen are never touched.
 
 ## See also
 

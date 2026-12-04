@@ -294,6 +294,7 @@ fn stale_pid_lock_and_foreign_listener_never_create_an_engine() {
     stop(&mut r, &paths, Duration::from_millis(250)).unwrap();
 }
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "the engine, provider and API-key settings Heimdall T3 removes or pins (Settings::t3native_normalize, settings_tool::T3_NOT_HERE)")]
 fn settings_roundtrip_and_model_validation() {
     let t = TempDir::new().unwrap();
     let mut settings = crate::settings::Settings::default();
@@ -507,6 +508,7 @@ fn live_server_is_owned_and_adoptable_read_only() {
 }
 
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "the engine, provider and API-key settings Heimdall T3 removes or pins (Settings::t3native_normalize, settings_tool::T3_NOT_HERE)")]
 fn first_profile_adopts_and_persists_verified_owner_without_start_or_stop() {
     let (_t,config,paths)=fixture();
     let data=paths.pid.parent().unwrap().parent().unwrap();
@@ -720,6 +722,20 @@ fn bundled_server_runs_beside_heimdall_and_owns_its_cache() {
     let mut homebrew = config.clone();
     homebrew.executable = "/opt/homebrew/bin/splash".into();
     assert_eq!(homebrew.executable(), PathBuf::from("/opt/homebrew/bin/splash"));
+}
+
+/// Night 28 Nov (lane F, model home): the server prepares and downloads into Heimdall's own hub, `<data>/splash/hub`
+/// (`HF_HUB_CACHE` on its command), never the shared ~/.cache/huggingface, whatever Heimdall's own environment says.
+#[test]
+fn the_server_keeps_its_weights_in_heimdalls_own_hub() {
+    let config = Config::bundled();
+    let t = TempDir::new().unwrap();
+    let paths = Paths::new(t.path(), t.path().join("splash.log"));
+    assert_eq!(paths.hub, t.path().join("splash/hub"));
+    let command = serve_command(&config, &config.default_model, &config.models[0].quant, &paths).unwrap();
+    let hub = command.get_envs().find(|(k, _)| *k == "HF_HUB_CACHE").and_then(|(_, v)| v).map(PathBuf::from);
+    assert_eq!(hub, Some(t.path().join("splash/hub")));
+    assert_eq!(command.get_args().next().and_then(|a| a.to_str()), Some("serve"));
 }
 
 /// Cleanup 14 Nov (DEC-12): a Ready health tick (every 30 s all day) spawned two `ps` and four `curl`. Now one `ps`,

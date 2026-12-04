@@ -1,4 +1,14 @@
     use super::*;
+    /// Night 1122 (T3 restart notice, 19:00 21 Nov): a reply skipped because the user was talking is not recorded as heard;
+    /// the turn's `speak` lines that played still are.
+    #[test]
+    fn a_skipped_reply_is_not_recorded_as_heard() {
+        let told=super::tools::told_text;
+        assert_eq!(told("On it.",None),"On it.");
+        assert_eq!(told("",None),"");
+        assert_eq!(told("On it.",Some("Done: the build is green.")),"On it.\nDone: the build is green.");
+        assert_eq!(told("",Some("Done.")),"Done.");
+    }
     #[test]
     fn transport_attribution_uses_metadata_and_delivery_ownership_only() {
         let ownership = HashMap::from([("wake".into(), vec!["one".into(), "two".into()])]);
@@ -128,6 +138,7 @@
         tools.speech_text.lock().unwrap().insert(6,"Queued and never played.".into());
         tools.speech_event(speak::SpeechEvent::Cancelled{job:6,heard:false});
         assert_eq!(heimdall(&tools).len(),1);
+        assert_eq!(*tools.test_told.lock().unwrap(),["The build is green. All 222 tests passed."],"only a line that played is recorded as heard");
         tools.speech_text.lock().unwrap().insert(8,"Speaking went off here.".into());
         tools.unheard_by_mode.lock().unwrap().insert(8);
         tools.speech_event(speak::SpeechEvent::Cancelled{job:8,heard:false});
@@ -153,6 +164,7 @@
         assert!(lines[0].contains("On it.") && lines[1].contains("The build is green.") && !lines[1].contains("On it."),"{lines:?}");
         let turns=tools.send_context.lock().unwrap().snapshot().turns.iter().map(|t|t.text.clone()).collect::<Vec<_>>();
         assert_eq!(turns,["On it.","The build is green."]);
+        assert_eq!(*tools.test_told.lock().unwrap(),["On it. The build is green."],"with Speaking off he reads it: told once");
         Ok(())
     }
 
@@ -244,7 +256,8 @@
         let settings = Settings { dry_run: false, ..Default::default() };
         let session = dir.path().join("archive/session-lab");
         drop(unavailable(&settings, dir.path(), &session, "fixture".into())?);
-        let db = rusqlite::Connection::open(dir.path().join("pi-spool.sqlite"))?;
+        // ---- t3native ---- the edition's own store (Heimdall T3: relay-spool.sqlite; parity gap 12).
+        let db = rusqlite::Connection::open(super::startup::spool_path(&settings, dir.path(), &session)?)?;
         let wire = json!({"timestamp_ms":1234,"message":{"content":[
             {"type":"text","text":"Review this wake"},
             {"type":"image","source":{"media_type":"image/png","archive_image_id":"evidence"}}

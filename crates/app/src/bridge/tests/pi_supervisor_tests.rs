@@ -11,6 +11,7 @@
         Ok((d,data,session,tools,runtime))
     }
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
     fn settled_unspoken_final_reaches_the_live_context_and_survives_restore() -> Result<()> {
         let (dir,data,session,tools,runtime)=setup()?;
         *tools.archive_session.lock().unwrap()=Some(session.clone());
@@ -39,6 +40,7 @@
         Ok(count)
     }
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
     fn joined_loop_guard_aborts_turn_journals_once_and_keeps_pi_session() -> Result<()> {
         let (_d,_data,session,tools,runtime)=setup()?;
         let initial=runtime.inspect()?.unwrap();
@@ -64,6 +66,7 @@
     /// is compacted right after an answer, while idle, so the next reply does not wait for it (app tests skip the
     /// 30 s quiet wait; the simulator's `n12_…` covers it).
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
     fn history_near_the_threshold_compacts_after_an_answer_not_inside_the_next() -> Result<()> {
         let (_d,data,session,_tools,runtime)=setup()?;
         // Haiku's default budget (its whole 1M window, 28 Oct): the idle mark is 85% of it.
@@ -90,6 +93,7 @@
     /// the start compacted again, and the agent ended Failed. A failure is logged and held: Pi stays up, one paid
     /// attempt, no new attempt at a restart, and a later successful reply allows the next check.
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
     fn failed_idle_compaction_at_launch_keeps_the_agent_up_with_one_attempt() -> Result<()> {
         let d=tempfile::tempdir()?; let data=d.path().join("data"); let session=data.join("archive/session-integration"); std::fs::create_dir_all(&data)?;
         // 870,000: past Haiku's idle mark (850,000 of its default 1M budget), below Pi's own 900,000.
@@ -141,6 +145,7 @@
     /// with Pi, and the supervisor restarted it, six times. A compaction that dies with its Pi counts as failed: the
     /// restart does not compact again, and the hold backs off.
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
     fn a_compaction_that_dies_with_pi_is_not_tried_again_at_the_restart() -> Result<()> {
         let (_d,data,session,_tools,runtime)=setup_with(&[("test-start-check",""),("compaction-crashes",""),("context-tokens","870000")])?;
         journal_until(&session,"no killed compaction",|r|r.iter().any(|e|e.kind=="agent_compaction"&&e.payload["state"]=="killed"))?;
@@ -159,6 +164,7 @@
     /// fourth one showed Failed and blocked typing while the budget (3 in 10 minutes) still restarted Pi. Failed is
     /// the budget's refusal; a restart that opens resets the count.
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
     fn restarts_minutes_apart_never_say_the_agent_could_not_recover() -> Result<()> {
         let (_d,data,session,_tools,runtime)=setup_with(&[("crash-on-context","")])?;
         let crashes=data.join("context-crashes");
@@ -181,6 +187,7 @@
     /// Review 27 Oct: a reopen that fails leaves the dead Pi in place, still reporting its compaction, and each failed
     /// reopen counted another kill (three reach the cap). One compaction, one kill.
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
     fn a_killed_compaction_counts_once_when_the_reopen_fails() -> Result<()> {
         let (_d,data,session,_tools,runtime)=setup_with(&[("test-start-check",""),("compaction-crashes",""),("context-tokens","870000")])?;
         journal_until(&session,"no killed compaction",|r|r.iter().any(|e|e.kind=="agent_compaction"&&e.payload["state"]=="killed"))?;
@@ -198,6 +205,7 @@
     /// Review 27 Oct: Agent off while a model switch waited for a compaction lost the switch: after the wait the
     /// re-sent restart failed its permit before it saved the settings. They are kept, and the next start runs them.
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
     fn agent_off_during_a_parked_model_switch_keeps_the_switch_for_the_next_start() -> Result<()> {
         let (_d,data,session,tools,runtime)=setup_with(&[("test-start-check",""),("hold-compaction",""),("context-tokens","870000")])?;
         journal_until(&session,"no compaction",|r|r.iter().any(|e|e.kind=="agent_transport_send"&&e.payload["wire"]["type"]=="compact"))?;
@@ -224,6 +232,7 @@
     /// away. The restart waits for the compaction, as Agent off does; then the new Pi starts. Review 27 Oct: the wait's
     /// own clock (here 15 minutes past the switch) never cuts a compaction the harness still lets run.
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
     fn a_model_switch_waits_for_a_running_compaction() -> Result<()> {
         let (_d,data,session,_tools,runtime)=setup_with(&[("test-start-check",""),("hold-compaction",""),("context-tokens","870000"),("test-stop-since","901")])?;
         journal_until(&session,"no compaction",|r|r.iter().any(|e|e.kind=="agent_transport_send"&&e.payload["wire"]["type"]=="compact"))?;
@@ -242,6 +251,7 @@
         drop(runtime);Ok(())
     }
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
     fn joined_reload_me_checkpoints_tool_result_replaces_mcp_and_resumes_receipt() -> Result<()> {
         let (_d,data,session,tools,runtime)=setup()?;
         let first=runtime.inspect()?.unwrap().0;
@@ -263,6 +273,7 @@
         assert!(!data.join("agent/pending-reload.json").exists()); drop(runtime); Ok(())
     }
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
     fn joined_notice_dedup_survives_pi_reload_and_runtime_relaunch() -> Result<()> {
         let (_d,data,session,tools,runtime)=setup()?;
         let p=tools.agent_enabled.permit()?;
@@ -281,6 +292,7 @@
     /// A read still waiting when Heimdall quit can never finish: the next start tells the agent it was dismissed,
     /// exactly once.
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
     fn stale_fast_read_is_reported_dismissed_once_after_restart() -> Result<()> {
         let (_d,data,session,tools,runtime)=setup()?;
         let p=tools.agent_enabled.permit()?; let actions=tools.mcp_actions.actions.as_ref().unwrap().clone();
@@ -301,6 +313,7 @@
     }
     // Fast reading (rsvp-reader).
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
     fn joined_fast_read_result_reaches_the_agent_once_and_remembers_the_speed() -> Result<()> {
         let (_d,data,session,tools,runtime)=setup()?;
         tools.fast_reads.attach_ui(Some(ui::Ui::handle()));
@@ -340,6 +353,7 @@
         drop(runtime); Ok(())
     }
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
     fn joined_question_click_delivers_once_and_old_clicks_cannot_revive() -> Result<()> {
         let (_d,data,session,tools,runtime)=setup()?; tools.notice_actions_available.store(true,Ordering::Release);
         let p=tools.agent_enabled.permit()?; let actions=tools.mcp_actions.actions.as_ref().unwrap();
@@ -360,8 +374,9 @@
         assert_eq!(actions.state(&stale)?,"cancelled"); assert_eq!(delivery_count(&data,"The user clicked Yes.")?,0); drop(runtime); Ok(())
     }
     /// Night review 20 Oct (6), through the real supervisor: a reply still waiting out the user's pause when his words
-    /// reach the agent is dropped unheard, and the wake says it never reached him (night pass 1022 wording).
+    /// reach the agent is dropped unsaid, shown as text, and the wake says so (night pass 16-17 Nov).
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
     fn joined_owner_s_words_drop_the_reply_waiting_for_him() -> Result<()> {
         let (_d,_data,session,tools,runtime)=setup()?;
         struct Synth;
@@ -384,15 +399,16 @@
         tools.voice("mic:1",false);
         wait_for(&session,|r|r.iter().any(|e|e.kind=="agent_send"&&e.payload.to_string().contains("separate project")))?;
         let wake=heimdall_archive::Journal::open_read_only(&session)?.records()?.into_iter().rev().find(|e|e.kind=="agent_send"&&e.payload.to_string().contains("separate project")).unwrap().payload.to_string();
-        assert!(wake.contains("This never reached User")&&wake.contains("The widget thread is started."),"{wake}");
+        assert!(wake.contains("shown on the island as text")&&wake.contains("The widget thread is started."),"{wake}");
         std::thread::sleep(std::time::Duration::from_millis(3_300));
         tools.speech_status();
-        assert!(!tools.send_context.lock().unwrap().snapshot().turns.iter().any(|t|t.speaker=="Heimdall"&&t.text==reply),"the dropped reply was never said");
+        assert_eq!(tools.send_context.lock().unwrap().snapshot().turns.iter().filter(|t|t.speaker=="Heimdall"&&t.text==reply).count(),1,"the dropped reply was shown once as text, never said");
         drop(runtime);Ok(())
     }
     /// Instant acknowledgement, through the real supervisor: the wake carrying the user's words says which
     /// ack Heimdall already said and when, once; a wake for someone else's line does not take it.
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
     fn the_wake_for_owner_s_words_says_the_ack_already_said() -> Result<()> {
         let (_d,_data,session,tools,runtime)=setup()?;
         let (start,text)=(capture::host_now_ns(),"rename the island file");
@@ -408,6 +424,7 @@
     }
     /// Night review A: a wake for someone else's line (a caller d1 sent) never drops the reply waiting for the user.
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
     fn joined_someone_elses_line_keeps_the_reply_waiting_for_owner() -> Result<()> {
         let (_d,_data,session,tools,runtime)=setup()?;
         struct Synth;
@@ -438,6 +455,7 @@
     /// card at its wake, and the wake says so; his late click is dropped; a click made while he was talking is
     /// overridden in the wake; a guarded confirmation stays up; speech from before the card leaves it open.
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
     fn talk_leaves_the_card_open_and_a_click_still_answers_it() -> Result<()> {
         let (_d,data,session,tools,runtime)=setup()?; tools.notice_actions_available.store(true,Ordering::Release);
         let p=tools.agent_enabled.permit()?; let actions=tools.mcp_actions.actions.as_ref().unwrap();
@@ -506,6 +524,7 @@
     /// standing; a card the agent closed with `ask_close` leaves the host's list, so it neither takes his next words
     /// (the card on screen does) nor keeps the lower d1 bar alive.
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
     fn talk_for_heimdall_leaves_cards_open_and_asides_never_touch_them() -> Result<()> {
         let (_d,data,session,tools,runtime)=setup()?; tools.notice_actions_available.store(true,Ordering::Release);
         let p=tools.agent_enabled.permit()?; let actions=tools.mcp_actions.actions.as_ref().unwrap();
@@ -572,6 +591,7 @@
         drop(runtime); Ok(())
     }
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
     fn joined_off_cancels_reload_notice_outbox_and_unrendered_questions() -> Result<()> {
         let (_d,data,_session,tools,runtime)=setup()?; let p=tools.agent_enabled.permit()?;
         let actions=tools.mcp_actions.actions.as_ref().unwrap();
@@ -596,6 +616,7 @@
         assert!(pending_reload(d.path(),&gate)?.is_none());assert!(!d.path().join("agent/pending-reload.json").exists());Ok(())
     }
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
     fn joined_connect_notice_is_durable_deduplicated_and_does_not_authorize() -> Result<()> {
         let (_d,data,session,tools,runtime)=setup()?;
         let p=tools.agent_enabled.permit()?; let actions=tools.mcp_actions.actions.as_ref().unwrap();
@@ -617,6 +638,7 @@
         assert!(tools.agent_commands.lock().unwrap().is_none()); assert_eq!(Arc::strong_count(&tools),1); Ok(())
     }
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
     fn reload_waits_for_settlement_and_notice_uses_original_permit()->Result<()> {
         let d=tempfile::tempdir()?;let data=d.path().join("data");let session=data.join("archive/session-test");std::fs::create_dir_all(&data)?;
         test_harness(Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../agent/tests/fixtures/mock-adapter.py")));
@@ -771,6 +793,7 @@
         Ok(())
     }
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
     fn invalid_window_actions_leave_pi_and_restart_budget_unchanged()->Result<()> {
         let (_d,data,_session,_tools,runtime)=setup()?;let before=runtime.inspect()?.unwrap().0;
         for action in [ui::AgentWindowAction::Send{text:"".into(),steer:false},ui::AgentWindowAction::EditAndResend{session_entry_id:"absent".into(),text:"edit".into()},ui::AgentWindowAction::ResolveDelivery{id:"stale".into(),completed:true}] {runtime.window_action(action)?;runtime.barrier()?;assert_eq!(runtime.inspect()?.unwrap().0,before);}
@@ -795,10 +818,12 @@
     }
 
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
     fn settlement_rotates_before_queued_wake_and_does_not_fetch_oversized_history()->Result<()> { settlement_rotates(false) }
     /// Night review 21 Oct (item 4): a repair's edit of a summarised entry in the kept range made rotation refuse, and
     /// storage maintenance reloaded and failed again at every settlement. The same storage maintenance now rotates.
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
     fn settlement_rotates_past_an_edit_of_a_summarised_entry()->Result<()> { settlement_rotates(true) }
     fn settlement_rotates(edit_of_summarised:bool)->Result<()> {
         let (_d,data,session,_tools,runtime)=setup()?;
@@ -839,6 +864,7 @@
     /// has acted it steers it; while the model still thinks it restarts the turn with the image (night pass H2), so
     /// the one answer sees words and image together.
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
     fn late_screenshot_steers_a_running_turn_and_wakes_nothing()->Result<()> {
         for (phase,restarts) in [("[fixture:steering-tool]",false),("[fixture:steering-thinking]",true)] {
             let (_d,_data,session,_tools,runtime)=setup()?;
@@ -968,6 +994,7 @@
     /// received, every speaker, as one context-only message in the same conversation: no turn, no reply. Speech heard
     /// while on, or already handed over, is not repeated. A full context compacts first.
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
     fn agent_on_adds_the_last_30_minutes_heard_while_off_as_context_only() -> Result<()> {
         let d=tempfile::tempdir()?;let data=d.path().join("data");let session=data.join("archive/session-catchup");std::fs::create_dir_all(&data)?;
         let runtime=mock_runtime(d.path(),&data,&session,true)?;
@@ -1031,6 +1058,7 @@
     /// Listening on, the app relaunched while the agent stays off, then the agent turned on: speech from before the
     /// relaunch is in the archive, so it is part of the catch-up.
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
     fn catchup_includes_speech_from_before_a_relaunch_while_off() -> Result<()> {
         let d=tempfile::tempdir()?;let data=d.path().join("data");let session=data.join("archive/session-before");std::fs::create_dir_all(&data)?;
         let before=mock_runtime(d.path(),&data,&session,true)?;
@@ -1051,6 +1079,7 @@
     /// A launch with the agent already on hands over only speech from before this launch that it never got;
     /// speech recorded since the launch belongs to the wakes.
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
     fn launch_with_the_agent_on_hands_over_only_unheard_speech_from_before_the_launch() -> Result<()> {
         let d=tempfile::tempdir()?;let data=d.path().join("data");std::fs::create_dir_all(&data)?;
         let earlier=data.join("archive/session-1-earlier");
@@ -1082,6 +1111,7 @@
     /// transcript … what we need to send is any audio that happened after the compaction started"): the catch-up
     /// begins where the conversation's own record ends, at most 30 minutes back, and names that time.
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
     fn the_catch_up_begins_where_the_conversation_ends() -> Result<()> {
         let d=tempfile::tempdir()?;let data=d.path().join("data");std::fs::create_dir_all(&data)?;
         let ended=agent::now_ms()-6*60_000;
@@ -1105,6 +1135,7 @@
     }
     /// A catch-up that cannot be added is tried again on the next verified start, then dropped.
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
     fn failed_catchup_is_retried_once_on_the_next_start() -> Result<()> {
         let d=tempfile::tempdir()?;let data=d.path().join("data");let session=data.join("archive/session-retry");std::fs::create_dir_all(&data)?;
         let runtime=mock_runtime(d.path(),&data,&session,true)?;
@@ -1174,6 +1205,7 @@
     /// restart that finally resumes writes one note that says so. A pending reload left by an earlier run is cleared
     /// at startup without any note.
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
     fn reload_note_follows_a_verified_start_only() -> Result<()> {
         let (dir,data,session,_tools,runtime)=setup()?;
         // The reload's reason reaches the conversation only in the context of a start that took it (E4.1, E4.6).
@@ -1203,6 +1235,7 @@
     /// "One very long session." Agent off/on, a model switch, a reload, a crash and a relaunch (the
     /// state an app reinstall keeps) all resume the one conversation: same session file, same header, no new file.
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
     fn every_restart_path_resumes_the_same_pi_session() -> Result<()> {
         let (dir,data,session,tools,runtime)=setup()?;
         let (pid,path)=runtime.inspect()?.context("Pi is not running")?;
@@ -1248,6 +1281,7 @@
     /// must not clear it, or the restarted turn answering him during a call is held silent. The restarted turn's own
     /// settlement clears it.
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
     fn a_rejoined_turns_aborted_completion_keeps_owners_address() -> Result<()> {
         let (_d,_data,session,tools,runtime)=setup()?;
         tools.speech_policy.other_line(capture::host_now_ns());
@@ -1260,7 +1294,7 @@
         // The aborted turn's completion has been handled once the actor answers the barrier after it.
         wait_for(&session,|rows|rows.iter().any(|r|r.kind=="agent_reply"&&r.payload["event"]["kind"]=="complete"))?;
         runtime.barrier()?;
-        assert!(!tools.speech_policy.speech_held(capture::host_now_ns()), "the aborted turn's completion cleared User's address");
+        assert!(tools.speech_policy.addressed_now(), "the aborted turn's completion cleared User's address");
         drop(runtime);
         Ok(())
     }
@@ -1293,12 +1327,13 @@ fn two_question_items()->Vec<agent::actions::AskItem> {
     let opt=|label:&str|AskOption{label:label.into(),description:None,grant:None};
     vec![
         AskItem::one("Which voice?",&["Warm","Bright"]),
-        AskItem{id:"q2".into(),header:Some("Tones".into()),question:"Which tones?".into(),multi_select:true,allow_other:true,options:vec![opt("Soft"),opt("Loud")]},
+        AskItem{context:None,id:"q2".into(),header:Some("Tones".into()),question:"Which tones?".into(),multi_select:true,allow_other:true,options:vec![opt("Soft"),opt("Loud")]},
     ]
 }
 
 /// Answers from the island for both questions go to the agent once, each keyed by its question (24 Oct).
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
 fn a_two_question_card_commits_once_with_each_answer_keyed_by_its_question()->Result<()> {
     let (_d,data,session,tools,_runtime)=setup()?; tools.notice_actions_available.store(true,Ordering::Release);
     let p=tools.agent_enabled.permit()?; let actions=tools.mcp_actions.actions.as_ref().unwrap();
@@ -1322,6 +1357,7 @@ fn a_two_question_card_commits_once_with_each_answer_keyed_by_its_question()->Re
 
 /// Approval grants (4 Nov evening): a click on a granting option writes the grant only when the island marks the pick as
 /// the user's own pointer (`by_hand`); the same answer from a key, an accessibility press or a posted event writes none.
+#[cfg_attr(feature = "public", ignore = "personal edition: bug notes and approval grants are off in public")]
 #[test]
 fn a_grant_is_written_only_for_a_pick_by_hand()->Result<()> {
     let (_d,data,_session,tools,_runtime)=setup()?; tools.notice_actions_available.store(true,Ordering::Release);
@@ -1347,6 +1383,7 @@ fn a_grant_is_written_only_for_a_pick_by_hand()->Result<()> {
 
 /// Bug note 2026-11-04T23-01-22: a keychain grant on a card reaches the hook through the same signed writer, only for
 /// his own click, and covers exactly the one new file.
+#[cfg_attr(feature = "public", ignore = "personal edition: bug notes and approval grants are off in public")]
 #[test]
 fn a_keychain_grant_is_written_signed_for_a_pick_by_hand()->Result<()> {
     let (_d,data,_session,tools,_runtime)=setup()?; tools.notice_actions_available.store(true,Ordering::Release);
@@ -1373,6 +1410,7 @@ fn a_keychain_grant_is_written_signed_for_a_pick_by_hand()->Result<()> {
 /// A spoken choice answers the first open question; the card waits for the rest, then completes with the last one
 /// (24 Oct, "B", then "both"). Talk that is not a choice closes a card as before.
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
 fn spoken_choices_fill_a_card_one_question_at_a_time_and_talk_leaves_it_open()->Result<()> {
     let (_d,data,session,tools,runtime)=setup()?; tools.notice_actions_available.store(true,Ordering::Release);
     let p=tools.agent_enabled.permit()?; let actions=tools.mcp_actions.actions.as_ref().unwrap();
@@ -1414,6 +1452,7 @@ fn wait_state(actions:&agent::actions::Actions,id:&str,want:&str)->Result<()> {
 /// A pick made by voice and kept on a card the agent did not answer: a non-choice is talk and leaves the card open with
 /// the pick kept (R2; 25 Oct).
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
 fn a_partial_pick_survives_talk_and_the_card_stays_open()->Result<()> {
     let (_d,_data,session,tools,runtime)=setup()?; tools.notice_actions_available.store(true,Ordering::Release);
     let p=tools.agent_enabled.permit()?; let actions=tools.mcp_actions.actions.as_ref().unwrap();
@@ -1497,7 +1536,7 @@ fn say_together_for_heimdall(tools:&Arc<Tools>,runtime:&AgentRuntime,n:u64,texts
 fn three_options(multi:bool)->Vec<agent::actions::AskItem> {
     use agent::actions::{AskItem,AskOption};
     let opt=|label:&str|AskOption{label:label.into(),description:None,grant:None};
-    vec![AskItem{id:"q1".into(),header:None,question:"Which?".into(),multi_select:multi,allow_other:true,options:vec![opt("Alpha"),opt("Beta"),opt("Gamma")]}]
+    vec![AskItem{context:None,id:"q1".into(),header:None,question:"Which?".into(),multi_select:multi,allow_other:true,options:vec![opt("Alpha"),opt("Beta"),opt("Gamma")]}]
 }
 
 /// Two choices said in one wake on a single select: the last one is the pick, the earlier one is dropped (R9).
@@ -1580,6 +1619,7 @@ fn agent_notices(tools:&Tools)->Vec<String>{
 }
 fn compact_requests(rows:&[heimdall_archive::Record])->usize{rows.iter().filter(|r|r.kind=="agent_transport_reply"&&r.payload["wire"]["type"]=="mock_control"&&r.payload["wire"]["command"]=="compact").count()}
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
 fn a_compaction_refused_for_credit_is_summarised_on_the_background_model_without_a_notice() -> Result<()> {
     let (_d,data,session,tools,runtime)=fallback_setup(&[("context-tokens","440000"),("compaction-source-tokens","50000")],json!({"openai/gpt-6-luna":{"summary":"Luna summary"}}))?;
     journal_until(&session,"the fallback never compacted",|r|r.iter().any(|e|e.kind=="agent_compaction"&&e.payload["state"]=="fallback"))?;
@@ -1597,6 +1637,7 @@ fn a_compaction_refused_for_credit_is_summarised_on_the_background_model_without
 /// The same failure with every option failing too (Luna's limit spent, Sol's sign-in gone): the history is as it was,
 /// and the island says so once.
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
 fn a_compaction_every_model_refuses_leaves_the_history_intact_with_one_notice() -> Result<()> {
     // 95,000 tokens: past the fixture budget's idle mark (87,040), inside its 102,400 tokens, so nothing is cut.
     let (_d,data,session,tools,runtime)=fallback_setup(&[("context-tokens","95000"),("compaction-source-tokens","80000")],
@@ -1614,6 +1655,7 @@ fn a_compaction_every_model_refuses_leaves_the_history_intact_with_one_notice() 
 /// Review 28 Oct: Luna's summary was made, but the history changed before Pi could write it (the extension cancels):
 /// nothing is written, and the island says once that it was not compacted.
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
 fn a_summary_pi_cancels_leaves_the_history_intact_with_one_notice() -> Result<()> {
     let (_d,data,session,tools,runtime)=fallback_setup(&[("context-tokens","95000"),("compaction-source-tokens","50000"),("supply-cancels","")],json!({"openai/gpt-6-luna":{"summary":"Luna summary"}}))?;
     journal_until(&session,"the cancel was never seen",|r|r.iter().any(|e|e.kind=="agent_compaction"&&e.payload["state"]=="fallback_failed"))?;
@@ -1627,6 +1669,7 @@ fn a_summary_pi_cancels_leaves_the_history_intact_with_one_notice() -> Result<()
 /// a history past the agent's budget that no model's window holds is cut to the newest whole turns
 /// (80% of the budget) without a summary, with one notice; the entries stay in the session file.
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
 fn a_history_no_model_can_summarise_is_cut_to_the_newest_turns_with_one_notice() -> Result<()> {
     let (_d,data,session,tools,runtime)=fallback_setup(&[("context-tokens","440000"),("compaction-source-tokens","600000")],json!({}))?;
     journal_until(&session,"the history was never cut",|r|r.iter().any(|e|e.kind=="agent_compaction"&&e.payload["state"]=="cut"))?;
@@ -1642,6 +1685,7 @@ fn a_history_no_model_can_summarise_is_cut_to_the_newest_turns_with_one_notice()
     /// F6 (10 Nov): a voice wake through the real supervisor and Pi joins its turn's end to its latency record (the
     /// live lines' missing turns were relay mode's, latency.rs).
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
     fn a_voice_wakes_latency_record_gets_its_pi_turns_end() -> Result<()> {
         let (_d,_data,session,tools,runtime)=setup()?;
         let (start,text)=(capture::host_now_ns(),"what is on my calendar");
@@ -1657,3 +1701,46 @@ fn a_history_no_model_can_summarise_is_cut_to_the_newest_turns_with_one_notice()
         assert!(r.mark(crate::latency::Stage::Deliver).is_some()&&r.mark(crate::latency::Stage::Done).is_some(),"the Pi turn's end joins its request: {r:?}");
         drop(runtime);Ok(())
     }
+
+/// Bug note 2026-11-17T12-10-53 ("There should be more than four"): a reviewed batch of 40 cache folders is one card
+/// and one click. The card gets the count and size, the folder once and the names; his click grants exactly the 40
+/// paths, never the folder or a 41st.
+#[cfg_attr(feature = "public", ignore = "personal edition: bug notes and approval grants are off in public")]
+#[test]
+fn a_batch_of_forty_is_one_card_and_one_click()->Result<()> {
+    let (_d,data,_session,tools,_runtime)=setup()?; tools.notice_actions_available.store(true,Ordering::Release);
+    let p=tools.agent_enabled.permit()?; let actions=tools.mcp_actions.actions.as_ref().unwrap();
+    let folder="~/heimdall-grant-test/hub";
+    let names:Vec<String>=(0..41).map(|k| format!("models--mlx-community--Qwen3-Coder-30B-A3B-Instruct-{k}bit")).collect();
+    let card=|| agent::actions::parse_ask(&serde_json::json!({"questions":[{"question":"Delete these 40 cached models?","options":[
+        {"label":"Delete all 40","grant":{"folder":folder,"delete":names[..40]}},"Keep them"]}]})).unwrap();
+    let items=crate::mcp_actions::grant_items(card()[0].options[0].grant.as_ref());
+    assert_eq!(items,vec![ui::agent_notice::GrantItem::Size{count:40,bytes:0,complete:true},ui::agent_notice::GrantItem::Batch{folder:folder.into(),names:names[..40].to_vec()}],"the card draws the folder once");
+    let pick=vec![ui::agent_notice::QuestionAnswer{question_id:"q1".into(),labels:vec!["Delete all 40".into()],other:None}];
+    let id=actions.ask("batch-click",&card(),&p)?;
+    tools.answer_question(&id,&pick,&pick)?;
+    let home=std::env::var("HOME").unwrap();
+    let ledger=heimdall_emergency::grants::Ledger::load(&data,"rm",agent::now_ms());
+    let scope=|rest:&str| heimdall_emergency::grants::Scope::Delete(PathBuf::from(format!("{home}/heimdall-grant-test/hub{rest}")));
+    for n in &names[..40] { assert!(ledger.covers(&scope(&format!("/{n}"))),"{n}"); }
+    assert!(!ledger.covers(&scope(&format!("/{}",names[40]))),"the 41st was never on the card");
+    assert!(!ledger.covers(&scope("")),"never the folder itself");
+    Ok(())
+}
+
+/// What the card says a batch frees: blocks on disk, a hard-linked file once, a symlink as itself (a Hugging Face
+/// snapshot's links to its blobs are not counted twice), and "at least" when the time runs out.
+#[test]
+fn a_batch_size_counts_each_file_once_and_follows_no_link()->Result<()> {
+    let d=tempfile::tempdir()?;
+    let repo=d.path().join("models--a"); std::fs::create_dir_all(repo.join("blobs"))?; std::fs::create_dir_all(repo.join("snapshots/1"))?;
+    std::fs::write(repo.join("blobs/x"),vec![7u8;1_000_000])?;
+    std::os::unix::fs::symlink(repo.join("blobs/x"),repo.join("snapshots/1/model.safetensors"))?;
+    std::fs::hard_link(repo.join("blobs/x"),repo.join("blobs/y"))?;
+    let (bytes,done)=crate::mcp_actions::size_on_disk(&[repo.clone()],std::time::Duration::from_secs(5));
+    assert!(done);
+    assert!((1_000_000..1_200_000).contains(&bytes),"one megabyte and its folders: {bytes}");
+    let (_,done)=crate::mcp_actions::size_on_disk(&[repo],std::time::Duration::ZERO);
+    assert!(!done,"out of time: at least");
+    Ok(())
+}

@@ -66,10 +66,26 @@ impl Harness for Unavailable {
     async fn next(&mut self) -> Result<Option<Event>> { std::future::pending().await }
     async fn shutdown(&mut self) -> Result<()> { Ok(()) }
 }
+// ---- t3native ----
+/// Heimdall T3's agent (docs/editions.md): no process on this Mac. Every turn is held and relayed to the T3 relay thread
+/// (`emergency`, relay mode always chosen); context lines go into Heimdall's own record (`crate::record`). A send that
+/// reaches it means no relay holds the turns yet: it waits like an agent that is not ready.
+pub(super) struct RelayOnly;
+#[async_trait]
+impl Harness for RelayOnly {
+    fn observation_append(&self) -> bool { false }
+    async fn send(&mut self, _: Value) -> Result<()> { Err(agent::harness::EngineUnavailable.into()) }
+    async fn next(&mut self) -> Result<Option<Event>> { std::future::pending().await }
+    async fn shutdown(&mut self) -> Result<()> { Ok(()) }
+    async fn append_context(&mut self, text: &str) -> Result<()> { crate::record::append(text) }
+}
+// ---- end t3native ----
 pub(super) enum Adapter {
     Unavailable(Unavailable),
     Dry(LoggedDry),
     Pi(Pi),
+    /// ---- t3native ---- Heimdall T3: the relay is the agent.
+    Relay(RelayOnly),
 }
 #[async_trait]
 impl Harness for Adapter {
@@ -82,6 +98,7 @@ impl Harness for Adapter {
             Self::Unavailable(h) => h.observation_append(),
             Self::Dry(h) => h.observation_append(),
             Self::Pi(h) => h.observation_append(),
+            Self::Relay(h) => h.observation_append(),
         }
     }
     async fn send(&mut self, v: Value) -> Result<()> {
@@ -89,6 +106,7 @@ impl Harness for Adapter {
             Self::Unavailable(h) => h.send(v).await,
             Self::Dry(h) => h.send(v).await,
             Self::Pi(h) => h.send(v).await,
+            Self::Relay(h) => h.send(v).await,
         }
     }
     async fn send_with_permit(&mut self, v: Value, permit: agent::delivery::DeliveryPermit) -> Result<()> {
@@ -96,6 +114,7 @@ impl Harness for Adapter {
             Self::Pi(h) => h.send_with_permit(v, permit).await,
             Self::Unavailable(h) => permit.run(h.send(v)).await,
             Self::Dry(h) => permit.run(h.send(v)).await,
+            Self::Relay(h) => permit.run(h.send(v)).await,
         }
     }
     async fn next(&mut self) -> Result<Option<Event>> {
@@ -103,6 +122,7 @@ impl Harness for Adapter {
             Self::Unavailable(h) => h.next().await,
             Self::Dry(h) => h.next().await,
             Self::Pi(h) => h.next().await,
+            Self::Relay(h) => h.next().await,
         }
     }
     async fn shutdown(&mut self) -> Result<()> {
@@ -110,6 +130,7 @@ impl Harness for Adapter {
             Self::Unavailable(h) => h.shutdown().await,
             Self::Dry(h) => h.shutdown().await,
             Self::Pi(h) => h.shutdown().await,
+            Self::Relay(h) => h.shutdown().await,
         }
     }
     fn turn_active(&self) -> bool { matches!(self, Self::Pi(pi) if pi.active()) }
@@ -118,6 +139,7 @@ impl Harness for Adapter {
             Self::Pi(h) => Harness::append_context(h, text).await,
             Self::Unavailable(h) => h.append_context(text).await,
             Self::Dry(h) => h.append_context(text).await,
+            Self::Relay(h) => h.append_context(text).await,
         }
     }
     async fn context_tokens(&mut self) -> Result<Option<(Option<u64>, u64)>> {
@@ -155,6 +177,7 @@ impl RecordedAdapter {
             Adapter::Unavailable(_) => "agent:offline",
             Adapter::Dry(_) => "agent:dry",
             Adapter::Pi(_) => "agent:pi",
+            Adapter::Relay(_) => "agent:relay",
         }
     }
     pub(super) fn record_event(&mut self, e: &Event) -> Result<()> {
@@ -220,7 +243,11 @@ impl RecordedAdapter {
                     let mime = part["source"]["media_type"]
                         .as_str()
                         .context("image MIME")?;
-                    let id = self.journal.image(&bytes, mime)?;
+                    // An image handed to the agent from outside (a drop, a phone upload, a typed attachment, a
+                    // "look at this" screenshot) gets OCR now and a caption in the night batch, so it can be found by
+                    // its words (bug note 2026-11-26T02-52-21, `heimdall_archive::image_text`).
+                    let id = self.journal.incoming_image(&bytes, mime, "sent")?;
+                    crate::image_text::ocr_soon(self.journal.root());
                     part["source"].as_object_mut().unwrap().remove("data");
                     part["source"]["archive_image_id"] = json!(id);
                 }

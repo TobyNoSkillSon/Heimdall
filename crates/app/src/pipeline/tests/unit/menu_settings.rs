@@ -98,6 +98,7 @@
     // [menu lane] The built-in engine's context slider and Background Tasks ▸ Model: kept per engine model / in the
     // file, sent back to the menu, invalid choices refused, and every background job reads the one model.
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "the engine, provider and API-key settings Heimdall T3 removes or pins (Settings::t3native_normalize, settings_tool::T3_NOT_HERE)")]
     // Starts from the personal edition's pre-selected model and pre-added rows; the public edition starts blank
     // (edition_blank_start_is_public_only).
     #[cfg(not(feature = "public"))]
@@ -172,6 +173,7 @@
     // Background Tasks ▸ a task's own Model: the island agent's default, a pick, back to the
     // shared model; saved, shown, published; a relaunch publishes it; the shared model stays his.
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "the engine, provider and API-key settings Heimdall T3 removes or pins (Settings::t3native_normalize, settings_tool::T3_NOT_HERE)")]
     fn a_tasks_own_model_persists_and_reaches_the_menu_and_its_endpoint() {
         let (_temp,mut a)=app();
         let islands=ui::BackgroundTask::Islands;
@@ -382,6 +384,27 @@
         a.action(ui::UiAction::SelectRelayAccount(Some("claudeAgent".into()))).unwrap();
         assert!(a.settings.agent_relay && a.settings.agent_relay_account.as_deref()==Some("claudeAgent"));
     }
+    // ---- t3native ----
+    /// Review F29: in Heimdall T3, Automatic after a Codex or Grok model drops that model (Automatic starts with Claude,
+    /// which does not offer it), so a restart never names a model the relay does not run; a Claude model stays.
+    #[test]
+    #[cfg(feature = "relay-only")]
+    fn heimdall_t3_back_to_automatic_drops_a_model_claude_does_not_offer() {
+        let (_temp,mut a)=app();
+        a.tools.relay_catalog.take(&serde_json::json!({"providers":[
+            {"providerInstanceId":"claudeAgent","driverKind":"claudeAgent","displayName":"Claude","models":[{"id":"claude-opus-5-5","label":"Claude Opus 5.5"}],"constraints":[]},
+            {"providerInstanceId":"codex","driverKind":"codex","displayName":"Codex","models":[{"id":"gpt-6.2-sol"}],"constraints":[]}
+        ]}), |_| {});
+        assert!(crate::pipeline::actions::automatic_runs(&a.tools.relay_catalog, "claude-opus-5-5") && !crate::pipeline::actions::automatic_runs(&a.tools.relay_catalog, "gpt-6.2-sol"));
+        a.action(ui::UiAction::SelectRelayModel("gpt-6.2-sol".into())).unwrap();
+        assert_eq!((a.settings.agent_relay_account.as_deref(), a.settings.agent_relay_model.as_deref()), (Some("codex"), Some("gpt-6.2-sol")));
+        a.action(ui::UiAction::SelectRelayAccount(None)).unwrap();
+        assert_eq!((a.settings.agent_relay_account.as_deref(), a.settings.agent_relay_model.as_deref()), (None, None), "Automatic runs Claude's first model");
+        a.action(ui::UiAction::SelectRelayModel("claude-opus-5-5".into())).unwrap();
+        a.action(ui::UiAction::SelectRelayAccount(Some("claudeAgent".into()))).unwrap();
+        a.action(ui::UiAction::SelectRelayAccount(None)).unwrap();
+        assert_eq!(a.settings.agent_relay_model.as_deref(), Some("claude-opus-5-5"), "a Claude model stays");
+    }
     /// "Stay on …" after a failure (30 Oct 06:34): relay mode, account and model land in one settings change, and the
     /// same choice again applies nothing (the relay is not restarted twice). A non-Claude account keeps the menu's model.
     #[test]
@@ -415,7 +438,9 @@
         let p=agent::provider::provider(OPENCODE_GO).unwrap();let _key=crate::api_providers::OPENCODE_KEY.lock().unwrap_or_else(|e| e.into_inner());
         if std::env::var_os(p.key_env).is_some() { return; }
         let (_temp,mut a)=app();
-        let mut next=a.settings.clone();next.agent_model=AgentModel::Unchosen;next.api_models=vec![];next.agent_relay=false;a.apply_menu_settings(next).unwrap();
+        // The public edition's blank start: no agent model and no background model.
+        let mut next=a.settings.clone();next.agent_model=AgentModel::Unchosen;next.api_models=vec![];next.agent_relay=false;
+        next.background_model=crate::background_model::BackgroundModel{provider:String::new(),id:String::new()};a.apply_menu_settings(next).unwrap();
         let offer=ui::UiAction::AddProviderDefault{provider:OPENCODE_GO.into()};
         agent::provider::save_key(p,"sk-lab-fake-0123456789abcdefghij",None).unwrap();
         // The catalog has not loaded yet: nothing is added, nothing chosen (the hub sends the offer again on its load).
@@ -428,12 +453,34 @@
         a.action(offer.clone()).unwrap();
         assert_eq!(a.settings.agent_model,AgentModel::Api{provider:OPENCODE_GO.into(),id:HAIKU.into()});
         assert_eq!(a.settings.api_models,[ApiModel::haiku()]);
+        // Morgan item 6 (3 Dec): the API chosen at first run runs the background jobs too, not "No model".
+        assert_eq!(a.settings.background_model.ui(),(OPENCODE_GO.to_string(),HAIKU.to_string()));
+        assert_eq!(crate::background_model::current().ui(),(OPENCODE_GO.to_string(),HAIKU.to_string()), "published: every job's next pass reads it");
         // Chosen now: another offer (a second sign-in, the catalog's resend) changes nothing; the relay tile adds the
         // relay without making it the agent.
         a.action(offer).unwrap();
         a.action(ui::UiAction::ClaudeViaT3).unwrap();
         assert!(a.settings.relay_added && !a.settings.agent_relay && a.settings.agent_model.api()==Some((OPENCODE_GO,HAIKU)));
         agent::provider::forget_key(p).unwrap();
+    }
+    /// Morgan item 6 (3 Dec): only a background model still unchosen follows the agent's API pick; one chosen stays,
+    /// and the relay (no API) gives it nothing.
+    #[test]
+    fn a_chosen_background_model_never_follows_the_agent() {
+        use crate::background_model::{follow_agent, BackgroundModel};
+        use agent::provider::{AgentModel, ANTHROPIC, HAIKU, OPENCODE_GO};
+        let mut s=crate::settings::Settings{agent_model:AgentModel::Api{provider:OPENCODE_GO.into(),id:HAIKU.into()},..Default::default()};
+        s.background_model=BackgroundModel{provider:ANTHROPIC.into(),id:"claude-haiku-5-5".into()};
+        assert!(!follow_agent(&mut s));
+        assert_eq!(s.background_model.provider,ANTHROPIC);
+        s.background_model=BackgroundModel{provider:String::new(),id:String::new()};
+        s.agent_relay=true;
+        assert!(!follow_agent(&mut s) && s.background_model.is_none(), "the relay is not an API model");
+        s.agent_relay=false;s.agent_model=AgentModel::Local;
+        assert!(!follow_agent(&mut s) && s.background_model.is_none(), "API means API: a local agent leaves it to User");
+        s.agent_model=AgentModel::Api{provider:OPENCODE_GO.into(),id:HAIKU.into()};
+        assert!(follow_agent(&mut s));
+        assert_eq!(s.background_model.ui(),(OPENCODE_GO.to_string(),HAIKU.to_string()));
     }
     /// The Claude Code tile on a blank start: the relay is added and is the agent. A provider connected afterwards only
     /// adds its row (the relay is the agent).
@@ -473,6 +520,7 @@
     /// subscription" adds the relay as a provider (kept across launches) and never makes it the agent; Remove puts it
     /// back, refused while it is the agent; picking it in the picker adds it too.
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "the engine, provider and API-key settings Heimdall T3 removes or pins (Settings::t3native_normalize, settings_tool::T3_NOT_HERE)")]
     fn the_claude_subscription_provider_row_adds_the_relay_without_switching() {
         let (temp,mut a)=app();
         // The public edition starts with nothing chosen, where the tile makes the relay the agent (tested below).
@@ -569,12 +617,21 @@
     #[test]
     fn settings_json_never_turns_control_apps_on() {
         let (_temp, mut a) = app();
+        // Pointer clicks are on by default now (permission-gates audit, 19 Nov); this test is about the file turning
+        // them on, so it starts from them off.
+        assert_eq!(a.settings.computer_clicks, crate::settings::DEFAULT_COMPUTER_CLICKS, "on by default; off in public (alpha.2's)");
+        let mut start = a.settings.clone();
+        start.computer_clicks = false;
+        a.apply_settings(start).unwrap();
+        assert!(!a.settings.computer_clicks, "the file turns them off");
         let mut edited = a.settings.clone();
         edited.computer_control = true;
         edited.computer_clicks = true;
         a.apply_settings(edited).unwrap();
         assert!(!a.settings.computer_control && !a.settings.computer_clicks, "a file edit kept both off");
-        assert!(!heimdall_computer::gate::enabled() && !heimdall_computer::gate::clicks(), "the tool's gate stays off");
+        // Only Control Apps is checked on the process-wide gate: clicks are on by default now, and other tests applying
+        // default settings in parallel set that switch (review 19 Nov).
+        assert!(!heimdall_computer::gate::enabled(), "the tool's gate stays off");
         // The user's click on Control Apps turns it on.
         a.action(ui::UiAction::SetComputerControl(true)).unwrap();
         assert!(a.settings.computer_control);
@@ -588,3 +645,59 @@
         a.apply_settings(off).unwrap();
         assert!(!a.settings.computer_control, "the file turns it off");
     }
+
+    /// Review 20 Nov (S3): Seeing going off puts every work-screen window back; turning it on does not.
+    #[test]
+    fn seeing_off_releases_the_work_screen() {
+        let (_temp, mut a) = app();
+        a.set_seeing(true).unwrap();
+        let before = heimdall_computer::workscreen::releases();
+        a.set_seeing(true).unwrap();
+        assert_eq!(heimdall_computer::workscreen::releases(), before, "staying on releases nothing");
+        a.set_seeing(false).unwrap();
+        assert_eq!(heimdall_computer::workscreen::releases(), before + 1, "off releases every window");
+        a.set_seeing(false).unwrap();
+        assert_eq!(heimdall_computer::workscreen::releases(), before + 1, "already off");
+    }
+
+    /// Review 19 Nov (S2): the menu remembers who switched Control Apps off. The user's own click off is marked (and kept in
+    /// settings.json); the agent's off is not; any on clears the mark.
+    #[test]
+    fn control_apps_remembers_whether_owner_switched_it_off() {
+        let (_temp, mut a) = app();
+        a.action(ui::UiAction::SetComputerControl(true)).unwrap();
+        a.action(ui::UiAction::SetComputerControl(false)).unwrap();
+        assert!(!a.settings.computer_control && a.settings.computer_control_off_by_user, "his click off is his");
+        let saved = serde_json::to_value(&a.settings).unwrap();
+        assert_eq!(saved["computer_control_off_by_user"], true, "kept across restarts");
+        a.action(ui::UiAction::SetComputerControl(true)).unwrap();
+        assert!(a.settings.computer_control && !a.settings.computer_control_off_by_user, "his click on clears it");
+        crate::settings_tool::mark_agent_control();
+        a.action(ui::UiAction::SetComputerControl(false)).unwrap();
+        assert!(!a.settings.computer_control && !a.settings.computer_control_off_by_user, "the agent's own off is not his");
+        assert!(serde_json::to_value(&a.settings).unwrap().get("computer_control_off_by_user").is_none(), "written only when true");
+    }
+
+    // ---- night1130 accounts-routing ----
+    /// Bug note 2026-11-30T07-13-55 and All Background Tasks off stops every job (each keeps its own
+    /// switch), and the allowed accounts reach every account choice; both are saved and shown in the menu.
+    #[test]
+    fn all_background_tasks_and_the_allowed_accounts_reach_the_jobs_and_the_choices() {
+        agent::accounts::isolate_this_thread();
+        let (_temp,mut a)=app();
+        a.action(ui::UiAction::SetBackgroundAll(false)).unwrap();
+        assert!(a.settings.background_all_off && a.ui_settings_value().background_all_off);
+        assert!(ui::BackgroundTask::ALL.iter().all(|t| !crate::background_model::enabled(*t)),"every job off");
+        assert!(a.settings.background_off.is_empty(),"each job's own switch untouched");
+        a.action(ui::UiAction::SetBackgroundAll(true)).unwrap();
+        assert!(ui::BackgroundTask::ALL.iter().all(|t| crate::background_model::enabled(*t)));
+        a.action(ui::UiAction::SetAllowedAccounts(vec!["claudeAgent".into()," ".into()])).unwrap();
+        assert_eq!(a.ui_settings_value().allowed_accounts,["claudeAgent"]);
+        assert!(agent::accounts::allowed("claudeAgent") && !agent::accounts::allowed("claudeAgent_2"),"enforced where accounts are chosen");
+        let path=a.data.join("night1130-settings.json");
+        a.settings.save(&path).unwrap();
+        assert_eq!(crate::settings::Settings::load(&path).unwrap().allowed_accounts,["claudeAgent"]);
+        a.action(ui::UiAction::SetAllowedAccounts(vec![])).unwrap();
+        assert!(agent::accounts::allowed("claudeAgent_2"),"empty: every account");
+    }
+    // ---- end night1130 accounts-routing ----

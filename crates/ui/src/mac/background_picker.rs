@@ -46,8 +46,12 @@ impl Access {
 /// One provider row and the models it opens to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Provider {
-    /// The provider id a choice carries (`LOCAL_ENGINE`, "anthropic", "t3:claudeAgent_2").
+    /// The row's own id (`LOCAL_ENGINE`, "anthropic", "t3:claudeAgent_2"; a Custom group's
+    /// "t3:opencode#custom"): what its disclosure's open state is kept by.
     pub id: String,
+    /// The provider id its models' choices carry: the row's id, except a Custom group's, which runs through its OpenCode
+    /// instance ("t3:opencode").
+    pub route: String,
     /// "Anthropic API", "Claude Code subscription", "Local Splash Engine".
     pub title: String,
     /// In grey after the title: which T3 instance ("Claude code 2"), or "this Mac" for the own engine.
@@ -86,13 +90,31 @@ const THINKING: &str = "Thinking";
 /// A T3 instance's provider title, mark and grey suffix by its driver: Claude Code or Codex subscription, then the
 /// instance's own name ("Claude code 2"), or "T3 Code" when the title already says it ("Codex").
 fn t3_title(i: &T3Instance) -> (String, String, String) {
+    // ---- t3native ---- Heimdall T3 names each instance as T3 does ("Claude code 2"), as Agent and Model's accounts.
+    if crate::RELAY_ONLY {
+        return (i.name.clone(), driver_mark(&i.driver).into(), String::new());
+    }
     let (title, icon) = match i.driver.as_str() {
         "claudeAgent" => (provider_title("claude", "Claude Code", true), "anthropic"),
         "codex" => (provider_title("openai", "Codex", true), "codex"),
-        _ => (provider_title("", &i.name, true), "network"),
+        other => (provider_title("", &i.name, true), driver_mark(other)),
     };
     let via = if title.to_lowercase().contains(&i.name.to_lowercase()) { "T3 Code".to_string() } else { i.name.clone() };
     (title, icon.into(), via)
+}
+
+/// A T3 driver's mark (`menu::provider_image`'s name): each harness's own logo ("there is no logo
+/// for Grok and there is no logo for Gemini"); a harness without one gets the generic network symbol.
+pub(crate) fn driver_mark(driver: &str) -> &'static str {
+    match driver.to_ascii_lowercase().as_str() {
+        "claudeagent" | "claude" => "anthropic",
+        "codex" => "codex",
+        "grok" => "grok",
+        "antigravity" => "antigravity",
+        "gemini" => "gemini",
+        "opencode" => "opencode",
+        _ => "network",
+    }
 }
 
 /// A provider's own problem inside its own row ("OpenCode Go: access rejected" → "access rejected").
@@ -110,10 +132,12 @@ fn normal(provider: &str) -> String {
 /// Haiku 5.5 (the default, for credits without a plan); a provider the choice names stays listed while it is gone
 /// (its reason says so). A connected provider without a model is left out (Add Model… adds one).
 pub(crate) fn providers(api: &ApiProviders, engine: &EngineStatus, t3: &[T3Instance], selected: &(String, String)) -> Vec<Provider> {
+    // ---- t3native ---- Heimdall T3: T3's instances only (no engine, no subscriptions or API keys of its own).
+    if crate::RELAY_ONLY { return t3_providers(t3, selected); }
     let chosen = (normal(&selected.0), selected.1.clone());
     let mut out = vec![];
     if let Some(m) = engine.models.iter().find(|m| m.id == engine.model_id).or(engine.models.first()) {
-        out.push(Provider { id: LOCAL_ENGINE.into(), title: LOCAL_ENGINE_TITLE.into(), via: None, icon: "local".into(), access: Access::ThisMac, reason: None,
+        out.push(Provider { id: LOCAL_ENGINE.into(), route: LOCAL_ENGINE.into(), title: LOCAL_ENGINE_TITLE.into(), via: None, icon: "local".into(), access: Access::ThisMac, reason: None,
             models: vec![Model { id: engine.model_id.clone(), name: EngineStatus::model_title(m), levels: LOCAL_THINKING.map(String::from).to_vec(), default_level: None, reason: None }] });
     }
     let api_row = |p: &ApiProviderRow| -> Option<Provider> {
@@ -140,32 +164,60 @@ pub(crate) fn providers(api: &ApiProviders, engine: &EngineStatus, t3: &[T3Insta
             ProviderAuth::Problem(problem) => Some(without_name(problem, &p.name)),
         };
         let access = match p.group { ProviderGroup::OnThisMac => Access::ThisMac, ProviderGroup::Subscription => Access::Subscription, ProviderGroup::ApiKey => Access::Api };
-        Some(Provider { id: p.id.clone(), title: p.title(), via: (access == Access::ThisMac).then(|| Access::ThisMac.label().to_string()),
+        Some(Provider { id: p.id.clone(), route: p.id.clone(), title: p.title(), via: (access == Access::ThisMac).then(|| Access::ThisMac.label().to_string()),
             icon: p.icon.clone(), access, reason, models })
     };
     let group = |g: ProviderGroup| api.providers.iter().filter(move |p| p.group == g);
     out.extend(group(ProviderGroup::OnThisMac).filter_map(api_row));
-    for i in t3 {
-        let (title, icon, via) = t3_title(i);
-        let models = i.models.iter().map(|m| Model { id: m.id.clone(), name: m.name.clone(), levels: m.efforts.clone(), default_level: m.default_effort.clone(), reason: None }).collect();
-        out.push(Provider { id: format!("{T3_PROVIDER_PREFIX}{}", i.instance), title, via: Some(via), icon, access: Access::Subscription, reason: None, models });
-    }
-    // A T3 choice whose instance T3 has not listed (T3 Code closed, or its list not here yet): kept, and why.
-    if let Some(instance) = t3_instance(&selected.0).filter(|i| !t3.iter().any(|t| t.instance == *i)) {
-        let known = T3Instance { instance: instance.into(), name: if instance == T3_DEFAULT_INSTANCE { T3_DEFAULT_NAME.into() } else { instance.into() }, driver: "claudeAgent".into(), models: vec![] };
-        let (title, icon, via) = t3_title(&known);
-        out.push(Provider { id: chosen.0.clone(), title, via: Some(via), icon, access: Access::Subscription, reason: Some("T3 Code not running".into()),
-            models: vec![Model { id: chosen.1.clone(), name: chosen.1.clone(), levels: vec![], default_level: None, reason: None }] });
-    }
+    out.extend(t3_providers(t3, selected));
     out.extend(group(ProviderGroup::Subscription).filter_map(api_row));
     out.extend(group(ProviderGroup::ApiKey).filter_map(api_row));
     // The app's hub listed no Anthropic yet: its Haiku still shows, waiting for a key.
     if !out.iter().any(|p| p.id == BACKGROUND_DEFAULT.0) {
-        out.push(Provider { id: BACKGROUND_DEFAULT.0.into(), title: "Anthropic API".into(), via: None, icon: "anthropic".into(), access: Access::Api,
+        out.push(Provider { id: BACKGROUND_DEFAULT.0.into(), route: BACKGROUND_DEFAULT.0.into(), title: "Anthropic API".into(), via: None, icon: "anthropic".into(), access: Access::Api,
             reason: Some("Not connected".into()), models: vec![Model { id: BACKGROUND_DEFAULT.1.into(), name: "Claude Haiku 5.5".into(), levels: vec![], default_level: None, reason: None }] });
     }
     out
 }
+
+/// T3's instances as providers, in T3's order, then each OpenCode instance's Custom endpoint models as their own Custom
+/// group (`is_custom_model`: a generic mark, the names the user typed, routed through that instance), and a T3 choice
+/// whose instance T3 has not listed (T3 Code closed, or its list not here yet): kept, and why.
+fn t3_providers(t3: &[T3Instance], selected: &(String, String)) -> Vec<Provider> {
+    let chosen = (normal(&selected.0), selected.1.clone());
+    let mut out = vec![];
+    let mut custom = vec![];
+    for i in t3 {
+        let (title, icon, via) = t3_title(i);
+        let route = format!("{T3_PROVIDER_PREFIX}{}", i.instance);
+        let model = |m: &T3Model, name: String| Model { id: m.id.clone(), name, levels: m.efforts.clone(), default_level: m.default_effort.clone(), reason: None };
+        let (mine, theirs): (Vec<&T3Model>, Vec<&T3Model>) = i.models.iter().partition(|m| !is_custom_model(&i.driver, &m.id));
+        if !theirs.is_empty() {
+            let models = theirs.iter().map(|&m| model(m, custom_model_name(&m.id, &m.name))).collect();
+            custom.push(Provider { id: custom_row_id(&route), route: route.clone(), title: CUSTOM_TITLE.into(), via: Some(i.name.clone()), icon: "custom".into(),
+                access: Access::Api, reason: None, models });
+        }
+        // An OpenCode instance that only carries Custom models has no row of its own.
+        if mine.is_empty() && !theirs.is_empty() { continue; }
+        let models = mine.iter().map(|&m| model(m, m.name.clone())).collect();
+        let via = (!via.is_empty()).then_some(via);
+        out.push(Provider { id: route.clone(), route, title, via, icon, access: Access::Subscription, reason: None, models });
+    }
+    // One Custom group says nothing more; two (two OpenCode instances) name the instance each runs through.
+    if custom.len() == 1 { custom[0].via = None; }
+    out.extend(custom);
+    if let Some(instance) = t3_instance(&selected.0).filter(|i| !t3.iter().any(|t| t.instance == *i)) {
+        let known = T3Instance { instance: instance.into(), name: if instance == T3_DEFAULT_INSTANCE { T3_DEFAULT_NAME.into() } else { instance.into() }, driver: "claudeAgent".into(), models: vec![] };
+        let (title, icon, via) = t3_title(&known);
+        let via = (!via.is_empty()).then_some(via);
+        out.push(Provider { id: chosen.0.clone(), route: chosen.0.clone(), title, via, icon, access: Access::Subscription, reason: Some("T3 Code not running".into()),
+            models: vec![Model { id: chosen.1.clone(), name: chosen.1.clone(), levels: vec![], default_level: None, reason: None }] });
+    }
+    out
+}
+
+/// A Custom group's row id beside its OpenCode instance's ("t3:opencode" → "t3:opencode#custom").
+pub(crate) fn custom_row_id(route: &str) -> String { format!("{route}#custom") }
 
 /// "Low", "XHigh", "Ultrathink": a level as the selector and the caption show it.
 pub(crate) fn level_title(level: &str) -> String {
@@ -198,10 +250,17 @@ fn caption_of(api: &ApiProviders, engine: &EngineStatus, t3: &[T3Instance], sett
     let base = match t3_instance(&selected.0) {
         Some(instance) => {
             let i = t3.iter().find(|i| i.instance == instance);
-            let name = i.and_then(|i| i.models.iter().find(|m| m.id == selected.1)).map_or_else(|| selected.1.clone(), |m| m.name.clone());
-            let place = i.map_or_else(|| if instance == T3_DEFAULT_INSTANCE { T3_DEFAULT_NAME.to_string() } else { "Claude Code subscription".to_string() }, |i| i.name.clone());
+            let custom = i.is_some_and(|i| is_custom_model(&i.driver, &selected.1));
+            let name = i.and_then(|i| i.models.iter().find(|m| m.id == selected.1))
+                .map_or_else(|| selected.1.clone(), |m| if custom { custom_model_name(&m.id, &m.name) } else { m.name.clone() });
+            // A Custom endpoint's model is named by its group, not the OpenCode instance it runs through.
+            let place = if custom { CUSTOM_TITLE.to_string() } else {
+                i.map_or_else(|| if instance == T3_DEFAULT_INSTANCE { T3_DEFAULT_NAME.to_string() } else { "Claude Code subscription".to_string() }, |i| i.name.clone())
+            };
             format!("{name} · {place}")
         }
+        // ---- t3native ---- Only T3's instances run background jobs there: anything else is not a choice.
+        None if crate::RELAY_ONLY => return menu::NOT_CHOSEN.to_string(),
         None => menu::background_caption(api, engine, selected),
     };
     match chosen_level(settings, &selected.0, &selected.1) {
@@ -217,7 +276,34 @@ pub(crate) enum Scope {
     #[default]
     Shared,
     Task(BackgroundTask),
+    /// ---- pub1204 picker ---- Agent and Model, the main agent's own picker in Heimdall T3 and the relay-only public
+    /// edition ("the background tasks menu is a lot better than the menu for the main agent"): the
+    /// same providers and rows, every model of every T3 harness; Automatic first, where a task's picker has Use Default
+    /// Model. A pick is the relay's account and model in one change (`UiAction::SelectRelayRoute`), at once, as here.
+    Agent,
 }
+
+/// The agent's choice as a picker row: its account's T3 provider and its model (the account's first while none is
+/// chosen, or the chosen one is not the account's); `None`: Automatic (T3 Code picks the account).
+pub(crate) fn agent_choice(settings: &Settings, t3: &[T3Instance]) -> Option<(String, String)> {
+    let account = settings.agent_relay_account.as_deref()?;
+    let listed = t3.iter().find(|i| i.instance == account);
+    let model = settings.agent_relay_model.clone()
+        .filter(|m| listed.is_none_or(|i| i.models.is_empty() || i.models.iter().any(|x| &x.id == m)))
+        .or_else(|| listed.and_then(|i| i.models.first()).map(|m| m.id.clone()))
+        .unwrap_or_default();
+    Some((format!("{T3_PROVIDER_PREFIX}{account}"), model))
+}
+
+/// The instances the agent can run on: T3's, less any the relay's own list leaves out when it has one (the relay asks
+/// T3 for full access, background calls for less).
+pub(crate) fn agent_instances(t3: &[T3Instance], accounts: &[RelayAccount]) -> Vec<T3Instance> {
+    if accounts.is_empty() { return t3.to_vec(); }
+    t3.iter().filter(|i| accounts.iter().any(|a| a.id == i.instance)).cloned().collect()
+}
+
+/// Agent and Model's first row: the relay on whichever account T3 Code picks.
+pub(crate) const AUTOMATIC: &str = "Automatic";
 
 /// A task's own model (`Settings::task_models`), if it has one.
 pub(crate) fn task_choice(settings: &Settings, task: BackgroundTask) -> Option<(String, String)> {
@@ -225,25 +311,38 @@ pub(crate) fn task_choice(settings: &Settings, task: BackgroundTask) -> Option<(
 }
 
 impl Scope {
-    /// The radios' choice: the shared model; a task's own, or none (its "Use Default Model" row).
-    fn chosen(self, settings: &Settings) -> Option<(String, String)> {
-        match self { Scope::Shared => Some(settings.background_model.clone()), Scope::Task(t) => task_choice(settings, t) }
+    /// The radios' choice: the shared model; a task's own, or none (its "Use Default Model" row); the agent's, or none
+    /// (Automatic).
+    fn chosen(self, settings: &Settings, t3: &[T3Instance]) -> Option<(String, String)> {
+        match self {
+            Scope::Shared => Some(settings.background_model.clone()),
+            Scope::Task(t) => task_choice(settings, t),
+            Scope::Agent => agent_choice(settings, t3),
+        }
+    }
+    /// Whether its picker starts with a row of no choice of its own: Use Default Model, Automatic.
+    fn first_row(self) -> Option<&'static str> {
+        match self { Scope::Shared => None, Scope::Task(_) => Some(SAME_AS_SHARED), Scope::Agent => Some(AUTOMATIC) }
     }
     /// Whether its picker offers T3's instances: Suggestions is a tool loop, which a T3 thread cannot run (
     /// 07:37).
     pub(crate) fn t3(self) -> bool {
-        self != Scope::Task(BackgroundTask::Suggestions)
+        // ---- t3native ---- T3's instances are all Heimdall T3 has: every picker offers them, Suggestions' too (the app
+        // runs it there as two T3 calls with its searches between them, 21 Nov).
+        crate::RELAY_ONLY || self != Scope::Task(BackgroundTask::Suggestions)
     }
+    // ---- pub1204 picker ---- `t3` is the instances the agent can run on (`agent_instances`) for Agent.
     /// The picker's content for this scope: T3's instances only where they can run, and no stand-in row for a T3
     /// choice they cannot.
     fn shape(self, api: &ApiProviders, engine: &EngineStatus, t3: &[T3Instance], settings: &Settings) -> Vec<Provider> {
+        if self == Scope::Agent { return t3_providers(t3, &agent_choice(settings, t3).unwrap_or_default()); }
         let runs = self.runs(settings);
         if self.t3() { return providers(api, engine, t3, &runs); }
         providers(api, engine, &[], &if t3_instance(&runs.0).is_some() { Default::default() } else { runs })
     }
     /// The model the scope runs: a task without its own runs the shared one.
     fn runs(self, settings: &Settings) -> (String, String) {
-        self.chosen(settings).unwrap_or_else(|| settings.background_model.clone())
+        self.chosen(settings, &[]).unwrap_or_else(|| settings.background_model.clone())
     }
 }
 
@@ -346,7 +445,7 @@ pub(crate) fn build(api: &ApiProviders, engine: &EngineStatus, t3: &[T3Instance]
     scope: Scope, target: Option<&AnyObject>, mtm: MainThreadMarker) -> (Retained<NSMenu>, Rows) {
     let sub = NSMenu::new(mtm);
     sub.setAutoenablesItems(false);
-    let chosen = scope.chosen(settings);
+    let chosen = scope.chosen(settings, t3);
     let selected = chosen.clone().unwrap_or_default();
     let shape = scope.shape(api, engine, t3, settings);
     let font = &*menu_font();
@@ -357,12 +456,13 @@ pub(crate) fn build(api: &ApiProviders, engine: &EngineStatus, t3: &[T3Instance]
             + reason_width(&p.reason) + DISCLOSURE_INSET + 16.0)
         .chain(shape.iter().flat_map(|p| p.models.iter().map(move |m| MODEL_TITLE_X + text_width(&m.name, font) + reason_width(&m.reason) + 24.0)))
         .chain(matches!(scope, Scope::Task(_)).then(|| MODEL_X + 20.0 + text_width(&format!("{SAME_AS_SHARED}  {}", quiet(&caption(api, engine, t3, settings))), font) + 24.0))
+        .chain((scope == Scope::Agent).then(|| MODEL_X + 20.0 + text_width(AUTOMATIC, font) + 24.0))
         .fold(menu::MIN_SUBMENU, f64::max).ceil();
-    let choose = match scope { Scope::Shared => sel!(chooseBackgroundModel:), Scope::Task(_) => sel!(chooseTaskModel:) };
+    let choose = match scope { Scope::Shared => sel!(chooseBackgroundModel:), Scope::Task(_) => sel!(chooseTaskModel:), Scope::Agent => sel!(chooseAgentModel:) };
     let mut rows = Rows { scope, ..Default::default() };
-    // A task's picker: first, back to the shared model.
-    if matches!(scope, Scope::Task(_)) {
-        let (line, radio) = menu::control_row(SAME_AS_SHARED, choose, chosen.is_none(), false, width, 0, target, mtm);
+    // A task's picker: first, back to the shared model; the agent's: Automatic.
+    if let Some(first) = scope.first_row() {
+        let (line, radio) = menu::control_row(first, choose, chosen.is_none(), false, width, 0, target, mtm);
         radio.setFrame(rect(12.0, 2.0, width - 24.0, 24.0));
         sub.addItem(&line);
         rows.models.push((radio, String::new(), String::new()));
@@ -378,13 +478,13 @@ pub(crate) fn build(api: &ApiProviders, engine: &EngineStatus, t3: &[T3Instance]
             sub.addItem(&NSMenuItem::sectionHeaderWithTitle(&ns(menu::CLOUD), mtm));
             cloud_header = true;
         }
-        let is_open = open.get(&p.id).copied().unwrap_or(chosen.as_ref().is_some_and(|c| normal(&c.0) == p.id));
+        let is_open = open.get(&p.id).copied().unwrap_or(p.models.iter().any(|m| row_on(&selected, &p.route, &m.id)));
         let (item, disclosure) = provider_item(p, is_open, rows.providers.len() as isize, width, target, mtm);
         sub.addItem(&item);
         let from = rows.models.len();
         for m in &p.models {
             let tag = rows.models.len() as isize;
-            let on = row_on(&selected, &p.id, &m.id);
+            let on = row_on(&selected, &p.route, &m.id);
             let (line, radio) = menu::control_row(&m.name, choose, on, false, width, tag, target, mtm);
             radio.setFrame(rect(MODEL_X, 2.0, width - MODEL_X - 12.0, 24.0));
             let reason = if p.reason.is_some() { None } else { m.reason.as_deref() };
@@ -393,8 +493,9 @@ pub(crate) fn build(api: &ApiProviders, engine: &EngineStatus, t3: &[T3Instance]
             radio.setEnabled(on || (p.reason.is_none() && m.reason.is_none()));
             line.setHidden(!is_open);
             sub.addItem(&line);
-            rows.models.push((radio, p.id.clone(), m.id.clone()));
-            let thinking = thinking_row(m, settings, &p.id, width, tag, target, mtm);
+            rows.models.push((radio, p.route.clone(), m.id.clone()));
+            // The agent's T3 models have no level of their own to pick yet (the relay runs T3's default effort).
+            let thinking = if scope == Scope::Agent { None } else { thinking_row(m, settings, &p.route, width, tag, target, mtm) };
             if let Some(t) = &thinking {
                 t.item.setHidden(!(is_open && on));
                 sub.addItem(&t.item);
@@ -403,10 +504,13 @@ pub(crate) fn build(api: &ApiProviders, engine: &EngineStatus, t3: &[T3Instance]
         }
         rows.providers.push(ProviderRow { id: p.id.clone(), item, disclosure, models: from..rows.models.len() });
     }
-    sub.addItem(&NSMenuItem::separatorItem(mtm));
     // [providers] No Add Provider here (all provider work lives in Agent ▸ Model): this row opens Agent ▸ Model under
     // the menu bar item.
-    sub.addItem(&menu_item(menu::BACKGROUND_ADD_MODEL, Some("plus.circle"), Some(sel!(openAgentModels:)), "", target, mtm));
+    // ---- t3native ---- No Add Model…: T3 Code adds models, not Heimdall T3.
+    if !crate::RELAY_ONLY && scope != Scope::Agent {
+        sub.addItem(&NSMenuItem::separatorItem(mtm));
+        sub.addItem(&menu_item(menu::BACKGROUND_ADD_MODEL, Some("plus.circle"), Some(sel!(openAgentModels:)), "", target, mtm));
+    }
     menu::hide_group_headers(&sub);
     show_menu_images(&sub);
     rows.shape = shape;
@@ -507,13 +611,13 @@ pub(crate) fn sync(state: &mut State) {
             relay(&fresh, &sub);
         }
     } else {
-        sync_rows(&state.background_rows, &state.settings_value);
+        sync_rows(&state.background_rows, &state.settings_value, &state.t3_instances);
     }
     for n in 0..state.task_pickers.len() {
         let scope = state.task_pickers[n].rows.scope;
         let shape = scope.shape(&state.api, &state.engine, &state.t3_instances, &state.settings_value);
         if shape == state.task_pickers[n].rows.shape {
-            sync_rows(&state.task_pickers[n].rows, &state.settings_value);
+            sync_rows(&state.task_pickers[n].rows, &state.settings_value, &state.t3_instances);
             continue;
         }
         let rows = &mut state.task_pickers[n].rows;
@@ -526,9 +630,88 @@ pub(crate) fn sync(state: &mut State) {
         state.task_pickers[n].rows = rows;
         prepend_toggle(state, n);
     }
+    sync_agent(state);
     sync_caption(state);
     sync_task_rows(state);
 }
+
+// ---- pub1204 picker ----
+/// Agent and Model while the menu tracks (Heimdall T3 and the relay-only public edition): new content lays its rows
+/// again in place (`t3native_menu::relay`, what is open staying open); otherwise its radios follow the agent's choice.
+fn sync_agent(state: &mut State) {
+    if !crate::RELAY_ONLY || state.agent_rows.scope != Scope::Agent { return; }
+    let t3 = agent_instances(&state.t3_instances, &state.relay_accounts);
+    let shape = Scope::Agent.shape(&state.api, &state.engine, &t3, &state.settings_value);
+    if shape == state.agent_rows.shape {
+        sync_rows(&state.agent_rows, &state.settings_value, &t3);
+        return;
+    }
+    let rows = &mut state.agent_rows;
+    for p in &rows.providers { rows.open.insert(p.id.clone(), p.disclosure.state() == NSControlStateValueOn); }
+    relay_agent(state);
+}
+
+/// Agent and Model laid again whole in the open submenu (the edition's own `t3native_menu::relay`).
+fn relay_agent(_state: &mut State) {
+    #[cfg(feature = "relay-only")]
+    super::t3native_menu::relay(_state);
+}
+
+/// Agent and Model's rows for the menu (`t3native_menu::agent_menu`): the agent picker's menu, its rows kept in
+/// `state.agent_rows`, the user's open and closed providers kept across rebuilds.
+#[cfg_attr(not(feature = "relay-only"), allow(dead_code))]
+pub(crate) fn agent_menu(state: &mut State, target: Option<&AnyObject>, mtm: MainThreadMarker) -> Retained<NSMenu> {
+    let open = std::mem::take(&mut state.agent_rows.open);
+    let t3 = agent_instances(&state.t3_instances, &state.relay_accounts);
+    let (sub, mut rows) = build(&state.api, &state.engine, &t3, &state.settings_value, &open, Scope::Agent, target, mtm);
+    rows.open = open;
+    state.agent_rows = rows;
+    sub
+}
+
+/// Agent and Model ▸ a model (row `index`, its radio's and item's tag), or Automatic: the relay's account and model in one change
+/// (`SelectRelayRoute`), Automatic's account alone (`SelectRelayAccount(None)`), at once and shown as the agent's
+/// (no Confirm:, no confirm-clicks for reversible, local actions). A row that cannot run is
+/// refused; the choice it already has sends nothing.
+pub(crate) fn agent_chosen(state: &mut State, index: isize) {
+    let row = usize::try_from(index).ok().and_then(|i| state.agent_rows.models.get(i)).cloned();
+    if let Some((radio, provider, id)) = row {
+        let t3 = agent_instances(&state.t3_instances, &state.relay_accounts);
+        let current = agent_choice(&state.settings_value, &t3);
+        let wanted = (!provider.is_empty()).then(|| (provider.clone(), id.clone()));
+        if radio.isEnabled() && current != wanted {
+            for action in agent_actions(wanted.as_ref()) { state.emit(action); }
+            apply_agent_choice(&mut state.settings_value, wanted.as_ref());
+        }
+    }
+    state.refresh_menu();
+}
+
+/// What a pick in Agent and Model sends: a model row its account and model (`SelectRelayRoute`, relay mode on), Automatic
+/// (`None`) the account alone.
+pub(crate) fn agent_actions(wanted: Option<&(String, String)>) -> Vec<UiAction> {
+    match wanted {
+        Some((provider, id)) => match t3_instance(provider) {
+            Some(account) => vec![UiAction::SelectRelayRoute { model: (!id.is_empty()).then(|| id.clone()), account: account.to_owned() }],
+            None => vec![],
+        },
+        None => vec![UiAction::SelectRelayAccount(None)],
+    }
+}
+
+/// The menu's copy of the settings after a pick, as the app will apply it: the agent's account and model (Automatic:
+/// the account goes, the model stays), relay mode on.
+pub(crate) fn apply_agent_choice(settings: &mut Settings, wanted: Option<&(String, String)>) {
+    settings.agent_relay = true;
+    match wanted {
+        Some((provider, id)) => {
+            if let Some(account) = t3_instance(provider) { settings.agent_relay_account = Some(account.to_owned()); }
+            if !id.is_empty() { settings.agent_relay_model = Some(id.clone()); }
+        }
+        None => settings.agent_relay_account = None,
+    }
+}
+// ---- end pub1204 picker ----
 
 /// `fresh`'s items moved into the open `into`, in order: the submenu on screen stays the same object.
 fn relay(fresh: &NSMenu, into: &NSMenu) {
@@ -541,8 +724,8 @@ fn relay(fresh: &NSMenu, into: &NSMenu) {
 }
 
 /// One picker's radios, selectors and thinking rows follow the choice, in place.
-fn sync_rows(rows: &Rows, settings: &Settings) {
-    let chosen = rows.scope.chosen(settings);
+fn sync_rows(rows: &Rows, settings: &Settings, t3: &[T3Instance]) {
+    let chosen = rows.scope.chosen(settings, t3);
     let selected = chosen.clone().unwrap_or_default();
     if let Some((radio, ..)) = rows.models.first().filter(|(_, p, _)| p.is_empty()) {
         radio.setState(if chosen.is_none() { NSControlStateValueOn } else { NSControlStateValueOff });
@@ -553,12 +736,13 @@ fn sync_rows(rows: &Rows, settings: &Settings) {
             let (radio, provider, id) = &rows.models[i];
             let on = row_on(&selected, provider, id);
             radio.setState(if on { NSControlStateValueOn } else { NSControlStateValueOff });
-            let usable = rows.shape.iter().find(|s| &s.id == provider).is_some_and(|s| s.reason.is_none() && s.models.iter().any(|m| &m.id == id && m.reason.is_none()));
+            // By route and model: a Custom group shares its OpenCode instance's route.
+            let usable = rows.shape.iter().any(|s| &s.route == provider && s.reason.is_none() && s.models.iter().any(|m| &m.id == id && m.reason.is_none()));
             radio.setEnabled(on || usable);
             if let Some(Some(t)) = rows.thinking.get(i) {
                 t.item.setHidden(!(open && on));
                 let level = chosen_level(settings, provider, id).map(str::to_owned)
-                    .or_else(|| rows.shape.iter().find(|s| &s.id == provider).and_then(|s| s.models.iter().find(|m| &m.id == id)).and_then(|m| m.default_level.clone()))
+                    .or_else(|| rows.shape.iter().filter(|s| &s.route == provider).find_map(|s| s.models.iter().find(|m| &m.id == id)).and_then(|m| m.default_level.clone()))
                     .unwrap_or_default();
                 if let Some(c) = &t.control {
                     if let Some(at) = t.levels.iter().position(|x| *x == level) { c.setSelectedSegment(at as isize); }
@@ -625,11 +809,26 @@ fn marked_value(line: &str, title: &str, mark: Option<String>) -> (String, Optio
 fn mark_of(api: &ApiProviders, engine: &EngineStatus, t3: &[T3Instance], settings: &Settings, selected: &(String, String)) -> Option<String> {
     if selected.0.is_empty() { return None }
     if let Some(instance) = t3_instance(&selected.0) {
-        if let Some(i) = t3.iter().find(|i| i.instance == instance) { return Some(t3_title(i).1) }
+        if let Some(i) = t3.iter().find(|i| i.instance == instance) {
+            return Some(if is_custom_model(&i.driver, &selected.1) { "custom".to_string() } else { t3_title(i).1 })
+        }
         return Some(if instance == T3_DEFAULT_INSTANCE || !instance.to_lowercase().contains("codex") { "anthropic" } else { "codex" }.to_string());
     }
     let shape = Scope::Shared.shape(api, engine, t3, settings);
     Some(shape.into_iter().find(|p| p.id == normal(&selected.0)).map_or_else(|| "network".to_string(), |p| p.icon))
+}
+
+// ---- pub1204 picker ----
+/// Agent and Model's row mark: the chosen model's provider row's (each harness's logo, Custom's generic one); none on
+/// Automatic.
+pub(crate) fn agent_mark(state: &State) -> Option<String> {
+    let t3 = agent_instances(&state.t3_instances, &state.relay_accounts);
+    let (provider, id) = agent_choice(&state.settings_value, &t3)?;
+    let shape = Scope::Agent.shape(&state.api, &state.engine, &t3, &state.settings_value);
+    let provider = normal(&provider);
+    shape.iter().find(|p| p.route == provider && p.models.iter().any(|m| m.id == id))
+        .or_else(|| shape.iter().find(|p| p.route == provider))
+        .map(|p| p.icon.clone())
 }
 
 /// Background Tasks' row values set again (after `menu::settle_width` moves the values' stop).
@@ -672,7 +871,7 @@ fn sync_task_rows(state: &State) {
         let off = state.settings_value.background_off.contains(&p.task);
         // A task that is off answers on nothing, whatever route the app last reported for it.
         let route = state.background_routes.iter().find(|(t, ..)| *t == p.task && !off).map(|(_, provider, id)| (provider.clone(), id.clone()));
-        let own = Scope::Task(p.task).chosen(&state.settings_value).is_some();
+        let own = Scope::Task(p.task).chosen(&state.settings_value, &state.t3_instances).is_some();
         let caption = task_caption(&state.api, &state.engine, &state.t3_instances, &state.settings_value, p.task);
         // One line: the row's value is the model it really runs, as a quiet short name: off; on a
         // fallback, the arrow and what answers now; its own model after its provider's mark; the Default Model's
@@ -723,14 +922,19 @@ fn fallback_tip(api: &ApiProviders, engine: &EngineStatus, t3: &[T3Instance], se
     format!("{} runs on {} while {pick} cannot{why}", task.title(), caption_of(api, engine, t3, settings, now))
 }
 
-/// The picker holding `found` (the shared one: `None`), and the index `found` gave.
-fn locate(state: &State, found: impl Fn(&Rows) -> Option<usize>) -> Option<(Option<usize>, usize)> {
-    if let Some(i) = found(&state.background_rows) { return Some((None, i)); }
-    state.task_pickers.iter().enumerate().find_map(|(n, p)| found(&p.rows).map(|i| (Some(n), i)))
+/// Which picker's rows: the shared one, a task's (by index), or Agent and Model's.
+#[derive(Clone, Copy)]
+enum Which { Shared, Task(usize), Agent }
+
+/// The picker holding `found`, and the index `found` gave.
+fn locate(state: &State, found: impl Fn(&Rows) -> Option<usize>) -> Option<(Which, usize)> {
+    if let Some(i) = found(&state.background_rows) { return Some((Which::Shared, i)); }
+    if let Some(i) = found(&state.agent_rows) { return Some((Which::Agent, i)); }
+    state.task_pickers.iter().enumerate().find_map(|(n, p)| found(&p.rows).map(|i| (Which::Task(n), i)))
 }
 
-fn rows_mut(state: &mut State, which: Option<usize>) -> &mut Rows {
-    match which { None => &mut state.background_rows, Some(n) => &mut state.task_pickers[n].rows }
+fn rows_mut(state: &mut State, which: Which) -> &mut Rows {
+    match which { Which::Shared => &mut state.background_rows, Which::Task(n) => &mut state.task_pickers[n].rows, Which::Agent => &mut state.agent_rows }
 }
 
 fn same<T: objc2::Message>(a: &T, b: &T) -> bool { std::ptr::eq(a, b) }
@@ -740,6 +944,7 @@ fn same<T: objc2::Message>(a: &T, b: &T) -> bool { std::ptr::eq(a, b) }
 pub(crate) fn toggle(state: &mut State, sender: &NSButton, open: bool) {
     let Some((which, index)) = locate(state, |r| r.providers.iter().position(|p| same(&*p.disclosure, sender))) else { return };
     let settings = state.settings_value.clone();
+    let t3 = match which { Which::Agent => agent_instances(&state.t3_instances, &state.relay_accounts), _ => state.t3_instances.clone() };
     let rows = rows_mut(state, which);
     let id = rows.providers[index].id.clone();
     rows.open.insert(id, open);
@@ -747,7 +952,7 @@ pub(crate) fn toggle(state: &mut State, sender: &NSButton, open: bool) {
     if p.disclosure.state() != if open { NSControlStateValueOn } else { NSControlStateValueOff } {
         p.disclosure.setState(if open { NSControlStateValueOn } else { NSControlStateValueOff });
     }
-    let selected = rows.scope.chosen(&settings).unwrap_or_default();
+    let selected = rows.scope.chosen(&settings, &t3).unwrap_or_default();
     for i in p.models.clone() {
         let (radio, provider, id) = &rows.models[i];
         if let Some(item) = radio.enclosingMenuItem() { item.setHidden(!open); }
@@ -778,7 +983,7 @@ pub(crate) fn level_picked(state: &mut State, sender: &NSSegmentedControl) {
 /// row that cannot run is refused; the choice it already has sends nothing.
 pub(crate) fn task_chosen(state: &mut State, sender: &NSButton) {
     let found = locate(state, |r| r.models.iter().position(|(b, ..)| same(&**b, sender)));
-    if let Some((Some(n), index)) = found {
+    if let Some((Which::Task(n), index)) = found {
         let task = state.task_pickers[n].task;
         let (radio, provider, id) = state.task_pickers[n].rows.models[index].clone();
         let current = task_choice(&state.settings_value, task);
@@ -816,8 +1021,11 @@ pub(crate) fn demo_t3() -> Vec<T3Instance> {
 mod tests {
     use super::*;
 
+    #[cfg(not(feature = "relay-only"))] // ---- t3native ---- only the tests with providers of their own use it
     fn haiku() -> (String, String) { (BACKGROUND_DEFAULT.0.into(), BACKGROUND_DEFAULT.1.into()) }
 
+    // ---- t3native ---- its providers are T3's only (t3native_render, menu_rows)
+    #[cfg(not(feature = "relay-only"))]
     #[test]
     fn providers_say_how_they_are_reached_in_the_menus_order() {
         let api = crate::demo_all_providers(ProviderAuth::Connected);
@@ -837,6 +1045,8 @@ mod tests {
         assert_eq!(t3.models[3].levels.last().map(String::as_str), Some("ultrathink"));
     }
 
+    // ---- t3native ---- its providers are T3's only (t3native_render, menu_rows)
+    #[cfg(not(feature = "relay-only"))]
     #[test]
     fn haiku_on_anthropic_api_is_always_listed_and_a_missing_key_says_so() {
         let api = crate::demo_anthropic_providers(ProviderAuth::Missing);
@@ -857,12 +1067,19 @@ mod tests {
         let chosen = ("t3:".to_string(), "claude-haiku-5-5".to_string());
         let all = providers(&ApiProviders::default(), &EngineStatus::default(), &[], &chosen);
         let t3 = all.iter().find(|p| p.id == format!("t3:{T3_DEFAULT_INSTANCE}")).unwrap();
-        assert_eq!((t3.reason.as_deref(), t3.via.as_deref()), (Some("T3 Code not running"), Some(if cfg!(feature = "public") { "T3 Code" } else { T3_DEFAULT_NAME })));
+        if crate::RELAY_ONLY {
+            // ---- t3native ---- Relay-only builds (Heimdall T3, the public edition): the instance's own name is the title.
+            assert_eq!((t3.reason.as_deref(), t3.title.as_str(), t3.via.as_deref()), (Some("T3 Code not running"), T3_DEFAULT_NAME, None));
+        } else {
+            assert_eq!((t3.reason.as_deref(), t3.via.as_deref()), (Some("T3 Code not running"), Some(if cfg!(feature = "public") { "T3 Code" } else { T3_DEFAULT_NAME })));
+        }
         // Listed: no stand-in row, the real one.
         let all = providers(&ApiProviders::default(), &EngineStatus::default(), &demo_t3(), &chosen);
         assert_eq!(all.iter().filter(|p| p.id.starts_with(T3_PROVIDER_PREFIX)).count(), 2);
     }
 
+    // ---- t3native ---- its providers are T3's only (t3native_render, menu_rows)
+    #[cfg(not(feature = "relay-only"))]
     #[test]
     fn the_caption_names_the_t3_instance_and_the_chosen_level() {
         let mut settings = Settings { background_model: (format!("t3:{T3_DEFAULT_INSTANCE}"), "claude-haiku-5-5".into()), ..Default::default() };
@@ -894,5 +1111,139 @@ mod tests {
     fn levels_read_as_words() {
         let titles: Vec<String> = ["off", "low", "xhigh", "max", "ultracode", "ultrathink"].iter().map(|l| level_title(l)).collect();
         assert_eq!(titles, ["Off", "Low", "XHigh", "Max", "Ultracode", "Ultrathink"]);
+    }
+}
+
+// ---- pub1204 picker ----
+#[cfg(test)]
+mod agent_picker_tests {
+    use super::*;
+
+    fn model(id: &str, name: &str) -> T3Model { T3Model { id: id.into(), name: name.into(), efforts: vec![], default_effort: None } }
+    fn instance(id: &str, name: &str, driver: &str, models: &[(&str, &str)]) -> T3Instance {
+        T3Instance { instance: id.into(), name: name.into(), driver: driver.into(), models: models.iter().map(|(i, n)| model(i, n)).collect() }
+    }
+    /// The user's T3 on 4 Dec: Claude, Codex, Grok, Antigravity on Gemini, and OpenCode with a Custom endpoint beside its own model.
+    fn every_harness() -> Vec<T3Instance> {
+        vec![
+            instance("claudeAgent", "Claude", "claudeAgent", &[("claude-opus-5-5", "Claude Opus 5.5"), ("claude-haiku-5-5", "Claude Haiku 5.5")]),
+            instance("codex", "Codex", "codex", &[("gpt-6.2-sol", "GPT-6.2 Sol")]),
+            instance("grok", "Grok", "grok", &[("grok-4.7", "Grok 4.7")]),
+            instance("antigravity", "Antigravity", "antigravity", &[("gemini-4-neon", "Gemini 4 Neon")]),
+            instance("opencode", "OpenCode", "opencode", &[("opencode/big-pickle", "Big Pickle"), ("heimdall-custom/llama-4-70b", "Llama 4 70B")]),
+        ]
+    }
+    fn agent_shape(t3: &[T3Instance], settings: &Settings) -> Vec<Provider> {
+        Scope::Agent.shape(&ApiProviders::default(), &EngineStatus::default(), t3, settings)
+    }
+
+    #[test]
+    fn the_agent_picker_offers_every_model_of_every_harness_with_its_mark() {
+        let shape = agent_shape(&every_harness(), &Settings::default());
+        let rows: Vec<(&str, &str)> = shape.iter().map(|p| (p.id.as_str(), p.icon.as_str())).collect();
+        assert_eq!(rows, [("t3:claudeAgent", "anthropic"), ("t3:codex", "codex"), ("t3:grok", "grok"), ("t3:antigravity", "antigravity"),
+            ("t3:opencode", "opencode"), ("t3:opencode#custom", "custom")]);
+        let models: usize = shape.iter().map(|p| p.models.len()).sum();
+        assert_eq!(models, 7, "every model T3 lists is a row");
+        assert!(shape.iter().all(|p| p.reason.is_none()), "nothing listed is refused");
+        // The background picker shows the same marks (one component, one look).
+        let background = Scope::Shared.shape(&ApiProviders::default(), &EngineStatus::default(), &every_harness(), &Settings::default());
+        for p in background.iter().filter(|p| p.id.starts_with(T3_PROVIDER_PREFIX)) {
+            let agent = shape.iter().find(|a| a.id == p.id).unwrap_or_else(|| panic!("{} missing from the agent's picker", p.id));
+            assert_eq!((&agent.icon, &agent.models), (&p.icon, &p.models), "{}", p.id);
+        }
+    }
+
+    #[test]
+    fn custom_endpoint_models_are_their_own_group_routed_through_opencode() {
+        assert!(is_custom_model("opencode", "heimdall-custom/llama-4-70b"));
+        assert!(!is_custom_model("opencode", "opencode/big-pickle"));
+        assert!(!is_custom_model("claudeAgent", "heimdall-custom/llama-4-70b"), "only OpenCode carries them");
+        assert!(!is_custom_model("opencode", "heimdall-custom/") && !is_custom_model("opencode", "heimdall-customer/x"));
+        assert_eq!(custom_model_name("heimdall-custom/llama-4-70b", "heimdall-custom/llama-4-70b"), "llama-4-70b", "no label: the bare id");
+        let shape = agent_shape(&every_harness(), &Settings::default());
+        let custom = shape.iter().find(|p| p.id == "t3:opencode#custom").expect("the Custom group");
+        assert_eq!((custom.title.as_str(), custom.route.as_str(), custom.icon.as_str(), custom.via.as_deref()), (CUSTOM_TITLE, "t3:opencode", "custom", None));
+        assert_eq!(custom.models.iter().map(|m| (m.id.as_str(), m.name.as_str())).collect::<Vec<_>>(), [("heimdall-custom/llama-4-70b", "Llama 4 70B")]);
+        let opencode = shape.iter().find(|p| p.id == "t3:opencode").expect("OpenCode's own row");
+        assert_eq!(opencode.models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["opencode/big-pickle"]);
+        // An OpenCode that carries only Custom models has no row of its own; two Custom groups name their instance.
+        let only = vec![instance("opencode", "OpenCode", "opencode", &[("heimdall-custom/a", "A")]), instance("opencode_2", "OpenCode 2", "opencode", &[("heimdall-custom/b", "B")])];
+        let shape = agent_shape(&only, &Settings::default());
+        let rows: Vec<(&str, Option<&str>)> = shape.iter().map(|p| (p.id.as_str(), p.via.as_deref())).collect();
+        assert_eq!(rows, [("t3:opencode#custom", Some("OpenCode")), ("t3:opencode_2#custom", Some("OpenCode 2"))]);
+        // Chosen in Background Tasks: its caption names it by the typed name and its group, its mark is Custom's.
+        let settings = Settings { background_model: ("t3:opencode".into(), "heimdall-custom/llama-4-70b".into()), ..Default::default() };
+        assert_eq!(caption(&ApiProviders::default(), &EngineStatus::default(), &every_harness(), &settings), "Llama 4 70B \u{b7} Custom");
+        assert_eq!(mark_of(&ApiProviders::default(), &EngineStatus::default(), &every_harness(), &settings, &settings.background_model).as_deref(), Some("custom"));
+    }
+
+    #[test]
+    fn the_agents_choice_is_its_account_and_model_and_automatic_is_none() {
+        let t3 = every_harness();
+        assert_eq!(agent_choice(&Settings::default(), &t3), None, "no account: Automatic");
+        let on = |account: &str, model: Option<&str>| Settings { agent_relay_account: Some(account.into()), agent_relay_model: model.map(String::from), ..Default::default() };
+        assert_eq!(agent_choice(&on("grok", Some("grok-4.7")), &t3), Some(("t3:grok".into(), "grok-4.7".into())));
+        assert_eq!(agent_choice(&on("grok", None), &t3), Some(("t3:grok".into(), "grok-4.7".into())), "no model: the account's first");
+        assert_eq!(agent_choice(&on("antigravity", Some("claude-opus-5-5")), &t3), Some(("t3:antigravity".into(), "gemini-4-neon".into())),
+            "a model the account does not offer: its first, as the app runs it");
+        assert_eq!(agent_choice(&on("gone", Some("x")), &t3), Some(("t3:gone".into(), "x".into())), "an account T3 has not listed keeps the model");
+        // Its rows: exactly one on, under the account's provider.
+        let shape = agent_shape(&t3, &on("grok", Some("grok-4.7")));
+        let selected = agent_choice(&on("grok", Some("grok-4.7")), &t3).unwrap();
+        let sel = &selected;
+        let lit: Vec<(&str, &str)> = shape.iter().flat_map(|p| p.models.iter().filter(move |m| row_on(sel, &p.route, &m.id)).map(move |m| (p.id.as_str(), m.id.as_str()))).collect();
+        assert_eq!(lit, [("t3:grok", "grok-4.7")]);
+    }
+
+    #[test]
+    fn a_pick_sends_the_account_and_model_together_and_automatic_the_account_alone() {
+        let pick = ("t3:grok".to_string(), "grok-4.7".to_string());
+        assert_eq!(agent_actions(Some(&pick)), [UiAction::SelectRelayRoute { model: Some("grok-4.7".into()), account: "grok".into() }]);
+        let custom = ("t3:opencode".to_string(), "heimdall-custom/llama-4-70b".to_string());
+        assert_eq!(agent_actions(Some(&custom)), [UiAction::SelectRelayRoute { model: Some("heimdall-custom/llama-4-70b".into()), account: "opencode".into() }]);
+        assert_eq!(agent_actions(None), [UiAction::SelectRelayAccount(None)]);
+        assert!(agent_actions(Some(&("anthropic".to_string(), "claude-haiku-5-5".to_string()))).is_empty(), "only T3 accounts run the agent here");
+        let mut s = Settings { agent_relay_account: Some("claudeAgent".into()), agent_relay_model: Some("claude-opus-5-5".into()), ..Default::default() };
+        apply_agent_choice(&mut s, Some(&pick));
+        assert_eq!((s.agent_relay, s.agent_relay_account.as_deref(), s.agent_relay_model.as_deref()), (true, Some("grok"), Some("grok-4.7")));
+        apply_agent_choice(&mut s, None);
+        assert_eq!((s.agent_relay_account.as_deref(), s.agent_relay_model.as_deref()), (None, Some("grok-4.7")), "Automatic keeps the model, as the app does");
+    }
+
+    #[test]
+    fn the_agent_lists_only_the_accounts_the_relay_can_run() {
+        let t3 = every_harness();
+        assert_eq!(agent_instances(&t3, &[]).len(), t3.len(), "no relay list yet: T3's whole list");
+        let accounts = vec![RelayAccount { id: "claudeAgent".into(), name: "Claude".into() }, RelayAccount { id: "grok".into(), name: "Grok".into() }];
+        let ids: Vec<String> = agent_instances(&t3, &accounts).into_iter().map(|i| i.instance).collect();
+        assert_eq!(ids, ["claudeAgent", "grok"]);
+    }
+
+    #[test]
+    fn each_harness_has_its_mark() {
+        let marks: Vec<&str> = ["claudeAgent", "codex", "grok", "antigravity", "opencode", "cursor"].iter().map(|d| driver_mark(d)).collect();
+        assert_eq!(marks, ["anthropic", "codex", "grok", "antigravity", "opencode", "network"]);
+    }
+}
+
+// ---- t3native ----
+#[cfg(test)]
+mod t3native_tests {
+    use super::*;
+
+    #[test]
+    fn background_providers_are_t3_instances_only_in_heimdall_t3() {
+        let t3 = vec![T3Instance { instance: "codex".into(), name: "Codex".into(), driver: "codex".into(),
+            models: vec![T3Model { id: "gpt-6.2-sol".into(), name: "GPT-6.2 Sol".into(), efforts: vec![], default_effort: None }] }];
+        let engine = EngineStatus { models: vec![EngineModel { id: "qwen".into(), label: "Qwen".into(), ..Default::default() }], model_id: "qwen".into(), ..Default::default() };
+        let shape = providers(&ApiProviders::default(), &engine, &t3, &(BACKGROUND_DEFAULT.0.to_string(), BACKGROUND_DEFAULT.1.to_string()));
+        let ids: Vec<&str> = shape.iter().map(|p| p.id.as_str()).collect();
+        if crate::RELAY_ONLY {
+            assert_eq!(ids, ["t3:codex"], "no engine, no Anthropic API");
+            assert!(Scope::Task(BackgroundTask::Suggestions).t3(), "every picker offers T3's instances");
+        } else {
+            assert!(ids.contains(&LOCAL_ENGINE) && ids.contains(&"t3:codex") && ids.contains(&BACKGROUND_DEFAULT.0), "{ids:?}");
+        }
     }
 }

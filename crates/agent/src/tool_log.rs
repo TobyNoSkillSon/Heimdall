@@ -20,7 +20,6 @@ pub const MAX_BYTES: u64 = 1024 * 1024;
 pub const PROMPT_PLACEHOLDER: &str = "HEIMDALL_TOOL_LOG";
 const ARGS_CHARS: usize = 300;
 const RESULT_CHARS: usize = 600;
-const MCP_PREFIX: &str = "mcp__heimdall__";
 
 /// The log of the profile whose data directory is `data`.
 pub fn path(data: &Path) -> PathBuf {
@@ -105,13 +104,13 @@ fn append(path: &Path, max_bytes: u64, line: &str) -> anyhow::Result<()> {
 
 /// A failed call is also one line in heimdall.log (the output is already masked by `result`; the log adds the time).
 fn failure_line(tool: &str, ms: u64, output: &str) -> String {
-    format!("tool: {} failed after {ms} ms: {}", tool.strip_prefix(MCP_PREFIX).unwrap_or(tool), cut(output, 240))
+    format!("tool: {} failed after {ms} ms: {}", heimdall_emergency::mcp::strip_prefix(tool).unwrap_or(tool), cut(output, 240))
 }
 /// `2026-10-19 12:16:41  speak  ok  0.4 s  {"text":"Yes."}  ->  Speech queued.`
 fn line(at_ms: u64, tool: &str, error: bool, ms: u64, args: &str, result: &str) -> String {
     use chrono::TimeZone;
     let at = chrono::Local.timestamp_millis_opt(at_ms as i64).single().map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string()).unwrap_or_default();
-    let tool = tool.strip_prefix(MCP_PREFIX).unwrap_or(tool);
+    let tool = heimdall_emergency::mcp::strip_prefix(tool).unwrap_or(tool);
     let outcome = if error { "ERROR" } else { "ok" };
     let duration = if ms < 1_000 { format!("{ms} ms") } else { format!("{:.1} s", ms as f64 / 1000.) };
     format!("{at}  {tool}  {outcome}  {duration}  {args}  ->  {result}")
@@ -246,16 +245,39 @@ mod tests {
         assert!(text.contains("Bearer [redacted]") && text.contains("OPENAI_API_KEY=[redacted]"), "{text}");
     }
 
+    // ---- t3native: journal ----
+    /// The journal masks tool records with a copy of `redact` (crates/journal/src/redact.rs, it cannot depend on this
+    /// crate): the two stay equal.
+    #[cfg(feature = "relay-only")]
+    #[test]
+    fn the_journal_masks_as_the_tool_log_does() {
+        for text in [
+            "curl -H 'Authorization: Bearer abcDEF123456.xyz' https://api.example.com",
+            "export OPENAI_API_KEY=sk-proj-AbC123dEf456 && run",
+            r#"{"command":"login","password":"hunter22","user":"owner"}"#,
+            "https://x.test/v1?api_key=Zx9Zx9Zx9&page=2",
+            "GITHUB_TOKEN: ghp_0123456789abcdef",
+            "Authorization: Basic dG9ieTpodW50ZXIy",
+            "hf_abcdefghijk zażółć",
+            "max_tokens: 4096 and tokens: 12",
+            "task-list sk-8 skip",
+            "zażółć gęślą jaźń 😀",
+        ] {
+            assert_eq!(heimdall_journal::redact::redact_line(text), redact(text), "{text}");
+        }
+    }
+    // ---- end t3native ----
+
     #[test]
     fn every_finished_call_is_one_plain_line_with_its_outcome() {
         let d = tempfile::tempdir().unwrap();
         let p = path(d.path());
         let mut log = ToolLog::new(p.clone());
-        log.observe(&json!({"type":"tool_execution_start","toolCallId":"a","toolName":"mcp__heimdall__speak","args":{"text":"Yes, I can hear you.","language":"en"}}), 1_000);
+        log.observe(&json!({"type":"tool_execution_start","toolCallId":"a","toolName":format!("{}speak", heimdall_emergency::mcp::PREFIX),"args":{"text":"Yes, I can hear you.","language":"en"}}), 1_000);
         log.observe(&json!({"type":"tool_execution_start","toolCallId":"b","toolName":"bash","args":{"command":"ls /nowhere"}}), 1_100);
         log.observe(&json!({"type":"tool_execution_end","toolCallId":"b","toolName":"bash","result":{"content":[{"type":"text","text":"ls: /nowhere: No such file\nexit 1"}]},"isError":true}), 3_600);
-        log.observe(&json!({"type":"tool_execution_end","toolCallId":"a","toolName":"mcp__heimdall__speak","result":{"content":[{"type":"text","text":"Speech queued."}]},"isError":false,"durationMs":12}), 3_700);
-        log.observe(&json!({"type":"tool_execution_end","toolCallId":"c","toolName":"mcp__heimdall__look","result":{"content":[{"type":"image","data":"AAAA"},{"type":"text","text":"Display 1: size 1728 1117"}]},"isError":false}), 4_000);
+        log.observe(&json!({"type":"tool_execution_end","toolCallId":"a","toolName":format!("{}speak", heimdall_emergency::mcp::PREFIX),"result":{"content":[{"type":"text","text":"Speech queued."}]},"isError":false,"durationMs":12}), 3_700);
+        log.observe(&json!({"type":"tool_execution_end","toolCallId":"c","toolName":format!("{}look", heimdall_emergency::mcp::PREFIX),"result":{"content":[{"type":"image","data":"AAAA"},{"type":"text","text":"Display 1: size 1728 1117"}]},"isError":false}), 4_000);
         let text = read(&p);
         let lines: Vec<_> = text.lines().collect();
         assert_eq!(lines.len(), 3, "{text}");
@@ -275,8 +297,8 @@ mod tests {
         let mut log = ToolLog::with_limit(p.clone(), 2_000);
         let wall = "ł".repeat(5_000);
         for n in 0..10 {
-            log.observe(&json!({"type":"tool_execution_start","toolCallId":format!("c{n}"),"toolName":"mcp__heimdall__t3_workers","args":{"catalog":true,"note":wall}}), n);
-            log.observe(&json!({"type":"tool_execution_end","toolCallId":format!("c{n}"),"toolName":"mcp__heimdall__t3_workers","result":{"content":[{"type":"text","text":wall}]},"isError":false}), n);
+            log.observe(&json!({"type":"tool_execution_start","toolCallId":format!("c{n}"),"toolName":format!("{}t3_workers", heimdall_emergency::mcp::PREFIX),"args":{"catalog":true,"note":wall}}), n);
+            log.observe(&json!({"type":"tool_execution_end","toolCallId":format!("c{n}"),"toolName":format!("{}t3_workers", heimdall_emergency::mcp::PREFIX),"result":{"content":[{"type":"text","text":wall}]},"isError":false}), n);
         }
         let current = read(&p);
         let older = read(&p.with_extension("log.1"));
@@ -322,7 +344,7 @@ mod tests {
     #[test]
     fn a_failed_call_is_one_masked_line_for_heimdall_log() {
         let output = result(&json!({"content":[{"type":"text","text":"401 from provider\nAuthorization: Bearer abcdefghijklmnopqrstu"}]}));
-        let line = failure_line("mcp__heimdall__t3_call", 1530, &output);
+        let line = failure_line(&format!("{}t3_call", heimdall_emergency::mcp::PREFIX), 1530, &output);
         assert_eq!(line, "tool: t3_call failed after 1530 ms: 401 from provider / Authorization: Bearer [redacted]");
         assert!(failure_line("bash", 1, &"x".repeat(5000)).len() < 300);
     }

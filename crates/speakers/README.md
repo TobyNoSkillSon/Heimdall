@@ -27,7 +27,7 @@ Code: `crates/speakers/src/`, `crates/speakers/native/`, `crates/speakers/vendor
 | `examples/live_timeline.rs`, `examples/paced_call.rs` | record the live timeline for model-free replay tests; real-time paced helper check |
 | `native/` | C ABI glue, `nemotron3_window.h` (the checkpoint's exact bf16 Hann window), `build-lock.json` (flags, compiler) |
 | `vendor/pins.json` | native source revisions; local patches are the window override, an opt-in feature dump and debug-gated timing |
-| `crates/speakers/scripts/fetch_models.py` | pinned Nemotron GGUF, ReDimNet ONNX and AMI test assets into `models/speakers/` |
+| `crates/speakers/scripts/fetch_models.py`, `test_fetch_models.py` | pinned Nemotron GGUF and ReDimNet ONNX into `models/speakers/`; the AMI test data only with `--test-data` |
 | `crates/speakers/scripts/reference_parity.py`, `crates/speakers/scripts/reference.lock.json` | NeMo CPU reference run (pinned NeMo Speech, lhotse, Python, Torch, checkpoint) |
 
 ## Live use
@@ -44,8 +44,13 @@ Code: `crates/speakers/src/`, `crates/speakers/native/`, `crates/speakers/vendor
 
 ## Tests
 
-1. Fetch the assets: `python3 crates/speakers/scripts/fetch_models.py` (writes `models/speakers/`).
-2. Run `cargo test -p speakers`. Tests whose ignored assets are missing print a skip.
+1. Fetch the models and the test data: `python3 crates/speakers/scripts/fetch_models.py --test-data` (writes
+   `models/speakers/`; needs ffmpeg). Without the flag the script fetches only the models, as a build needs: the AMI
+   meeting ES2004a (`ES2004a.Array1-01.wav`, 33.6 MB), its two RTTMs and the 480 s clip `ami-480.wav` cut from it are
+   test and scoring data, and neither the app bundle nor the public edition carries them (Morgan item 11, 3 Dec;
+   `scripts/check_public_bundle.py` refuses them). Delete them by hand when done; a later plain fetch leaves them.
+2. Run `cargo test -p speakers`. Tests whose test data is missing print a skip naming the `--test-data` fetch;
+   `heimdall-speakers-score`, `-memory` and `-memory-call` need it too.
 3. Opt-in, ignored by default:
    - `cargo test -p speakers --test identity_v2 -- --ignored --nocapture`: the 384-query identity replay.
    - `cargo test -p speakers --test review_native -- --ignored --nocapture`: stream/feed partition equivalence and

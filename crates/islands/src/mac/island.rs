@@ -32,6 +32,9 @@ use crate::model::{Island, Presets};
 use crate::model::toggle::timers;
 
 pub const CLOSE_ROOM: f64 = 30.0;
+/// A viewer's load report waits this many looks, this far apart, for its window to be on screen (night1201 viewer).
+const SEEN_TRIES: u32 = 10;
+const SEEN_GAP: f64 = 0.1;
 pub const WORK_INTERVAL: f64 = 4.0;
 
 thread_local! {
@@ -92,6 +95,8 @@ pub struct St {
     spinner: Option<Retained<CAShapeLayer>>,
     pulse: Option<(Retained<CALayer>, Retained<CAAnimation>)>,
     title_layer: Option<Retained<CATextLayer>>,
+    /// A job card's line under the title: what it is doing, in its state's colour.
+    subtitle_layer: Option<Retained<CATextLayer>>,
     trailing_layer: Option<Retained<CATextLayer>>,
     trailing_in_pill: bool,
     body: Option<Body>,
@@ -168,6 +173,12 @@ pub struct St {
     /// An open viewer shown as its picture for a hide or show (`freeze_viewer`): the live view comes back without a
     /// fade, the picture being the same.
     frozen: bool,
+    /// The provider mark opens the job's thread in T3: the link pressed on, the hover disc under
+    /// the mark, whether the pointer is over it, and the pointer tracking that finds out.
+    logo_down: Option<String>,
+    logo_hover: Option<Retained<CALayer>>,
+    logo_hovering: bool,
+    hover_tracking: Option<Retained<objc2_app_kit::NSTrackingArea>>,
 }
 
 pub struct Ctl {
@@ -186,6 +197,14 @@ pub struct Ctl {
     pub st: RefCell<St>,
     me: RefCell<Weak<Ctl>>,
     cal: Cal,
+    /// Where the open body starts under the header (`body_top`).
+    top: Cell<f64>,
+    /// The header's height: two lines on a job card (title and what it is doing), one elsewhere.
+    head: Cell<f64>,
+    /// The title line's centre (the close button lines up with it).
+    title_mid: Cell<f64>,
+    /// A job card (`job_card`): its provider badge is the icon.
+    job: Cell<bool>,
 }
 
 fn local(r: Rect, w: Rect) -> Rect {
@@ -235,6 +254,7 @@ impl Ctl {
             spinner: None,
             pulse: None,
             title_layer: None,
+            subtitle_layer: None,
             trailing_layer: None,
             trailing_in_pill: false,
             body: None,
@@ -291,6 +311,10 @@ impl Ctl {
             toggle_gen: 0,
             leaving: false,
             frozen: false,
+            logo_down: None,
+            logo_hover: None,
+            logo_hovering: false,
+            hover_tracking: None,
         };
         let c = Rc::new(Ctl {
             id: island.id.clone(),
@@ -306,8 +330,13 @@ impl Ctl {
             st: RefCell::new(st),
             me: RefCell::new(Weak::new()),
             cal: Cal::current(),
+            top: Cell::new(BODY_TOP),
+            head: Cell::new(PILL_H),
+            title_mid: Cell::new(PILL_H / 2.0),
+            job: Cell::new(false),
         });
         *c.me.borrow_mut() = Rc::downgrade(&c);
+        c.set_top(&c.island());
         *c.view.ivars().ctl.borrow_mut() = Rc::downgrade(&c);
         *c.panel.ivars().ctl.borrow_mut() = Rc::downgrade(&c);
         // Layer-hosting view: the root layer first, then wantsLayer.
@@ -317,7 +346,7 @@ impl Ctl {
         c.view.setAutoresizingMask(objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable | objc2_app_kit::NSAutoresizingMaskOptions::ViewHeightSizable);
         c.container.addSubview(&c.view);
         c.panel.setContentView(Some(&c.container));
-        set_bg(&c.shape, &black());
+        set_bg(&c.shape, &island_fill());
         c.shape.setBorderColor(Some(&hairline()));
         c.shape.setBorderWidth(HAIRLINE_WIDTH);
         continuous(&c.shape);
@@ -332,6 +361,7 @@ impl Ctl {
         c.shape.addSublayer(&c.body_group);
         c.build_header(None);
         c.draw_html_ahead(&c.island());
+        c.track_hover();
         c
     }
 
@@ -389,19 +419,46 @@ impl Ctl {
 
     // MARK: Sizes
 
+    /// Where the open body starts: a job's steps card sits its meta row close under the title, as one header unit
+    /// (climb round 2, 22 Nov); every other island keeps `BODY_TOP`.
+    pub fn body_top(&self) -> f64 {
+        self.top.get()
+    }
+
+    fn set_top(&self, i: &Island) {
+        // Bug note 2026-11-30T09-46-45 (the user, 09:48: "the jobs islands feel very fat"): a job card's header is one
+        // line like every other pill; what it is doing now opens with the card (`steps::build`).
+        self.job.set(job_card(i));
+        self.top.set(BODY_TOP);
+        self.head.set(PILL_H);
+    }
+
+    /// The header's height (`head`).
+    pub fn head_h(&self) -> f64 {
+        self.head.get()
+    }
+
+    fn icon_slot(&self) -> f64 {
+        if self.job.get() { JOB_BADGE } else { ICON_SIZE }
+    }
+
     fn header_width(&self) -> f64 {
         let s = self.st.borrow();
-        ICON_SIZE + HEADER_GAP + s.title_layer.as_ref().map(|t| t.bounds().size.width).unwrap_or(0.0)
+        let w = |l: &Option<Retained<CATextLayer>>| l.as_ref().map(|t| t.bounds().size.width).unwrap_or(0.0);
+        self.icon_slot() + HEADER_GAP + w(&s.title_layer).max(w(&s.subtitle_layer))
     }
 
     fn trailing_width(&self) -> f64 {
         self.st.borrow().trailing_layer.as_ref().map(|t| t.bounds().size.width).unwrap_or(0.0)
     }
 
+    /// A pill hugs its icon, title and word (over a column of one forced width: "there is like
+    /// empty space on the right. That's ugly as fuck").
     pub fn pill_size(&self) -> Size {
         let in_pill = self.st.borrow().trailing_in_pill;
-        let w = self.header_width() + if in_pill { self.trailing_width() + 7.0 } else { 0.0 } + 2.0 * PILL_PAD;
-        Size::new(PILL_H.max(w).ceil(), PILL_H)
+        let w = self.header_width() + if in_pill { self.trailing_width() + TRAILING_GAP } else { 0.0 } + 2.0 * PILL_PAD;
+        let h = self.head_h();
+        Size::new(h.max(w).ceil(), h)
     }
 
     pub fn expanded_width(&self) -> f64 {
@@ -439,11 +496,11 @@ impl Ctl {
         }
         let h = self.ensure_body();
         let cap = self.st.borrow().height_cap;
-        Size::new(self.expanded_width(), (BODY_TOP + h + BOTTOM_PAD).ceil().min(cap.floor()))
+        Size::new(self.expanded_width(), (self.body_top() + h + BOTTOM_PAD).ceil().min(cap.floor()))
     }
 
     fn viewport_height(&self) -> f64 {
-        (self.expanded_size().h - BODY_TOP - BOTTOM_PAD).max(0.0)
+        (self.expanded_size().h - self.body_top() - BOTTOM_PAD).max(0.0)
     }
 
     pub fn max_scroll(&self) -> f64 {
@@ -523,6 +580,7 @@ impl Ctl {
         } else if previous.is_none()
             || previous.map(|p| p.look()) != Some(look.as_str())
             || previous.map(|p| p.icon()) != Some(island.icon())
+            || previous.map(|p| p.provider()) != Some(island.provider())
             || prog_kind_same == Some(false)
             || (look == "list" && previous.is_some_and(parts_changed))
             || (look == "todo" && previous.map(|p| p.waits_on_user()) != Some(island.waits_on_user()))
@@ -563,7 +621,7 @@ impl Ctl {
                     halo.remove_anim("pulse");
                 }
             }
-            l.setPosition(pt(ICON_SIZE / 2.0, PILL_H / 2.0));
+            l.setPosition(pt(self.icon_slot() / 2.0, self.head_h() / 2.0));
             self.header.addSublayer(&l);
             let placed = self.st.borrow().placed;
             self.st.borrow_mut().icon = Some(l.clone());
@@ -576,7 +634,7 @@ impl Ctl {
         let old_title = self.st.borrow().title_layer.clone();
         if old_title.as_ref().map(|t| text_of(t).as_deref() != Some(title.as_str())).unwrap_or(true) {
             let t = text1(&title, &title_font(), &white(1.0), MAX_PILL_TITLE, s);
-            t.setPosition(pt(ICON_SIZE + HEADER_GAP, (PILL_H - t.bounds().size.height) / 2.0));
+            t.setPosition(pt(self.icon_slot() + HEADER_GAP, (PILL_H - t.bounds().size.height) / 2.0));
             if let Some(old) = &old_title {
                 crossfade(old, &t, &self.header);
             } else {
@@ -584,12 +642,20 @@ impl Ctl {
             }
             self.st.borrow_mut().title_layer = Some(t);
         }
-        self.header.setBounds(cgr(Rect::new(0.0, 0.0, self.header_width(), PILL_H)));
+        self.build_subtitle(&island, s);
+        self.header.setBounds(cgr(Rect::new(0.0, 0.0, self.header_width(), self.head_h())));
         self.refresh_working();
 
         let mut trailing: Option<String> = None;
         let mut in_pill = false;
         match look.as_str() {
+            // A job card, or any failed island, says where it stands in a word or two on its one line (bug notes
+            // 2026-11-30T09-45-54 and 09-46-45): "Failed" (or "Stopped"), never the raw error, whose reason opens
+            // with the card; the stage or share while it works; nothing once done (the green check says it).
+            _ if job_card(&island) || look == "failed" => {
+                trailing = pill_word(&island);
+                in_pill = trailing.is_some();
+            }
             "task" => {
                 trailing = island.progress().map(|p| format!("{}%", (p * 100.0).round() as i64)).or_else(|| island.stage());
                 in_pill = trailing.is_some();
@@ -623,8 +689,19 @@ impl Ctl {
         let old_text = old.as_ref().and_then(|l| text_of(l));
         if old_text != trailing {
             if let Some(tr) = &trailing {
-                let font = if island.progress().is_none() && look == "task" { title_font() } else { trailing_font() };
-                let t = text1(tr, &font, &*if look == "result" { white(1.0) } else { ink2() }, 10_000.0, s);
+                // A job's stage or share is a quieter tier than its title (climb round 2, 22 Nov): smaller, regular, grey.
+                let job = super::parts::has_band(&island);
+                let font = if job || look == "failed" {
+                    if island.progress().is_none() { system(14.0, Weight::Regular) } else { digits(14.0, Weight::Regular) }
+                } else if island.progress().is_none() && look == "task" { title_font() } else { trailing_font() };
+                let colour = match island.state() {
+                    "failed" if job || look == "failed" => red(),
+                    "waiting" if job => orange(),
+                    _ if look == "result" => white(1.0),
+                    _ if job => white(0.5),
+                    _ => ink2(),
+                };
+                let t = text1(tr, &font, &colour, 10_000.0, s);
                 if let Some(old) = &old {
                     t.setPosition(old.position());
                     t.setOpacity(old.opacity());
@@ -643,9 +720,61 @@ impl Ctl {
         }
     }
 
+    /// The title, centred in the one-line header. A job card's line under its title became the
+    /// first row of its open card (bug note 2026-11-30T09-46-45: "the jobs islands feel very fat"), so the pill stays
+    /// one line and a failure's reason is one click away, never raw red text in the column.
+    fn build_subtitle(&self, _island: &Island, _s: f64) {
+        if let Some(o) = self.st.borrow_mut().subtitle_layer.take() {
+            o.removeFromSuperlayer();
+        }
+        let title = self.st.borrow().title_layer.clone();
+        let x = self.icon_slot() + HEADER_GAP;
+        match &title {
+            Some(t) => {
+                let th = t.bounds().size.height;
+                let top = ((self.head_h() - th) / 2.0).round();
+                quiet(|| t.setPosition(pt(x, top)));
+                self.title_mid.set(PILL_H / 2.0);
+            }
+            None => self.title_mid.set(self.head_h() / 2.0),
+        }
+    }
+
     fn make_icon(&self, look: &str, s: f64) -> Retained<CALayer> {
         let island = self.island();
         let attention = self.st.borrow().attention_shown.clone();
+        // Islands redesign (22 Nov): a job whose agent is known wears that agent's mark, the working arc around it
+        // while it runs and a dot on it while it waits; done and failed keep the green check and the red cross.
+        if let Some(p) = island.provider().filter(|_| matches!(look, "task" | "waiting" | "result" | "failed")) {
+            use super::provider::{badge, Badge};
+            // The file's own attention until the helper has shown it (an island drawn first already waiting).
+            let attention = attention.or_else(|| j::str(island.raw.get("attention")).map(str::to_owned));
+            let b = match attention.as_deref() {
+                _ if look == "result" => Badge::Done,
+                _ if look == "failed" => Badge::Failed,
+                Some("question") => Badge::Question,
+                Some(_) => Badge::Waiting,
+                None if look == "waiting" => Badge::Waiting,
+                None => island.progress().map_or(Badge::Spinner, Badge::Progress),
+            };
+            let (l, arc, halo) = badge(p, b, JOB_BADGE, s);
+            let mut st = self.st.borrow_mut();
+            match b {
+                Badge::Progress(_) => st.ring = arc,
+                Badge::Spinner => st.spinner = arc,
+                _ => {}
+            }
+            if let Some(halo) = halo {
+                let grow = basic("transform.scale", Some(any(&*num(1.0))), Some(any(&*num(2.6))), 1.8);
+                let fade = basic("opacity", Some(any(&*num(0.6))), Some(any(&*num(0.0))), 1.8);
+                let g = group(&[&grow, &fade], 1.8);
+                g.setRepeatCount(2.0);
+                g.setTimingFunction(Some(&ease_out()));
+                add(&halo, &g, "pulse");
+                st.pulse = Some((halo, Retained::into_super(g)));
+            }
+            return l;
+        }
         if attention.as_deref() == Some("question") {
             return sym("questionmark.circle.fill", ICON_SIZE + 1.0, &[white(1.0), blue()], s);
         }
@@ -852,7 +981,7 @@ impl Ctl {
             }
         }
         self.body_host.addSublayer(&b.layer);
-        self.body_host.setPosition(pt(PAD, BODY_TOP));
+        self.body_host.setPosition(pt(PAD, self.body_top()));
         let h = b.height;
         let sig = due_sig(&island, &self.cal);
         let mut st = self.st.borrow_mut();
@@ -1079,7 +1208,7 @@ impl Ctl {
         let k = if max > 0.0 { (sy / max).clamp(0.0, 1.0) } else { 0.0 };
         let w = self.expanded_size().w;
         quiet(|| {
-            i.setFrame(cgr(Rect::new(w - 6.0, BODY_TOP + travel * k, 3.0, len)));
+            i.setFrame(cgr(Rect::new(w - 6.0, self.body_top() + travel * k, 3.0, len)));
             i.setCornerRadius(1.5);
         });
         if i.opacity() < 1.0 {
@@ -1118,7 +1247,7 @@ impl Ctl {
     fn show_body(&self, on: bool) {
         if on {
             self.ensure_body();
-            self.body_host.setPosition(pt(PAD, BODY_TOP));
+            self.body_host.setPosition(pt(PAD, self.body_top()));
             self.scale_body(true);
             fade(&self.body_host, 1.0, 0.14, 0.02);
         } else {
@@ -1400,7 +1529,7 @@ impl Ctl {
                     g.setBounds(cgr(Rect::new(0.0, 0.0, f.w, f.h)));
                     g.setPosition(pt(f.mid_x(), f.mid_y()));
                 } else if let Some(g) = self.st.borrow().ghost.clone() {
-                    let c = Rect::new(t.x + PAD, t.y + BODY_TOP, (t.w - 2.0 * PAD).max(1.0), (t.h - BODY_TOP - BOTTOM_PAD).max(1.0));
+                    let c = Rect::new(t.x + PAD, t.y + self.body_top(), (t.w - 2.0 * PAD).max(1.0), (t.h - self.body_top() - BOTTOM_PAD).max(1.0));
                     g.setBounds(cgr(Rect::new(0.0, 0.0, c.w, c.h)));
                     g.setPosition(pt(c.mid_x(), c.mid_y()));
                     add(&g, &s.animation("bounds", any(&*rect_val(cgr(Rect::new(0.0, 0.0, f.w, f.h)))), any(&*rect_val(g.bounds())), 0.0), "bounds");
@@ -1447,8 +1576,10 @@ impl Ctl {
     }
 
     /// Header and trailing positions for the current state; the header glides from centred (pill) to the leading edge
-    /// (open) on the shape's own spring.
-    fn layout_content(&self, animated: bool, _s: Spring) {
+    /// (open) on the shape's own spring, drawn the whole time (bug 23 Nov 22:21: it used to hop, invisible, for a move
+    /// of a point or two, and an update or HTML bitmap landing meanwhile restarted the hop from invisible, so an opened
+    /// job card showed its body with no header). The trailing value, which only the pill shows, still hops.
+    fn layout_content(&self, animated: bool, s: Spring) {
         let w = self.size().w;
         let (in_pill, expanded, trailing) = {
             let s = self.st.borrow();
@@ -1456,13 +1587,13 @@ impl Ctl {
         };
         let hw = self.header_width();
         let tw = self.trailing_width();
-        let total = hw + if in_pill { tw + 7.0 } else { 0.0 };
+        let total = hw + if in_pill { tw + TRAILING_GAP } else { 0.0 };
         let hx = if expanded { PAD } else { (w - total) / 2.0 };
-        let tx = (w - total) / 2.0 + hw + 7.0;
-        let ty = (PILL_H - trailing.as_ref().map(|t| t.bounds().size.height).unwrap_or(0.0)) / 2.0;
+        let tx = (w - total) / 2.0 + hw + TRAILING_GAP;
+        let ty = (self.head_h() - trailing.as_ref().map(|t| t.bounds().size.height).unwrap_or(0.0)) / 2.0;
         let t_op: f32 = if !expanded && in_pill { 1.0 } else { 0.0 };
         if animated {
-            hop(&self.header, pt(hx, 0.0), 1.0, expanded);
+            glide(&self.header, pt(hx, 0.0), s);
             if let Some(tl) = &trailing {
                 hop(tl, pt(tx, ty), t_op, expanded);
             }
@@ -1561,6 +1692,7 @@ impl Ctl {
             st.island = new.clone();
             st.series.record(&new);
         }
+        self.set_top(&new);
         if old.path() != new.path() || !j::opt_eq(old.raw.get("actions"), new.raw.get("actions")) {
             self.reset_viewer();
             if self.is_viewer() && self.expanded() && self.st.borrow().placed {
@@ -1569,8 +1701,13 @@ impl Ctl {
                 self.morph(r, Spring::GROW, None, None);
             }
         } else if self.is_viewer() && self.file_viewer().is_some_and(|v| v.is_stale()) {
-            // Shown again (or rewritten) with the same path while the file changed: read it again (bug 22 Oct 20:46).
-            self.reload_viewer();
+            // Shown again (or rewritten) with the same path while the file changed: read it again (bug 22 Oct 20:46),
+            // open or not (bug note 2026-12-01T12-45-20).
+            self.viewer_file_changed();
+        }
+        // Load report (night 1120): shown again with its content kept, the report carries the new stamp.
+        if self.is_viewer() && !j::opt_eq(old.raw.get("updated"), new.raw.get("updated")) {
+            self.write_viewer_loaded();
         }
         CATransaction::begin();
         self.build_header(if self.is_viewer() && old.path() != new.path() { None } else { Some(&old) });
@@ -1597,6 +1734,11 @@ impl Ctl {
                 if let (Some(before), true, true) = (&plan_before, is_plan(&new), old.look() == new.look()) {
                     let after = Plan::display_order(&new.raw, &new.list().unwrap_or_else(|| "todo".into()));
                     self.transition_rows(captured, ItemDiff::new(before, &after));
+                } else if old.look() == new.look() && super::parts::has_band(&old) && super::parts::has_band(&new) && captured.contains_key("row:meta") {
+                    // A job's steps card (islands redesign, 22 Nov): kept steps slide up, a new step rises in from below,
+                    // a step whose words changed (Reading becomes Read) cross-fades in place.
+                    let added: Vec<String> = self.st.borrow().body.as_ref().map(|b| b.rows.keys().filter(|k| !captured.contains_key(*k)).filter_map(|k| k.strip_prefix("row:")).map(str::to_owned).collect()).unwrap_or_default();
+                    self.transition_rows(captured, ItemDiff { added, ..Default::default() });
                 } else {
                     let t = CATransition::new();
                     // SAFETY: a framework constant.
@@ -1632,8 +1774,20 @@ impl Ctl {
             self.layout_content(true, Spring::GROW);
             CATransaction::commit();
         }
+        // Night1201 viewer (bug note 2026-11-30T18-23-55): a viewer shown again while it is already open comes to the
+        // front; the relayout below puts it on the display in use.
+        if self.is_viewer() && new.expanded() && !j::opt_eq(old.raw.get("updated"), new.raw.get("updated")) {
+            self.bring_forward();
+        }
         self.refresh_attention();
         app().relayout();
+    }
+
+    /// An open island in front of every other window, when it belongs on screen.
+    fn bring_forward(&self) {
+        if self.expanded() && self.st.borrow().placed && !offscreen() && app().on_screen(&self.id) {
+            self.panel.orderFrontRegardless();
+        }
     }
 
     /// Model HTML (`mac/html.rs`): an island on screen open waits for its new bitmaps (a few ms on a warm web view, at
@@ -1757,7 +1911,7 @@ impl Ctl {
         }
         let i = self.island();
         match i.list().as_deref() {
-            Some("goals") => crate::model::onesys::next_expiry(&i.raw, now),
+            Some("goals") => super::goals::next_change(&i.raw, now, &self.cal),
             Some("scheduled") => super::scheduled::next_change(&i.raw, now, &self.cal),
             Some(_) => None,
             None => crate::model::onesys::job_next(&i, now),
@@ -1856,7 +2010,10 @@ impl Ctl {
             } else {
                 layer.setOpacity(0.0);
                 fade(layer, 1.0, 0.24, 0.04);
-                if added.contains(key) {
+                if added.contains(key) && key.starts_with("row:step") {
+                    // A job's new step rises in from below, as the card grows to hold it.
+                    slide(layer, pt(target.x, target.y + 10.0), target);
+                } else if added.contains(key) {
                     slide(layer, pt(target.x - 18.0, target.y), target);
                     highlight(layer, 0.14);
                 } else if key.starts_with("prop:") || key.starts_with("gtask:") {
@@ -1878,7 +2035,8 @@ impl Ctl {
     /// starts its two days then (`docs/one-system.md`; never offscreen renders, never while every island is hidden).
     pub fn tell_seen(&self, island: &Island) {
         if offscreen() || !self.expanded() || !app().on_screen(&self.id) { return }
-        let Some(list) = island.list().filter(|l| l == "goals" || l == "scheduled") else { return };
+        // Scheduled only: Goals take no proposals (15 Nov), so a leftover one is never "seen".
+        let Some(list) = island.list().filter(|l| l == "scheduled") else { return };
         let Some((p, _)) = crate::model::onesys::front(&island.raw, crate::model::time::now()) else { return };
         thread_local! { static TOLD: RefCell<std::collections::HashSet<String>> = RefCell::new(Default::default()); }
         if TOLD.with(|t| t.borrow_mut().insert(p.id.clone())) && p.shown.is_none() {
@@ -2113,6 +2271,7 @@ impl Ctl {
     pub fn flash_gone(&self) {
         self.flash_reset();
         if app().hidden() && !offscreen() {
+            self.set_logo_hover(false);
             if self.panel.isKeyWindow() {
                 self.panel.resignKeyWindow();
             }
@@ -2150,6 +2309,7 @@ impl Ctl {
             s.toggle_gen
         };
         if hidden {
+            self.set_logo_hover(false);
             if self.panel.isKeyWindow() {
                 self.panel.resignKeyWindow();
             }
@@ -2383,6 +2543,8 @@ impl Ctl {
         if let Some(t) = self.st.borrow().trailing_layer.clone() {
             fade(&t, 0.0, 0.1, 0.0);
         }
+        // The pointing hand never outlives the mark under it (review 23 Nov).
+        self.set_logo_hover(false);
         self.morph(dot, spring, None, None);
         self.st.borrow_mut().removing = true;
         self.reset_viewer();
@@ -2413,7 +2575,7 @@ impl Ctl {
     /// A view point in body coordinates (scroll included); `None` outside the visible body.
     fn body_point(&self, p: CGPoint) -> Option<Point> {
         let f = self.shape.frame();
-        let origin = (f.origin.x + PAD, f.origin.y + BODY_TOP);
+        let origin = (f.origin.x + PAD, f.origin.y + self.body_top());
         let v = (p.x - origin.0, p.y - origin.1);
         if self.scrolls() && (v.1 < -4.0 || v.1 > self.viewport_height() + 4.0) {
             return None;
@@ -2493,8 +2655,10 @@ impl Ctl {
             return;
         }
         let sp = self.screen_point(e);
+        let logo = self.logo_link_at(p);
         {
             let mut s = self.st.borrow_mut();
+            s.logo_down = logo;
             s.down_screen = Some(sp);
             s.samples = vec![(e.timestamp(), sp)];
             s.down_anchor = s.anchor;
@@ -2594,7 +2758,7 @@ impl Ctl {
     fn slider_point(&self, e: &NSEvent) -> Point {
         let p = self.view_point(e);
         let f = self.shape.frame();
-        Point::new(p.x - (f.origin.x + PAD), p.y - (f.origin.y + BODY_TOP))
+        Point::new(p.x - (f.origin.x + PAD), p.y - (f.origin.y + self.body_top()))
     }
 
     pub fn mouse_up(self: &Rc<Self>, e: &NSEvent) {
@@ -2677,6 +2841,15 @@ impl Ctl {
                 Hit::Outside => self.cancel_confirm(),
             }
         }
+        // The provider mark, pressed and released on it: the job's thread opens in T3; the island stays as it is.
+        let logo = self.st.borrow_mut().logo_down.take();
+        if let Some(link) = logo {
+            if self.logo_link_at(vp).as_deref() == Some(link.as_str()) {
+                self.set_logo_hover(false);
+                self.open_target_from(&link, None, None);
+                return;
+            }
+        }
         let pressed = self.st.borrow().pressed.clone();
         if let Some(c) = pressed {
             if let Some((now, _)) = self.control_at(vp) {
@@ -2737,7 +2910,7 @@ impl Ctl {
     pub fn body_rect_on_screen(&self, r: Rect) -> Rect {
         let f = self.shape.frame();
         let shape = Rect::new(f.origin.x, f.origin.y, f.size.width, f.size.height);
-        crate::model::island::body_rect_on_screen(r, shape, rect_from(self.panel.frame()), PAD, BODY_TOP, self.st.borrow().scroll_y)
+        crate::model::island::body_rect_on_screen(r, shape, rect_from(self.panel.frame()), PAD, self.body_top(), self.st.borrow().scroll_y)
     }
 
     /// Open a file Heimdall's viewer can show in a viewer island that grows out of `frame` (the clicked element on
@@ -2749,7 +2922,10 @@ impl Ctl {
         if OpenTarget::missing(target) {
             return;
         }
-        IslandFile::respond(&self.id, "open", Some("open"), Some(Value::from(target)));
+        // A job's thread (its provider mark) is no report: nothing recorded, so a finished job keeps its report.
+        if crate::model::island::records_open(target) {
+            IslandFile::respond(&self.id, "open", Some("open"), Some(Value::from(target)));
+        }
         let url = match route {
             OpenRoute::Viewer(path) => {
                 // No picture to show first: the clicked element as it looks now.
@@ -2960,7 +3136,7 @@ impl Ctl {
         let (_, row, _) = s.confirming.as_ref()?;
         let r = if cancel { row.cancel } else { row.confirm };
         let f = self.shape.frame();
-        let v = pt(f.origin.x + PAD + r.mid_x(), f.origin.y + BODY_TOP - s.scroll_y + r.mid_y());
+        let v = pt(f.origin.x + PAD + r.mid_x(), f.origin.y + self.body_top() - s.scroll_y + r.mid_y());
         Some(self.view.convertPoint_toView(v, None))
     }
 
@@ -3257,6 +3433,37 @@ impl Ctl {
         )
     }
 
+    /// Lab (`open_seq`): the header as drawn now: its opacity and place, the title's and the line under it.
+    #[cfg(feature = "lab")]
+    pub fn lab_probe(&self) -> String {
+        let h = shown(&self.header);
+        let st = self.st.borrow();
+        let text = |l: &Option<Retained<CATextLayer>>| {
+            l.as_ref().map(|t| {
+                let p = shown(t);
+                let in_header = t.superlayer().map(|s| Retained::as_ptr(&s)) == Some(Retained::as_ptr(&self.header));
+                format!("{:.2}@{:.0},{:.0}{}", p.opacity(), p.position().x, p.position().y, if in_header { "" } else { "!detached" })
+            }).unwrap_or_else(|| "none".into())
+        };
+        let icon = st.icon.as_ref().map(|i| format!("{:.2}", shown(i).opacity())).unwrap_or_else(|| "none".into());
+        let (open, title, sub) = (st.expanded, text(&st.title_layer), text(&st.subtitle_layer));
+        drop(st);
+        format!(
+            "open={} header={:.2}@{:.0},{:.0} {:.0}x{:.0} title={} sub={} icon={} body={:.2} hover={:?}",
+            open,
+            h.opacity(),
+            h.position().x,
+            h.position().y,
+            h.bounds().size.width,
+            h.bounds().size.height,
+            title,
+            sub,
+            icon,
+            shown(&self.body_host).opacity(),
+            self.logo_hover_opacity(),
+        )
+    }
+
     #[cfg(feature = "lab")]
     pub fn lab_perform(self: &Rc<Self>, c: Control) {
         self.commit(c);
@@ -3285,7 +3492,7 @@ impl Ctl {
         let s = self.st.borrow();
         let r = s.body.as_ref()?.regions.iter().find(|r| m(&r.control))?.rect;
         let f = self.shape.frame();
-        let v = pt(f.origin.x + PAD + r.mid_x(), f.origin.y + BODY_TOP - s.scroll_y + r.mid_y());
+        let v = pt(f.origin.x + PAD + r.mid_x(), f.origin.y + self.body_top() - s.scroll_y + r.mid_y());
         drop(s);
         Some(self.view.convertPoint_toView(v, None))
     }
@@ -3313,6 +3520,16 @@ impl Ctl {
             o.extend(extra);
             IslandFile::respond_object(&o);
         }));
+        // Load report (night 1120): written on the next turn, never inside the viewer's own call.
+        let me = self.me();
+        v.set_on_loaded(Rc::new(move || {
+            let me = me.clone();
+            sys::after(0.0, move || {
+                if let Some(c) = me.upgrade() {
+                    c.write_viewer_loaded();
+                }
+            });
+        }));
         let me = self.me();
         v.set_on_resize(Box::new(move || {
             let Some(c) = me.upgrade() else { return };
@@ -3331,6 +3548,63 @@ impl Ctl {
             s.viewer_size = kept;
         }
         v
+    }
+
+    /// What the viewer showed, for `islands_view` (`model::viewer_loaded`); `kept`: an earlier version still shown.
+    /// Night1201 (bug note 2026-11-30T18-23-55): the report also says whether the viewer is really on screen. A viewer
+    /// that loaded before it opened, placed or grew in waits for that (`SEEN_TRIES` looks, `SEEN_GAP` apart) before it
+    /// reports "not visible" and why; the stamp it waits for is the one it loaded, so a newer view reports for itself.
+    fn write_viewer_loaded(self: &Rc<Self>) {
+        self.write_viewer_loaded_after(SEEN_TRIES);
+    }
+
+    fn write_viewer_loaded_after(self: &Rc<Self>, tries: u32) {
+        let Some(v) = self.file_viewer() else { return };
+        let Some(o) = v.load_outcome() else { return };
+        let updated = self.island().updated();
+        let why = crate::model::viewer_loaded::not_seen(&self.viewer_seen());
+        if why.is_some() && tries > 0 && !offscreen() && self.island().expanded() && !self.removing() {
+            let me = self.me();
+            sys::after(SEEN_GAP, move || {
+                if let Some(c) = me.upgrade().filter(|c| c.island().updated() == updated) {
+                    c.write_viewer_loaded_after(tries - 1);
+                }
+            });
+            return;
+        }
+        crate::model::viewer_loaded::write(&self.id, updated, &o, v.is_stale(), why);
+    }
+
+    /// Its window can be seen now, open or closed (the state readback's `visible`, night1201 viewer).
+    pub fn window_seen(&self) -> bool {
+        let s = self.viewer_seen();
+        !s.offscreen && s.displays_awake && s.placed && !s.all_hidden && !s.leaving && s.window_shown && s.alpha >= 0.05 && s.width >= 1.0
+    }
+
+    /// The facts `viewer_loaded::not_seen` judges, read from the window as it is now.
+    pub fn viewer_seen(&self) -> crate::model::viewer_loaded::Seen {
+        let a = app();
+        let frame = rect_from(self.panel.frame());
+        let r = self.shape_rect();
+        let on_active_display = a.active_screen().map(|s| rect_from(s.frame())).is_some_and(|f| f.intersects(&frame));
+        let occluded = !self.panel.occlusionState().contains(objc2_app_kit::NSWindowOcclusionState::Visible);
+        let pill_height = self.pill_size().h;
+        let s = self.st.borrow();
+        crate::model::viewer_loaded::Seen {
+            offscreen: offscreen(),
+            displays_awake: a.screens_awake.get() && a.session_active.get(),
+            placed: s.placed,
+            expanded: s.expanded,
+            all_hidden: !a.on_screen(&self.id),
+            leaving: s.leaving || s.removing,
+            window_shown: self.panel.isVisible(),
+            alpha: self.panel.alphaValue(),
+            width: r.w,
+            height: r.h,
+            pill_height,
+            on_active_display,
+            occluded,
+        }
     }
 
     pub fn file_viewer(&self) -> Option<Rc<FileViewer>> {
@@ -3450,6 +3724,11 @@ impl Ctl {
 
     /// The pointer moved over an open viewer: a resize cursor over its edges, the arrow again once it leaves them.
     pub fn mouse_moved(&self, e: &NSEvent) {
+        if !self.is_viewer() {
+            let over = self.st.borrow().down_screen.is_none() && self.logo_link_at(self.view_point(e)).is_some();
+            self.set_logo_hover(over);
+            return;
+        }
         if self.st.borrow().resizing.is_some() {
             return;
         }
@@ -3511,7 +3790,7 @@ impl Ctl {
                         &path,
                         Box::new(move || {
                             if let Some(c) = me.upgrade() {
-                                c.reload_viewer();
+                                c.viewer_file_changed();
                             }
                         }),
                     );
@@ -3538,7 +3817,7 @@ impl Ctl {
             l.setContentsScale(self.scale());
             self.body_host.addSublayer(&l);
             self.body_host.setBounds(l.bounds());
-            self.body_host.setPosition(pt(PAD, BODY_TOP));
+            self.body_host.setPosition(pt(PAD, self.body_top()));
             if self.st.borrow().outside_monitor.is_none() && !offscreen() {
                 let me = self.me();
                 let block = block2::RcBlock::new(move |_e: std::ptr::NonNull<NSEvent>| {
@@ -3670,6 +3949,7 @@ impl Ctl {
     /// left-over To do) is hidden instead, its file kept (bug 2026-10-31T15-57-16: the user closed To do by accident and the
     /// whole list was deleted); it comes back when `hidden` is cleared (the menu's Show, `islands show`).
     pub fn close_island(self: &Rc<Self>) {
+        self.set_logo_hover(false);
         IslandFile::respond(&self.id, "closed", Some("close"), None);
         close_file(&self.id);
     }
@@ -3686,7 +3966,7 @@ impl Ctl {
             self.st.borrow_mut().close_layer = Some(c.clone());
             c
         });
-        let target = pt(self.size().w - PAD - 4.0, PILL_H / 2.0);
+        let target = pt(self.size().w - PAD - 4.0, self.title_mid.get());
         self.shape.addSublayer(&c);
         quiet(|| c.setPosition(target));
         if animated {
@@ -3696,6 +3976,26 @@ impl Ctl {
         }
         self.layout_share(animated, target);
     }
+
+    // ---- viewer reloads itself (bug note 2026-12-01T12-45-20) ----
+    // "I want the islands to be by default automatically reloaded. I don't want to click a button to
+    // reload an island." This replaces night 1116's "updated" mark: an open viewer reads its changed file at once.
+
+    /// The viewer's file changed (its watch), or the same path was shown again with the file changed: open, it reads
+    /// the file now, keeping the scroll position (`reload_viewer`); not open, the old content goes and the next opening
+    /// reads the file.
+    pub fn viewer_file_changed(self: &Rc<Self>) {
+        use crate::model::viewer_refresh::{on_change, OnChange};
+        let stale = self.is_viewer() && self.file_viewer().is_some_and(|v| v.is_stale());
+        match on_change(stale) {
+            OnChange::Nothing => {}
+            OnChange::Reload => {
+                debug(&format!("file changed under viewer {}: reloaded", self.id));
+                self.reload_viewer();
+            }
+        }
+    }
+    // ---- end viewer reloads itself ----
 
     /// An open viewer of a file that is there shows its drag handle left of the close button (`share.rs`); closed,
     /// gone or another kind of island, there is none.
@@ -3749,6 +4049,96 @@ impl Ctl {
     }
 
     /// The pointer came over the drag handle or left it (its tracking area).
+    // MARK: The provider mark opens the thread
+
+    /// The thread link under a view point, when it is on a job card's provider mark (`model::header::logo_hit`).
+    pub fn logo_link_at(&self, p: CGPoint) -> Option<String> {
+        let island = self.island();
+        if !job_card(&island) || self.leaving() {
+            return None;
+        }
+        let sf = self.shape.frame();
+        let q = Point::new(p.x - sf.origin.x, p.y - sf.origin.y);
+        crate::model::header::logo_hit(&island, q, self.header.position().x, self.icon_slot(), self.head_h())
+    }
+
+    /// Pointer moves and exits reach `mouse_moved` and `pointer_exited` over every island but a viewer (which tracks its
+    /// own edges); only a job card with a thread link does anything with them. Never offscreen.
+    fn track_hover(&self) {
+        if offscreen() || self.is_viewer() || self.st.borrow().hover_tracking.is_some() {
+            return;
+        }
+        use objc2::AnyThread;
+        use objc2_app_kit::{NSTrackingArea, NSTrackingAreaOptions};
+        let opts = NSTrackingAreaOptions::MouseMoved
+            | NSTrackingAreaOptions::MouseEnteredAndExited
+            | NSTrackingAreaOptions::ActiveAlways
+            | NSTrackingAreaOptions::InVisibleRect;
+        // SAFETY: the view owns the area for its whole life.
+        let t = unsafe { NSTrackingArea::initWithRect_options_owner_userInfo(NSTrackingArea::alloc(), self.view.bounds(), opts, Some(&self.view), None) };
+        self.view.addTrackingArea(&t);
+        self.st.borrow_mut().hover_tracking = Some(t);
+    }
+
+    /// The mark under the pointer reads as clickable: a faint disc comes up behind it and the pointing hand shows;
+    /// both go when the pointer leaves it. Nothing draws while the pointer is still.
+    pub fn set_logo_hover(&self, on: bool) {
+        if self.st.borrow().logo_hovering == on {
+            return;
+        }
+        self.st.borrow_mut().logo_hovering = on;
+        let existing = self.st.borrow().logo_hover.clone();
+        let d = self.icon_slot() + 6.0;
+        let disc = existing.unwrap_or_else(|| {
+            let l = layer();
+            set_bg(&l, &white(0.13));
+            l.setOpacity(0.0);
+            self.st.borrow_mut().logo_hover = Some(l.clone());
+            l
+        });
+        quiet(|| {
+            disc.setBounds(cgr(Rect::new(0.0, 0.0, d, d)));
+            disc.setCornerRadius(d / 2.0);
+            disc.setPosition(pt(self.icon_slot() / 2.0, self.head_h() / 2.0));
+            if disc.superlayer().map(|s| Retained::as_ptr(&s)) != Some(Retained::as_ptr(&self.header)) {
+                self.header.insertSublayer_atIndex(&disc, 0);
+            }
+        });
+        fade(&disc, if on { 1.0 } else { 0.0 }, if on { 0.12 } else { 0.2 }, 0.0);
+        if !offscreen() {
+            if on { objc2_app_kit::NSCursor::pointingHandCursor().set() } else { objc2_app_kit::NSCursor::arrowCursor().set() }
+        }
+    }
+
+    /// Lab: the hover disc as drawn (its opacity), `None` before the pointer ever came over the mark.
+    pub fn logo_hover_opacity(&self) -> Option<(f32, String)> {
+        self.st.borrow().logo_hover.as_ref().map(|l| (shown(l).opacity(), format!("{:?} in={}", l.frame(), l.superlayer().is_some())))
+    }
+
+    /// The pointer left the island.
+    pub fn pointer_exited(&self) {
+        self.share_hover(false);
+        self.set_logo_hover(false);
+    }
+
+    /// Lab and tests: a press and release at a view point, as the pointer would make them, on the mark only. Returns
+    /// the link it opened.
+    pub fn lab_click_logo(&self) -> Option<String> {
+        let sf = self.shape.frame();
+        let p = CGPoint::new(sf.origin.x + self.header.position().x + self.icon_slot() / 2.0, sf.origin.y + self.head_h() / 2.0);
+        let link = self.logo_link_at(p)?;
+        self.open_target_from(&link, None, None);
+        Some(link)
+    }
+
+    /// The pointer came into a tracking area of the view: the share handle lights only for its own area, never for
+    /// the island-wide hover area (`track_hover`).
+    pub fn pointer_entered(&self, area: Option<&objc2_app_kit::NSTrackingArea>) {
+        if self.shown_share().is_some_and(|h| h.owns(area)) {
+            self.share_hover(true);
+        }
+    }
+
     pub fn share_hover(&self, on: bool) {
         let h = self.st.borrow().share.clone();
         if let Some(h) = h {
@@ -3779,7 +4169,8 @@ fn due_sig(i: &Island, cal: &Cal) -> String {
     match list.as_str() {
         "settled" => return format!("{}|{ctx}", super::settled::label_sig(&i.raw, now, cal)),
         "scheduled" => return format!("{}|{ctx}", super::scheduled::label_sig(&i.raw, now, cal)),
-        "goals" => return format!("{:?}|{ctx}", crate::model::onesys::front(&i.raw, now).map(|(p, n)| (p.id, n))),
+        // The trails move on at midnight; a here node turns quiet a day after the goal moved.
+        "goals" => return format!("{}|{ctx}", super::goals::label_sig(&i.raw, now, cal)),
         "" if crate::model::onesys::sent(i).is_some() => {
             let quiet = crate::model::onesys::silent_since(i, now).map(|u| crate::model::onesys::minutes(now - u));
             return format!("{quiet:?}|{ctx}");
@@ -3795,7 +4186,8 @@ pub fn is_plan(i: &Island) -> bool {
 
 /// A Day Timeline: its rows open on a click like a plan's.
 pub fn has_timeline(i: &Island) -> bool {
-    i.parts().iter().any(|p| j::str(p.get("type")) == Some("timeline"))
+    // The Crew island's rows open the same way.
+    i.parts().iter().any(|p| matches!(j::str(p.get("type")), Some("timeline" | "crew")))
 }
 
 fn map_parts(o: &mut Json, ty: &str, id: Option<&str>, f: impl Fn(&mut Json)) {
@@ -3838,8 +4230,30 @@ fn arrive(l: &CALayer, look: &str) {
     }
 }
 
-/// Move a layer while it is invisible: out quickly, jump, back in once the shape has room.
+/// Move a layer on the spring, drawn the whole way; a move already under way to the same place runs on.
+fn glide(l: &CALayer, p: CGPoint, s: Spring) {
+    // A hop or fade left over: the layer is drawn now, from where it shows.
+    let hopping = l.has_anim("hop");
+    if hopping {
+        let now = shown(l).position();
+        l.remove_anim("hop");
+        l.setPosition(now);
+    }
+    let (model, now) = (l.position(), shown(l).position());
+    if model.x == p.x && model.y == p.y && (l.has_anim("position") || (now.x == p.x && now.y == p.y)) {
+        return;
+    }
+    spring_to(l, "position", any(&*point_val(p)), s);
+}
+
+/// Move a layer while it is invisible: out quickly, jump, back in once the shape has room (`model::header::Hop`). A
+/// hop already under way to the same place and opacity runs on: restarted from where it shows, it would start from
+/// invisible again (bug 23 Nov 22:21).
 fn hop(l: &CALayer, p: CGPoint, target: f32, expanded: bool) {
+    let model = l.position();
+    if l.has_anim("hop") && model.x == p.x && model.y == p.y && l.opacity() == target {
+        return;
+    }
     let sl = shown(l);
     let from = sl.position();
     let o0 = sl.opacity();
@@ -3849,16 +4263,13 @@ fn hop(l: &CALayer, p: CGPoint, target: f32, expanded: bool) {
     if same && o0 == target {
         return;
     }
-    let pos = keyframe_values("position", &[any(&*point_val(from)).retain(), any(&*point_val(p)).retain()], &[0.0, 0.3, 1.0], 1.0);
+    let plan = crate::model::header::Hop::new(same, expanded, o0 as f64, target as f64);
+    let pos = keyframe_values("position", &[any(&*point_val(from)).retain(), any(&*point_val(p)).retain()], &plan.jump, plan.child_duration);
     // SAFETY: a framework constant.
     pos.setCalculationMode(unsafe { objc2_quartz_core::kCAAnimationDiscrete });
-    let times: Vec<f64> = if same { vec![0.0, 1.0] } else if expanded { vec![0.0, 0.14, 0.36, 1.0] } else { vec![0.0, 0.12, 0.24, 0.7] };
-    let ovals: Vec<f64> = if same { vec![o0 as f64, target as f64] } else { vec![o0 as f64, 0.0, 0.0, target as f64] };
-    let op = keyframes("opacity", &ovals, Some(&times), 1.0);
-    let svals: Vec<f64> = if same { vec![1.0, 1.0] } else { vec![1.0, 0.94, 0.94, 1.0] };
-    let sc = keyframes("transform.scale", &svals, Some(&times), 1.0);
-    let dur = if expanded { 0.3 } else { 0.26 };
-    let g = group(&[&pos, &op, &sc], dur);
+    let op = keyframes("opacity", &plan.opacity, Some(&plan.times), plan.child_duration);
+    let sc = keyframes("transform.scale", &plan.scale, Some(&plan.times), plan.child_duration);
+    let g = group(&[&pos, &op, &sc], plan.duration);
     g.setTimingFunction(Some(&ease_out()));
     add(l, &g, "hop");
 }
@@ -3914,3 +4325,27 @@ fn resize_cursor(e: crate::model::viewer_size::Edges) -> Retained<objc2_app_kit:
     NSCursor::frameResizeCursorFromPosition_inDirections(position, NSCursorFrameResizeDirections::All)
 }
 // ---- end viewer resize ----
+
+/// A job island bound to a thread (its run's `band` part): the two-line header with the provider's badge and the
+/// steps card (18:52-18:54).
+pub fn job_card(i: &Island) -> bool {
+    super::parts::is_job(i) && super::parts::has_band(i)
+}
+
+/// The word or two a job card (or a failed island) shows on its one-line pill: "Failed" or "Stopped" once it failed,
+/// its share or stage while it works or waits, nothing once done.
+pub fn pill_word(i: &Island) -> Option<String> {
+    let stage = i.stage().filter(|s| !s.trim().is_empty());
+    match i.state() {
+        "failed" => Some(if stage.as_deref() == Some("Stopped") { "Stopped" } else { "Failed" }.to_owned()),
+        "done" => None,
+        "waiting" => Some(stage.unwrap_or_else(|| "Waiting".to_owned())),
+        _ => i.progress().map(|p| format!("{}%", (p * 100.0).round() as i64)).or(stage),
+    }
+}
+
+/// The room between a pill's title and its word or value.
+pub const TRAILING_GAP: f64 = 9.0;
+
+/// A job card's provider badge on its one-line pill (night1130 islands-viewer; it was 30 pt on a 62 pt two-line header).
+pub const JOB_BADGE: f64 = 26.0;

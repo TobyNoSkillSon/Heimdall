@@ -36,6 +36,16 @@ pub mod list;
 // ---- wakes for the user's requests (bug note 2026-11-14T16-58-00): Scheduled items linked to wakes ----
 pub mod wake_items;
 // ---- end wakes for the user's requests ----
+// ---- promises kept by delivered work (bug note 2026-11-17T17-24-39): Scheduled promises settled from Settled ----
+pub mod kept_promises;
+// ---- end promises kept by delivered work ----
+// ---- the Crew island: the crew on the left dock ----
+pub mod crew;
+// ---- end the Crew island ----
+// ---- islands truth (audit, 17 Nov): helper states read from the thread; the islands journal ----
+pub mod helpers;
+pub mod journal;
+// ---- end islands truth ----
 // ---- end host ----
 
 use serde_json::{Map, Value};
@@ -92,11 +102,33 @@ pub struct Host {
     t3: Mutex<Option<tokio::sync::mpsc::UnboundedSender<binding::Job>>>,
     /// Every island the watcher has seen, last version (a closed island's title outlives its file).
     seen: Mutex<BTreeMap<String, Map<String, Value>>>,
+    /// The islands journal (`journal`): every state and click, kept. `None` in tests and replays.
+    journal: Mutex<Option<Arc<journal::Journal>>>,
+    /// A journal write failed and was logged once (no line per pass).
+    journal_warned: std::sync::atomic::AtomicBool,
 }
 
 impl Host {
     pub fn new(root: files::Root, bindings: Option<std::path::PathBuf>) -> Host {
-        Host { root, bindings: binding::Bindings::load(bindings), deliver: Mutex::new(None), t3: Mutex::new(None), seen: Mutex::new(BTreeMap::new()) }
+        Host { root, bindings: binding::Bindings::load(bindings), deliver: Mutex::new(None), t3: Mutex::new(None), seen: Mutex::new(BTreeMap::new()),
+            journal: Mutex::new(None), journal_warned: std::sync::atomic::AtomicBool::new(false) }
+    }
+    pub fn set_journal(&self, j: Option<Arc<journal::Journal>>) { *self.journal.lock().unwrap_or_else(|e| e.into_inner()) = j }
+    pub fn journal(&self) -> Option<Arc<journal::Journal>> { self.journal.lock().unwrap_or_else(|e| e.into_inner()).clone() }
+    fn journal_failed(&self, e: anyhow::Error) {
+        if !self.journal_warned.swap(true, std::sync::atomic::Ordering::Relaxed) { eprintln!("islands: journal not written: {}", short_error(&e)) }
+    }
+    /// The islands on disk now, into the journal (`journal::Journal::observe`).
+    pub fn journal_states(&self, all: &[(String, Map<String, Value>)]) {
+        if let Some(j) = self.journal() { if let Err(e) = j.observe(all, journal::now_s()) { self.journal_failed(e) } }
+    }
+    /// One consumed response (a click, an open, a close), into the journal.
+    pub fn journal_response(&self, r: &Map<String, Value>) {
+        if let Some(j) = self.journal() { if let Err(e) = j.interaction(r, journal::now_s()) { self.journal_failed(e) } }
+    }
+    /// An answer on the notch card, into the journal.
+    pub fn journal_answer(&self, island: &str, request: &str, picks: &Value) {
+        if let Some(j) = self.journal() { if let Err(e) = j.answer(island, request, picks, journal::now_s()) { self.journal_failed(e) } }
     }
     pub fn set_deliver(&self, d: Deliver) { *self.deliver.lock().unwrap_or_else(|e| e.into_inner()) = Some(d) }
     pub fn deliver(&self, class: Class, text: &str) {
@@ -137,7 +169,20 @@ pub fn host() -> Option<Arc<Host>> { HOST.get().cloned() }
 pub(crate) fn install(h: Arc<Host>) -> bool {
     let root = h.root.clone();
     let ok = HOST.set(h).is_ok();
-    if ok { wake_items::drain(&root); }
+    if ok {
+        wake_items::drain(&root);
+        // Bug note 2026-11-17T17-24-39: the done lines the old settle left go once; kept promises leave at once.
+        let now = tools::now_s() as i64;
+        match wake_items::clean_done_once(&root, now) {
+            Ok(n) if n > 0 => eprintln!("islands: {n} done lines left Scheduled (once); each is kept in {}", root.0.join(wake_items::CLEANUP_BACKUP).display()),
+            Ok(_) => {}
+            Err(e) => eprintln!("islands: Scheduled done lines not cleaned: {}", short_error(&e)),
+        }
+        match kept_promises::settle(&root, now) {
+            Ok(kept) => for (t, r) in kept { eprintln!("islands: promise '{t}' kept by '{r}'; it left Scheduled") },
+            Err(e) => eprintln!("islands: kept promises not settled: {}", short_error(&e)),
+        }
+    }
     ok
 }
 

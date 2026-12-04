@@ -1,22 +1,21 @@
-//! Who on a call may stop Heimdall's speech while the user listens to a guest (2026: with a guest listened to, any
-//! other voice on the call stopped Heimdall; the user chose "only you and the listened-to guest can interrupt me").
+//! Who on a call may stop Heimdall's speech: only the user and the guest the user listens to can interrupt it (2026:
+//! with a guest listened to, any other voice on the call stopped Heimdall; narrowed later: a voice the speaker tracker
+//! does not name as the listened guest never stops it).
 //!
-//! - **Listening mode off** (no guest has `listen_to` on): unchanged. Any voice on a call source still open
-//!   `GUEST_CUT_AFTER` after it began stops Heimdall (`Tools::guest_talked_over`, bug note 2026-11-05T02-32-17).
+//! - **Nobody listened to** (no guest has `listen_to` on): no call voice stops Heimdall (bridge/speech.rs).
 //! - **Listening mode on**: a call voice stops Heimdall only when the speaker tracker (Nemotron's live tracks, already
-//!   running for the call, `speakers_runtime.rs`) puts a listened guest's track in it, or a track with no confident
-//!   label yet ("Speaker 2", "Unknown": a new voice needs about 12 s of clean speech before it is named; the pipeline
-//!   also passes a coded voice first heard in this call, or one near a listened guest, as unlabelled). Unlabelled
-//!   voices interrupt on purpose: Heimdall must never talk over the listened guest because the tracker has not named
-//!   them yet. Every other track (another named guest, a coded voice "Speaker Fri 23 Oct 21h #3" that matched no name,
-//!   The user's or Heimdall's voice coming back through a guest's open speakers) and sound with no track at all (noise)
-//!   leave Heimdall talking; they still keep a reply from starting until the gap (`hold::OwnerVoice::other_voice`).
-//! - The user's own microphone is not on this path: his verified voice stops Heimdall as before (pipeline/barge_in.rs).
+//!   running for the call, `speakers_runtime.rs`) puts a listened guest's track in it. A voice the tracker has not named
+//!   yet ("Speaker 2", "Unknown", a coded voice first heard in this call), every other track (another named guest, a
+//!   coded voice, the user's or Heimdall's voice coming back through a guest's open speakers), sound with no track at all
+//!   (noise), no tracker and no verdict at all leave Heimdall talking: unidentified is not listened to. The verdict is
+//!   asked again while the voice lasts, so the listened guest's track arriving late still cuts.
+//! - A cut stops what plays and what is queued; nothing is held or replayed later (night 1127: calls hold nothing).
+//! - The user's own microphone is not on this path: his verified voice stops Heimdall as before (pipeline/barge_in.rs), and
+//!   so does a listened person in the room heard on it (night 1128, `heimdall_voice::barge_verdict_at`).
 //!
 //! The pipeline judges each open call voice whenever the tracker's live segments change (`judge`, stored with
 //! `SpeechPolicy::voice_attributed`); the call-voice hook (bridge/speech.rs) waits `GUEST_CUT_AFTER`, then polls that
-//! verdict every `POLL` until it may cut, the voice ends or Heimdall stops. A verdict still pending `PENDING_MAX` after
-//! the voice began (the tracker stalled, is reloading or failed) cuts, the safe side.
+//! verdict every `POLL` until it may cut, the voice ends or Heimdall stops.
 use speakers::diar::SpeakerSegment;
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -27,9 +26,6 @@ pub(crate) const TRACK_MIN_S: f64 = 0.16;
 /// Once the tracker has heard this much audio after the voice began with no track that may interrupt, the voice is
 /// judged someone else's (or noise). Later tracks still change the verdict while the voice stays open.
 pub(crate) const DECIDE_AFTER_S: f64 = 0.6;
-/// A call voice whose verdict is still pending this long after it began cuts Heimdall anyway (the tracker gave
-/// nothing in time: reloading after a quiet spell, failed, or behind).
-pub(crate) const PENDING_MAX: Duration = Duration::from_millis(2_500);
 /// How often the cut waits for a verdict.
 pub(crate) const POLL: Duration = Duration::from_millis(40);
 
@@ -38,10 +34,10 @@ pub(crate) const POLL: Duration = Duration::from_millis(40);
 pub(crate) enum CallVoiceWho {
     /// Not enough of the voice diarized yet.
     Pending,
-    /// A listened guest (their name), or a voice with no confident label (`UNLABELLED`), or no tracker for the
-    /// source (`NO_TRACKER`): it may stop Heimdall.
+    /// A listened guest (their name): it may stop Heimdall.
     MayInterrupt(String),
-    /// Someone else (their labels, joined with ", "), or `NOISE` when no track is in the voice.
+    /// Someone else (their labels, joined with ", "), a voice not named yet (`UNLABELLED`), no tracker for the source
+    /// (`NO_TRACKER`), or `NOISE` when no track is in the voice: never stops Heimdall (night 1130).
     Bystander(String),
 }
 pub(crate) const UNLABELLED: &str = "unlabelled voice";
@@ -74,19 +70,16 @@ pub(crate) fn judge(
         }
     }
     in_voice.sort_unstable();
-    let mut unlabelled_seen = false;
     let mut others = vec![];
     for track in in_voice {
         let name = label(track);
         match name.as_deref() {
             Some(n) if listened.iter().any(|l| l.eq_ignore_ascii_case(n.trim())) => return CallVoiceWho::MayInterrupt(n.trim().to_owned()),
-            n if unlabelled(n) => unlabelled_seen = true,
+            // Not named yet: unidentified is not listened to (night 1130).
+            n if unlabelled(n) => others.push(UNLABELLED.to_owned()),
             Some(n) => others.push(n.trim().to_owned()),
             None => unreachable!("an absent label is unlabelled"),
         }
-    }
-    if unlabelled_seen {
-        return CallVoiceWho::MayInterrupt(UNLABELLED.into());
     }
     if heard_until_s - onset_s < DECIDE_AFTER_S {
         return CallVoiceWho::Pending;
@@ -147,10 +140,14 @@ mod tests {
         assert_eq!(judge(10., 10.7, &[], names, &alex()), CallVoiceWho::Bystander(NOISE.into()));
     }
 
+    /// Night 1130 (bug note 2026-11-29T08-17-16): a voice the tracker has not named is not the listened guest, so it
+    /// never stops Heimdall; the listened guest named later in the same voice still does.
     #[test]
-    fn an_unlabelled_voice_may_interrupt() {
-        assert_eq!(judge(10., 10.4, &[seg(2, 10., 10.4)], names, &alex()), CallVoiceWho::MayInterrupt(UNLABELLED.into()));
-        assert_eq!(judge(10., 10.4, &[seg(7, 10., 10.4)], names, &alex()), CallVoiceWho::MayInterrupt(UNLABELLED.into()), "a track with no label at all");
+    fn an_unlabelled_voice_does_not_interrupt() {
+        assert_eq!(judge(10., 10.4, &[seg(2, 10., 10.4)], names, &alex()), CallVoiceWho::Pending);
+        assert_eq!(judge(10., 10.7, &[seg(2, 10., 10.7)], names, &alex()), CallVoiceWho::Bystander(UNLABELLED.into()));
+        assert_eq!(judge(10., 10.7, &[seg(7, 10., 10.7)], names, &alex()), CallVoiceWho::Bystander(UNLABELLED.into()), "a track with no label at all");
+        assert_eq!(judge(10., 11.5, &[seg(2, 10., 11.5), seg(0, 10.9, 11.5)], names, &alex()), CallVoiceWho::MayInterrupt("Alex".into()));
     }
 
     #[test]

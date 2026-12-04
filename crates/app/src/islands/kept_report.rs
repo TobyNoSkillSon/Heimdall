@@ -7,7 +7,8 @@
 //! removed: it becomes a report island in the same file, so the helper turns it in place rather than popping one out
 //! and another in. A report island is the job's title and icon, the green check (`preset: "result"`) and its open
 //! button, unbound (no `thread`: the binding, the island agent and the plan refresher leave it alone). It stays until
-//! The user opens it (`opened`) or closes it; at most `KEPT_AT_MOST` stay, the oldest going first. A job with no
+//! The user closes it or tells Heimdall to ("I want them to disappear only when I close them or I tell
+//! you to close them. I don't want them to just vanish."): no cap sends old ones away and opening it keeps it. A job with no
 //! deliverable goes as before. Every closed job's deliverable is also written to Settled as its proof (`settle`), so
 //! today's reports are found again there; the Goals job's own row for the same work gets the proof instead of a twin.
 //! The viewer is its own island (`view-…`): a report the user is reading stays open whatever its job island does.
@@ -17,8 +18,6 @@ use serde_json::{json, Map, Value};
 // Kept in goals/settled.rs so the goals lab, which includes that file alone, builds (night 1112 check).
 pub use crate::goals::settled::{same_job_work as same_work, JOB_BY as BY};
 
-/// Report islands on screen at most; a newer one sends the oldest away (it is still in Settled).
-pub const KEPT_AT_MOST: usize = 3;
 /// What a final reply's path must end in to be its deliverable: pages first (`named_in`), then documents, pictures,
 /// sound and film, tables.
 const PAGES: [&str; 2] = ["html", "htm"];
@@ -121,31 +120,22 @@ pub fn leave_locked(root: &Root, id: &str, o: &Map<String, Value>, thread: &str,
     Ok(file)
 }
 
-/// After `leave_locked`: the oldest report islands beyond `KEPT_AT_MOST` go, and the job's file is written to Settled.
+/// After `leave_locked`: the job's file is written to Settled. Older report islands stay.
 pub fn settled(root: &Root, o: &Map<String, Value>, file: &str, now: i64) {
-    if let Err(e) = root.locked(|| {
-        let mut kept: Vec<(i64, String)> = root.all().into_iter().filter(|(_, r)| is_report(r))
-            .map(|(id, r)| (r["report"]["at"].as_i64().unwrap_or(0), id)).collect();
-        kept.sort();
-        let over = kept.len().saturating_sub(KEPT_AT_MOST);
-        for (_, id) in &kept[..over] { root.remove(id)?; }
-        Ok(())
-    }) {
-        eprintln!("islands: older report islands not cleared: {}", super::short_error(&e));
-    }
     if let Err(e) = settle(root, s(o, "title"), s(o, "goal"), file, now) {
         eprintln!("islands: report {file} not written to Settled: {}", super::short_error(&e));
     }
 }
 
-/// The user opened something from island `id`: a report island has done its job and goes; a done job island remembers
-/// it, so its file is not kept on screen when it leaves (he has seen it; the viewer is its own island).
+/// The user opened something from island `id`: a report island stays until he closes it; a done job
+/// island remembers it, so its file is not kept on screen when it leaves (he has seen it; the viewer is its own island).
 pub fn opened(root: &Root, id: &str) -> anyhow::Result<()> {
     root.locked(|| {
         let Some(mut o) = root.read(id) else { return Ok(()) };
         if is_report(&o) {
-            root.remove(id)?;
-        } else if s(&o, "state") == "done" && o.get("opened") != Some(&Value::Bool(true)) {
+            return Ok(());
+        }
+        if s(&o, "state") == "done" && o.get("opened") != Some(&Value::Bool(true)) {
             o.insert("opened".into(), json!(true));
             super::files::write_atomic(&root.file(id), &Value::Object(o))?;
         }

@@ -590,6 +590,37 @@ fn failed_projection_rolls_back_and_time_filters_are_capture_time() -> Result<()
     );
     Ok(())
 }
+/// Bug note 2026-12-01T15-22-26: Morgan's line said at 14:59 was searched for at 13:34. The capture anchor was taken
+/// at launch and the host clock stops while the Mac sleeps, so after 85 minutes of sleep the anchor put every line 85
+/// minutes early. A line keeps the wall time it was said (its own `wall_ms`), and chunks without one use the nearest
+/// clock pair (a screen video segment started after the sleep), never the launch anchor.
+#[test]
+fn a_line_after_the_mac_slept_keeps_the_time_it_was_said() -> Result<()> {
+    let (_t, db, j, sid, _) = setup();
+    const SLEPT: u64 = 85 * 60 * S;
+    // Host 100 s: the Mac wakes after an 85-minute sleep; the screen recorder opens a segment with a fresh clock pair.
+    db.execute("INSERT INTO video_segments(session,display,geometry,format,start_ns,end_ns,wall_ns,fps,tier) VALUES(?1,1,'{}','{}',?2,?2,?3,5,'hot')",
+        params![sid, (100 * S) as i64, (WALL + 100 * S + SLEPT) as i64])?;
+    // A line spoken at host 200-210 s, its wall_ms stamped with the time its speech ended.
+    let words=json!([{"text":"Question,","start_ns":200*S,"end_ns":205*S},{"text":"User.","start_ns":205*S,"end_ns":210*S}]);
+    db.execute("INSERT INTO utterances(session,id,wall_ms,source_id,speaker,start_ns,end_ns,text,words) VALUES(?1,'late',?2,'process:call','Morgan',?3,?4,'Question, User.',?5)",
+        params![sid, ((WALL + 210 * S + SLEPT) / 1_000_000) as i64, (200 * S) as i64, (210 * S) as i64, words.to_string()])?;
+    timeline::utterance(&db, sid, "late")?;
+    let text = all(&db)?.into_iter().find(|c| c.kind == "text" && c.role == "utterance").expect("the line's chunk");
+    assert_eq!(text.start_wall_ns, WALL + 200 * S + SLEPT, "the line sits at the time it was said, not 85 minutes early");
+    // A row that carries no wall time of its own uses the clock pair after the sleep, not the launch anchor.
+    db.execute("INSERT INTO utterances(session,id,wall_ms,source_id,speaker,start_ns,end_ns,text,words) VALUES(?1,'old',0,'process:call','Morgan',?2,?3,'Huge dataset.','[]')",
+        params![sid, (300 * S) as i64, (305 * S) as i64])?;
+    timeline::utterance(&db, sid, "old")?;
+    let old = all(&db)?.into_iter().find(|c| c.kind == "text" && c.role == "utterance" && c.text == "Huge dataset.").expect("the stampless line");
+    assert_eq!(old.start_wall_ns, WALL + 300 * S + SLEPT);
+    // A named voice's speaker segment (evidence after the sleep) is anchored the same way.
+    j.append(&Record { kind: "speaker_segments_delta".into(), source: "process:call".into(), host_ns: 400 * S, wall_ns: WALL + 400 * S + SLEPT, utterance_ids: vec![],
+        payload: json!({"origin_ns":400*S,"segments":[{"index":0,"segment":{"start_time":0.,"end_time":5.,"speaker":2}}],"total_segments":1}) })?;
+    let turn = by_role(&db, "speaker_turn")?.into_iter().next().expect("the call turn");
+    assert_eq!(turn.start_wall_ns, WALL + 400 * S + SLEPT);
+    Ok(())
+}
 #[test]
 fn bounded_audio_backfill_never_skips_or_starves_interleaved_sources() -> Result<()> {
     let (t, db, _j, sid, seg) = setup();
@@ -1134,5 +1165,76 @@ fn live_buffer_zero_embeds_whenever_pending() -> Result<()> {
     let stored:i64=db.query_row("SELECT max(end_wall_ns) FROM timeline_chunks",[],|r|r.get(0))?;
     assert!(drain(&mut buffer,stored as u64)?>=1,"the next chunk is due at once");
     assert_eq!(timeline::oldest_pending_live(t.path(),&model,stored as u64)?,None);
+    Ok(())
+}
+
+/// Idle CPU, 17 Nov ("it's way too laggy"): the live pass embedded every 5 s re-projection of an open screen state and
+/// every state of a busy window (23.7 screen items a minute from one display). Live, a screen state waits until it
+/// stopped growing and only the first state of a window in each `SCREEN_PACE_NS` bucket embeds; speech and text stay
+/// prompt, and the backlog pass embeds every deferred state, so nothing is lost.
+#[test]
+fn live_screen_states_wait_until_settled_and_pace_per_window_without_losing_any() -> Result<()> {
+    let (t, db, _j, sid, _) = setup();
+    assert_eq!(WALL % timeline::SCREEN_PACE_NS, 0, "the fixture's wall clock starts a pace bucket");
+    db.execute("INSERT INTO images VALUES('fake','image/png','hot','fake',?1,0)", [WALL as i64])?;
+    let frame = |host: u64, app: &str, title: &str, change: ScreenChange| ScreenFrame {
+        display: "display:1".into(),
+        host_ns: host,
+        wall_ns: WALL + host,
+        app: Some(app.into()),
+        window_title: title.into(),
+        image_id: "fake".into(),
+        video_segment: Some("video-1".into()),
+        change,
+    };
+    // Three states of one window inside the first 30 s bucket, one in the next bucket, then another app.
+    let doc_1 = timeline::screen_frame(&db, sid, &frame(S, "com.apple.Preview", "Doc", ScreenChange::VisualChange))?;
+    let doc_6 = timeline::screen_frame(&db, sid, &frame(6 * S, "com.apple.Preview", "Doc", ScreenChange::Scroll))?;
+    let doc_11 = timeline::screen_frame(&db, sid, &frame(11 * S, "com.apple.Preview", "Doc", ScreenChange::Scroll))?;
+    let doc_35 = timeline::screen_frame(&db, sid, &frame(35 * S, "com.apple.Preview", "Doc", ScreenChange::Scroll))?;
+    let mail_50 = timeline::screen_frame(&db, sid, &frame(50 * S, "com.apple.mail", "Mail", ScreenChange::AppSwitch))?;
+    final_row(&db, sid, "said", "mic", 40 * S, 42 * S, "spoken while reading", "User")?;
+    timeline::utterance(&db, sid, "said")?;
+    let embedded = |kind: &str| -> Result<Vec<String>> {
+        let mut ids: Vec<String> = db.prepare("SELECT c.id FROM chunk_embeddings e JOIN timeline_chunks c ON c.id=e.chunk_id AND c.content_hash=e.content_hash WHERE c.kind=?1")?
+            .query_map([kind], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        ids.sort();
+        Ok(ids)
+    };
+    let sorted = |mut v: Vec<String>| { v.sort(); v };
+    let mut p = Fake { model: Model { id: "pace-test".into(), version: "1".into(), dimensions: 2 }, calls: 0, values: vec![1., 0.] };
+    // 5 s after the last frame: the open Mail state is still growing and waits; the paced Doc states wait.
+    timeline::embed_live(t.path(), &mut p, 100, WALL + 55 * S, &mut || true)?;
+    assert_eq!(embedded("screen")?, sorted(vec![doc_1.clone(), doc_35.clone()]), "first of each window bucket, settled only");
+    assert!(!embedded("text")?.is_empty() && !embedded("speech_audio")?.is_empty(), "speech and text are not paced");
+    // Extending the open state does not make it due; once it stops growing for SCREEN_SETTLE_NS it is.
+    assert_eq!(timeline::embed_live(t.path(), &mut p, 100, WALL + 100 * S, &mut || true)?, 0);
+    timeline::embed_live(t.path(), &mut p, 100, WALL + 50 * S + timeline::SCREEN_SETTLE_NS, &mut || true)?;
+    assert_eq!(embedded("screen")?, sorted(vec![doc_1.clone(), doc_35.clone(), mail_50.clone()]));
+    // Deferred, not dropped: the backlog pass (AC and idle) embeds the paced states.
+    timeline::embed_batch(t.path(), &mut p, 100, &mut on)?;
+    assert_eq!(embedded("screen")?, sorted(vec![doc_1, doc_6, doc_11, doc_35, mail_50]));
+    Ok(())
+}
+
+/// Bug note 2026-12-03T18-42-26 (3 Dec 17:59:55): "embedding-index unavailable: Search indexing is failing because
+/// some screenshots cannot be read" while every pass after it indexed with 0 failed. A screenshot that cannot be read
+/// is skipped and retried later, never health; another item's failure still is.
+#[test]
+fn an_unreadable_screenshot_is_skipped_not_health() -> Result<()> {
+    let (t,db,_j,sid,_)=setup();
+    final_row(&db,sid,"a","mic",S,2*S,"hello","User")?;
+    timeline::utterance(&db,sid,"a")?;
+    struct Unreadable;
+    impl Embedder for Unreadable {
+        fn model(&self)->Model {Model{id:"screenshot-test".into(),version:"1".into(),dimensions:2}}
+        fn embed(&mut self,_:&Path,_:&Chunk)->Result<Vec<f32>> {anyhow::bail!("screen state has no representative frame")}
+    }
+    let mut unreadable=Unreadable;
+    assert_eq!(timeline::embed_batch(t.path(),&mut unreadable,100,&mut on)?,0);
+    assert!(count(&db,"chunk_embedding_errors")>0,"the chunk is kept for a retry");
+    assert_eq!(timeline::embedding_error_status(t.path(),&unreadable.model())?,None,"skipped, not failing");
+    db.execute("UPDATE chunk_embedding_errors SET error='broken recording'",[])?;
+    assert_eq!(timeline::embedding_error_status(t.path(),&unreadable.model())?.as_deref(),Some("Search indexing is failing because some items cannot be read."));
     Ok(())
 }

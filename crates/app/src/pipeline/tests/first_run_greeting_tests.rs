@@ -52,6 +52,7 @@ fn profile() -> (tempfile::TempDir, std::path::PathBuf) {
 }
 
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
 fn setup_done_greets_once_per_profile_and_never_an_upgraded_one() {
     crate::bridge::test_harness(Some(super::plumbing_tests::mock_harness()));
 

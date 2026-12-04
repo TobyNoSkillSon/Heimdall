@@ -88,9 +88,13 @@ impl Store {
     }
 
     pub fn scan(&self) {
-        let mut names: Vec<String> = std::fs::read_dir(&self.dir)
-            .map(|d| d.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect())
-            .unwrap_or_default();
+        // Bug note 2026-11-21T21-07-15: a folder that cannot be read this moment says nothing (before: every island
+        // read as removed for one scan, and all of them left the screen and came back).
+        let Ok(dir) = std::fs::read_dir(&self.dir) else {
+            eprintln!("islands: {} not read; this scan changes nothing", self.dir.display());
+            return;
+        };
+        let mut names: Vec<String> = dir.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         names.sort();
         let mut seen = HashSet::new();
         let mut upserts: Vec<(f64, String, Island)> = vec![];

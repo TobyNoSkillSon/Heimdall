@@ -27,6 +27,8 @@ mod hold;
 pub(crate) mod speech;
 /// When Heimdall makes a sound and when it keeps quiet: the wake sound, conversations (night pass 3).
 pub(crate) mod speech_policy;
+// ---- night1130 speech-gate ---- the one place that decides whether, when and what plays (bug note 2026-11-30T10-26-47).
+pub(crate) mod speech_gate;
 pub(crate) mod call_interrupt;
 pub(crate) mod echo_cancel;
 mod intent;
@@ -41,6 +43,7 @@ mod health;
 mod startup;
 mod compaction_hold;
 mod compaction_fallback;
+mod downgrade; // bug note 2026-11-14T17-22-39: the provider served another model than the configured one
 mod window;
 /// Voice answers to `ask` cards (night-ask).
 pub(crate) mod questions;

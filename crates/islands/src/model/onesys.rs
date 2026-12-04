@@ -10,7 +10,6 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use super::due::{Cal, Due};
-use super::goals::{Goal, GoalState, TaskState};
 use super::plan::item_id;
 use super::{j, Island, Json};
 
@@ -122,54 +121,6 @@ pub fn running_by_goal<'a>(islands: impl IntoIterator<Item = &'a Island>) -> Has
         }
     }
     m
-}
-
-/// A segment of a goal's bar.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Seg {
-    Done,
-    Running,
-    Queued,
-    Proposed,
-}
-
-/// What one active goal draws: its bar, its ring's shares and its queued lines.
-#[derive(Clone, Debug, PartialEq)]
-pub struct GoalView {
-    pub segs: Vec<Seg>,
-    pub running: usize,
-    /// The ring: done share and running share (of done + running + queued + the front step).
-    pub done_share: f64,
-    pub run_share: f64,
-    /// Queued task titles: `next`, and `now` with no running island behind it.
-    pub queued: Vec<String>,
-}
-
-pub fn goal_view(g: &Goal, running: usize, front_step: bool) -> GoalView {
-    let done = g.tasks.iter().filter(|t| t.state == TaskState::Done).count();
-    // `now` tasks backed by a running island are the blue segments; the rest wait like `next` ones.
-    let mut backed = running;
-    let mut queued = vec![];
-    for t in &g.tasks {
-        match t.state {
-            TaskState::Now if backed > 0 => backed -= 1,
-            TaskState::Now | TaskState::Next => queued.push(t.title.clone()),
-            TaskState::Done => {}
-        }
-    }
-    let paused = g.state == GoalState::Paused;
-    let running = if paused { 0 } else { running };
-    let mut segs = vec![Seg::Done; done];
-    segs.extend(std::iter::repeat_n(Seg::Running, running));
-    segs.extend(std::iter::repeat_n(Seg::Queued, queued.len()));
-    if front_step {
-        segs.push(Seg::Proposed);
-    }
-    if segs.is_empty() {
-        segs.push(Seg::Queued);
-    }
-    let total = (done + running + queued.len() + front_step as usize).max(1) as f64;
-    GoalView { segs, running, done_share: done as f64 / total, run_share: running as f64 / total, queued }
 }
 
 // MARK: Scheduled's guarantee line
@@ -340,6 +291,12 @@ pub fn promises(sched_raw: &Json) -> Vec<super::PlanItem> {
     v
 }
 
+/// The items with no time Scheduled draws after its promises (Morgan item 12: reminders imported without a date), in
+/// the order they were added; not done.
+pub fn undated(sched_raw: &Json) -> Vec<super::PlanItem> {
+    super::Plan::items(sched_raw).into_iter().filter(|i| i.due.is_none() && !i.done).collect()
+}
+
 // MARK: Settled: proof, claims, the slate
 
 #[derive(Clone, Debug, PartialEq)]
@@ -461,11 +418,14 @@ pub fn sent(i: &Island) -> Option<String> {
 
 /// Helpers working now, from the `band` part.
 pub fn helpers_working(i: &Island) -> usize {
-    i.parts()
-        .iter()
-        .filter(|p| j::str(p.get("type")) == Some("band"))
+    let bands: Vec<_> = i.parts().iter().filter(|p| j::str(p.get("type")) == Some("band")).cloned().collect();
+    // Heimdall's count of every helper at work (`working`, islands audit 17 Nov); the band draws four rows at most.
+    if let Some(n) = bands.iter().find_map(|p| j::num(p.get("working"))) {
+        return n.max(0.0) as usize;
+    }
+    bands.iter()
         .flat_map(|p| j::objs(p.get("helpers")).unwrap_or_default())
-        .filter(|h| j::str(h.get("state")) == Some("now"))
+        .filter(|h| matches!(j::str(h.get("state")), Some("now" | "waiting")))
         .count()
 }
 
@@ -486,13 +446,29 @@ pub fn silent_since(i: &Island, now: f64) -> Option<f64> {
     i.updated().filter(|u| now - u >= SILENT)
 }
 
-/// When a job island's look next changes by the clock: it goes silent, or its "N min" moves on.
+/// A job island's now line this old is drawn dimmed with its age (islands audit, 17 Nov: an old line looked current).
+pub const LINE_OLD: f64 = 10.0 * 60.0;
+
+/// The age of a running job island's now line, once it is `LINE_OLD` old: Heimdall writes `summaryAt` when the island
+/// writer's line first appears (code's own line, the agent's latest sentence, has none and never ages).
+pub fn line_age(i: &Island, now: f64) -> Option<f64> {
+    if i.state() != "running" {
+        return None;
+    }
+    let age = now - j::num(i.raw.get("summaryAt"))?;
+    (age >= LINE_OLD).then_some(age)
+}
+
+/// When a job island's look next changes by the clock: it goes silent, its "N min" moves on, or its now line turns old
+/// or its age moves on.
 pub fn job_next(i: &Island, now: f64) -> Option<f64> {
     if i.state() != "running" || i.list().is_some() || sent(i).is_none() {
         return None;
     }
     let u = i.updated()?;
-    Some(if now - u < SILENT { u + SILENT } else { next_minute(u, now) })
+    let quiet = if now - u < SILENT { u + SILENT } else { next_minute(u, now) };
+    let line = j::num(i.raw.get("summaryAt")).map(|at| if now - at < LINE_OLD { at + LINE_OLD } else { next_minute(at, now) });
+    Some(line.map_or(quiet, |l| l.min(quiet)))
 }
 
 // MARK: Viewer reports
@@ -591,27 +567,6 @@ mod tests {
     }
 
     #[test]
-    fn the_bar_is_done_then_running_then_queued_then_the_proposal() {
-        let raw = jobj! {"goals": [{"id": "g", "title": "Ship Arsenal", "tasks": [
-            {"title": "A", "state": "done"}, {"title": "B", "state": "done"},
-            {"title": "C", "state": "now"}, {"title": "D", "state": "now"}, {"title": "E", "state": "next"}]}]};
-        let g = &crate::model::Goals::parse(&raw)[0];
-        let v = goal_view(g, 1, true);
-        assert_eq!(v.segs, [Seg::Done, Seg::Done, Seg::Running, Seg::Queued, Seg::Queued, Seg::Proposed]);
-        assert_eq!(v.queued, ["D", "E"], "a now task with no island behind it waits like a next one");
-        assert!((v.done_share - 2.0 / 6.0).abs() < 1e-9 && (v.run_share - 1.0 / 6.0).abs() < 1e-9);
-        // No island runs: every now task is queued, nothing is blue.
-        let v = goal_view(g, 0, false);
-        assert_eq!(v.segs.iter().filter(|s| **s == Seg::Running).count(), 0);
-        assert_eq!(v.queued, ["C", "D", "E"]);
-        // A goal with nothing yet: one dim segment; with only its proposal, the dashed one alone.
-        let empty = &crate::model::Goals::parse(&jobj! {"goals": [{"id": "g", "title": "Get a job"}]})[0];
-        assert_eq!(goal_view(empty, 0, false).segs, [Seg::Queued]);
-        assert_eq!(goal_view(empty, 0, true).segs, [Seg::Proposed]);
-        assert_eq!(goal_view(empty, 0, true).done_share, 0.0);
-    }
-
-    #[test]
     fn the_guarantee_says_quiet_waiting_unsure_or_stale() {
         let now = 1_000_000.0;
         assert_eq!(guarantee(&jobj! {}, now), Guarantee::Stale { checked: None });
@@ -664,6 +619,7 @@ mod tests {
         assert_eq!(l.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), ["Now", "Wed", "Fri", "Mon"]);
         let raw = jobj! {"items": [{"id": "b", "title": "B", "due": now + 2.0 * H}, {"id": "x", "title": "No time"}, {"id": "a", "title": "A", "due": now + H}]};
         assert_eq!(promises(&raw).iter().map(|i| i.key.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        assert_eq!(undated(&raw).iter().map(|i| i.key.as_str()).collect::<Vec<_>>(), ["x"], "Morgan item 12: the one with no time");
     }
 
     #[test]
@@ -701,10 +657,18 @@ mod tests {
             "parts": [{"type": "band", "code": true, "helpers": [{"title": "a", "state": "now"}, {"title": "b", "state": "done"}, {"title": "c", "state": "now"}]}]});
         assert_eq!(sent(&i).as_deref(), Some("Promote the models"));
         assert_eq!(helpers_working(&i), 2);
+        // Heimdall's own count of every helper wins over the four rows drawn.
+        let counted = Island::new("j", jobj! {"title": "A", "state": "running", "parts": [{"type": "band", "code": true, "working": 6, "helpers": [{"title": "a", "state": "now"}]}]});
+        assert_eq!(helpers_working(&counted), 6);
         assert_eq!(fact_line(2), "open turn, 2 helpers");
         assert_eq!(silent_since(&i, now), Some(now - 1320.0));
         assert_eq!(minutes(now - (now - 1320.0)), "22 min");
         assert_eq!(job_next(&i, now), Some(now + 60.0));
+        // An old now line: dimmed with its age from ten minutes on, and the redraw comes when it turns old.
+        let lined = Island::new("j", jobj! {"title": "A", "state": "running", "sent": "x", "updated": now - 60.0, "summary": "Building the renders", "summaryAt": now - 9.0 * 60.0});
+        assert_eq!((line_age(&lined, now), job_next(&lined, now)), (None, Some(now + 60.0)));
+        assert_eq!(line_age(&lined, now + 120.0), Some(660.0));
+        assert_eq!(minutes(660.0), "11 min");
         let fresh = Island::new("j", jobj! {"title": "A", "state": "running", "sent": "x", "updated": now - 60.0});
         assert_eq!((silent_since(&fresh, now), job_next(&fresh, now)), (None, Some(now - 60.0 + SILENT)));
         let done = Island::new("j", jobj! {"title": "A", "state": "done", "sent": "x", "updated": now - 3600.0});

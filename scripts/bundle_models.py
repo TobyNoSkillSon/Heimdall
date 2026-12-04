@@ -61,6 +61,13 @@ def engine_is_current(binary, engine):
     stamp_path.write_text(json.dumps(stamp) + '\n')
     return True
 
+def point_engine_at(drama3, model_path):
+    """t3native: Heimdall T3's Drama 3 engine reads its weights from its own path (crates/app/t3native/drama3-model-path.txt), never the
+    personal edition's. The staged file is a clone: it is replaced, so the source is never written through it."""
+    target = drama3/'engine/model-path.txt'
+    target.unlink()
+    target.write_text(model_path.strip() + '\n')
+
 def stage(destination, edition='personal'):
     public = edition == 'public'
     destination.mkdir(parents=True, exist_ok=True)
@@ -78,9 +85,11 @@ def stage(destination, edition='personal'):
     phonon = json.loads((ROOT/'crates/speak/scripts/phonon.lock.json').read_text())
     for row in phonon['assets']:
         entries.append(('phonon-31m-en/'+row['file'], row['sha256']))
-    # Decider V6 (the default, 4 Nov) and V5 (the rollback, `decider_model: "v5"`) ship in all three precisions each
-    # (16-bit, 8-bit, 4-bit folders: decide::precision::Pick), so the menu's and Setup's precision pick and the version
-    # setting hot-swap without a download (30 Oct, 4 Nov). Every `bundle: true` d1 row of the lock ships.
+    # Decider V8 (the default since 4 Dec 2026) ships in 4-bit only; V7 (the rollback, `decider_model: "v7"`), V6 and V5
+    # ship in all three precisions each (16-bit, 8-bit, 4-bit folders: decide::precision::Pick), so the menu's and
+    # Setup's precision pick and the version setting hot-swap without a download (30 Oct, 4 Nov). Every `bundle: true`
+    # d1 row of the lock ships; the default's folder, d1/d1-2B-heimdall-v8-4bit, must be among them
+    # (scripts/test_bundle_models.py). The public edition ships none: it downloads its decider.
     decide = json.loads((ROOT/'crates/decide/scripts/models.lock.json').read_text())
     for row in decide['files']:
         if row['path'].startswith('d1/') and row.get('bundle', True) and not public:
@@ -142,6 +151,8 @@ def stage(destination, edition='personal'):
         # "python3" (crates/speak/src/drama3.rs `SIDECAR_PROCESS`): the same interpreter, linked beside it.
         python=destination/'drama3/runtime/bin/python3'
         os.link(python,python.with_name('Heimdall Drama 3'))
+        if edition == 't3':   # ---- t3native ---- the personal models, Heimdall T3's own weights path
+            point_engine_at(destination/'drama3', (ROOT/'crates/app/t3native/drama3-model-path.txt').read_text())
         # The Rust Drama engine (crates/drama-engine), the default when bundled (HEIMDALL_DRAMA3_ENGINE=python keeps
         # the Python worker, which also takes over if it fails to start); it links the
         # runtime's own libmlx (rpath @executable_path/../runtime/...). The personal build refuses to ship without it
@@ -149,7 +160,7 @@ def stage(destination, edition='personal'):
         # Python); HEIMDALL_DRAMA3_ENGINE=python bundles the Python worker alone on purpose.
         rust=ROOT/'crates/drama-engine/target/release/heimdall-drama3-engine'
         if not rust.is_file() and os.environ.get('HEIMDALL_DRAMA3_ENGINE')!='python':
-            raise SystemExit(f'{rust} is missing: build it (cd crates/drama-engine && nice -n 19 cargo build --release), '
+            raise SystemExit(f'{rust} is missing: build it (cd crates/drama-engine && cargo build --release), '
                              'or set HEIMDALL_DRAMA3_ENGINE=python to ship the Python worker alone')
         if rust.is_file():
             if not engine_is_current(rust, ROOT/'crates/drama-engine'):
@@ -178,4 +189,4 @@ def stage(destination, edition='personal'):
 
 if __name__=='__main__':
     p=argparse.ArgumentParser();p.add_argument('destination',type=Path)
-    p.add_argument('--edition',choices=['public','personal'],default='personal');a=p.parse_args();stage(a.destination,a.edition)
+    p.add_argument('--edition',choices=['public','personal','t3'],default='personal');a=p.parse_args();stage(a.destination,a.edition)

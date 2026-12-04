@@ -63,6 +63,33 @@ with tempfile.TemporaryDirectory() as t:
         assert has(found, part), (part, found)
     for rel in ['crates/agent/prompt/personal', 'lab', 'docs', 'data']:
         shutil.rmtree(tree / rel)
+    # Bug note 2026-11-21T20-09-35: the gaze band map is fitted on one user's face.
+    band = tree / 'crates/gaze/src/band_map.rs'
+    band.parent.mkdir(parents=True)
+    band.write_text('x\n')
+    assert cps.check(tree) == [], 'the source checkout may hold it'
+    assert has(cps.check(tree, whole_tree=True), 'gaze/src/band_map.rs'), 'an export never does'
+    shutil.rmtree(tree / 'crates/gaze')
+    # Quoted voices (docs/personal/quoted-voices.md): personal edition only; an export never holds their code.
+    for rel in ['crates/speak/src/quoted_voices.rs', 'crates/agent/src/quoted_voices.rs', 'crates/speak/drama3/encode_reference.py']:
+        (tree / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tree / rel).write_text('x\n')
+    assert cps.check(tree) == [], 'the source checkout may hold them'
+    found = cps.check(tree, whole_tree=True)
+    for part in ['speak/src/quoted_voices.rs', 'agent/src/quoted_voices.rs', 'speak/drama3/encode_reference.py']:
+        assert has(found, part), (part, found)
+    shutil.rmtree(tree / 'crates/speak')
+    shutil.rmtree(tree / 'crates/agent/src')
+    # Persona agents (23 Nov): the code, its examples and any persona store stay personal (EXC-PERSONA, 4 Dec).
+    for rel in ['crates/app/src/persona/mod.rs', 'crates/app/persona-examples/socrates/brief.md', 'data/personas/someone/brief.md']:
+        (tree / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tree / rel).write_text('x\n')
+    assert cps.check(tree) == [], 'the source checkout may hold them'
+    found = cps.check(tree, whole_tree=True)
+    for part in ['app/src/persona/', 'app/persona-examples/', 'personas/']:
+        assert has(found, part), (part, found)
+    shutil.rmtree(tree / 'crates/app')
+    shutil.rmtree(tree / 'data')
 
     # 4: the built-in patterns in the public layer: a home path, a vault, a dated quote.
     prompt = tree / cps.PUBLIC_PROMPTS[0]
@@ -131,4 +158,20 @@ root = Path(__file__).resolve().parent.parent
 problems = cps.check(root)
 assert problems == [], problems
 assert all((root / f).is_file() for f in cps.listing(root)) and any(f.endswith('heimdall.md') for f in cps.listing(root))
+# Review 23 Nov: an export deletes the quoted-voice files, so their `mod` lines are gated on the build-time
+# `quoted_voices` cfg (set by build.rs only when the file is there), never on the `public` feature alone; a plain build
+# of an exported tree then still compiles.
+for crate in ['speak', 'agent']:
+    lib = (root / f'crates/{crate}/src/lib.rs').read_text()
+    assert '#[cfg(quoted_voices)]\npub mod quoted_voices;' in lib, crate
+    build = (root / f'crates/{crate}/build.rs').read_text()
+    assert 'Path::new("src/quoted_voices.rs").is_file()' in build and 'rustc-cfg=quoted_voices' in build, crate
+for rel in ['crates/speak/src', 'crates/agent/src', 'crates/app/src']:
+    for f in (root / rel).rglob('*.rs'):
+        if f.name.startswith('quoted_voices') or f.name == 'voice_tag_tests.rs':
+            continue
+        text = f.read_text()
+        for i, line in enumerate(text.splitlines()):
+            if 'quoted_voices::' in line and not line.lstrip().startswith('//'):
+                assert f.parent.name == 'src' and f.name in ('drama3.rs', 'mcp_contract.rs'), (f, i + 1)
 print('check_public_split: ok')

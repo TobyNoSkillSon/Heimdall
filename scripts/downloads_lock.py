@@ -2,22 +2,25 @@
 """Writes crates/app/src/model_downloads.lock.json: what the public edition downloads on first run (docs/models.md,
 "First-run downloads"), one group per model, each file with its official URL at a pinned revision, its size and its
 SHA-256. Every row is checked against the locks it comes from (listen, decide, embedding, speakers); the only rows
-that differ from the bundled ones are named in DECIDER_DIFFERS. Run it when a lock or the decider's revision changes.
+that differ from the bundled ones are named in DECIDER_DIFFERS. Run it when a lock or a decider repo's revision changes.
 
     python3 scripts/downloads_lock.py           # writes the file
     python3 scripts/downloads_lock.py --check   # exits 1 when the file is out of date
 
-Network: the Hugging Face API for the decider's tree (sizes and LFS SHA-256s) and the decider's small files (hashed
+Network: the Hugging Face API for the decider repos' trees (sizes and LFS SHA-256s) and the deciders' small files (hashed
 here, a few KB each). Nothing large is downloaded."""
 import hashlib, json, sys, urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / 'crates/app/src/model_downloads.lock.json'
-DECIDER_REPO = 'Toby-NoSkillSon/heimdall-d1-v6'
-DECIDER_REVISION = 'c015ecf6fed37b9477c27ab5790adb25ad9507df'
-# The repo's folder per precision, and the app's (decide::precision::Pick::folder).
-DECIDER = [('4bit', 'int4', 'd1/d1-2B-heimdall-v6-4bit'), ('8bit', 'int8', 'd1/d1-2B-heimdall-v6-8bit'), ('16bit', 'bf16', 'd1/d1-2B-heimdall-v6')]
+V6 = ('Toby-NoSkillSon/heimdall-d1-v6', 'c015ecf6fed37b9477c27ab5790adb25ad9507df')
+# Decider V8, the default since 4 Dec 2026, is published in 4-bit only, so the
+# 4-bit download is V8 and the 8-bit and 16-bit ones stay V6. V7 (4-bit only too) stays published as the rollback.
+V7 = ('Toby-NoSkillSon/heimdall-d1-v7', 'cf7c364177224fc8830a6517ce4d1a4f91875be2')
+V8 = ('Toby-NoSkillSon/heimdall-d1-v8', 'f724f0e7fcb0df01222d7d5a961e4678e210ce8b')
+# Per precision: the repo and revision, the repo's folder, and the app's (decide::precision::Pick::folder).
+DECIDER = [('4bit', V8, 'int4', 'd1/d1-2B-heimdall-v8-4bit'), ('8bit', V6, 'int8', 'd1/d1-2B-heimdall-v6-8bit'), ('16bit', V6, 'bf16', 'd1/d1-2B-heimdall-v6')]
 # Published files that are not the bundled ones: each config.json drops `auto_map` (Python class names the Rust
 # engine never reads), and bf16/model.safetensors is the text model alone with MLX names (3.46 GB; the bundled
 # checkpoint carries the vision tower the engine skips). Same tensors, names, shapes and dtypes for the text model
@@ -57,12 +60,15 @@ def build():
         rows.append(dict(path=path, url=url, sha256=sha, bytes=size))
     groups.append(dict(id='speakers', title='Speakers', files=rows))
     decide = lock_rows('crates/decide/scripts/models.lock.json')
-    tree = {f['path']: f for f in json.loads(get(f'https://huggingface.co/api/models/{DECIDER_REPO}/tree/{DECIDER_REVISION}?recursive=true')) if f['type'] == 'file'}
-    for key, remote, folder in DECIDER:
+    trees = {}
+    for key, (repo, revision), remote, folder in DECIDER:
+        if (repo, revision) not in trees:
+            trees[repo, revision] = {f['path']: f for f in json.loads(get(f'https://huggingface.co/api/models/{repo}/tree/{revision}?recursive=true')) if f['type'] == 'file'}
+        tree = trees[repo, revision]
         rows = []
         for name in ['config.json', 'tokenizer.json', 'tokenizer_config.json', 'calibration.json', 'model.safetensors']:
             source = name if name.startswith('tokenizer') else f'{remote}/{name}'
-            url = f'https://huggingface.co/{DECIDER_REPO}/resolve/{DECIDER_REVISION}/{source}'
+            url = f'https://huggingface.co/{repo}/resolve/{revision}/{source}'
             entry = tree[source]
             sha = (entry.get('lfs') or {}).get('oid') or hashlib.sha256(get(url)).hexdigest()
             local = decide[f'{folder}/{name}']

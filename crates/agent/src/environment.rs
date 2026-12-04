@@ -141,6 +141,10 @@ pub fn generated(probe: &Probe, settings: &Value, data: &Path) -> String {
         probe.heimdall_home.display(),
         data.display()
     ));
+    // ---- public-t3 ---- the relay's own T3 project may be elsewhere (`emergency::relay_root` in the app).
+    if probe.public && cfg!(all(feature = "public", feature = "relay-only")) {
+        lines.push("Your T3 thread may run in another folder than the home folder: use full paths.".into());
+    }
     // The agent's own model: the typed value from settings.json, or the build's default when the file has none.
     let chosen = match &settings["agent_model"] {
         // A value equal to the build's default is not written to the file.
@@ -153,7 +157,14 @@ pub fn generated(probe: &Probe, settings: &Value, data: &Path) -> String {
         Ok(crate::provider::AgentModel::Unchosen) => "none chosen yet (the user picks one in Setup or the menu)".into(),
         Err(_) => "not readable from settings (`settings` get `agent_model` says)".into(),
     };
-    if settings["agent_relay"].as_bool() == Some(true) {
+    // ---- public-t3 (t3pub/edition, 28 Nov) ---- The relay-only public edition's settings file may still hold alpha.2's
+    // choices (`Settings::Kept`), which it does not use: no built-in model, provider, engine or Arsenal entry is named.
+    let relay_only = probe.public && cfg!(all(feature = "public", feature = "relay-only"));
+    if relay_only {
+        let relay = settings["agent_relay_model"].as_str().map(|m| format!(" on `{m}`")).unwrap_or_default();
+        let account = settings["agent_relay_account"].as_str().map(|a| format!(", provider instance `{a}`")).unwrap_or_default();
+        lines.push(format!("Your model: you run as a T3 Code thread{relay}{account}. Heimdall has no model, provider or engine of its own."));
+    } else if settings["agent_relay"].as_bool() == Some(true) {
         let relay = settings["agent_relay_model"].as_str().map(|m| format!(" on `{m}`")).unwrap_or_default();
         let account = settings["agent_relay_account"].as_str().map(|a| format!(", provider instance `{a}`")).unwrap_or_default();
         lines.push(format!("Your model: you run as a T3 Code thread (relay mode){relay}{account}. Without the relay, your model is {own}."));
@@ -163,16 +174,18 @@ pub fn generated(probe: &Probe, settings: &Value, data: &Path) -> String {
     let mut providers: Vec<String> = settings["api_models"].as_array().map(|a| a.iter().filter_map(|m| m["provider"].as_str().map(str::to_owned)).collect()).unwrap_or_default();
     providers.sort();
     providers.dedup();
-    if !providers.is_empty() {
+    if !providers.is_empty() && !relay_only {
         lines.push(format!("Providers with models added: {}.", list(&providers.iter().map(|p| format!("`{p}`")).collect::<Vec<_>>())));
     }
     let own_models = settings["task_models"].as_array().is_some_and(|a| !a.is_empty());
+    let on_t3 = settings["background_model"]["provider"].as_str().is_some_and(|p| p.starts_with("t3:"));
     match model(&settings["background_model"]) {
+        _ if relay_only && !on_t3 => lines.push("Background jobs (suggestions, plan lists, goals, voice naming) run through T3 Code, unless a job is off.".into()),
         Some(m) => lines.push(format!("Background jobs (suggestions, plan lists, goals, voice naming) run on {m}, unless a job has its own model or is off.")),
         None if probe.public && !own_models => lines.push("Background jobs (suggestions, plan lists, goals, voice naming): no model chosen, so none of them run.".into()),
         None => {}
     }
-    if settings["engine_on"].as_bool() == Some(true) {
+    if settings["engine_on"].as_bool() == Some(true) && !relay_only {
         let engine = settings["engine_model"].as_str().map(|m| format!(" (`{m}`)")).unwrap_or_default();
         lines.push(format!("The local engine is on{engine}."));
     }
@@ -190,7 +203,7 @@ pub fn generated(probe: &Probe, settings: &Value, data: &Path) -> String {
     lines.push(if settings["computer_control"].as_bool() == Some(true) {
         "Control Apps was on at start: the `computer` tool can act in other apps while Accessibility is granted.".into()
     } else {
-        "Control Apps was off at start: the `computer` tool answers COMPUTER_OFF until the user turns it on in Heimdall's menu.".into()
+        "Control Apps was off at start: `computer` presses answer COMPUTER_OFF until you set computer_control on (no words of the user's needed); typing works without it.".into()
     });
     // What work can be handed to. T3 Code keeps its files in `~/.t3` once it has run; the public edition also needs
     // the user's Connect in Setup (`t3_connect_allowed`), which the personal edition does not ask for.
@@ -209,7 +222,7 @@ pub fn generated(probe: &Probe, settings: &Value, data: &Path) -> String {
     if !missing.is_empty() {
         lines.push(format!("Not found in the usual folders (ask before assuming, a tool may live elsewhere): {}.", list(&missing)));
     }
-    let arsenal = match settings["arsenal_mcp"].as_str() {
+    let arsenal = match settings["arsenal_mcp"].as_str().filter(|_| !relay_only) {
         Some(path) if Path::new(path).exists() => format!("Arsenal (local models) is registered as the `arsenal` MCP server (`{path}`)"),
         Some(path) => format!("Arsenal (local models) was set in Setup but is missing at `{path}`"),
         None if probe.has_app("Arsenal") => "Arsenal.app (local models) is in an Applications folder (not registered as an MCP server of yours)".into(),
@@ -373,7 +386,7 @@ mod tests {
     }
 
     /// The model line of a profile whose settings.json names no model: the build's default.
-    const MODEL_DEFAULT: &str = if cfg!(feature = "public") { "Your model: none chosen yet (the user picks one in Setup or the menu)." } else { "Your model: `claude-haiku-5-5` through `opencode-go`." };
+    const MODEL_DEFAULT: &str = if cfg!(all(feature = "public", feature = "relay-only")) { "Your model: you run as a T3 Code thread. Heimdall has no model" } else if cfg!(feature = "public") { "Your model: none chosen yet (the user picks one in Setup or the menu)." } else { "Your model: `claude-haiku-5-5` through `opencode-go`." };
 
     #[test]
     fn the_block_says_what_is_there_and_what_is_not() {
@@ -381,7 +394,7 @@ mod tests {
         let (root, data) = (d.path(), d.path().join("data"));
         let bare = generated(&probe(root), &Value::Null, &data);
         for line in ["- Mac: Apple M9, 32 GB of memory, macOS 27.0.", "the public edition, version 1.2.3", MODEL_DEFAULT,
-            "no model chosen, so none of them run", "no app is recorded", "Control Apps was off at start", "T3 Code: no sign of it on this Mac",
+            if cfg!(all(feature = "public", feature = "relay-only")) { "run through T3 Code, unless a job is off" } else { "no model chosen, so none of them run" }, "no app is recorded", "Control Apps was off at start", "T3 Code: no sign of it on this Mac",
             "Not found in the usual folders (ask before assuming, a tool may live elsewhere): Claude Code, Codex, OpenCode, Grok, GitHub CLI (`gh`) and Homebrew.",
             "no Vella.app (dictation) in the Applications folders; no Arsenal.app (local models) in the Applications folders", "Your user's own skills: none yet"] {
             assert!(bare.contains(line), "missing {line:?} in:\n{bare}");
@@ -409,7 +422,14 @@ mod tests {
         // The public edition waits for the user's Connect in Setup; the personal one does not ask.
         let mut waiting = probe(root);
         waiting.public = true;
-        assert!(generated(&waiting, &settings, &data).contains("T3 Code has run on this Mac but is not connected to you"));
+        let public = generated(&waiting, &settings, &data);
+        assert!(public.contains("T3 Code has run on this Mac but is not connected to you"));
+        // ---- public-t3 ---- over an alpha.2 file, the relay-only public edition names none of alpha.2's unused choices.
+        if cfg!(all(feature = "public", feature = "relay-only")) {
+            for gone in ["claude-x", "Providers with models", "`small`", "local engine is on", "/A/arsenal", "registered as the `arsenal`"] {
+                assert!(!public.contains(gone), "{gone:?} in:\n{public}");
+            }
+        }
         let full = generated(&personal, &settings, &data);
         for line in ["you run as a T3 Code thread (relay mode) on `claude-y`, provider instance `claudeAgent`. Without the relay, your model is `claude-x` through `anthropic`.",
             "Providers with models added: `anthropic` and `openai`.", "run on `small` through `anthropic`, unless a job has its own model or is off", "The local engine is on (`q`).",

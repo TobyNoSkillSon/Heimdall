@@ -51,6 +51,19 @@ def islands_code(bundle):
     assert info.get('CFBundleExecutable') == 'FloatingIslands' and info.get('LSUIElement') is True, 'Floating Islands helper Info.plist'
     return [(cli, 'dev.heimdall.app'), (helper, ISLANDS_HELPER_ID)]
 
+# The work screen (14 Nov): scripts/bundle_workscreen.sh puts its helper in Contents/Helpers, signed as the app.
+WORKSCREEN_HELPERS = ['Contents/Helpers/heimdall-workscreen', 'Contents/Helpers/heimdall-workscreen-displays',
+                      'Contents/Helpers/heimdall-workscreen-watch']
+
+def workscreen_code(bundle):
+    """The helper, its display holder and the session's watcher, all signed as the app."""
+    out = []
+    for rel in WORKSCREEN_HELPERS:
+        helper = bundle/rel
+        assert helper.is_file() and macho(helper), f'work-screen helper missing from Contents/Helpers: {helper.name}'
+        out.append((helper, 'dev.heimdall.app'))
+    return out
+
 def verify_agent_runtime(root):
     """Independent of the app's own check: sealed inventory, pin of the committed sources, exact pinned versions."""
     sources = ROOT/'crates/agent/runtime'
@@ -116,7 +129,7 @@ def verify(bundle, evidence, lab=None):
     agent = verify_agent_runtime(agent_runtime)
     app_code = [bundle/'Contents/MacOS/heimdall-speakers-worker', *sorted(models.rglob('*.dylib')), *runtime_code]
     # Archive clips for tasks (docs/archive-clip.md), signed under its own identifier.
-    nested = [(code, 'dev.heimdall.app') for code in app_code] + [(bundle/'Contents/MacOS/heimdall-clip', 'dev.heimdall.clip'), (bundle/'Contents/MacOS/heimdall-emergency', 'dev.heimdall.emergency')] + islands_code(bundle) + [(bundle, 'dev.heimdall.app')]
+    nested = [(code, 'dev.heimdall.app') for code in app_code] + [(bundle/'Contents/MacOS/heimdall-clip', 'dev.heimdall.clip'), (bundle/'Contents/MacOS/heimdall-emergency', 'dev.heimdall.emergency')] + islands_code(bundle) + workscreen_code(bundle) + [(bundle, 'dev.heimdall.app')]
     identities = []
     for n, (code, identifier) in enumerate(nested):
         command(['/usr/bin/codesign','--verify','--strict',str(code)])

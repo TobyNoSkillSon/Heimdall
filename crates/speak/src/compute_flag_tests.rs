@@ -56,17 +56,19 @@ fn wait_for(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
 fn red_is_written_before_raise_returns_refreshed_while_up_and_green_after_the_linger() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(DIR).join(FLAG_FILE);
-    let timing = Timing { ttl: Duration::from_millis(400), refresh: Duration::from_millis(60), linger: Duration::from_millis(120) };
+    let timing = Timing { ttl: Duration::from_millis(400), refresh: Duration::from_millis(60), linger: Duration::from_millis(120), ..Timing::default() };
     let flag = Flag::start_with(path.clone(), timing);
     assert_eq!(read(&path).state, State::Green, "a new Heimdall clears a red a crashed one left");
     let red = flag.raise("Jarvis speech");
     let first = read(&path);
     assert_eq!((first.state, first.seq, first.pid, first.version), (State::Red, 1, std::process::id(), VERSION));
     assert!(is_red(&std::fs::read_to_string(&path).unwrap(), SystemTime::now(), &pid_alive));
-    // Refreshed: `expires` moves on while `since` and `seq` stay.
+    // Refreshed: `expires` moves on, and `since` with it while speech still comes (the cap renews); `started` and
+    // `seq` stay.
     assert!(wait_for(Duration::from_secs(2), || read(&path).expires > first.expires));
     let later = read(&path);
-    assert_eq!((later.since, later.seq), (first.since, first.seq));
+    assert_eq!((later.started, later.seq), (first.started, first.seq));
+    assert!(later.since > first.since, "the cap's window moved on");
     // A second raise inside the first is the same red.
     let inner = flag.raise("Jarvis speech");
     drop(inner);
@@ -83,7 +85,7 @@ fn red_is_written_before_raise_returns_refreshed_while_up_and_green_after_the_li
 fn a_line_that_follows_within_the_linger_keeps_the_same_red() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(FLAG_FILE);
-    let timing = Timing { ttl: Duration::from_secs(5), refresh: Duration::from_secs(1), linger: Duration::from_millis(300) };
+    let timing = Timing { ttl: Duration::from_secs(5), refresh: Duration::from_secs(1), linger: Duration::from_millis(300), ..Timing::default() };
     let flag = Flag::start_with(path.clone(), timing);
     drop(flag.raise("Jarvis speech"));
     std::thread::sleep(Duration::from_millis(50));
@@ -95,6 +97,47 @@ fn a_line_that_follows_within_the_linger_keeps_the_same_red() {
     // The next reply is a new red.
     let _next = flag.raise("Jarvis speech");
     assert_eq!((read(&path).state, read(&path).seq), (State::Red, 2));
+}
+
+/// Bug notes 2026-11-26T03-25-30 and 2026-11-26T03-25-53: a reply that is still making audio keeps red past the
+/// 180 s cap (its `since` is renewed at each refresh), and a voice that stops making audio lowers red after `stall`
+/// rather than hold Arsenal for the whole cap; the next audio raises it again.
+#[test]
+fn the_cap_renews_while_speech_comes_and_a_stalled_voice_lowers_red() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(FLAG_FILE);
+    let timing = Timing { ttl: Duration::from_secs(5), refresh: Duration::from_millis(20), linger: Duration::from_millis(50), stall: Duration::from_millis(300) };
+    let flag = Flag::start_with(path.clone(), timing);
+    let red = flag.raise("Jarvis speech");
+    let first = read(&path);
+    // Speech comes for 600 ms, twice the stall: red all along, its window renewed.
+    let until = Instant::now() + Duration::from_millis(600);
+    while Instant::now() < until {
+        red.progress();
+        let now = read(&path);
+        assert_eq!((now.state, now.seq), (State::Red, 1));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let renewed = read(&path);
+    assert!(renewed.since >= first.since + 0.5, "since followed the speech");
+    assert_eq!(renewed.started, first.started);
+    // A reader 179 s after the raise but within the renewed window still sees red; the unrenewed file would be green
+    // after 180 s.
+    let text = std::fs::read_to_string(&path).unwrap();
+    let after_cap = UNIX_EPOCH + Duration::from_secs_f64(first.since + MAX_RED.as_secs_f64() + 0.4);
+    let renewed_file = FlagFile { expires: f64::MAX, ..serde_json::from_str(&text).unwrap() };
+    let unrenewed_file = FlagFile { since: first.since, ..renewed_file.clone() };
+    assert!(!is_red(&serde_json::to_string(&unrenewed_file).unwrap(), after_cap, &pid_alive));
+    assert!(is_red(&serde_json::to_string(&renewed_file).unwrap(), after_cap, &pid_alive));
+    // No audio for the stall: green while the line is still raised.
+    assert!(wait_for(Duration::from_secs(2), || read(&path).state == State::Green));
+    assert_eq!(read(&path).reason, "Jarvis stalled");
+    // Audio again: red again, a new seq.
+    red.progress();
+    assert_eq!((read(&path).state, read(&path).seq), (State::Red, 2));
+    drop(red);
+    assert!(wait_for(Duration::from_secs(2), || read(&path).state == State::Green));
+    assert_eq!(read(&path).reason, "Jarvis finished");
 }
 
 #[test]

@@ -405,9 +405,14 @@ impl Process {
                         &json!({"written_bytes":off.written,"total_bytes":off.total,"uncertain":off.written>0}),
                     )?;
                 }
-                // A cancelled partial JSON envelope must never be completed on reuse.
-                self.input.take();
-                self.kill_owned();
+                // A cancelled partial JSON envelope must never be completed on reuse. Cancelled before its first
+                // byte, stdin is clean: Pi is left to the stop watcher, which lets crucial work (a compaction, a
+                // state write admitted before Off) finish first (3 Dec: a `get_commands` cut at 0/76 bytes killed Pi
+                // under a running state write).
+                if off.written > 0 {
+                    self.input.take();
+                    self.kill_owned();
+                }
             }
         }
         result?;
@@ -837,6 +842,8 @@ pub const TASK_RULES_HEADING: &str = "This user's own rules for every task:";
 /// filled, then the user's own task rules from `<data>/agent/private/task-rules.md` when there are any, as written.
 pub fn task_preamble(data: &std::path::Path, names: &crate::identity::Names) -> String {
     let general = crate::identity::template(WORKER_PROMPT, names);
+    // ---- t3native ---- tasks are told Heimdall T3's server name (`heimdall_t3`).
+    let general = if cfg!(feature = "t3-identity") { heimdall_emergency::mcp::worded(&general) } else { general };
     let own = crate::environment::task_rules(data);
     if own.is_empty() { general } else { format!("{}\n\n{TASK_RULES_HEADING}\n\n{own}\n", general.trim_end()) }
 }
@@ -1035,6 +1042,14 @@ impl Pi {
             Ok(r) => r,
             Err(e) => { eprintln!("Agent history not checked: {e:#}"); None }
         };
+        // ---- downgrade (bug note 2026-11-14T17-22-39) ----
+        // A recovery armed after the provider served another model: its trigger becomes a note, its exchange is hidden.
+        match crate::downgrade::apply_pending(&config.session) {
+            Ok(Some(_)) => eprintln!("Agent: the message that made the provider switch models is replaced by a note"),
+            Ok(None) => {}
+            Err(e) => eprintln!("Agent: the provider-switch recovery was not applied: {e:#}"),
+        }
+        // ---- end downgrade ----
         let entries_cursor = last_entry_id(&config.session)?;
         let last_request = crate::session::last_request(&config.session).unwrap_or_else(|e| { eprintln!("Pi session's last request unreadable: {e:#}"); None });
         let process = config.spawn(lock.as_raw_fd(), permit);

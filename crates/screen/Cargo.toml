@@ -7,6 +7,9 @@ license.workspace = true
 [features]
 default = []
 listen-adapter = ["dep:listen"]
+# The public edition (docs/editions.md): Seeing's input journal is personal-only for now and is compiled out (review
+# 19 Nov, S3).
+public = []
 
 [dependencies]
 heimdall-home = { path = "../home" }

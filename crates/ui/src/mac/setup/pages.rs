@@ -907,6 +907,41 @@ pub(super) struct T3Page {
     pub found: ActRow,
     pub install: ActRow,
     pub connect: ActRow,
+    /// ---- public-t3 ---- Open T3 Code (the public edition): shown while T3 Code has no agent account
+    /// (`T3Setup::no_account`: "Sign in to an agent in T3 Code") or does not answer (`T3Setup::silent`).
+    pub account: ActRow,
+    // ---- t3native ---- The agent harnesses Heimdall writes its MCP entry into, and the picked one's by-hand command.
+    // Hidden while the app lists none (the personal and public editions).
+    pub harness_band: Retained<Band>,
+    pub harness_card: Retained<Plate>,
+    /// The picked row's quiet fill, behind it in the card.
+    pub harness_pick: Retained<Plate>,
+    pub harness_rows: Vec<ActRow>,
+    /// A transparent button over each row's name: a click picks that harness (its command shows below).
+    pub harness_pickers: Vec<Retained<objc2_app_kit::NSButton>>,
+    pub command_band: Retained<Band>,
+    pub command_card: Retained<Plate>,
+    pub command: Retained<NSTextField>,
+    /// `T3Setup::note` under the command: why Continue waits, or what a Write failed on (review 20 Nov, F15).
+    pub note: Retained<NSTextField>,
+}
+
+// ---- t3native ----
+/// Setup ▸ Connect T3 Code's harness rows: one per `harness::MCP_HARNESSES` (Claude Code, Codex, Grok, Antigravity,
+/// OpenCode), of which the app lists those T3 Code finds here.
+pub(super) const HARNESS_MCP_SLOTS: usize = 5;
+/// Added to a row's index in the tag of the transparent button over its name (a pick, not a Write).
+pub(crate) const HARNESS_PICK: usize = 100;
+/// Between the T3 card and the harness card, and the harness card and the command.
+const T3_GAP: f64 = 16.0;
+const COMMAND_PAD: f64 = 14.0;
+
+/// The harness whose command shows: the one picked (by a click on it or its Write), else the first not written yet,
+/// else the first; `None` with no rows.
+pub(crate) fn harness_shown(rows: &[HarnessMcpRow], picked: Option<&str>) -> Option<usize> {
+    picked.and_then(|id| rows.iter().position(|r| r.id == id))
+        .or_else(|| rows.iter().position(|r| !r.written))
+        .or((!rows.is_empty()).then_some(0))
 }
 
 /// T3 Code's connect row: dimmed until T3 Code is here (the prototype's pending rows), then Connect, then done.
@@ -956,12 +991,108 @@ impl T3Page {
         let connect = act_row(&card, "Connect", true, target, sel!(setupT3:), mtm);
         connect.icon.setImage(symbol("point.3.connected.trianglepath.dotted", 20.0, 0.0).as_deref());
         connect.icon.setContentTintColor(Some(&t2()));
+        let account = act_row(&card, "Open T3 Code", false, target, sel!(setupT3Account:), mtm);
+        account.icon.setImage(symbol("person.crop.circle.badge.exclamationmark", 20.0, 0.0).as_deref());
+        account.icon.setContentTintColor(Some(&hex(ORANGE, 1.0)));
+        account.row.setHidden(true);
         let band = Band::wrap(doc, &card, CONTENT_Y, ACTS, SIDE, mtm);
         frame.set_height(CONTENT_Y + 8.0 + 3.0 * ACT_ROW);
-        Self { frame, band, card, found, install, connect }
+        // ---- t3native ---- The harness card and the command under it, placed by `sync`.
+        let harness_card = Plate::card(rect(0.0, 0.0, ACTS, 8.0 + HARNESS_MCP_SLOTS as f64 * ACT_ROW), mtm);
+        let harness_pick = Plate::new(rect(4.0, 4.0, ACTS - 8.0, ACT_ROW), 8.0, mtm);
+        harness_pick.set_fill(Some(white(0.05)));
+        harness_pick.setAutoresizingMask(Mask::ViewWidthSizable);
+        harness_card.addSubview(&harness_pick);
+        let mut harness_rows = vec![];
+        let mut harness_pickers = vec![];
+        for i in 0..HARNESS_MCP_SLOTS {
+            let row = act_row(&harness_card, "Write", false, target, sel!(setupHarness:), mtm);
+            row.button.setTag(i as isize);
+            let picker = objc2_app_kit::NSButton::new(mtm);
+            picker.setTransparent(true);
+            picker.setBordered(false);
+            picker.setTitle(&objc2_foundation::NSString::from_str(""));
+            picker.setTag((HARNESS_PICK + i) as isize);
+            unsafe {
+                picker.setTarget(Some(target));
+                picker.setAction(Some(sel!(setupHarness:)));
+            }
+            picker.setFrame(rect(0.0, 0.0, ACTS / 2.0, ACT_ROW));
+            row.row.addSubview(&picker);
+            harness_rows.push(row);
+            harness_pickers.push(picker);
+        }
+        let harness_band = Band::wrap(doc, &harness_card, CONTENT_Y, ACTS, SIDE, mtm);
+        harness_band.setHidden(true);
+        let command_card = Plate::card(rect(0.0, 0.0, ACTS, 40.0), mtm);
+        let command = NSTextField::wrappingLabelWithString(&objc2_foundation::NSString::from_str(""), mtm);
+        command.setFont(Some(&objc2_app_kit::NSFont::monospacedSystemFontOfSize_weight(12.0, 0.0)));
+        command.setTextColor(Some(&t1()));
+        command.setSelectable(true);
+        command.setEditable(false);
+        command.setFrame(rect(COMMAND_PAD, COMMAND_PAD - 2.0, ACTS - 2.0 * COMMAND_PAD, 16.0));
+        command.setAutoresizingMask(Mask::ViewWidthSizable);
+        command_card.addSubview(&command);
+        let command_band = Band::wrap(doc, &command_card, CONTENT_Y, ACTS, SIDE, mtm);
+        command_band.setHidden(true);
+        let note = text(doc, "", &regular(12.5), &hex(ORANGE, 1.0), 0.0, CONTENT_Y, W, NSTextAlignment::Center, mtm);
+        note.setAutoresizingMask(Mask::ViewWidthSizable);
+        note.setHidden(true);
+        Self { frame, band, card, found, install, connect, account, harness_band, harness_card, harness_pick, harness_rows, harness_pickers, command_band, command_card, command, note }
     }
 
-    pub(super) fn sync(&self, state: &T3Setup) {
+    /// The harness card and the command (Heimdall T3; hidden while the app lists no harness): each row's mark, name,
+    /// written or not and its Write; the picked row lit, its command in the selectable monospace field.
+    fn sync_harnesses(&self, rows: &[HarnessMcpRow], picked: Option<&str>, below: f64) -> f64 {
+        let shown = !rows.is_empty();
+        self.harness_band.setHidden(!shown);
+        self.command_band.setHidden(!shown);
+        if !shown {
+            for r in &self.harness_rows { r.set_state(None, false, false, None); }
+            return below;
+        }
+        for (n, r) in self.harness_rows.iter().enumerate() {
+            let entry = rows.get(n);
+            r.row.setHidden(entry.is_none());
+            let Some(h) = entry else { continue };
+            r.icon.setImage(mark_image(harness_mark(&h.label), 18.0).as_deref());
+            r.icon.setContentTintColor(Some(&t1()));
+            if h.written {
+                r.set_state(Some(("Written", t1())), true, false, None);
+            } else {
+                r.set_state(Some(("Not written", t3())), false, false, Some("Write"));
+            }
+            r.lay(&h.label, None);
+        }
+        let list: Vec<&ActRow> = self.harness_rows.iter().collect();
+        let h = stack_rows(&self.harness_card, &list);
+        let y = below + T3_GAP;
+        self.harness_band.setFrameOrigin(NSPoint::new(0.0, y));
+        self.harness_band.set_height(h);
+        let at = harness_shown(rows, picked);
+        if let Some(i) = at {
+            let f = self.harness_rows[i].row.frame();
+            self.harness_pick.setFrame(rect(4.0, f.origin.y + 2.0, self.harness_card.frame().size.width - 8.0, ACT_ROW - 4.0));
+        }
+        self.harness_pick.setHidden(at.is_none());
+        // Each picker covers the row up to its state words, never its Write.
+        for (r, p) in self.harness_rows.iter().zip(&self.harness_pickers) {
+            let right = [view(&r.button), view(&r.state), view(&r.check)].iter().filter(|v| !v.isHidden()).map(|v| v.frame().origin.x).fold(r.row.frame().size.width, f64::min);
+            p.setFrame(rect(0.0, 0.0, (right - 8.0).max(0.0), ACT_ROW));
+        }
+        let command = at.map(|i| rows[i].command.as_str()).unwrap_or_default();
+        self.command.setStringValue(&objc2_foundation::NSString::from_str(command));
+        let width = self.command_card.frame().size.width - 2.0 * COMMAND_PAD;
+        self.command.setPreferredMaxLayoutWidth(width);
+        let text_h = self.command.fittingSize().height.ceil().max(16.0);
+        self.command.setFrame(rect(COMMAND_PAD, COMMAND_PAD, width, text_h));
+        let cy = y + h + 12.0;
+        self.command_band.setFrameOrigin(NSPoint::new(0.0, cy));
+        self.command_band.set_height(text_h + 2.0 * COMMAND_PAD);
+        cy + text_h + 2.0 * COMMAND_PAD
+    }
+
+    pub(super) fn sync(&self, state: &T3Setup, picked: Option<&str>) {
         let t3 = state;
         let rows = t3_rows(t3);
         match &t3.found {
@@ -993,8 +1124,32 @@ impl T3Page {
         self.connect.row.setAlphaValue(if rows.connect == ConnectRow::Pending { 0.4 } else { 1.0 });
         self.connect.set_state(done.then(|| ("Connected", t1())), done, false, (rows.connect == ConnectRow::Ask).then_some("Connect"));
         self.connect.lay("Connect to T3 Code", None);
-        let h = stack_rows(&self.card, &[&self.found, &self.install, &self.connect]);
+        // ---- public-t3 ---- connected, but no agent account in T3 Code: what to do, and its button.
+        let no_account = state.no_account.is_some() && done;
+        self.account.row.setHidden(!no_account && !state.silent());
+        if no_account {
+            self.account.set_state(Some(("No agent", hex(ORANGE, 1.0))), false, false, Some("Open T3 Code"));
+            self.account.lay("Sign in to an agent in T3 Code", None);
+        } else if state.silent() {
+            self.account.set_state(None, false, false, Some("Open T3 Code"));
+            self.account.lay("T3 Code isn\u{2019}t answering", None);
+        } else {
+            self.account.set_state(None, false, false, None);
+        }
+        let h = stack_rows(&self.card, &[&self.found, &self.install, &self.connect, &self.account]);
         self.band.set_height(h);
+        // ---- t3native ----
+        let mut bottom = self.sync_harnesses(&state.harness_mcp, picked, CONTENT_Y + h);
+        // The other editions list no harness and have no line; the relay-only app's says why Continue waits even with none found.
+        let note = state.note.as_deref().filter(|_| crate::RELAY_ONLY || !state.harness_mcp.is_empty());
+        self.note.setStringValue(&ns(note.unwrap_or("")));
+        self.note.setHidden(note.is_none());
+        if note.is_some() {
+            let f = self.note.frame();
+            self.note.setFrameOrigin(NSPoint::new(f.origin.x, bottom + 10.0));
+            bottom += 10.0 + f.size.height;
+        }
+        if crate::RELAY_ONLY || !state.harness_mcp.is_empty() { self.frame.set_height(bottom); }
     }
 }
 
@@ -1009,6 +1164,8 @@ fn harness_mark(name: &str) -> &'static str {
         "Claude Code" => "anthropic",
         "Codex" => "codex",
         "OpenCode" => "opencode",
+        "Grok" => "grok",
+        "Antigravity" => "antigravity",
         "T3 Code" => "point.3.connected.trianglepath.dotted",
         _ => "terminal",
     }

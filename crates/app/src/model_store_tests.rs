@@ -407,14 +407,19 @@ fn the_download_lock_pins_the_bundled_files_from_their_official_repos() {
     }
     // The decider: the published weights, tokenizer and calibration are the bundled bytes; the published config.json
     // drops `auto_map` and the 16-bit weights are the text model alone (scripts/downloads_lock.py, DECIDER_DIFFERS).
+    // 4-bit is Decider V8, published in 4-bit only (4 Dec 2026); 8-bit and 16-bit stay V6.
     let decide: serde_json::Value = serde_json::from_str(include_str!("../../decide/scripts/models.lock.json")).unwrap();
     for p in decide::precision::Precision::ALL {
         let group = lock.group(&decider_group(p)).unwrap();
-        let folder = decide::precision::Pick::new(decide::precision::DeciderModel::V6, p).folder();
+        let (model, base) = match p {
+            decide::precision::Precision::Int4 => (decide::precision::DeciderModel::V8, "https://huggingface.co/Toby-NoSkillSon/heimdall-d1-v8/resolve/f724f0e7fcb0df01222d7d5a961e4678e210ce8b/"),
+            _ => (decide::precision::DeciderModel::V6, "https://huggingface.co/Toby-NoSkillSon/heimdall-d1-v6/resolve/c015ecf6fed37b9477c27ab5790adb25ad9507df/"),
+        };
+        let folder = decide::precision::Pick::new(model, p).folder();
         assert_eq!(group.files.len(), 5);
         for f in &group.files {
             assert!(f.path.starts_with(&format!("decide/{folder}/")), "{}", f.path);
-            assert!(f.url.starts_with("https://huggingface.co/Toby-NoSkillSon/heimdall-d1-v6/resolve/c015ecf6fed37b9477c27ab5790adb25ad9507df/"));
+            assert!(f.url.starts_with(base), "{}", f.url);
             let local = decide["files"].as_array().unwrap().iter().find(|r| format!("decide/{}", r["path"].as_str().unwrap()) == f.path).unwrap();
             // This tree pins the published 8-bit config itself (scripts/fetch_decider.sh checks the download against it).
             let differs = (f.path.ends_with("/config.json") && !f.path.contains("-v6-8bit/")) || (p == decide::precision::Precision::Bf16 && f.path.ends_with("model.safetensors"));
@@ -473,4 +478,21 @@ fn the_rerankers_row_says_memory_ranking_not_the_model_name() {
     assert_eq!((v.title.as_str(), v.symbol.as_str(), v.detail), ("Memory ranking", "list.number", None));
     let p = view_row(Row { id: PARAKEET.into(), title: "Parakeet".into(), done: 1, total: 1, state: State::Done });
     assert_eq!(p.title, "Parakeet");
+}
+
+/// Morgan item 8 (3 Dec): a file whose URL is plain HTTP is refused at once, nothing is fetched and nothing written;
+/// only a test mirror may be HTTP.
+#[test]
+fn a_plain_http_download_is_refused_unless_it_is_the_test_mirror() {
+    let data = body(1000);
+    let dir = tempfile::tempdir().unwrap();
+    let mut file = row("p/a.bin", &data);
+    file.url = "http://huggingface.co/org/repo/resolve/abc/p/a.bin".into();
+    let plain = Options { attempts: 1, backoff: Duration::from_millis(1), origin: None, ..Options::default() };
+    assert!(plain.https_only());
+    let err = fetch_file(&client(), dir.path(), &file, &plain, &mut |_| {}, &|| false).unwrap_err();
+    assert!(err.to_string().contains("HTTPS only"), "{err}");
+    assert!(!dir.path().join("p/a.bin").exists() && !part_path(&dir.path().join("p/a.bin")).exists());
+    let mirrored = Options { origin: mirror(Some("http://192.168.64.1:8800".into())), ..Options::default() };
+    assert!(!mirrored.https_only(), "the VM's test mirror");
 }

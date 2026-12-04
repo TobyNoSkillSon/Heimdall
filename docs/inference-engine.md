@@ -61,7 +61,8 @@ never do. All process and HTTP work runs on the manager's helper thread.
   process owns the cache, or when an orphaned native engine holds it. An existing `serve` using the exact cache
   directory is adopted, even without a PID file. A running engine with a different model must be turned off first.
 - The command line is `serve --model <source> --port <port> --served-model-name <id> --persistent-cache
-  --max-cache-disk 100G --cache-dir <data>/splash/prefix-cache --max-memory 48G` (`Config::args`), in its own session.
+  --max-cache-disk 100G --cache-dir <data>/splash/prefix-cache --max-memory 48G` (`Config::args`), in its own session,
+  with `HF_HUB_CACHE=<data>/splash/hub` (`serve_command`), so a model it prepares or downloads lands in Heimdall's hub.
 - Polling (`Timing`): every 2 s while starting, every 30 s when ready or idle. Startup allows 30 minutes
   (`startup_limit`) for a first download.
 - Recovery: two failed ready probes in a row, or the process exiting, stop and restart an engine Heimdall started.
@@ -84,12 +85,14 @@ never do. All process and HTTP work runs on the manager's helper thread.
 - A precision is downloaded when its selection link `<data>/splash/models/OWNER/REPO:VARIANT` resolves to an assembly
   whose files are all present at their recorded size. Checked on launch, when the menu opens and after a download or
   delete.
-- Download: `heimdall-splash pull <source> --models-dir <data>/splash/models` with `HF_HUB_CACHE` set, at nice 19 in
+- Download: `heimdall-splash pull <source> --models-dir <data>/splash/models` with `HF_HUB_CACHE=<data>/splash/hub`, at nice 19 in
   its own process group, one at a time. Its `Downloading · repo · file · N% of X GB` lines become
   `EngineModel::download`, at most four updates a second (`PROGRESS_EVERY`, 250 ms). Cancel stops the group and removes
   the `.incomplete` partials it left.
-- Models are prepared from files in the Hugging Face cache, which Homebrew Splash's downloads also fill, so a model
-  Homebrew Splash already has downloads nothing.
+- The weights live in Heimdall's own hub, `<data>/splash/hub` (`models::engine_hub`, Hugging Face hub layout), never
+  in the shared ~/.cache/huggingface ("the cache, it should always be clear"); the emergency check looks
+  there too. Homebrew Splash's downloads in the shared cache are not reused. The user's Qwen3.8 27B weights moved from the
+  shared cache to `Projects/Heimdall/models/engine/hub` on 28 Nov; the install links `<data>/splash/hub` to it.
 - Each successful pull records the hub-cache files it fetched in `<data>/splash/downloads/<sha256 of the link>.json`
   (mode 0600).
 - Selecting a model whose precision is missing downloads it, then selects it unless another model was picked

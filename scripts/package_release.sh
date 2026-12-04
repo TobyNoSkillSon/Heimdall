@@ -7,7 +7,7 @@
 # SHA256SUMS and SHA256SUMS.sig (Ed25519 over SHA256SUMS; docs/updates.md). These three files are the release's
 # assets, under the tag v<version>. The signing key is read from the given path and never copied; the signature is
 # checked against the public key compiled into this build's updater, so a release the app would refuse is never staged.
-# Prints the zip's SHA-256 for the cask (packaging/homebrew/heimdall-alpha.rb).
+# Prints the zip's SHA-256 for the cask (packaging/homebrew/heimdall.rb).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH" CC=/usr/bin/clang CXX=/usr/bin/clang++

@@ -484,6 +484,8 @@ pub async fn search(
         let query_text=state.query["vector"]["query"].as_str().or(state.query["_words"].as_str()).or(state.query["query"].as_str()).unwrap_or("").to_owned();
         let query_terms=terms(&query_text);
         let limit=state.query["limit"].as_u64().unwrap_or(10) as usize;
+        // ---- image text (bug note 2026-11-26T02-52-21) ---- incoming images whose OCR text or caption match, first page only.
+        let images=if first_page {crate::image_text::hits(&db,&state.query)} else {vec![]};
         if let Some(ranked)=state.query["_ranked"].as_array().cloned() {
             // The floor comes from the best row actually shown (never a skipped own reply); the fixed minimum is
             // EmbeddingGemma's, so a caller's own vector gets only the spread.
@@ -551,7 +553,9 @@ pub async fn search(
             }
             let more=!exhausted && state.ranked_offset<ranked.len();
             let cursor=if more{Some(pages.put(state.clone())?)}else{None};permit.check()?;
-            return Ok(json!({"search_mode":"semantic","hits":hits,"next_cursor":cursor}));
+            let mut out=json!({"search_mode":"semantic","hits":hits,"next_cursor":cursor});
+            if !images.is_empty() {out["images"]=json!(images);}
+            return Ok(out);
         }
         let a=&state.query;
         // Rows of one moment come together, so a page reads several rows per distinct moment.
@@ -583,7 +587,9 @@ pub async fn search(
         state.after=after;
         state.shown.extend(moments.iter().take(hits.len()).flat_map(|m|m.rows.iter().cloned()));
         let cursor=if has_more{Some(pages.put(state.clone())?)}else{None};permit.check()?;
-        Ok(json!({"search_mode":"literal","anchor":state.watermark.to_string(),"hits":hits,"next_cursor":cursor}))
+        let mut out=json!({"search_mode":"literal","anchor":state.watermark.to_string(),"hits":hits,"next_cursor":cursor});
+        if !images.is_empty() {out["images"]=json!(images);}
+        Ok(out)
     }).await?
 }
 
@@ -908,6 +914,43 @@ mod tests {
         assert!(plain.starts_with("Meaning search is paused because this Mac is low on free memory."), "{plain}");
         assert!(plain.contains("overtime"), "{plain}");
         assert!(!plain.contains("disconnected"), "{plain}");
+        Ok(())
+    }
+
+    /// Review 23 Nov (notes): Heimdall reading Loki's archive (`scope`) keeps its paging (`next_cursor`, `anchor`); the
+    /// cursor and a hit's handle go back to Loki's archive without `scope`; both archives give each side's own paging.
+    #[cfg(not(feature = "public"))]
+    #[tokio::test]
+    async fn the_other_archive_by_scope_keeps_its_paging_and_its_handles_go_back_to_it() -> Result<()> {
+        use agent::mcp::TranscriptSearch;
+        let dir = tempfile::tempdir()?;
+        let data = dir.path();
+        let now = heimdall_archive::wall_ns() as i64;
+        let minute = 60 * 1_000_000_000;
+        let hdb = heimdall_archive::store::open(&data.join("archive"))?;
+        insert(&hdb, "heimdall-1", "the plan for tuesday", now - minute)?;
+        let ldb = heimdall_archive::store::open(&crate::loki::store::archive_root(data))?;
+        for i in 0..3 { insert(&ldb, &format!("loki-{i}"), "the plan, privately", now - (i + 2) * minute)?; }
+        let search = crate::index::ArchiveSearch { root: data.join("archive"), embeddings: Arc::new(heimdall_archive::embedding::Service::new(&data.join("models"))) };
+        let gate = Arc::new(DeliveryGate::new(true));
+        let p = gate.permit()?;
+        let first = search.timeline(json!({"query":"plan","scope":"loki","limit":1}), &p).await?;
+        assert_eq!(first["hits"].as_array().unwrap().len(), 1, "{first}");
+        assert_eq!(first["hits"][0]["archive"], "loki");
+        assert!(first["hits"][0]["label"].as_str().unwrap().starts_with("Loki's archive"), "{first}");
+        assert!(first["next_cursor"].is_string() && !first["anchor"].is_null(), "its paging is kept: {first}");
+        let second = search.timeline(json!({"cursor":first["next_cursor"]}), &p).await?;
+        assert_eq!(second["hits"][0]["archive"], "loki", "the cursor goes back to Loki's archive: {second}");
+        let detail = search.timeline(json!({"id":first["hits"][0]["h"]}), &p).await?;
+        assert!(detail["hits"][0]["id"].as_str().unwrap().starts_with("loki-"), "the handle resolves in Loki's archive: {detail}");
+        let both = search.timeline(json!({"query":"plan","scope":"both","limit":1}), &p).await?;
+        assert_eq!(both["hits"].as_array().unwrap().len(), 2, "{both}");
+        assert!(both["loki_next_cursor"].is_string() && both["heimdall_next_cursor"].is_null() && !both["loki_anchor"].is_null(), "{both}");
+        let more = search.timeline(json!({"cursor":both["loki_next_cursor"]}), &p).await?;
+        assert_eq!(more["hits"][0]["archive"], "loki", "{more}");
+        // His own archive without scope: as before.
+        let own = search.timeline(json!({"query":"plan"}), &p).await?;
+        assert_eq!(own["hits"].as_array().unwrap().iter().map(|h| h["h"].as_str().is_some()).count(), 1, "{own}");
         Ok(())
     }
 }

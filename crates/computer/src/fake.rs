@@ -20,6 +20,8 @@ pub struct Fake {
     pub truncated: bool,
     /// Elements whose action is delivered but not confirmed in time (`AX_CANNOT_COMPLETE`).
     pub unconfirmed: Vec<usize>,
+    /// Elements that accept text without it showing (an app that drops typed text).
+    pub ignores_text: Vec<usize>,
     next: Cell<usize>,
 }
 
@@ -36,6 +38,7 @@ impl Fake {
             no_selected_text: vec![],
             truncated: false,
             unconfirmed: vec![],
+            ignores_text: vec![],
             next: Cell::new(1),
         }
     }
@@ -127,6 +130,9 @@ impl Backend for Fake {
         if attribute == "AXSelectedText" && self.no_selected_text.contains(&handle) {
             bail!("AX_FAILED: attribute unsupported");
         }
+        if self.ignores_text.contains(&handle) {
+            return Ok(());
+        }
         self.with_node(handle, |n| {
             if attribute == "AXSelectedText" {
                 n.value.push_str(text)
@@ -167,6 +173,14 @@ impl Backend for Fake {
         Ok(())
     }
     fn settle(&self, _: u64) {}
+    /// Logged; the focused element's scripted "Return" effect runs (a chat box clears when it sends).
+    fn press_return(&self, pid: i32) -> Result<()> {
+        self.log.borrow_mut().push(format!("return {pid}"));
+        if let Some(n) = self.focused(pid) {
+            self.apply(n.handle, "Return");
+        }
+        Ok(())
+    }
 }
 
 /// Builds a node: `el(h, "AXButton", "Mute")`.

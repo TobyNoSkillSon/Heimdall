@@ -150,6 +150,8 @@ impl Pipeline {
             // The listened guests follow the file whoever wrote it (pipeline/listen_to.rs).
             *self.listened.lock().unwrap() = store.listened();
             self.tools.speech_policy.set_listening_guests(!self.listened.lock().unwrap().is_empty());
+            // The barge-in on his microphone knows the listened people's voices (room voices, night 1128).
+            *self.heimdall_voice.room.lock().unwrap() = super::heimdall_voice::RoomPrints::of(&store);
             let owner = |name: &str| name.eq_ignore_ascii_case("User");
             self.ui(ui::UiUpdate::Speakers(
                 // The user first: always listened to, his switch locked on.

@@ -28,6 +28,14 @@ use std::{
 use tokio::sync::{mpsc, oneshot};
 
 /// T3 as the controller uses it: `t3::Client` in the app (`T3Cover`), a fake in tests.
+#[cfg(feature = "relay-only")]
+#[path = "emergency_outage.rs"]
+pub mod outage;
+// ---- night1201 network ---- the relay while the internet is down (bug note 2026-11-30T16-06-00).
+#[cfg(feature = "relay-only")]
+#[path = "emergency_network.rs"]
+pub mod network;
+
 #[async_trait]
 pub trait CoverT3: Send + Sync {
     async fn catalog(&self) -> Result<Value>;
@@ -40,6 +48,12 @@ pub trait CoverT3: Send + Sync {
     /// The thread's latest assistant message.
     async fn latest_reply(&self, thread: &str) -> Result<Option<String>>;
     async fn archive(&self, thread: &str) -> Result<()>;
+    /// ---- t3native ---- Launches an account check in T3's runtime `mode` (`outage::narrowest`).
+    #[cfg(feature = "relay-only")]
+    async fn launch_check(&self, title: &str, message: &str, harness: &Harness, _mode: &str) -> Result<(String, Option<String>)> { self.launch(title, message, harness).await }
+    /// ---- t3native ---- The threads not archived whose title starts with `title`, as (id, title).
+    #[cfg(feature = "relay-only")]
+    async fn check_threads(&self, _title: &str) -> Result<Vec<(String, String)>> { Ok(vec![]) }
     /// The user's Stop: the running run ends now.
     async fn interrupt(&self, thread: &str) -> Result<()>;
     /// The thread's timeline items after `after`, oldest first, each with its whole text (`t3_thread_read`'s activity
@@ -47,7 +61,311 @@ pub trait CoverT3: Send + Sync {
     async fn activity(&self, thread: &str, after: u64) -> Result<Vec<Item>>;
     /// Each account's live quota by provider instance (`agent::accounts`); empty when nothing could be read.
     async fn quotas(&self) -> Quotas { Quotas::new() }
+    /// Whether the thread's running turn is compacting its context now (T3's `compaction` item, still `running`, in
+    /// the active run; lab/compaction-hold/FINDING.md). A failed read is false: the send goes as it always did.
+    async fn compacting(&self, _thread: &str) -> bool { false }
+    /// A message as the thread's next turn, never a steer into the running one (`t3_thread_send` mode `queue`).
+    async fn queue(&self, thread: &str, message: &str) -> Result<Option<String>> { self.send(thread, message).await }
+    /// Bug note 2026-11-14T17-22-39: the run's (asked, served) model, when T3 knows both (`executedModel`).
+    async fn served(&self, _thread: &str, _run: &str) -> Option<(String, String)> { None }
+    /// ---- t3native ---- The thread's next runs on `harness` (`t3_thread_configure`): the relay moves in place. A T3
+    /// that cannot is an error, and the relay moves to a new thread as before.
+    #[cfg(feature = "relay-only")]
+    async fn configure(&self, _thread: &str, _harness: &Harness) -> Result<()> { anyhow::bail!("this T3 cannot move a thread in place") }
+    // ---- relay turns (bug notes 2026-11-21T19-15-58, 2026-11-21T20-24-03) ----
+    /// `send` (or `queue`) that also names the message T3 made for it, so the follower can find the turn that holds
+    /// the input whatever run id the send reported. Default: no message id (the follower trusts the run id alone).
+    async fn send_tracked(&self, thread: &str, message: &str, queued: bool) -> Result<Sent> {
+        let run = if queued { self.queue(thread, message).await? } else { self.send(thread, message).await? };
+        Ok(Sent { run, message: None, queued })
+    }
+    /// Where the input T3 stored as `message` stands now (`turn_of`). `None`: unknown (no such read here, or the input
+    /// is not in the thread's recent timeline), and the follower goes by the run id.
+    async fn turn(&self, _thread: &str, _message: &str) -> Result<Option<Turn>> { Ok(None) }
+    /// The turn that `run` is (`None`: the thread's latest run), for a run followed without an input's message (the
+    /// takeover's first reply, a run moved in place) and when the input's own turn cannot be read.
+    async fn run_turn(&self, _thread: &str, _run: Option<&str>) -> Result<Option<Turn>> { Ok(None) }
+    /// Whether `run` runs now, read without the timeline: while the run that holds an input runs, only this is asked.
+    async fn running(&self, _thread: &str, _run: &str) -> bool { false }
+    // ---- end relay turns ----
+    // ---- fix1203 ux ---- (bug notes 2026-12-03T13-41-05, 2026-12-03T18-53-24) a steer T3 parked as a queued run.
+    /// Where `run`, the run a non-queued send named, stands: still in T3's queue behind the active run (T3 0.1.13
+    /// parks a steer into a run that is `preparing`, `starting`, or running with no provider turn yet, as a queued run
+    /// with `steerWhenReadyRunId`), or not queued (steered, started, or T3 does not say). Default: not queued.
+    async fn parked(&self, _thread: &str, _run: &str) -> Result<Parked> { Ok(Parked::No) }
+    /// The queued run `queued` goes into the active run `target` now, as a steer (`t3_queue` `promote_to_steer`).
+    async fn promote(&self, _thread: &str, _queued: &str, _target: &str) -> Result<()> { anyhow::bail!("this T3 cannot promote a queued message") }
+    // ---- end fix1203 ux ----
 }
+/// ---- fix1203 ux ---- `run` in T3's queue list (`t3_queue` `list`: `items[].queuedRunId`), with the thread's active run
+/// and ---- fix1203 review (opus #4) ---- whether it is running (`thread.status`, the active run's: `preparing`,
+/// `starting`, `running`, `waiting`).
+pub(crate) fn parked_of(list: &Value, active: Option<&str>, running: bool, run: &str) -> Parked {
+    let queued = list["items"].as_array().into_iter().flatten().any(|i| i["queuedRunId"] == run);
+    match active {
+        _ if !queued => Parked::No,
+        Some(a) if a != run => Parked::Behind { target: a.to_owned(), running },
+        _ => Parked::Idle,
+    }
+}
+/// ---- fix1203 review 2 (#4) ---- A T3 without the queue tool or its `list` action (an unknown tool, method or action):
+/// nothing to promote, never two minutes of errors per line.
+pub(crate) fn no_queue_tools(error: &str) -> bool {
+    let low = error.to_ascii_lowercase();
+    ["t3_tool_unknown", "method not found", "-32601", "unknown tool", "tool not found", "no such tool", "unknown action", "invalid action", "unsupported action"]
+        .iter().any(|w| low.contains(w))
+}
+/// ---- fix1203 ux ---- Where a sent message stands in T3's queue (`CoverT3::parked`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Parked {
+    /// Not in the queue: it went into a run, or T3 cannot say.
+    No,
+    /// Queued behind this active run; `running`: T3 says it runs (not `preparing` or `starting`), so a promotion can
+    /// steer it in (T3 0.1.13 parks a promotion into a run with no provider turn yet, `steerWhenReadyRunId`, and says
+    /// nothing: the line then stays listed).
+    Behind { target: String, running: bool },
+    /// Queued with no active run seen: T3 starts it by itself (or the read caught the gap between two runs).
+    Idle,
+}
+/// What a relayed send went into: the run T3 named and the message id it stored (`CoverT3::send_tracked`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Sent {
+    pub run: Option<String>,
+    pub message: Option<String>,
+    /// ---- fix1203 review (neon #5) ---- It went in queued as the next turn (asked so, or T3 would not take it as a
+    /// steer, a run stopping after Stop): never forced into the running turn.
+    pub queued: bool,
+}
+/// One relayed input's turn, read from the thread itself (bug note 2026-11-21T19-15-58: on Antigravity a steer goes
+/// in as a second prompt, and the run the send named never settled while the run that held the words ended and was
+/// never spoken; bug note 2026-11-21T20-24-03: the same steer left two replies in one run, the answer and then
+/// NO_REPLY, and only the last was read).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Turn {
+    /// The run that holds the input now (a steer T3 folded into a running run names that run).
+    pub run: String,
+    /// That run ended (T3's terminal statuses).
+    pub ended: bool,
+    /// It ended as `completed`: only then is what it wrote a reply (a stopped or failed run's text is never said).
+    pub completed: bool,
+    /// What the run wrote for the user, oldest first, with timeline positions: everything after its last tool call, and in
+    /// a run that took more than one message also each answer written before later tool calls (`turn_in`).
+    pub replies: Vec<(u64, String)>,
+    /// The run's other text before a later tool call: working notes, never spoken.
+    pub before_tools: Vec<(u64, String)>,
+    /// How many messages the run took in (more than one: something steered into it).
+    pub inputs: usize,
+    /// Those of `replies` that answer a steered run and are finished while it works on: passed on before a later
+    /// `speak` plays (`answers_before_speech`).
+    pub early: Vec<(u64, String)>,
+}
+/// The timeline items read at a time, the most a turn is looked for in (a long turn's input lies behind all its tool
+/// calls), and the runs whose statuses are read with them.
+const TURN_ITEMS: u64 = 100;
+const TURN_WINDOW: u64 = 2000;
+const TURN_RUNS: u64 = 50;
+/// The timeline's last items a run's own last reply is looked for in (`outcome`, which is asked every poll).
+const REPLY_ITEMS: u64 = 24;
+/// How long one wait on the run lasts while the turn is followed by its input: the turn is read after each.
+const TURN_SLICE: Duration = if cfg!(test) { Duration::from_millis(50) } else { Duration::from_secs(15) };
+/// The pause between reads when the run answers at once (a run T3 reported ended while its turn went on).
+const TURN_POLL: Duration = if cfg!(test) { Duration::from_millis(20) } else { Duration::from_secs(2) };
+/// T3's run statuses that end a run.
+fn terminal(status: &str) -> bool { matches!(status, "completed" | "failed" | "cancelled" | "interrupted" | "rolled_back") }
+/// How long a turn that cannot be read is tried again once its run is reported ended, and how long an input T3's
+/// timeline does not show yet is looked for, before the run's own reply is taken (merged review S1).
+const TURN_RETRY_MS: u64 = if cfg!(test) { 600 } else { 120_000 };
+const TURN_UNSEEN_MS: u64 = if cfg!(test) { 200 } else { 10_000 };
+/// T3's item types that are the agent calling a tool (merged review S3; its whole union was read from T3 Code's
+/// bundle, 22 Nov). Every other type is words, thought or T3's own bookkeeping (`notification`, `handoff`,
+/// `proposed_plan`, `run_interrupt_request`, `fork`, …) and never turns the answer before it into narration.
+fn is_tool(kind: &str) -> bool {
+    matches!(kind, "command_execution" | "dynamic_tool" | "file_change" | "file_search" | "web_search" | "subagent"
+        | "approval_request" | "user_input_request" | "secret_request" | "link_request")
+}
+/// The turn of the input stored as `message` in `items` (an activity view page, oldest first) and `runs` (the thread's
+/// recent runs with their statuses). `None` when the input is not among the items or its run is not among the runs.
+pub(crate) fn turn_of(items: &[Value], runs: &[Value], message: &str) -> Option<Turn> {
+    turn_in(items, runs, items.iter().find(|i| i["type"] == "user_message" && i["messageId"] == message)?["runId"].as_str()?)
+}
+/// `run`'s turn, the same whichever input asked, so the first follower to settle says it all, oldest first.
+///
+/// What is said (merged review B1; replayed over the 922 completed relay runs of 14-22 Nov):
+/// - everything after the last tool call;
+/// - in a run that took more than one message, also the first text written after a message when that message was a
+///   steer (the five lost answers of 21-22 Nov all are; length says nothing, 20:49's was 49 characters), or when it
+///   was the run's first and the text is a whole answer written before any tool call (answer, tools, steer).
+///
+/// A run with one message keeps the old rule: its working notes are never said.
+pub(crate) fn turn_in(items: &[Value], runs: &[Value], run: &str) -> Option<Turn> {
+    let status = runs.iter().find(|r| r["runId"] == run)?["status"].as_str().unwrap_or("").to_owned();
+    let items: Vec<&Value> = items.iter().filter(|i| i["runId"] == run).collect();
+    let kind = |i: &Value| i["type"].as_str().unwrap_or("").to_owned();
+    let inputs = items.iter().filter(|i| i["type"] == "user_message").count();
+    let last_tool = items.iter().rposition(|i| is_tool(&kind(i)));
+    let (mut replies, mut before_tools) = (vec![], vec![]);
+    // Messages so far, whether nothing was written since the last one, and whether a tool ran yet.
+    let (mut taken, mut unanswered, mut tooled) = (0, false, false);
+    let mut early = vec![];
+    for (n, item) in items.iter().enumerate() {
+        match kind(item).as_str() {
+            "user_message" => { taken += 1; unanswered = true; }
+            "assistant_message" => {
+                let text = agent::reply::answer(item["text"].as_str().unwrap_or(""));
+                if text.is_empty() { continue; }
+                let first = std::mem::take(&mut unanswered);
+                let answers = inputs > 1 && first && !agent::reply::is_silent(text) && !em::harness_error_reply(text)
+                    && (taken > 1 || (!tooled && text.chars().count() >= UNSAID_MIN));
+                let after_tools = last_tool.is_none_or(|last| n > last);
+                let part = (item["position"].as_u64().unwrap_or(0), text.to_owned());
+                // Finished: T3 says so, or a tool call followed it.
+                if answers && (item["status"] == "completed" || !after_tools) { early.push(part.clone()); }
+                if after_tools || answers { replies.push(part) } else { before_tools.push(part) }
+            }
+            k if is_tool(k) => tooled = true,
+            _ => {}
+        }
+    }
+    Some(Turn { ended: terminal(&status), completed: status == "completed", run: run.to_owned(), replies, early, before_tools, inputs })
+}
+/// The id prefix of that note in Heimdall's record: never a wake (`agent::notice::NoticeKind::classify`). The relay's
+/// own copy follows its next input (`Running::deliver`).
+pub(crate) const RELAY_UNSAID: &str = agent::notice::RELAY_UNSAID;
+/// What a turn is looked for by.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum At<'a> { Message(&'a str), Run(&'a str) }
+/// `afterPosition` that reads from `after` on: T3 counts positions from 0 and reads past the one given, so the
+/// thread's start is -1.
+fn after_position(after: u64) -> i64 { if after == 0 { -1 } else { after as i64 } }
+/// The timeline from `after` to its end (or to `end`), a page at a time (T3 cuts a page by size too).
+async fn items_from<F, Fut>(after: u64, end: u64, read: &F) -> Result<Vec<Value>>
+where F: Fn(u64, u64) -> Fut, Fut: std::future::Future<Output = Result<Value>> {
+    let mut items: Vec<Value> = Vec::new();
+    let mut from = after;
+    loop {
+        let page = read(from, TURN_ITEMS).await?;
+        items.extend(page["items"].as_array().into_iter().flatten().filter(|i| i["position"].as_u64().is_some_and(|p| p < end)).cloned());
+        let Some(next) = page["nextPosition"].as_u64().filter(|n| page["hasMore"] == true && *n > from && n.saturating_add(1) < end) else { return Ok(items) };
+        from = next;
+    }
+}
+/// Whether `items` reach back to the first input of the turn looked for (merged review N3): its run begins in them
+/// (an older run's own item comes before it) and, for an input's turn, an input of the run opens its work.
+fn reaches_start(items: &[Value], at: At<'_>) -> bool {
+    let run = match at {
+        At::Run(run) => Some(run),
+        At::Message(m) => items.iter().find(|i| i["type"] == "user_message" && i["messageId"] == m).and_then(|i| i["runId"].as_str()),
+    };
+    let Some(run) = run else { return false };
+    let Some(first) = items.iter().position(|i| i["runId"] == run) else { return false };
+    // An input queued as a later run lies among this run's items, so only an older run's work marks the start.
+    if !items[..first].iter().any(|i| i["type"] != "user_message" && i["runId"].as_str().is_some_and(|r| r != run)) { return false; }
+    if matches!(at, At::Run(_)) { return true; }
+    let mine = |i: &&Value| i["runId"] == run;
+    items.iter().filter(mine).find(|i| {
+        let kind = i["type"].as_str().unwrap_or("");
+        is_tool(kind) || matches!(kind, "user_message" | "assistant_message" | "reasoning")
+    }).is_some_and(|i| i["type"] == "user_message")
+}
+/// The timeline's end, far enough back to hold the whole turn looked for (at most `TURN_WINDOW` items), oldest first:
+/// pages are read backwards until its first input is in one, each read forwards to its end.
+pub(crate) async fn turn_items<F, Fut>(count: u64, at: At<'_>, read: F) -> Result<Vec<Value>>
+where F: Fn(u64, u64) -> Fut, Fut: std::future::Future<Output = Result<Value>> {
+    let mut items: Vec<Value> = Vec::new();
+    let mut end = u64::MAX;
+    let mut after = count.saturating_sub(TURN_ITEMS);
+    loop {
+        let mut part = items_from(after, end, &read).await?;
+        if let Some(first) = part.first().and_then(|i| i["position"].as_u64()) { end = first; }
+        part.append(&mut items);
+        items = part;
+        if after == 0 || count - after >= TURN_WINDOW || reaches_start(&items, at) { return Ok(items); }
+        after = after.saturating_sub(TURN_ITEMS);
+    }
+}
+/// `run`'s own last reply in `items`, never a newer run's (merged review S1).
+fn last_reply(items: &[Value], run: &str) -> Option<String> {
+    items.iter().rev().filter(|i| i["runId"] == run && i["type"] == "assistant_message")
+        .filter_map(|i| i["text"].as_str().map(str::trim)).find(|t| !t.is_empty()).map(str::to_owned)
+}
+/// The first time `text` of `run` is passed on: one key for every path that can say it (merged review S1). Without a
+/// run id (T3 named none) the text alone counts, and one passed on that way counts for the run that later claims it.
+fn first_said(seen: &mut HashSet<String>, thread: &str, run: Option<&str>, text: &str) -> bool {
+    let any_run = format!("reply:{thread}::{text}");
+    let unnamed = format!("reply-unnamed:{thread}:{text}");
+    match run {
+        Some(run) => {
+            seen.insert(any_run);
+            let new = seen.insert(format!("reply:{thread}:{run}:{text}"));
+            new && !seen.remove(&unnamed)
+        }
+        None => {
+            let new = seen.insert(any_run);
+            if new { seen.insert(unnamed); }
+            new
+        }
+    }
+}
+/// A later reply of one turn without the sentences an earlier one said. A short one is kept whole: "Done." or "Yes."
+/// is an answer of its own, though the word stands in the reply before it.
+fn not_repeated(text: &str, earlier: &[String]) -> Option<String> {
+    if text.chars().count() < UNSAID_MIN { Some(text.to_owned()) } else { agent::reply::unsaid(text, earlier) }
+}
+/// How many followed messages are kept to find the turn that speaks, and how many of them are read for it.
+const SENT_KEEP: usize = 8;
+const SENT_READ: usize = 3;
+/// The longest a `speak` waits for the read of its turn's earlier answers.
+const EARLY_WAIT: Duration = Duration::from_secs(3);
+/// Re-review R4 (run 93, 22 Nov: "On it, kicking off the night pass…", then the answer written 73 s before it): a
+/// steered run's finished answers are passed on before the line it speaks now, under the key the run's end uses.
+/// What `line` says itself is left to it.
+async fn answers_before_speech(em: &Emergency, t3: &dyn CoverT3, side: &dyn Side, line: &str) {
+    let generation = em.generation.load(Ordering::Acquire);
+    let Some(thread) = em.state.lock().unwrap().thread.clone() else { return };
+    let sent: Vec<String> = em.sent.lock().unwrap().iter().rev().filter(|(to, _)| *to == thread).take(SENT_READ).map(|(_, m)| m.clone()).collect();
+    let mut turn = None;
+    for message in sent {
+        match t3.turn(&thread, &message).await {
+            Ok(Some(t)) if t.ended => break,
+            // A message T3 queued as a later run is a turn of one input: the one before it is looked at.
+            Ok(Some(t)) if t.inputs > 1 => { turn = Some(t); break; }
+            Ok(_) => {}
+            Err(e) => eprintln!("emergency: the speaking turn is unreadable: {e:#}"),
+        }
+    }
+    let Some(t) = turn else { return };
+    if em.generation.load(Ordering::Acquire) != generation || !matches!(em.phase(), Phase::Covering) { return; }
+    let line = [line.to_owned()];
+    let fresh = {
+        let mut seen = em.replied.lock().unwrap();
+        let (mut earlier, mut fresh) = (vec![], vec![]);
+        for (_, x) in &t.early {
+            if agent::reply::unsaid(x, &line).is_some() && first_said(&mut seen, &thread, Some(&t.run), x) {
+                fresh.extend(not_repeated(x, &earlier).and_then(|left| agent::reply::unsaid(&left, &line)));
+            }
+            earlier.push(x.clone());
+        }
+        if !fresh.is_empty() { seen.insert(format!("early:{thread}:{}", t.run)); }
+        fresh
+    };
+    if fresh.is_empty() { return; }
+    crate::remote::relay_reply_begins(None, Some(&t.run));
+    side.reply(&fresh.join("\n\n"));
+    // A reply puts Working out (`agent_final_answer`); this run works on.
+    if em.runs.load(Ordering::Acquire) > 0 { side.working(true); }
+}
+/// Text shorter than this before a steered turn's later tool calls is narration, never an unsaid answer.
+const UNSAID_MIN: usize = 60;
+/// The note for the relay when a steered turn wrote text that was never spoken because tool calls came after it.
+pub(crate) fn unsaid_note(text: &str) -> String {
+    // One line: quoted words that begin a line could read as a transcript line, his words.
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!("{UNSAID_NOTE} in an earlier turn that took more than one message you wrote this between tool calls, and it was not spoken. If {} still needs it, say it now: {}", agent::identity::user(), bounded(&text, 600))
+}
+/// The head of that note as the relay reads it: Heimdall's words, never the user's.
+const UNSAID_NOTE: &str = "[Heimdall] This was not said:";
+/// The notes kept for one thread until a relayed input carried them (`Running::deliver`).
+const UNSAID_KEEP: usize = 8;
 /// One item of a relay thread's timeline, as the mirror reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Item { pub position: u64, pub kind: String, pub text: String, pub status: String }
@@ -92,6 +410,10 @@ pub trait Side: Send + Sync {
     fn late(&self, r: &Relayed);
     /// Input the relay had not finished when the user switched back to the agent: it wakes the agent, which finishes it.
     fn unfinished(&self, r: &Relayed) { self.late(r) }
+    /// ---- relay turns ---- Text of a steered turn that was not said (`unsaid_note`, bug note 2026-11-21T20-24-03), for
+    /// Heimdall's record. The relay itself gets it with its next relayed input (`Running::deliver`): a context notice
+    /// never reaches its thread (merged review B2).
+    fn unsaid(&self, _note: &str) {}
     /// The conversation (oldest first, bounded to `bytes`), the plan, and the T3 work Heimdall follows.
     fn context(&self, bytes: usize) -> (String, String, String);
     /// The user's words went to the relay: the island's send arrow.
@@ -124,6 +446,21 @@ pub trait Side: Send + Sync {
     fn account_spent(&self, _instance: &str, _reset_ms: Option<u64>) {}
     /// The user stays on the replacement: relay mode on that account and model becomes his setting (the menu's actions).
     fn keep_relay(&self, _route: &Route) {}
+    /// ---- t3native ---- Asks the harness engine to move `thread` (or resume it in place) out of its outage.
+    #[cfg(feature = "relay-only")]
+    fn move_relay(&self, _thread: &str, _route: &Route, _at_ms: u64) {}
+    /// ---- t3native ---- Takes that ask back.
+    #[cfg(feature = "relay-only")]
+    fn drop_move(&self, _thread: &str) {}
+    /// ---- night1130 relay-switch ---- The relay on `thread` goes to another app in a new thread (`Running::hop`).
+    #[cfg(feature = "relay-only")]
+    fn hopping(&self, _thread: &str, _route: &Route) {}
+    /// ---- t3native ---- "Move anyway": the ask made at `at_ms` stops the live work that holds it.
+    #[cfg(feature = "relay-only")]
+    fn force_move(&self, _thread: &str, _at_ms: u64) {}
+    /// ---- t3native ---- The Claude accounts' own sign-in.
+    #[cfg(feature = "relay-only")]
+    fn accounts(&self) -> Arc<dyn crate::account_watch::Accounts> { Arc::new(crate::account_watch::NoAccounts) }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -202,10 +539,30 @@ struct State {
     /// update between its stand-down and its reuse was never told).
     #[serde(default)]
     tools_thread: Option<String>,
+    /// Merged review B3: the standing rules each recent relay thread has (its thread, `rules_version`), by its brief or
+    /// by one update (`deliver`). A thread without this build's rules still gets the old envelope, which repeats them
+    /// on every message. A build from before this field ignores it and sends that envelope to every thread.
+    #[serde(default)]
+    rules: Vec<(String, String)>,
+    /// Merged review B2: (thread, note) of text that was not said, until a relayed input carried it into that thread.
+    #[serde(default)]
+    unsaid: Vec<(String, String)>,
     /// night1114 relay: the relay thread its account's failure stopped, kept so the relay carries on in it (its whole
     /// conversation) once that account works again (bug note 2026-11-13T10-57-01).
     #[serde(default)]
     resume: Option<Resume>,
+    /// ---- t3native ---- The relay's outage while the user chooses where it goes (`outage`).
+    #[cfg(feature = "relay-only")]
+    #[serde(default)]
+    outage: Option<outage::Outage>,
+    /// ---- t3native ---- The warnings ahead already spoken (`outage`, `account_watch`).
+    #[cfg(feature = "relay-only")]
+    #[serde(default)]
+    warned: Vec<String>,
+    /// ---- t3native ---- What outlives an outage (`outage`).
+    #[cfg(feature = "relay-only")]
+    #[serde(default)]
+    relay_memory: outage::Memory,
 }
 // Continuing the stopped relay thread (bug notes 2026-11-13T10-54-06, 10-57-01, 10-58-09)
 /// The relay thread a failure of its account stopped: the user's choice to wait for that account (or a search that picks
@@ -241,7 +598,7 @@ enum Resumed {
     Impossible { said: &'static str, detail: String },
 }
 /// The title of the throwaway thread that tests a failed account before the kept thread gets another note.
-const ACCOUNT_CHECK_TITLE: &str = "Heimdall account check";
+const ACCOUNT_CHECK_TITLE: &str = t3::observer::ACCOUNT_CHECK_TITLE;
 /// The first check after the user chose to wait for his account, and the backoff after each failed one (doubling, at
 /// most five minutes): held messages wait seconds, not a scheduled interval (bug note 2026-11-13T10-58-09).
 const WAIT_RETRY_MS: u64 = if cfg!(test) { 50 } else { 15_000 };
@@ -266,6 +623,15 @@ impl State {
     /// `thread` takes over: a new thread loads Heimdall's tools as they are now; a reused one keeps what it learned.
     fn learn_tools(&mut self, thread: &str) {
         if self.tools_thread.as_deref() != Some(thread) { self.tools = tool_digests(); self.tools_thread = Some(thread.into()); }
+    }
+    /// Whether `thread` has this build's standing rules.
+    fn knows_rules(&self, thread: &str) -> bool { self.rules.iter().any(|(t, v)| t == thread && v == rules_version()) }
+    /// `thread` has them now: its brief held the prompt, or the update was sent.
+    fn learn_rules(&mut self, thread: &str) {
+        self.rules.retain(|(t, _)| t != thread);
+        self.rules.push((thread.to_owned(), rules_version().to_owned()));
+        let over = self.rules.len().saturating_sub(RULES_THREADS);
+        self.rules.drain(..over);
     }
     /// The spent reports that still hold at `now`.
     fn spent_now(&self, now: u64) -> impl Iterator<Item = &Spent> {
@@ -307,8 +673,35 @@ fn label_route(harness: Option<&str>, instance: Option<&str>) -> Option<Route> {
 impl State {
 }
 impl Default for State {
-    fn default() -> Self { Self { phase: Phase::Off, reason: Reason::Emergency, cause: None, since_ms: 0, thread: None, harness: None, failed_probes: 0, next_probe_ms: 0, last_thread: None, did: vec![], model: None, trying: None, fallback: None, mirrored: None, asked: None, asked_account: None, route: None, original: None, failed: None, choice: None, waiting: false, return_asked: None, return_ready: false, going_back: false, last_route: None, spent: vec![], tools: Default::default(), tools_thread: None, resume: None } }
+    fn default() -> Self { Self { phase: Phase::Off, reason: Reason::Emergency, cause: None, since_ms: 0, thread: None, harness: None, failed_probes: 0, next_probe_ms: 0, last_thread: None, did: vec![], model: None, trying: None, fallback: None, mirrored: None, asked: None, asked_account: None, route: None, original: None, failed: None, choice: None, waiting: false, return_asked: None, return_ready: false, going_back: false, last_route: None, spent: vec![], tools: Default::default(), tools_thread: None, rules: vec![], unsaid: vec![], resume: None, #[cfg(feature = "relay-only")] outage: None, #[cfg(feature = "relay-only")] warned: vec![], #[cfg(feature = "relay-only")] relay_memory: Default::default() } }
 }
+// ---- t3native (t3-coexist) ----
+/// The file that says the switchover's relay thread was taken up once (`continue_installed_relay_once`).
+#[cfg(feature = "t3-coexist")]
+const CONTINUED: &str = "switchover-continued";
+/// The first start after a switchover ("I don't want anything to change"): the installed Heimdall's
+/// relay thread, copied with its `emergency/state.json`, is continued. A relay that was covering resumes by itself
+/// (`resume`); one that had stood down counts as just stood down, so the start goes back to it (`REUSE_MS`) instead of
+/// opening a new thread. Once only (`emergency/switchover-continued`): later starts follow the usual rule.
+#[cfg(feature = "t3-coexist")]
+fn continue_installed_relay_once(data: &Path, state: &mut State, now: u64) {
+    let marker = data.join(em::DIR).join(CONTINUED);
+    let Some(thread) = heimdall_emergency::takeover::read(data).filter(|m| m.as_installed()).and_then(|m| m.relay_thread) else { return };
+    if marker.exists() { return; }
+    if continue_installed_relay(state, &thread, now) { eprintln!("emergency: the switchover's relay thread {thread} is continued"); }
+    let _ = std::fs::create_dir_all(data.join(em::DIR)).and_then(|()| std::fs::write(&marker, format!("{thread}\n")));
+}
+/// `continue_installed_relay_once`'s rule on the state: true when the start will go back to `thread`.
+#[cfg(feature = "t3-coexist")]
+fn continue_installed_relay(state: &mut State, thread: &str, now: u64) -> bool {
+    if state.thread.as_deref() == Some(thread) { return true; }
+    if state.thread.is_some() { return false; }
+    let harness = state.last_thread.as_ref().filter(|(t, _, _)| t == thread).map(|(_, h, _)| h.clone())
+        .or_else(|| state.harness.clone()).unwrap_or_default();
+    state.last_thread = Some((thread.to_owned(), harness, now));
+    true
+}
+// ---- end t3native ----
 /// The longest a launched harness has to show it answers. It counts as answering at its first sign of life (a CLI
 /// call, a real assistant message); a quota-dead one fails in seconds (27 Oct 19:40: the full 90 s was waited).
 pub const ANSWER_WAIT: Duration = Duration::from_secs(90);
@@ -324,9 +717,44 @@ pub const END_GRACE_MS: u64 = if cfg!(test) { 1_500 } else { 2 * 60_000 };
 const FOLLOW_MS: u64 = 60 * 60_000;
 /// Relayed inputs kept while no thread takes them.
 const PENDING: usize = 200;
+/// P0 23 Nov 23:19: T3 refuses a `t3_thread_send` message longer than 120,000 characters (JavaScript string length,
+/// UTF-16 units). A relay message is cut to this, oldest context first (`fit_message`).
+pub(crate) const RELAY_MESSAGE_MAX: usize = 100_000;
+/// What the head of a cut message keeps (notes and the oldest lines before the cut marker); the rest is the newest.
+const RELAY_HEAD_KEEP: usize = 4_000;
+/// What the user's input always keeps of the message (all of it when shorter), however long the notes before it are: a
+/// note too long for the rest is cut, never his message (review 24 Nov).
+const RELAY_BODY_KEEP: usize = 20_000;
+/// An input T3 answered and turned down this many times (`t3_rejected`; an outage never counts) moves behind the
+/// others once, so it never holds them all back (P0 23 Nov 23:19, review 24 Nov).
+const SEND_ROTATE_AFTER: u32 = 10;
+/// After this many such turn-downs (about an hour at one try per 30 s) an input is given up like a refused one.
+const SEND_GIVE_UP_AFTER: u32 = 120;
+/// (three steers aborted the relay's compaction at 09:56, lab/compaction-failure-2026-11-15.md):
+/// while the relay thread compacts, his words are held, never steered in ("that's the only exception… only for
+/// compactions"). Held input looks again this often and goes in, in order, as soon as the compaction has ended.
+const HOLD_POLL_MS: u64 = if cfg!(test) { 20 } else { 2_000 };
+/// The longest input is held for one compaction (the 09:56 one took 83 s): after it, what is held goes in queued as
+/// the next turn, which still cannot abort a compaction T3 shows as running (a stuck item, a lost end).
+const HOLD_MAX_MS: u64 = 5 * 60_000;
+/// Review n16: input held for a compaction lived only in memory and died with the process. What is still held when the
+/// controller stops (quit, restart, a respawn) goes in queued (it cannot abort a compaction); what cannot is kept here,
+/// in the relay's private folder, and goes in at the next start (`Running::restore_held`).
+const HELD_FILE: &str = "held.json";
+/// Saved input older than this at the next start is dropped, not delivered: his words no longer fit the conversation.
+const HELD_KEEP_MS: u64 = 30 * 60_000;
+/// How long the stop waits for one queued send of held input before it keeps the rest on disk.
+const FLUSH_SEND_MS: u64 = 5_000;
+/// ---- fix1203 ux ---- How long a parked steer is tried into its run, and how often (`Running::force_steer`); one at a
+/// time across the process, so they go in the order sent.
+const FORCE_MS: u64 = if cfg!(test) { 3_000 } else { 120_000 };
+const FORCE_POLL_MS: u64 = if cfg!(test) { 20 } else { 400 };
+/// ---- fix1203 review (opus #4, neon #5) ---- One line T3 parked, forced into its thread's turn (`force_lines`).
+struct Force { thread: String, run: String, until_ms: u64, promoted_ms: Option<u64>, last: String }
 /// Its thread titles: the T3 observer never follows them (`t3::observer::RELAY_TITLES`).
-const TITLE: &str = t3::observer::RELAY_TITLES[0];
-const TITLE_RELAY: &str = t3::observer::RELAY_TITLES[1];
+/// ---- t3native ---- after a switchover the installed Heimdall's titles (`t3::observer::relay_titles`).
+fn title() -> &'static str { t3::observer::relay_titles()[0] }
+fn title_relay() -> &'static str { t3::observer::relay_titles()[1] }
 /// A relay run is being followed: the agent's state reads Working (`bridge::delivery::stopping_window_state`).
 pub static RELAY_WORKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -341,12 +769,44 @@ enum Msg {
     Model(Option<agent::provider::ApiModel>),
     Resume,
     RelayModels,
+    /// ---- t3native ---- T3 just became reachable (Setup's Connect): a relay waiting for one starts now, not at its
+    /// next 10-minute try (review 20 Nov).
+    Retry,
     /// The relay's own account failed (its quota, its sign-in); `true`: a prepaid balance (no reset by itself).
     RelayFailed(Cause, bool),
     /// The user's answer to a recovery or return card (`""`: dismissed).
     Answer(String, String),
     /// Every relay run has ended.
     Idle,
+    /// Bug note 2026-11-14T17-22-39: a relay run settled, with the model it asked for and the one T3 says ran it, the
+    /// T3 instance, and the input it answered.
+    Served { asked: String, served: String, instance: String, input: Option<String> },
+    /// ---- t3native ---- Heimdall T3's harness engine started a run on the relay thread in place (a retry, a resume, a
+    /// move to another account or harness): followed and answered like any relay run (integration review 21 Nov, F03).
+    /// `failed`: the failed run it continues, whose open input it answers (review r3, neon S5).
+    #[cfg(feature = "relay-only")]
+    Moved { thread: String, run: Option<String>, failed: Option<String>, instance: String, model: String },
+    /// ---- t3native ---- The engine's word on the relay thread after each pass (`outage`).
+    #[cfg(feature = "relay-only")]
+    Down(String, Box<Option<t3::harness::RelayDown>>),
+    /// ---- t3native ---- News of the scan with this id.
+    #[cfg(feature = "relay-only")]
+    Checked(u64, outage::Found),
+    /// ---- t3native ---- The sign-in begun at this time ended, with the account's check when it succeeded.
+    #[cfg(feature = "relay-only")]
+    SignedIn(u64, std::result::Result<outage::Check, String>),
+    /// ---- t3native ---- A login or subscription ends soon.
+    #[cfg(feature = "relay-only")]
+    Warn(String, String),
+    /// ---- t3native ---- A failed run left its input unanswered: it is saved with the held input.
+    #[cfg(feature = "relay-only")]
+    Stranded,
+    /// ---- night1130 relay-switch ---- The outage's pick made at this time goes to another app: a new relay thread.
+    #[cfg(feature = "relay-only")]
+    Hop(Route, u64),
+    /// ---- night1201 network ---- The engine's word on the relay's wait for the network after each pass (`network`).
+    #[cfg(feature = "relay-only")]
+    Net(String, Option<t3::harness::NetHold>),
 }
 /// How the relay picks its harness (`Settings::relay_order`, `Settings::relay_skip`).
 #[derive(Clone, Debug)]
@@ -370,6 +830,9 @@ impl Options {
     }
     /// The user chose another relay account than the running relay was started with.
     fn moved_account(&self, asked: Option<&str>) -> bool {
+        // ---- t3native ---- review F29: back to Automatic from a Codex or Grok account is a move too (Heimdall T3's
+        // Automatic starts with Claude, so the relay on the old account must stand down).
+        if crate::edition::RELAY_ONLY { return self.relay_account.as_deref() != asked; }
         self.relay_account.is_some() && self.relay_account.as_deref() != asked
     }
 }
@@ -391,6 +854,8 @@ pub struct Emergency {
     /// Relay runs being followed, and the runs whose reply was already passed on.
     runs: AtomicUsize,
     replied: Mutex<HashSet<String>>,
+    /// The last relayed messages followed, newest last (thread, T3's message id): where a speaking turn is looked for.
+    sent: Mutex<Vec<(String, String)>>,
     /// Input the relay thread got whose run has not ended: if the user switches back to Pi meanwhile, nobody has answered
     /// it (the relay's reply is no longer spoken), so it wakes Pi (a switch must break nothing).
     open: Mutex<Vec<Relayed>>,
@@ -406,6 +871,30 @@ pub struct Emergency {
     restored: std::sync::atomic::AtomicBool,
     /// One mirror pass at a time.
     mirroring: tokio::sync::Mutex<()>,
+    /// `HOLD_MAX_MS`, shorter in tests.
+    hold_max_ms: AtomicU64,
+    /// ---- review 1201 #1 ---- A provider's network as a test sets it (`network::relay_net_state`), so no test changes
+    /// the process-wide state other tests' relays read.
+    #[cfg(all(test, feature = "relay-only"))]
+    test_nets: Mutex<std::collections::HashMap<agent::net::Provider, agent::net::State>>,
+    /// ---- t3native ---- Inputs whose run failed on its account and stayed open for whoever continues them: the run
+    /// Heimdall T3's harness engine starts in place answers them (`Msg::Moved`).
+    #[cfg(feature = "relay-only")]
+    stranded: Mutex<Vec<String>>,
+    /// ---- t3native ---- The run each open input went into (`None`: a run whose id T3 did not name), retagged to the run
+    /// Heimdall T3's harness engine starts in place when that run claims it: whichever of the engine's move and the
+    /// failed run's follower comes first, the input is settled once, by run (review r3, neon S5).
+    #[cfg(feature = "relay-only")]
+    open_runs: Mutex<std::collections::HashMap<String, Option<String>>>,
+    /// ---- t3native ---- When each held or unanswered input arrived (an outage's replay names the time).
+    #[cfg(feature = "relay-only")]
+    arrived: Mutex<std::collections::HashMap<String, u64>>,
+    /// ---- t3native ---- The older inputs a continued run also answers, by the newest one, which is followed: if that
+    /// run fails too, they are unanswered again with it.
+    #[cfg(feature = "relay-only")]
+    carried: Mutex<std::collections::HashMap<String, Vec<Relayed>>>,
+    #[cfg(all(test, feature = "relay-only"))]
+    test_owned: std::sync::atomic::AtomicBool,
 }
 impl Emergency {
     pub fn new(data: &Path, cli: String, docs: String) -> Arc<Self> {
@@ -419,10 +908,15 @@ impl Emergency {
             eprintln!("emergency: a stale built-in original in relay mode is dropped, with its return question");
             state.original = None; state.return_asked = None; state.return_ready = false; state.going_back = false;
         }
+        // ---- t3native ---- the first start after a switchover continues the installed Heimdall's relay thread.
+        #[cfg(feature = "t3-coexist")]
+        continue_installed_relay_once(data, &mut state, agent::now_ms());
         let restored = std::sync::atomic::AtomicBool::new(!matches!(state.phase, Phase::Off | Phase::Local));
         Arc::new(Self { restored, mirroring: tokio::sync::Mutex::new(()), data: data.into(), state: Mutex::new(state), tx: Mutex::new(tx), rx: Mutex::new(Some(rx)), cli, docs,
             options: Mutex::new(Options { order: em::default_order(), skip_relay: false, relay_model: None, relay_account: None }), last_call_ms: AtomicU64::new(0),
-            runs: AtomicUsize::new(0), generation: AtomicU64::new(0), replied: Mutex::new(HashSet::new()), open: Mutex::new(Vec::new()), switched: Mutex::new(None) })
+            runs: AtomicUsize::new(0), generation: AtomicU64::new(0), replied: Mutex::new(HashSet::new()), sent: Mutex::new(Vec::new()), open: Mutex::new(Vec::new()), switched: Mutex::new(None),
+            hold_max_ms: AtomicU64::new(HOLD_MAX_MS), #[cfg(feature = "relay-only")] stranded: Mutex::new(Vec::new()),
+            #[cfg(feature = "relay-only")] open_runs: Mutex::new(Default::default()), #[cfg(feature = "relay-only")] arrived: Mutex::new(Default::default()), #[cfg(feature = "relay-only")] carried: Mutex::new(Default::default()), #[cfg(all(test, feature = "relay-only"))] test_owned: Default::default(), #[cfg(all(test, feature = "relay-only"))] test_nets: Default::default() })
     }
     /// The CLI line for the relay agent: the bundled binary beside Heimdall's, with `--data-dir` off the default folder.
     pub fn cli_for(data: &Path) -> String {
@@ -433,6 +927,11 @@ impl Emergency {
     }
     pub fn phase(&self) -> Phase { self.state.lock().unwrap().phase }
     pub fn reason(&self) -> Reason { self.state.lock().unwrap().reason }
+    /// ---- t3native ---- The relay thread acting as the agent now, if one covers (Heimdall T3's harness pass).
+    pub fn covering_thread(&self) -> Option<String> {
+        let s = self.state.lock().unwrap();
+        (s.phase == Phase::Covering).then(|| s.thread.clone()).flatten()
+    }
     /// Relay mode (the user's choice) is on: a start without it in the settings switches back (bug note 2026-11-08T02-03-47).
     pub fn relay_chosen(&self) -> bool { let s = self.state.lock().unwrap(); s.reason == Reason::Chosen && s.phase != Phase::Off }
     /// The note that stands where a handover cut leaves the older conversation out (bug note 2026-11-08T02-03-47):
@@ -460,6 +959,19 @@ impl Emergency {
     fn send(&self, msg: Msg) {
         // Bug note 2026-10-27T19-45-00: an emergency sent to a controller nobody ran went nowhere, silently.
         if self.tx.lock().unwrap().send(msg).is_err() { eprintln!("emergency: controller not running; the supervisor starts it again"); }
+    }
+    /// ---- fix1203 net (bug notes 2026-12-03T18-42-21, 2026-12-03T13-16-21) ---- A relay run failed with `text`: its
+    /// account fails (`Msg::RelayFailed`), unless the network is suspect (`network_suspect`): then nothing is marked or
+    /// offered, the harness engine probes the host and holds the relay or continues it in place.
+    fn relay_run_failed(&self, cause: Cause, billing: bool, text: &str) {
+        #[cfg(feature = "relay-only")]
+        if self.network_suspect(text) {
+            eprintln!("emergency: a relay run failed on the network, not its account; its input is kept: {}", bounded(text, 200));
+            crate::harness_t3n::wake();
+            return;
+        }
+        let _ = text;
+        let _ = self.tx.lock().unwrap().send(Msg::RelayFailed(cause, billing));
     }
     pub fn relay(self: &Arc<Self>) -> em::Relay {
         let me = self.clone();
@@ -510,6 +1022,12 @@ impl Emergency {
     pub fn resume(&self) { if self.holding() && self.restored.swap(false, Ordering::AcqRel) { self.send(Msg::Resume); } }
     /// The menu opened: T3's Claude models are read again for Agent ▸ Model ▸ Claude Code subscription.
     pub fn refresh_relay_models(&self) { self.send(Msg::RelayModels); }
+    /// ---- t3native ---- T3 may answer now (`Msg::Retry`).
+    pub fn retry_now(&self) { self.send(Msg::Retry); }
+    /// ---- t3native ---- The harness engine started `run` on the relay `thread`, now on `instance` and `model`
+    /// (`Msg::Moved`).
+    #[cfg(feature = "relay-only")]
+    pub fn follow_moved(&self, thread: String, run: Option<String>, failed: Option<String>, instance: String, model: String) { self.send(Msg::Moved { thread, run, failed, instance, model }); }
     /// The user picked another model: probe it soon.
     pub fn model(&self, model: Option<agent::provider::ApiModel>) { if self.phase() != Phase::Off { self.send(Msg::Model(model)); } }
     /// The local-engine offer was taken (`emergency_local`): `from` is the main model to go back to.
@@ -544,6 +1062,38 @@ impl Emergency {
         // What the dead one missed is in the saved state: the new one picks it up.
         self.restored.store(true, Ordering::Release);
     }
+    /// ---- t3native ---- The harness engine looks after the relay (a test says so for its own controller only: the
+    /// process-wide count would reach every other test).
+    #[cfg(feature = "relay-only")]
+    fn engine_owns(&self) -> bool {
+        #[cfg(test)]
+        if self.test_owned.load(Ordering::Acquire) { return true; }
+        crate::harness_t3n::owns_relay()
+    }
+    /// ---- t3native ---- Input `id`'s run failed: it and the older ones that run was to answer too (`carried`) are
+    /// unanswered, in the order they came.
+    #[cfg(feature = "relay-only")]
+    fn strand(&self, id: &str) {
+        let older = self.carried.lock().unwrap().remove(id).unwrap_or_default();
+        let mut open = self.open.lock().unwrap();
+        let mut tags = self.open_runs.lock().unwrap();
+        let mut stranded = self.stranded.lock().unwrap();
+        let (run, at) = (tags.get(id).cloned().flatten(), open.iter().position(|r| r.id == id).unwrap_or(open.len()));
+        for (n, r) in older.into_iter().enumerate() {
+            tags.insert(r.id.clone(), run.clone());
+            if !stranded.contains(&r.id) { stranded.push(r.id.clone()); }
+            open.insert(at + n, r);
+        }
+        if !stranded.iter().any(|s| s == id) { stranded.push(id.to_owned()); }
+    }
+    /// ---- t3native ---- The inputs failed runs left unanswered, in order, each with its run.
+    #[cfg(feature = "relay-only")]
+    fn unanswered(&self) -> Vec<(Relayed, Option<String>)> {
+        let open = self.open.lock().unwrap();
+        let tags = self.open_runs.lock().unwrap();
+        let stranded = self.stranded.lock().unwrap();
+        open.iter().filter(|r| stranded.contains(&r.id)).map(|r| (r.clone(), tags.get(&r.id).cloned().flatten())).collect()
+    }
     fn save(&self, s: &State) {
         let dir = self.data.join(em::DIR);
         let write = || -> Result<()> {
@@ -562,6 +1112,8 @@ impl Emergency {
     }
     fn indicator(&self) -> ui::RelayIndicator {
         let s = self.state.lock().unwrap();
+        #[cfg(feature = "relay-only")]
+        if let Some(o) = &s.outage { return ui::RelayIndicator::Emergency { reset_ms: o.down.until_ms }; }
         // Emergency is the switch only: choosing and searching; a relay that answers runs normally.
         match (s.phase, s.reason) {
             (Phase::Off | Phase::Local | Phase::Trial, _) => ui::RelayIndicator::Off,
@@ -577,7 +1129,11 @@ impl Emergency {
     pub async fn run(self: Arc<Self>, t3: Arc<dyn CoverT3>, probe: Arc<dyn MainProbe>, side: Arc<dyn Side>, host: Arc<dyn ToolHost>,
                      archive: Arc<dyn TranscriptSearch>, gate: Arc<agent::delivery::DeliveryGate>, mut stop: tokio::sync::watch::Receiver<bool>) {
         let Some(mut rx) = self.rx.lock().unwrap().take() else { return };
-        let mut run = Running { em: self.clone(), t3, probe, side, host, archive, gate, server: None, token: None, grace_until: None, pending: VecDeque::new(), relaunch_ms: None, retry_ms: None, switch: None };
+        let mut run = Running { em: self.clone(), t3, probe, side, host, archive, gate, server: None, token: None, grace_until: None, pending: VecDeque::new(), relaunch_ms: None, retry_ms: None, switch: None, held_since: None, interrupted: HashSet::new(), hold_off: false, queue_all: false, saved_held: None, served_guard: agent::downgrade::Guard::new(), downgrade: None, #[cfg(feature = "relay-only")] call_needed: None, sends: SendLedger::default(), #[cfg(feature = "relay-only")] live: outage::Live::default(), #[cfg(feature = "relay-only")] handover: None, #[cfg(feature = "relay-only")] net: network::NetLive::default(), forcer: None };
+        // Input held when the last controller stopped goes first (review n16).
+        run.restore_held();
+        #[cfg(feature = "relay-only")]
+        run.outage_restart();
         // A restart in the middle of a relay picks it up now, or when Agent comes on (`resume`).
         if run.gate.load(Ordering::Acquire) && self.restored.swap(false, Ordering::AcqRel) { run.resume().await; }
         run.side.indicator(self.indicator());
@@ -587,7 +1143,11 @@ impl Emergency {
                 let s = self.state.lock().unwrap();
                 let probe = (matches!(s.phase, Phase::Covering | Phase::NoCover) && (s.reason == Reason::Emergency || s.original.is_some()) && s.return_asked.is_none() && !s.return_ready && !s.going_back || s.phase == Phase::Local).then_some(s.next_probe_ms);
                 let choosing = s.choice.as_ref().filter(|_| s.phase == Phase::Choosing).map(|c| c.until_ms);
-                [probe, choosing, run.relaunch_ms, run.grace_until, run.retry_ms.filter(|_| !run.pending.is_empty() && s.phase == Phase::Covering)].into_iter().flatten().min()
+                #[cfg(feature = "relay-only")]
+                let outage = run.outage_due(&s);
+                #[cfg(not(feature = "relay-only"))]
+                let outage: Option<u64> = None;
+                [probe, choosing, outage, run.relaunch_ms, run.grace_until, run.retry_ms.filter(|_| !run.pending.is_empty() && s.phase == Phase::Covering)].into_iter().flatten().min()
             };
             let sleep = Duration::from_millis(due.map_or(3_600_000, |d| d.saturating_sub(now)));
             tokio::select! {
@@ -595,9 +1155,18 @@ impl Emergency {
                 msg = rx.recv() => match msg { Some(m) => run.handle(m).await, None => break false },
                 _ = tokio::time::sleep(sleep) => run.timer().await,
             }
+            #[cfg(feature = "relay-only")]
+            run.outage_left();
+            // Held input is on disk while it waits: the process may end without this task's own end (review n16).
+            run.save_held();
         };
         // Heimdall stops; the relay (if any) continues at the next start. The token never outlives the process. The
-        // inbox goes back for the next run (a respawned controller or the next supervisor).
+        // inbox goes back for the next run (a respawned controller or the next supervisor). What is still held goes in
+        // queued first, or stays on disk for the next start.
+        // ---- t3native ---- before anything that waits: the runtime's end waits for a sign-in too.
+        #[cfg(feature = "relay-only")]
+        run.stop_sign_in();
+        run.flush_held().await;
         run.revoke().await;
         if result { *self.rx.lock().unwrap() = Some(rx); }
     }
@@ -608,6 +1177,8 @@ fn reset_of(s: &State) -> Option<u64> {
 
 struct Running {
     em: Arc<Emergency>,
+    /// ---- fix1203 review (opus #4, neon #5) ---- The lines T3 parked, forced in order by one task (`force_lines`).
+    forcer: Option<mpsc::UnboundedSender<Force>>,
     t3: Arc<dyn CoverT3>,
     probe: Arc<dyn MainProbe>,
     side: Arc<dyn Side>,
@@ -627,8 +1198,45 @@ struct Running {
     /// The switch the `Choose` being handled completes (review 1111): set only while that choice runs, so only the
     /// relay start it causes confirms it.
     switch: Option<(String, bool)>,
+    /// Since when input is held because the relay thread compacts (`HOLD_POLL_MS`); `None` while nothing is held.
+    held_since: Option<u64>,
+    /// Stops whose interrupt already went out ahead of the input held before them.
+    interrupted: HashSet<String>,
+    /// The user's Stop came during a compaction: the input held before it goes in without waiting.
+    hold_off: bool,
+    /// The controller is stopping: held input goes in queued at once, never waiting for a compaction (`flush_held`).
+    queue_all: bool,
+    /// The ids of `pending` as last saved to `HELD_FILE` (`save_held`), so an unchanged queue is not written again.
+    saved_held: Option<Vec<String>>,
+    /// Bug note 2026-11-14T17-22-39: one automatic recovery per trigger (`Msg::Served`).
+    served_guard: agent::downgrade::Guard,
+    /// A recovery the next brief carries: (the dropped input's words, the note that stands for it).
+    downgrade: Option<(Option<String>, String)>,
+    /// ---- t3native ---- The thread just bound on a harness whose sessions carry no thread id (Codex, Grok): it
+    /// answers only with a Heimdall tool call (`answers`), never by a reply alone (integration review 21 Nov, F02).
+    #[cfg(feature = "relay-only")]
+    call_needed: Option<String>,
+    /// Failed sends per held input id (counted only when T3 answered and turned them down), and the ids already moved
+    /// behind the others.
+    sends: SendLedger,
+    /// ---- t3native ---- The outage's checks, sign-in and replay (`outage`).
+    #[cfg(feature = "relay-only")]
+    live: outage::Live,
+    /// ---- night1130 relay-switch ---- The handover the next brief carries (`hop`).
+    #[cfg(feature = "relay-only")]
+    handover: Option<String>,
+    /// ---- night1201 network ---- The relay's wait for the network (`network`).
+    #[cfg(feature = "relay-only")]
+    net: network::NetLive,
 }
 impl Running {
+    /// Input kept for later; over the cap, the oldest notice makes room, never the user's own words.
+    fn push_pending(&mut self, r: Relayed) {
+        if self.pending.len() >= PENDING {
+            if let Some(i) = self.pending.iter().position(|p| !from_user(&p.kind)) { self.pending.remove(i); }
+        }
+        self.pending.push_back(r);
+    }
     async fn handle(&mut self, msg: Msg) {
         match msg {
             Msg::Enter(cause, model) => self.enter(cause, model).await,
@@ -638,9 +1246,14 @@ impl Running {
                 self.switch = None;
             }
             Msg::Resume => self.resume().await,
+            Msg::Retry => if self.em.phase() == Phase::NoCover { self.relaunch_ms = Some(agent::now_ms()); },
             Msg::RelayModels => match self.t3.catalog().await {
                 Ok(catalog) => {
-                    self.side.relay_models(em::relay_models(&catalog).into_iter().map(|(id, name)| ui::RelayModel { id, name }).collect());
+                    // ---- t3native ---- review F27: Agent and Model's list is every T3 agent's (`relay_catalog::RelayCatalog::take`);
+                    // a Claude-only list from here would replace it whenever this fetch finished last.
+                    if !crate::edition::RELAY_ONLY {
+                        self.side.relay_models(em::relay_models(&catalog).into_iter().map(|(id, name)| ui::RelayModel { id, name }).collect());
+                    }
                     self.side.t3_instances(crate::background_call::t3::publish_catalog(&catalog));
                 }
                 Err(e) => eprintln!("emergency: T3's model list unavailable: {e:#}"),
@@ -648,21 +1261,63 @@ impl Running {
             Msg::Relay(r) => {
                 // Held as the hand-back or Agent off happened: nobody covers it now (review 27 Oct).
                 if matches!(self.em.phase(), Phase::Off | Phase::Trial | Phase::Local) { self.side.late(&r); return; }
-                if self.em.phase() == Phase::Covering && self.pending.is_empty() {
-                    if let Err(r) = self.deliver(r).await { self.pending.push_back(r); self.retry_ms.get_or_insert(agent::now_ms() + 30_000); }
+                #[cfg(feature = "relay-only")]
+                {
+                    self.em.arrived.lock().unwrap().insert(r.id.clone(), agent::now_ms());
+                    if self.em.outage().is_some() { return self.outage_input(r); }
+                    // ---- night1201 network ---- the network is down: kept in order, nothing goes in.
+                    if r.kind == "stop" && self.net_held() { return; }
+                    if self.net_input(&r) { return self.push_pending(r); }
+                }
+                // ---- t3native ---- the user's own input never waits behind wakes held while Heimdall T3 stays quiet (F07).
+                let only_held = !self.pending.is_empty() && crate::listener_guard::wakes_now(&r.kind) && self.pending.iter().all(|p| !crate::listener_guard::wakes_now(&p.kind));
+                if self.em.phase() == Phase::Covering && (self.pending.is_empty() || only_held) {
+                    if let Err(r) = self.deliver(r).await { self.pending.push_back(r); self.retry_ms = Some(self.retry_at()); }
+                } else if self.em.phase() == Phase::Covering && self.held_since.is_some() && is_fresh_stop(&r) {
+                    // The user's Stop still interrupts during a compaction: at once, then what was held goes in, in order.
+                    let thread = self.em.state.lock().unwrap().thread.clone();
+                    if let Some(thread) = thread {
+                        if let Err(e) = self.t3.interrupt(&thread).await { eprintln!("emergency: Stop did not interrupt the relay run: {e:#}"); }
+                    }
+                    self.interrupted.insert(r.id.clone());
+                    self.push_pending(r);
+                    self.held_since = None;
+                    self.hold_off = true;
+                    self.retry_ms = None;
+                    while let Some(r) = self.pending.pop_front() {
+                        if let Err(r) = self.deliver(r).await { if !self.requeue(r) { break; } }
+                    }
+                    self.hold_off = false;
                 } else {
-                    if self.pending.len() >= PENDING { self.pending.pop_front(); }
-                    self.pending.push_back(r);
+                    self.push_pending(r);
                 }
             }
             Msg::Answered => if self.em.phase() == Phase::Trial { self.finish().await },
             Msg::RelayFailed(cause, billing) => self.relay_failed(cause, billing).await,
+            #[cfg(feature = "relay-only")]
+            Msg::Moved { thread, run, failed, instance, model } => self.moved_in_place(thread, run, failed, instance, model),
+            #[cfg(feature = "relay-only")]
+            Msg::Down(thread, down) => self.relay_down(thread, *down).await,
+            #[cfg(feature = "relay-only")]
+            Msg::Checked(id, found) => self.checked(id, found),
+            #[cfg(feature = "relay-only")]
+            Msg::SignedIn(at, checked) => self.signed_in(at, checked),
+            #[cfg(feature = "relay-only")]
+            Msg::Warn(id, text) => self.warn(id, text),
+            // The loop saves what is held after every message.
+            #[cfg(feature = "relay-only")]
+            Msg::Stranded => {}
+            #[cfg(feature = "relay-only")]
+            Msg::Hop(route, at) => self.outage_hop(route, at).await,
+            #[cfg(feature = "relay-only")]
+            Msg::Net(thread, hold) => self.relay_net(thread, hold).await,
             Msg::Answer(request_id, label) => self.answer(&request_id, &label).await,
             Msg::Idle => {
                 let s = self.em.state.lock().unwrap().clone();
                 if s.phase != Phase::Covering { return; }
                 if s.going_back { self.go_back().await } else if s.return_ready { self.ask_return().await }
             }
+            Msg::Served { asked, served, instance, input } => self.relay_served(&asked, &served, &instance, input).await,
             Msg::End(why) => self.stand_down(&why).await,
             Msg::HandBack(summary, reply) => {
                 if self.em.phase() == Phase::Off && self.grace_until.is_some() {
@@ -673,7 +1328,7 @@ impl Running {
                     return;
                 }
                 if self.em.reason() == Reason::Chosen {
-                    let _ = reply.send(format!("Relay mode is {}'s choice: it ends when he switches Heimdall back to his built-in agent. Keep acting for him.", agent::identity::user()));
+                    let _ = reply.send(if crate::edition::RELAY_ONLY { T3_NO_END.to_owned() } else { format!("Relay mode is {}'s choice: it ends when he switches Heimdall back to his built-in agent. Keep acting for him.", agent::identity::user()) });
                     return;
                 }
                 if self.em.phase() != Phase::Covering {
@@ -741,7 +1396,7 @@ impl Running {
                 let now = agent::now_ms();
                 eprintln!("emergency: on: {}", cause.sentence());
                 let original = Original::Pi { model: model.clone() };
-                self.em.set(|s| { *s = State { phase: Phase::Starting, reason: Reason::Emergency, cause: Some(cause.to_json()), since_ms: now, next_probe_ms: em::next_probe_ms(&cause, 0, now), last_thread: s.last_thread.take(), last_route: s.last_route.take(), spent: std::mem::take(&mut s.spent), model, fallback: s.fallback.take(), original: Some(original), ..State::default() }; });
+                self.em.set(|s| { *s = State { phase: Phase::Starting, reason: Reason::Emergency, cause: Some(cause.to_json()), since_ms: now, next_probe_ms: em::next_probe_ms(&cause, 0, now), last_thread: s.last_thread.take(), last_route: s.last_route.take(), spent: std::mem::take(&mut s.spent), rules: std::mem::take(&mut s.rules), model, fallback: s.fallback.take(), original: Some(original), ..State::default() }; });
                 self.side.cue(ui::HealthCue::Notice { part: ui::Part::Agent, label: cause.island() });
                 self.side.indicator(self.em.indicator());
                 self.side.pause_background(Some(reset_of(&self.em.state.lock().unwrap())));
@@ -834,6 +1489,10 @@ impl Running {
     }
     /// Relay mode's model changed: the running thread stands down and a thread on the new model takes over.
     async fn move_relay(&mut self, s: &State) {
+        // ---- t3native ---- the user's pick moves the relay in place within its app; night1130 relay-switch: to another app
+        // it opens a new relay thread with a handover (bug note 2026-11-30T07-36-39).
+        #[cfg(feature = "relay-only")]
+        if self.menu_hop(s).await || self.move_in_place(s).await { return; }
         if let Some(thread) = &s.thread {
             let _ = self.t3.send(thread, &agent::identity::tokens(SWITCHED_MODEL, &agent::identity::current())).await;
         }
@@ -845,11 +1504,216 @@ impl Running {
         self.em.set(|s| { s.phase = Phase::Starting; s.thread = None; s.harness = None; s.last_thread = None; s.mirrored = None; s.resume = None; });
         self.start(None).await;
     }
+    /// ---- t3native ---- the user picked another relay model or account (Agent ▸ Agent and Model, the phone, the `settings`
+    /// tool): the covering thread itself moves ("we can use any provider that we have signed into
+    /// T3 Code"), so its conversation goes on. The pick's harness is `routing::initial`'s first, from T3's live catalog
+    /// (every provider instance T3 lists); a harness without thread ids (Codex, Grok, Antigravity) gets a binding and
+    /// must make a Heimdall tool call before it acts, as at a launch. False when it cannot (no covering thread, no
+    /// harness, T3 refused the move): the relay moves to a new thread as before.
+    #[cfg(feature = "relay-only")]
+    async fn move_in_place(&mut self, s: &State) -> bool {
+        let (Phase::Covering, Some(thread)) = (s.phase, s.thread.clone()) else { return false };
+        let options = self.em.options.lock().unwrap().clone();
+        let Ok(catalog) = self.t3.catalog().await else { return false };
+        let live = self.t3.quotas().await;
+        let quotas = self.em.state.lock().unwrap().with_spent(live, agent::now_ms());
+        let Some(h) = routing::initial(&catalog, &quotas, &options.order, options.relay_model.as_deref(), options.relay_account.as_deref()).into_iter().next() else { return false };
+        crate::harness_autonomy::ensure_relay_entry(&self.em.data, &h.instance);
+        if let Err(e) = self.t3.configure(&thread, &h).await { eprintln!("emergency: the relay could not move in place to {} ({}): {e:#}; a new thread takes over", h.name, h.model); return false; }
+        let line = match self.bind_for(&thread, &h.instance) {
+            Ok(line) => line.unwrap_or_default(),
+            Err(e) => { eprintln!("emergency: {}; a new thread takes over", bounded(&e, 300)); return false; }
+        };
+        eprintln!("emergency: the relay moves in place to {} ({})", h.name, h.model);
+        // night1130 relay-switch (bug note 2026-11-30T07-24-00 item 3): a move the engine still checks is superseded.
+        t3::harness::moved_by_hand(&thread, agent::now_ms());
+        self.side.drop_move(&thread);
+        self.moved_by_hand(Route::from(&h));
+        // ---- composer (bug note 2026-11-28T05-33-41) ---- T3 offers no call that moves its window's composer pick.
+        eprintln!("emergency: T3's window may still show the relay's old model in its picker (a pick held in that window outlasts t3_thread_configure); the relay runs on {} ({})", h.name, h.model);
+        self.side.cue(ui::HealthCue::Notice { part: ui::Part::Agent, label: rec::composer_may_lag(&Route::from(&h)) });
+        self.em.set(|st| {
+            st.asked = options.relay_model.clone(); st.asked_account = options.relay_account.clone();
+            st.harness = Some(format!("{} ({})", h.name, h.model)); st.route = Some(Route::from(&h)); st.last_route = Some(Route::from(&h));
+        });
+        let words = agent::identity::tokens(&moved_here(&h.name, &h.model, &line), &agent::identity::current());
+        // night1130 relay-switch (bug note 2026-11-30T07-24-00 item 3): its answer is spoken like any relay reply; on 30
+        // Nov the 06:55:29 answer after the menu move was written and never said.
+        match self.t3.send(&thread, &words).await {
+            Ok(run) => self.follow(thread, run, None, false),
+            Err(e) => eprintln!("emergency: the moved relay did not take the note: {e:#}"),
+        }
+        self.side.indicator(self.em.indicator());
+        true
+    }
+    // ---- night1130 relay-switch (bug notes 2026-11-30T07-36-39, 2026-11-30T07-24-00 item 5) ----
+    /// The user picked a model in another app than the relay runs in (Agent ▸ Agent and Model, the phone, the `settings`
+    /// tool): a new relay thread with a handover (`hop`). False when the pick stays in the same app (moved in place) or
+    /// nothing is known of where the relay runs.
+    #[cfg(feature = "relay-only")]
+    async fn menu_hop(&mut self, s: &State) -> bool {
+        let (Phase::Covering, Some(_), Some(from)) = (s.phase, s.thread.clone(), s.route.clone()) else { return false };
+        let options = self.em.options.lock().unwrap().clone();
+        let Ok(catalog) = self.t3.catalog().await else { return false };
+        let live = self.t3.quotas().await;
+        let quotas = self.em.state.lock().unwrap().with_spent(live, agent::now_ms());
+        let Some(h) = routing::initial(&catalog, &quotas, &options.order, options.relay_model.as_deref(), options.relay_account.as_deref()).into_iter().next() else { return false };
+        if t3::harness::same_app(&from.instance, &h.instance) { return false; }
+        // What this choice asked for: an agent restart does not try it again.
+        self.em.set(|st| { st.asked = options.relay_model.clone(); st.asked_account = options.relay_account.clone(); });
+        let outage = self.em.outage();
+        if let Some(o) = &outage { self.side.hopping(&o.thread, &Route::from(&h)); }
+        let why = match &outage { Some(o) => o.down.why.clone(), None => format!("{} picked {} ({}) in Heimdall's Agent menu", agent::identity::user_start(), h.name, h.model) };
+        if let Err(e) = self.hop(h.clone(), &why, true).await {
+            eprintln!("emergency: {} ({}) did not take over in a new thread: {}", h.name, h.model, bounded(&e, 300));
+            match outage {
+                Some(_) => self.hop_failed(&Route::from(&h)),
+                None => self.side.say(&format!("{} didn't take over; I stay on {}.", h.name, from.name)),
+            }
+        }
+        true
+    }
+    /// The relay goes to `h`, in another app, in a new T3 thread: the thread it ran in is left as
+    /// it is, so T3 never resumes that app's stale session there (on 30 Nov Antigravity resumed its own 9-day-old,
+    /// 1,102-step session and took 96 s a step, ten times its fresh speed). The new thread gets Heimdall's whole brief
+    /// and a handover: where it came from and why, what runs, and that his recent words are in its context; its first
+    /// step is a check-in through Heimdall's tools (either route counts). Only once it has answered does it act: what
+    /// nobody answered goes in, and the old thread hears nothing more (a dead account would start a run there). `Err`:
+    /// it did not take over; the old thread is the relay again, with its tools.
+    #[cfg(feature = "relay-only")]
+    async fn hop(&mut self, h: Harness, why: &str, by_hand: bool) -> std::result::Result<(), String> {
+        let s = self.em.state.lock().unwrap().clone();
+        let old = s.thread.clone();
+        // night1130 review 1130 #3: the outage it leaves (its account may be dead for everyone on it).
+        let left = self.em.outage().map(|o| o.down);
+        let label = format!("{} ({})", h.name, h.model);
+        eprintln!("emergency: the relay goes to {label} in a new thread ({why})");
+        // Pi's conversation mirrors the old thread up to now: the new thread's context holds all of it.
+        mirror(&self.em, &*self.t3, &*self.side).await;
+        self.handover = Some(handover_note(s.route.as_ref(), old.as_deref(), why, &self.side.context(em::CONTEXT_BYTES).2));
+        let brief = self.brief();
+        self.handover = None;
+        // The old thread's binding (a relay on Codex, Grok or Antigravity) comes back if the new one does not take over.
+        let binding = self.em.data.join(heimdall_emergency::binding::FILE);
+        let saved_binding = std::fs::read(&binding).ok();
+        self.issue("pending").await;
+        crate::harness_autonomy::ensure_relay_entry(&self.em.data, &h.instance);
+        let since = agent::now_ms();
+        let title = if self.em.reason() == Reason::Chosen { title_relay() } else { title() };
+        let attempt = match self.t3.launch(title, &brief, &h).await {
+            Err(e) => Err((None, format!("T3 did not open the thread ({})", bounded(&format!("{e:#}"), 200)))),
+            Ok((thread, run)) => {
+                self.em.set(|st| st.trying = Some((thread.clone(), label.clone())));
+                if let (Some(server), Some(token)) = (&self.server, &self.token) {
+                    if let Err(e) = em::write_connection(&self.em.data, &server.url, token, &thread) { eprintln!("emergency: CLI connection not written: {e:#}"); }
+                }
+                let bound = match self.bind_for(&thread, &h.instance) {
+                    Ok(Some(line)) => self.t3.send(&thread, &line).await.map(|_| ()).map_err(|e| format!("the binding did not reach it ({e:#})")),
+                    Ok(None) => Ok(()),
+                    Err(e) => Err(e),
+                };
+                match bound {
+                    Ok(()) => match self.answers(&thread, run.as_deref(), None, since).await { Ok(()) => Ok((thread, run)), Err(e) => Err((Some(thread), e)) },
+                    Err(e) => Err((Some(thread), e)),
+                }
+            }
+        };
+        let (thread, run) = match attempt {
+            Ok(t) => t,
+            Err((made, e)) => {
+                if let Some(t) = made { let _ = self.t3.archive(&t).await; }
+                self.em.set(|st| st.trying = None);
+                // The old thread is the relay again, with its tools and its binding.
+                match &old {
+                    Some(t) => self.issue(t).await,
+                    None => self.revoke().await,
+                }
+                self.call_needed = None;
+                let _ = match &saved_binding { Some(b) => std::fs::write(&binding, b), None => std::fs::remove_file(&binding).or(Ok(())) };
+                return Err(e);
+            }
+        };
+        // It answered: the old thread's open input is the new one's, oldest first, then what was held.
+        let mut open = std::mem::take(&mut *self.em.open.lock().unwrap());
+        {
+            let mut carried = self.em.carried.lock().unwrap();
+            let mut all = vec![];
+            for r in open.drain(..) { all.extend(carried.remove(&r.id).unwrap_or_default()); all.push(r); }
+            open = all;
+        }
+        self.em.stranded.lock().unwrap().clear();
+        self.em.open_runs.lock().unwrap().clear();
+        for r in open.into_iter().rev() { if !self.pending.iter().any(|p| p.id == r.id) { self.pending.push_front(r); } }
+        self.end_runs();
+        if let Some(t) = &old { self.side.drop_move(t); }
+        let route = Route::from(&h);
+        self.outage_hopped(&route);
+        // ---- night1130 review 1130 #3 ---- an account that cannot serve anyone (a lapsed payment, a dead sign-in, a
+        // spent quota): every crewmate and task on it follows, as after a move within one app (`t3::harness::follow`).
+        if left.as_ref().is_some_and(|d| t3::harness::follow_after_hop(d, &h.instance)) { crate::harness_t3n::wake(); }
+        // The old thread is not reused by a later start: it ran on another app.
+        self.em.set(|st| {
+            st.thread = None; st.harness = None; st.last_thread = None;
+            st.route = Some(route.clone()); st.last_route = Some(route.clone()); st.resume = None; st.mirrored = None;
+            st.learn_rules(&thread);
+        });
+        eprintln!("emergency: {label} took over in new thread {thread} ({})", if by_hand { "his pick" } else { "the countdown" });
+        self.covering(thread, label, run, 0).await;
+        Ok(())
+    }
+    // ---- end night1130 relay-switch ----
+    // ---- downgrade (bug note 2026-11-14T17-22-39): T3 served the relay from another model ----
+    /// A settled relay run's models: the first difference is said once and the relay moves to a new thread on the
+    /// configured model, without the input that triggered it and with a note in its place; a second one soon after
+    /// asks the user instead. Never retries, rephrases or splits the dropped request.
+    async fn relay_served(&mut self, asked: &str, served: &str, instance: &str, input: Option<String>) {
+        use agent::downgrade::{self as dg, Step};
+        // A run on the configured model: the recovery's note has done its work.
+        if dg::same(asked, served) { self.served_guard.matched(); self.downgrade = None; return; }
+        if self.em.phase() != Phase::Covering { return; }
+        eprintln!("emergency: T3 ran the relay on {served}, not {asked}");
+        // Review 19 Nov (S7): only a lower tier recovers (drops the input, moves the thread); an unranked pair (a family
+        // alias `normalize` does not fold, another provider) is said once; a ranked one that is not lower is only logged.
+        let step = self.served_guard.served(asked, served, false);
+        if dg::judge(asked, served) != dg::Served::Lower { self.served_guard.matched(); }
+        match step {
+            Step::Nothing => {}
+            Step::Note => self.side.say(&dg::other_model(instance, asked, served)),
+            Step::Ask => self.side.say(&dg::again(instance, asked, served)),
+            Step::Recover => {
+                self.side.say(&dg::announcement(instance, asked, served, input.as_deref()));
+                self.downgrade = Some((input.clone(), dg::recovery_note(instance, asked, served)));
+                let s = self.em.state.lock().unwrap().clone();
+                if let Some(thread) = &s.thread {
+                    let _ = self.t3.send(thread, &agent::identity::tokens(DOWNGRADED, &agent::identity::current())).await;
+                }
+                mirror(&self.em, &*self.t3, &*self.side).await;
+                // What the old thread had not finished goes to the new one first, except the dropped input.
+                for r in std::mem::take(&mut *self.em.open.lock().unwrap()).into_iter().rev() {
+                    if input.as_deref() != Some(r.text.as_str()) { self.pending.push_front(r); }
+                }
+                self.end_runs();
+                self.revoke().await;
+                self.em.set(|s| { s.phase = Phase::Starting; s.thread = None; s.harness = None; s.last_thread = None; s.mirrored = None; s.resume = None; });
+                self.start(None).await;
+            }
+        }
+    }
+    // ---- end downgrade ----
     /// The context file and the first message for this takeover.
     fn brief(&self) -> String {
         let s = self.em.state.lock().unwrap().clone();
         let cause = s.cause.as_ref().and_then(Cause::from_json);
         let (conversation, plan, tasks) = self.side.context(em::CONTEXT_BYTES);
+        // ---- downgrade (bug note 2026-11-14T17-22-39): the dropped input leaves the context; its note stands there ----
+        let conversation = match &self.downgrade {
+            Some((dropped, note)) => {
+                let cut = dropped.as_deref().map_or(conversation.clone(), |d| agent::downgrade::without_last(&conversation, d, note));
+                if cut == conversation { format!("{conversation}\n\n{note}") } else { cut }
+            }
+            None => conversation,
+        };
+        // ---- end downgrade ----
         let why = match (&s.reason, &cause) {
             (Reason::Emergency, Some(c)) => format!("Heimdall's agent failed at {}: {}", em::clock(s.since_ms), c.sentence()),
             _ => format!("{} chose to run Heimdall's agent as this T3 thread (relay mode).", agent::identity::user_start()),
@@ -868,12 +1732,28 @@ impl Running {
         // A switch the user asked for: confirmed once by the thread that completes it (never by an emergency takeover).
         // Review 1111: only the start the switch's own choice causes (`Running::switch`), saying who made it.
         let switched = if s.reason == Reason::Chosen { self.switch.clone() } else { None };
-        em::Brief { reason: s.reason, cause: cause.as_ref(), since_ms: s.since_ms, cli: &self.em.cli, docs: &self.em.docs, prompt: &prompt, context: &file, tail: &tail, plan: &plan, switched: switched.as_ref().map(|(w, by)| (w.as_str(), *by)) }.text()
+        #[allow(unused_mut)]
+        let mut text = em::Brief { reason: s.reason, cause: cause.as_ref(), since_ms: s.since_ms, cli: &self.em.cli, docs: &self.em.docs, prompt: &prompt, context: &file, tail: &tail, plan: &plan, switched: switched.as_ref().map(|(w, by)| (w.as_str(), *by)) }.text();
+        // ---- night1130 relay-switch ---- a new thread after a move between apps hears why, and checks in first.
+        #[cfg(feature = "relay-only")]
+        if let Some(h) = &self.handover { text.push_str("\n\n"); text.push_str(h); }
+        text
     }
     /// Whether a launched (or re-briefed) thread answers: its first CLI call, a new real assistant message, a run that
     /// completed, or a run still working after `ANSWER_WAIT`. A harness error fails it at once.
     async fn answers(&self, thread: &str, run: Option<&str>, before: Option<String>, since_ms: u64) -> std::result::Result<(), String> {
         let began = std::time::Instant::now();
+        // ---- t3native ---- a relay bound on Codex or Grok answers by a Heimdall tool call only: a reply or a run that
+        // ends proves nothing of its MCP connection, and a thread without one must never act as the agent (F02).
+        #[cfg(feature = "relay-only")]
+        if self.call_needed.as_deref() == Some(thread) {
+            loop {
+                if self.em.last_call_ms.load(Ordering::Acquire) >= since_ms { return Ok(()); }
+                if let Ok(Run::Failed(e)) = self.t3.outcome(thread, run, Duration::ZERO).await { return Err(e); }
+                if began.elapsed() >= ANSWER_WAIT { return Err("no Heimdall tool call came from it: its session did not bind to Heimdall's relay".into()); }
+                tokio::time::sleep(ANSWER_POLL).await;
+            }
+        }
         loop {
             if self.em.last_call_ms.load(Ordering::Acquire) >= since_ms { return Ok(()); }
             let polled = std::time::Instant::now();
@@ -892,6 +1772,25 @@ impl Running {
             if let Some(rest) = ANSWER_POLL.checked_sub(polled.elapsed()) { tokio::time::sleep(rest).await; }
         }
     }
+    /// ---- t3native ---- A relay on a harness whose MCP sessions carry no T3 thread id (Codex, Grok; review 21 Nov, F02):
+    /// a one-time binding for `thread` (the grant must name it) and the words that hand its token to the thread; the
+    /// thread then answers only by a tool call (`call_needed`). `Ok(None)` on Claude, whose sessions name their thread.
+    /// Review r3 (neon S9): on any other harness the tool call stays required whatever happens, and a binding that could
+    /// not be issued (no grant for this thread: its connection was not written) is `Err`, failing the attempt at once.
+    #[cfg(feature = "relay-only")]
+    fn bind_for(&mut self, thread: &str, instance: &str) -> std::result::Result<Option<String>, String> {
+        self.call_needed = None;
+        if t3::harness::is_claude(instance) { heimdall_emergency::binding::clear(&self.em.data); return Ok(None); }
+        self.call_needed = Some(thread.to_owned());
+        // ---- fix1203 ux ---- (bug note 2026-12-03T18-42-24-2) Antigravity's sessions name their thread: no binding
+        // message (on 3 Dec it was a second run, 107 ms after the launch, answered "Bound already"); its check-in by a
+        // Heimdall tool call is still what makes it the relay.
+        if t3::harness::names_thread(instance) { heimdall_emergency::binding::clear(&self.em.data); return Ok(None); }
+        match heimdall_emergency::binding::issue_for_relay(&self.em.data, thread, instance, agent::now_ms()) {
+            Ok(token) => Ok(Some(format!("[Heimdall] This thread runs on {}, whose MCP sessions do not name their T3 thread.{}", t3::harness::name(instance), t3::harness::bind_line(&token)))),
+            Err(e) => Err(format!("no binding for the relay on {}: {e}", t3::harness::name(instance))),
+        }
+    }
     /// Find a harness that answers: `list` when given (the user's pick, or the search order after a failure), else the last
     /// relay thread when it is recent, else the accounts in order (`agent::routing`: relay mode's account first, else
     /// the one whose quota resets soonest; after a failure the same model on another account first). None (or relays
@@ -902,6 +1801,10 @@ impl Running {
         // What this start asked for: a later `choose` moves the relay only for a new choice (review 28 Oct: a model
         // T3 no longer lists, or Grok standing in for Claude, restarted the relay on every Pi start).
         if reason == Reason::Chosen { self.em.set(|s| { s.asked = options.relay_model.clone(); s.asked_account = options.relay_account.clone(); }); }
+        // ---- fix1203 net (bug note 2026-12-03T13-16-21) ---- the chosen relay's host does not answer: nothing is
+        // launched and nothing else is tried; it starts in its own thread once the host answers.
+        #[cfg(feature = "relay-only")]
+        if reason == Reason::Chosen && list.is_none() && self.start_waits_for_network(&options) { return; }
         // The stopped thread first, when this start is for its account and model.
         let list = match list.as_ref().and_then(|l| l.first()).cloned() {
             Some(first) => match self.continue_stopped(&first).await {
@@ -917,25 +1820,56 @@ impl Running {
             let brief = self.brief();
             // A recent thread on another model or account than relay mode's choice is not reused, nor one after a
             // failure (it may be on the failed account).
-            let (last, failed) = { let s = self.em.state.lock().unwrap(); (s.last_thread.clone(), s.failed.is_some() || s.last_route_spent(agent::now_ms())) };
+            let (last, failed, last_instance) = { let s = self.em.state.lock().unwrap(); (s.last_thread.clone(), s.failed.is_some() || s.last_route_spent(agent::now_ms()), s.last_route.as_ref().map(|r| r.instance.clone())) };
+            // ---- fix1203 net (bug note 2026-12-03T13-16-21) ---- a chosen account's own last thread is reused too: Agent
+            // off and on goes on in the same thread on the same account and model.
             let recent = last.filter(|(_, _, at)| agent::now_ms().saturating_sub(*at) < REUSE_MS)
                 .filter(|(_, h, _)| reason != Reason::Chosen || options.wants_other(h).is_none())
-                .filter(|_| list.is_none() && options.relay_account.is_none() && !failed);
+                .filter(|_| list.is_none() && options.relay_account.as_deref().is_none_or(|a| last_instance.as_deref() == Some(a)) && !failed);
             if let Some((thread, harness, _)) = recent {
                 self.issue(&thread).await;
+                // ---- t3native ---- a reused relay on Codex or Grok is bound again (its brief carries the token).
+                #[cfg(feature = "relay-only")]
+                let instance = self.em.state.lock().unwrap().last_route.as_ref().map(|r| r.instance.clone());
+                #[cfg(feature = "relay-only")]
+                let bound = match instance.as_deref() { Some(i) => self.bind_for(&thread, i), None => Ok(None) };
+                #[cfg(feature = "relay-only")]
+                let brief = match &bound { Ok(Some(line)) => format!("{brief}\n\n{line}"), _ => brief.clone() };
                 self.em.set(|s| s.trying = Some((thread.clone(), harness.clone())));
                 let before = self.t3.latest_reply(&thread).await.ok().flatten();
                 // A reused thread's past was mirrored when it last acted: the mirror goes on from its end now.
                 let known = self.em.state.lock().unwrap().mirrored.as_ref().filter(|(t, _)| t == &thread).map_or(0, |m| m.1);
                 let base = self.t3.activity(&thread, known).await.ok().and_then(|items| items.last().map(|i| i.position)).unwrap_or(known);
                 let since = agent::now_ms();
-                let answered = match self.t3.send(&thread, &brief).await {
-                    Ok(run) => self.answers(&thread, run.as_deref(), before, since).await.map(|()| run),
-                    Err(e) => Err(format!("{e:#}")),
+                // ---- t3native ---- review r3 (neon S9): a reused relay on Codex or Grok that could not be bound is not
+                // briefed at all (it could never act).
+                #[cfg(feature = "relay-only")]
+                let refused = bound.err();
+                #[cfg(not(feature = "relay-only"))]
+                let refused: Option<String> = None;
+                let answered = match refused {
+                    Some(e) => Err(e),
+                    None => match self.t3.send(&thread, &brief).await {
+                        Ok(run) => self.answers(&thread, run.as_deref(), before, since).await.map(|()| run),
+                        Err(e) => Err(format!("{e:#}")),
+                    },
                 };
-                if let Ok(run) = answered { self.em.set(|s| s.route = s.last_route.clone()); return self.covering(thread, harness, run, base).await; }
+                // The brief held this build's prompt.
+                let answered = match answered {
+                    Ok(run) => { self.em.set(|s| { s.route = s.last_route.clone(); s.learn_rules(&thread); }); return self.covering(thread, harness, run, base).await; }
+                    Err(e) => e,
+                };
                 self.em.set(|s| s.trying = None);
                 self.revoke().await;
+                // ---- fix1203 review (opus #1, neon #2) ---- the chosen relay's own thread failed as the network would
+                // make it fail: no new thread and no other app; it goes on in this thread once its host answers.
+                #[cfg(feature = "relay-only")]
+                if reason == Reason::Chosen {
+                    let keep = Some((thread.clone(), harness.clone(), None));
+                    if let Some(i) = instance.as_deref() { if self.start_failure_waits(&options, i, &answered, since, keep).await { return; } }
+                }
+                #[cfg(not(feature = "relay-only"))]
+                let _ = answered;
             }
             let harnesses = match list {
                 Some(list) => list,
@@ -969,10 +1903,20 @@ impl Running {
                 // A fresh token for each thread: one that never answered never holds a live grant.
                 self.issue("pending").await;
                 let since = agent::now_ms();
-                let launched = self.t3.launch(if reason == Reason::Chosen { TITLE_RELAY } else { TITLE }, &brief, &h).await;
+                // ---- t3native ---- the harness it launches on has Heimdall's entry (Antigravity's is written no other way).
+                #[cfg(feature = "relay-only")]
+                crate::harness_autonomy::ensure_relay_entry(&self.em.data, &h.instance);
+                let launched = self.t3.launch(if reason == Reason::Chosen { title_relay() } else { title() }, &brief, &h).await;
                 let (thread, run) = match launched {
                     Ok(t) => t,
-                    Err(e) => { eprintln!("emergency: {} ({}) did not launch: {e:#}", h.name, h.model); continue; }
+                    Err(e) => {
+                        eprintln!("emergency: {} ({}) did not launch: {e:#}", h.name, h.model);
+                        // ---- fix1203 review (opus #1) ---- a launch that failed as the network would make it fail tries
+                        // no other app: the start waits for this one's host.
+                        #[cfg(feature = "relay-only")]
+                        if reason == Reason::Chosen && self.start_failure_waits(&options, &h.instance, &format!("{e:#}"), since, None).await { self.revoke().await; return; }
+                        continue;
+                    }
                 };
                 self.em.set(|s| s.trying = Some((thread.clone(), format!("{} ({})", h.name, h.model))));
                 // The grant names the thread at once: its MCP server (`heimdall-emergency mcp`) serves only that thread,
@@ -980,13 +1924,41 @@ impl Running {
                 if let (Some(server), Some(token)) = (&self.server, &self.token) {
                     if let Err(e) = em::write_connection(&self.em.data, &server.url, token, &thread) { eprintln!("emergency: CLI connection not written: {e:#}"); }
                 }
-                match self.answers(&thread, run.as_deref(), None, since).await {
+                // ---- t3native ---- launched on Codex or Grok: the binding's token follows the brief at once (F02).
+                // Review r3 (neon S9): a binding that could not be issued or sent fails this attempt at once (the thread could
+                // never make the tool call that makes it the agent), rather than after `ANSWER_WAIT`.
+                #[cfg(feature = "relay-only")]
+                {
+                    let bound = match self.bind_for(&thread, &h.instance) {
+                        Ok(Some(line)) => self.t3.send(&thread, &line).await.map(|_| ()).map_err(|e| format!("the binding did not reach it ({e:#})")),
+                        Ok(None) => Ok(()),
+                        Err(e) => Err(e),
+                    };
+                    if let Err(e) = bound {
+                        eprintln!("emergency: {} ({}) failed: {}", h.name, h.model, bounded(&e, 300));
+                        let _ = self.t3.archive(&thread).await;
+                        // ---- fix1203 review (opus #1) ----
+                        if reason == Reason::Chosen && self.start_failure_waits(&options, &h.instance, &e, since, None).await { self.revoke().await; return; }
+                        continue;
+                    }
+                }
+                let failed = match self.answers(&thread, run.as_deref(), None, since).await {
                     Ok(()) => {
-                        self.em.set(|s| s.route = Some(Route::from(&h)));
+                        self.em.set(|s| { s.route = Some(Route::from(&h)); s.learn_rules(&thread); });
                         return self.covering(thread, format!("{} ({})", h.name, h.model), run, 0).await;
                     }
-                    Err(e) => eprintln!("emergency: {} ({}) failed: {}", h.name, h.model, bounded(&e, 300)),
+                    Err(e) => { eprintln!("emergency: {} ({}) failed: {}", h.name, h.model, bounded(&e, 300)); e }
+                };
+                // ---- fix1203 net ---- the network went meanwhile: the next harness is not tried; the chosen one waits.
+                // ---- fix1203 review (opus #1, neon #2) ---- its failure itself asks the watcher, and a host still being
+                // checked waits too. ---- fix1203 review 2 (#1) ---- the thread is kept: the same one is tried again.
+                #[cfg(feature = "relay-only")]
+                if reason == Reason::Chosen {
+                    let keep = Some((thread.clone(), format!("{} ({})", h.name, h.model), Some(Route::from(&h))));
+                    if self.start_failure_waits(&options, &h.instance, &failed, since, keep).await { self.revoke().await; return; }
                 }
+                #[cfg(not(feature = "relay-only"))]
+                let _ = failed;
                 let _ = self.t3.archive(&thread).await;
             }
         }
@@ -999,6 +1971,11 @@ impl Running {
     }
     async fn covering(&mut self, thread: String, harness: String, run: Option<String>, base: u64) {
         self.relaunch_ms = None;
+        #[cfg(feature = "relay-only")]
+        self.start_worked();
+        // ---- t3native: journal ---- the relay is registered by its id, whatever its title (integrator wiring 1).
+        #[cfg(feature = "relay-only")]
+        heimdall_journal::hook::follow(&thread, "agent");
         // The mirror starts at the takeover's first message: what the thread already held is Heimdall's own past.
         self.em.set(|s| if s.mirrored.as_ref().is_none_or(|(t, _)| t != &thread) || base > s.mirrored.as_ref().map_or(0, |m| m.1) { s.mirrored = Some((thread.clone(), base)); });
         // The thread may already be calling through the server it was given at launch: re-issuing here retired it
@@ -1047,34 +2024,212 @@ impl Running {
         self.em.set(|s| { s.failed = None; s.waiting = false; });
         // Its answer to the first message is a reply like any other (emergency: the one short message to the user).
         self.follow(thread, run, None, false);
+        // ---- fix1203 ux ---- (bug note 2026-12-03T18-42-24-2) what was held goes in as one message, not one turn each.
+        self.fold_pending();
         while let Some(r) = self.pending.pop_front() {
-            if let Err(r) = self.deliver(r).await { self.pending.push_front(r); self.retry_ms = Some(agent::now_ms() + 30_000); break; }
+            if let Err(r) = self.deliver(r).await { if !self.requeue(r) { break; } }
         }
     }
+    /// ---- fix1203 ux ---- (bug note 2026-12-03T18-42-24-2) Everything held becomes one message (`fold_held`): on 3
+    /// Dec at 18:00:51 the Antigravity relay got eight sends in 740 ms, two of them stale "Heimdall restarted" notices.
+    pub(super) fn fold_pending(&mut self) {
+        if self.pending.len() < 2 { return; }
+        #[cfg(feature = "relay-only")]
+        let arrived = self.em.arrived.lock().unwrap().clone();
+        #[cfg(not(feature = "relay-only"))]
+        let arrived = std::collections::HashMap::new();
+        #[cfg(feature = "relay-only")]
+        let down = self.live.replay.clone();
+        #[cfg(not(feature = "relay-only"))]
+        let down = HashSet::new();
+        let items: Vec<Relayed> = self.pending.drain(..).collect();
+        let n = items.len();
+        #[cfg(feature = "relay-only")]
+        let before: std::collections::HashMap<String, String> = items.iter().map(|r| (r.id.clone(), r.text.clone())).collect();
+        let folded = fold_held(items, &arrived, &down);
+        // The marks are in the message now, one per item. ---- fix1203 review (neon #8) ---- whatever its kind: a fold of
+        // notices alone ("event") got the "while you were down" prefix a second time.
+        #[cfg(feature = "relay-only")]
+        for f in folded.iter().filter(|r| before.get(&r.id) != Some(&r.text)) { self.live.replay.remove(&f.id); }
+        eprintln!("emergency: {n} held input(s) go in as {} message(s)", folded.len());
+        self.pending.extend(folded);
+        self.save_held();
+    }
+    /// The held input, saved to `HELD_FILE` whenever it changes (removed once nothing is held).
+    fn save_held(&mut self) {
+        let ids: Vec<String> = self.pending.iter().map(|r| r.id.clone()).collect();
+        #[cfg(feature = "relay-only")]
+        let (unanswered, ids) = {
+            let unanswered = self.em.unanswered();
+            let marks = ids.iter().filter(|id| self.live.replay.contains(*id)).map(|id| format!("replay:{id}"));
+            let kept: Vec<String> = unanswered.iter().map(|(r, run)| format!("unanswered:{}:{run:?}", r.id)).chain(marks).collect();
+            (unanswered, ids.iter().cloned().chain(kept).collect::<Vec<_>>())
+        };
+        if self.saved_held.as_ref() == Some(&ids) || (ids.is_empty() && self.saved_held.is_none()) { return; }
+        let file = self.em.data.join(em::DIR).join(HELD_FILE);
+        if ids.is_empty() {
+            if let Err(e) = std::fs::remove_file(&file) { if e.kind() != std::io::ErrorKind::NotFound { eprintln!("emergency: held input file not removed: {e:#}"); } }
+            self.saved_held = None;
+            return;
+        }
+        let held: Vec<&Relayed> = self.pending.iter().collect();
+        #[allow(unused_mut)]
+        let mut body = json!({"saved_ms": agent::now_ms(), "held": held});
+        // ---- t3native ---- what failed runs left unanswered, when each input came, and which are an outage's: none of
+        // it grows too old (`restore_held`).
+        #[cfg(feature = "relay-only")]
+        {
+            let arrived = self.em.arrived.lock().unwrap().clone();
+            let replay: Vec<&String> = self.pending.iter().map(|r| &r.id).filter(|id| self.live.replay.contains(*id)).collect();
+            // night1201 network: words kept while the internet is down are kept over a restart too.
+            body["kept"] = json!(self.em.outage().is_some() || self.net_held() || !replay.is_empty() || !unanswered.is_empty());
+            body["replay"] = json!(replay);
+            body["unanswered"] = json!(unanswered);
+            body["arrived"] = json!(arrived);
+        }
+        let write = || -> Result<()> {
+            if let Some(dir) = file.parent() { std::fs::create_dir_all(dir)?; }
+            agent::runtime::atomic_write(&file, &serde_json::to_vec(&body)?)
+        };
+        match write() {
+            Ok(()) => self.saved_held = Some(ids),
+            Err(e) => eprintln!("emergency: held input not saved: {e:#}"),
+        }
+    }
+    /// The controller stops: what is held goes in queued, as the thread's next turn (it cannot abort a compaction), in
+    /// order; what cannot (no relay acting, Agent off, T3 not answering) stays on disk for the next start.
+    async fn flush_held(&mut self) {
+        if !self.pending.is_empty() && self.em.phase() == Phase::Covering && self.gate.load(Ordering::Acquire) {
+            // ---- fix1203 ux ---- (bug note 2026-12-03T13-41-05) queued only when a compaction holds them (a steer
+            // would abort it, the user's one exception); otherwise they steer into a live run like any input.
+            self.queue_all = self.held_since.is_some();
+            eprintln!("emergency: stopping with {} held input(s); they go in {}", self.pending.len(), if self.queue_all { "queued" } else { "now" });
+            while let Some(r) = self.pending.pop_front() {
+                match tokio::time::timeout(Duration::from_millis(FLUSH_SEND_MS), self.deliver(r.clone())).await {
+                    Ok(Ok(())) => self.save_held(),
+                    Ok(Err(r)) => { self.pending.push_front(r); break; }
+                    Err(_) => { eprintln!("emergency: T3 did not take held input in time; kept for the next start"); self.pending.push_front(r); break; }
+                }
+            }
+            self.queue_all = false;
+        }
+        if !self.pending.is_empty() { eprintln!("emergency: {} held input(s) kept for the next start", self.pending.len()); }
+        self.save_held();
+    }
+    /// Input saved when the last controller stopped: taken once, ahead of anything new. It goes in as soon as a relay
+    /// acts; with none to cover it (Off, Local, a trial) it goes to the agent as late input. Older than
+    /// `HELD_KEEP_MS`, it is dropped.
+    fn restore_held(&mut self) {
+        let file = self.em.data.join(em::DIR).join(HELD_FILE);
+        let Ok(bytes) = std::fs::read(&file) else { return };
+        let _ = std::fs::remove_file(&file);
+        let parsed: Option<(u64, Vec<Relayed>)> = serde_json::from_slice::<Value>(&bytes).ok().and_then(|v| {
+            Some((v["saved_ms"].as_u64()?, serde_json::from_value(v["held"].clone()).ok()?))
+        });
+        let Some((saved_ms, held)) = parsed else { eprintln!("emergency: the saved held input is unreadable; dropped"); return };
+        #[cfg(feature = "relay-only")]
+        let kept = {
+            let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            let list = serde_json::from_value::<Vec<(Relayed, Option<String>)>>(v["unanswered"].clone()).unwrap_or_default();
+            self.em.arrived.lock().unwrap().extend(serde_json::from_value::<std::collections::HashMap<String, u64>>(v["arrived"].clone()).unwrap_or_default());
+            self.live.replay.extend(serde_json::from_value::<Vec<String>>(v["replay"].clone()).unwrap_or_default());
+            for (r, run) in list {
+                self.em.open_runs.lock().unwrap().insert(r.id.clone(), run);
+                self.em.stranded.lock().unwrap().push(r.id.clone());
+                self.em.open.lock().unwrap().push(r);
+            }
+            v["kept"] == true
+        };
+        #[cfg(not(feature = "relay-only"))]
+        let kept = false;
+        if held.is_empty() { return; }
+        if !kept && agent::now_ms().saturating_sub(saved_ms) > HELD_KEEP_MS { eprintln!("emergency: {} saved held input(s) are too old; dropped", held.len()); return; }
+        eprintln!("emergency: {} held input(s) saved at the last stop go in now", held.len());
+        if matches!(self.em.phase(), Phase::Off | Phase::Trial | Phase::Local) {
+            for r in &held { self.side.late(r); }
+            return;
+        }
+        for r in held.into_iter().rev() { self.pending.push_front(r); }
+        while !kept && self.pending.len() > PENDING { self.pending.pop_back(); }
+        self.retry_ms = Some(agent::now_ms());
+    }
+    /// When input that did not go in is tried again: soon while a compaction holds it, else in 30 s.
+    fn retry_at(&self) -> u64 { agent::now_ms() + if self.held_since.is_some() { HOLD_POLL_MS } else { 30_000 } }
     /// One held input as a message in the relay thread; images go to private files it can open. The user's words animate
-    /// the send arrow; his Stop interrupts the running run first.
+    /// the send arrow; his Stop interrupts the running run first. While the thread compacts, input other than a fresh
+    /// Stop is held (`Err`, tried again in `HOLD_POLL_MS`), and after `HOLD_MAX_MS` goes in queued, never as a steer.
     async fn deliver(&mut self, r: Relayed) -> std::result::Result<(), Relayed> {
         let Some(thread) = self.em.state.lock().unwrap().thread.clone() else { return Err(r) };
+        // ---- t3native ---- nothing goes into a relay that is down: it is kept (`outage`).
+        #[cfg(feature = "relay-only")]
+        if self.em.outage().is_some() { return Err(r); }
+        // ---- night1201 network ---- nor into one that waits for the network.
+        #[cfg(feature = "relay-only")]
+        if self.net_held() { return Err(r); }
+        // ---- t3native ---- while the installed Heimdall listens, Heimdall T3 wakes its agent for nothing but the user's own
+        // input; the rest waits here, in order, until it may wake again (integration review 21 Nov, F07).
+        if !crate::listener_guard::wakes_now(&r.kind) { return Err(r); }
+        let mut queued = self.queue_all;
+        if !queued && !is_fresh_stop(&r) && !self.hold_off {
+            if self.t3.compacting(&thread).await {
+                let now = agent::now_ms();
+                let since = *self.held_since.get_or_insert_with(|| { eprintln!("emergency: the relay thread is compacting; holding the user's input until it ends"); now });
+                if now.saturating_sub(since) < self.em.hold_max_ms.load(Ordering::Acquire) { return Err(r); }
+                queued = true;
+            } else if self.held_since.take().is_some() {
+                eprintln!("emergency: the relay thread's compaction ended; delivering what was held");
+            }
+        }
         let names = agent::identity::current();
-        let mut text = format!("{} {}", agent::identity::names_only(&format!("[For Heimdall, {}]", label(&r.kind)), &names), r.text);
+        let header = agent::identity::names_only(&format!("[For Heimdall, {}]", label(&r.kind)), &names);
+        let (knows_rules, unsaid) = {
+            let s = self.em.state.lock().unwrap();
+            let notes: Vec<String> = s.unsaid.iter().filter(|(to, _)| to == &thread).map(|(_, n)| n.clone()).collect();
+            (s.knows_rules(&thread), if r.kind == "stop" { vec![] } else { notes })
+        };
+        // Bug notes 2026-11-21T20-24-33/20-25-31: the header and the input, without the lines every message would
+        // repeat, for a thread that has the rules they stated. Merged review B3: until then the old envelope, whole.
+        let mut body = if knows_rules { agent::relay_envelope::text(&header, &r.kind, &r.text) } else { format!("{header} {}", r.text) };
+        // Merged review B2: what the relay wrote and was not said follows the input, as the skipped-speech notes do.
+        for note in &unsaid { body.push_str(&format!("\n\n{note}")); }
         let now_tools = tool_digests();
         let note = tools_note(&self.em.state.lock().unwrap().tools, &now_tools);
-        if let Some(note) = &note { text = format!("{note}\n\n{text}"); }
+        // The rules travel once, in front of the first input (never a Stop, which interrupts, and never a queued
+        // message, which a later steer would overtake): the envelope changes only for what follows a send that worked.
+        let update = if knows_rules || queued || r.kind == "stop" { None } else { rules_note(&relay_prompt(&self.em.data, &self.em.cli)) };
+        #[cfg(feature = "relay-only")]
+        let mark = self.down_mark(&r);
+        #[cfg(not(feature = "relay-only"))]
+        let mark: Option<String> = None;
+        let prefix: String = [&update, &note, &mark].into_iter().flatten().map(|p| format!("{p}\n\n")).collect();
+        let mut suffix = String::new();
         if !r.images.is_empty() {
             let dir = self.em.data.join(em::DIR).join("images");
             for (n, image) in r.images.iter().enumerate() {
                 let ext = image.media_type.rsplit('/').next().unwrap_or("png");
                 let path = dir.join(format!("{}-{n}.{ext}", safe(&r.id)));
-                if write_private(&path, &image.bytes).is_ok() { text.push_str(&format!("\nImage: {}", path.display())); }
+                if write_private(&path, &image.bytes).is_ok() { suffix.push_str(&format!("\nImage: {}", path.display())); }
             }
         }
-        let fresh = r.id.strip_prefix("stop-").and_then(|t| t.parse::<u64>().ok()).is_none_or(|at| agent::now_ms().saturating_sub(at) < 30_000);
-        if r.kind == "stop" && fresh {
+        // P0 23 Nov 23:19: no inline data URI ever goes in (the image is a file named above), and the message stays
+        // under T3's limit by cutting the oldest context, never the newest lines or the request.
+        let text = fit_relay(&prefix, &without_data_uris(&body), &suffix);
+        if is_fresh_stop(&r) && !self.interrupted.remove(&r.id) {
             if let Err(e) = self.t3.interrupt(&thread).await { eprintln!("emergency: Stop did not interrupt the relay run: {e:#}"); }
         }
-        match self.t3.send(&thread, &text).await {
-            Ok(run) => {
+        // Relay turns (bug note 2026-11-21T19-15-58): the message id lets the follower find the turn that holds it.
+        let sent = self.t3.send_tracked(&thread, &text, queued).await;
+        match sent {
+            Ok(Sent { run, message, queued: fell_back }) => {
+                self.sends.forget(&r.id);
+                // ---- fix1203 ux ---- (bug notes 2026-12-03T13-41-05, 2026-12-03T18-53-24) a steer T3 parked in its
+                // queue goes into the live turn as soon as that turn can take it, never as a later turn of its own.
+                if !queued && !fell_back && r.kind != "stop" { if let Some(run) = &run { self.force_steer(&thread, run); } }
+                #[cfg(feature = "relay-only")]
+                self.live.replay.remove(&r.id);
                 if note.is_some() { self.em.set(|s| s.tools = now_tools); }
+                if update.is_some() { self.em.set(|s| s.learn_rules(&thread)); }
+                if !unsaid.is_empty() { self.em.set(|s| s.unsaid.retain(|(to, n)| to != &thread || !unsaid.contains(n))); }
                 // Bug note 2026-10-27 19:48: the send arrow never showed for words relayed instead of sent to Pi.
                 if matches!(r.kind.as_str(), "wake" | "typed" | "answer") { self.side.sent(); }
                 // Latency map (lab/latency): the user's words reached the relay's thread; its run is his request's turn.
@@ -1084,62 +2239,282 @@ impl Running {
                     // night1110 phone-core: the run the phone turn's words went into (a steer joins a running one).
                     crate::remote::relay_input_run(&r.id, run.as_deref());
                     self.em.open.lock().unwrap().push(r.clone());
-                    self.follow(thread, run, Some(r.id.clone()), voice);
+                    #[cfg(feature = "relay-only")]
+                    {
+                        let open: Vec<String> = self.em.open.lock().unwrap().iter().map(|x| x.id.clone()).collect();
+                        let mut tags = self.em.open_runs.lock().unwrap();
+                        tags.retain(|id, _| open.contains(id));
+                        tags.insert(r.id.clone(), run.clone());
+                        self.em.carried.lock().unwrap().retain(|id, _| open.contains(id));
+                        let held: HashSet<&str> = self.pending.iter().map(|p| p.id.as_str()).chain(open.iter().map(String::as_str)).collect();
+                        let carried: Vec<String> = self.em.carried.lock().unwrap().values().flatten().map(|c| c.id.clone()).collect();
+                        self.em.arrived.lock().unwrap().retain(|id, _| held.contains(id.as_str()) || carried.contains(id));
+                    }
+                    self.follow_turn(thread, run, Some(r.id.clone()), voice, message);
                 }
                 Ok(())
             }
-            Err(e) => { eprintln!("emergency: relay to the thread failed, retrying in 30 s: {e:#}"); Err(r) }
+            Err(e) => {
+                let error = format!("{e:#}");
+                // P0 23 Nov 23:19: T3 refused the message itself (too long, invalid), or turned it down too often:
+                // it leaves the queue now. An outage (T3 unreachable, transport, pairing) never counts (review 24 Nov).
+                if let Some(why) = self.sends.failed(&r.id, &error) {
+                    self.give_up(r, &why);
+                    return Ok(());
+                }
+                eprintln!("emergency: relay to the thread failed, retrying in 30 s: {error}");
+                Err(r)
+            }
         }
+    }
+    /// ---- fix1203 ux ---- (bug notes 2026-12-03T13-41-05, 2026-12-03T18-53-24) A send that should have steered and
+    /// that T3 put in its queue instead (`Parked::Behind`: the run was still preparing, as for 5 to 27 s of every Claude
+    /// relay turn on 3 Dec) is promoted into that run as a steer as soon as it runs (the user, 18:52: "literally forcing
+    /// itself"). T3 0.1.13 means to do it itself (`deliverDeferredSteers`) but on 3 Dec never did: each parked line ran
+    /// as its own turn after the one it was meant for. One at a time, in the order sent; at most `FORCE_MS`.
+    /// ---- fix1203 review (opus #4, neon #5) ---- Each line with its own `FORCE_MS`, in the order sent per thread (a
+    /// later line waits for the earlier ones of its thread, never for another thread's), by one task.
+    fn force_steer(&mut self, thread: &str, run: &str) {
+        let f = Force { thread: thread.to_owned(), run: run.to_owned(), until_ms: agent::now_ms() + FORCE_MS, promoted_ms: None, last: String::new() };
+        let f = match &self.forcer {
+            Some(tx) => match tx.send(f) { Ok(()) => return, Err(e) => e.0 },
+            None => f,
+        };
+        let (tx, rx) = mpsc::unbounded_channel();
+        let _ = tx.send(f);
+        self.forcer = Some(tx);
+        tokio::spawn(force_lines(self.t3.clone(), rx));
+    }
+    /// Held input that did not go in, back in the queue (`requeue_into`), tried again in 30 s. True when it went
+    /// behind other input: the delivery loop goes on with that at once (review 24 Nov), instead of waiting 30 s.
+    fn requeue(&mut self, r: Relayed) -> bool {
+        let behind = requeue_into(&mut self.pending, r, &mut self.sends);
+        self.retry_ms = Some(self.retry_at());
+        behind
+    }
+    /// An input that cannot be delivered: a bug note says what and why, the relay is told in one short notice what it
+    /// was about (so it can ask the user again), and the queue goes on.
+    fn give_up(&mut self, r: Relayed, why: &str) {
+        self.sends.forget(&r.id);
+        let about = about_of(&r.text);
+        eprintln!("emergency: held input {} ({}, {} chars) could not be delivered and leaves the queue: {why}", r.id, r.kind, r.text.chars().count());
+        if !crate::edition::PUBLIC {
+            let inbox = crate::bugs::inbox_dir(&self.em.data, false);
+            let text = format!("The relay could not deliver one input ({}, {} characters, id {}) to its T3 thread: {}. It was about: {about}",
+                r.kind, r.text.chars().count(), r.id, bounded(why, 600));
+            if let Err(e) = heimdall_night::bug_notes::write(&inbox, &text, Some("emergency: held input given up"), agent::now_ms()) {
+                eprintln!("emergency: bug note for the undelivered input not written: {e:#}");
+            }
+        }
+        // The notice itself is never given up into another notice.
+        if r.id.ends_with(UNDELIVERED) { return; }
+        let notice = Relayed {
+            id: format!("{}{UNDELIVERED}", r.id),
+            kind: "event".into(),
+            text: format!("One input could not be delivered to you ({}: {}). It was about: {about}. If it matters, ask {} to say it again.",
+                label(&r.kind), bounded(why, 200), agent::identity::user()),
+            images: vec![],
+        };
+        self.pending.push_front(notice);
+        self.retry_ms = Some(agent::now_ms());
     }
     /// Follows one relay run to its end: the island works meanwhile, and its final reply is spoken and shown like Pi's
     /// (once per run, while the relay still acts).
     /// `input`: the relayed input this run answers, open until the run ends.
     /// `voice`: the input is the user's spoken words, so the run's end closes his request's latency line.
-    fn follow(&self, thread: String, run: Option<String>, input: Option<String>, voice: bool) {
+    fn follow(&self, thread: String, run: Option<String>, input: Option<String>, voice: bool) { self.follow_turn(thread, run, input, voice, None) }
+    /// `follow`, with the T3 message id of the input when known: the turn that holds it decides when the input is
+    /// answered and what is said (relay turns, bug notes 2026-11-21T19-15-58 and 2026-11-21T20-24-03).
+    fn follow_turn(&self, thread: String, run: Option<String>, input: Option<String>, voice: bool, message: Option<String>) {
         let (em, t3, side) = (self.em.clone(), self.t3.clone(), self.side.clone());
         let generation = em.generation.load(Ordering::Acquire);
+        if let Some(m) = &message {
+            let mut sent = em.sent.lock().unwrap();
+            sent.push((thread.clone(), m.clone()));
+            let over = sent.len().saturating_sub(SENT_KEEP);
+            sent.drain(..over);
+        }
         if em.runs.fetch_add(1, Ordering::AcqRel) == 0 { side.working(true); }
         tokio::spawn(async move {
             let began = agent::now_ms();
-            let wait = if cfg!(test) { Duration::from_millis(50) } else { Duration::from_secs(300) };
+            let slice = TURN_SLICE;
             let current = || em.generation.load(Ordering::Acquire) == generation;
             // The account failed under this run: its input stays open for the next account (`relay_failed`).
             let mut account_failed = false;
             // What T3 reported, read as a limit with its window and reset when it is one (bug note 2026-11-02T14-47-37).
             let who = { let s = em.state.lock().unwrap(); s.route.as_ref().map(|r| r.name.clone()).or_else(|| s.harness.as_deref().map(|h| h.rsplit_once(" (").map_or(h, |(n, _)| n).to_owned())).unwrap_or_else(|| "The relay's account".into()) };
             let cause_of = |text: &str| em::relay_cause(text, &who, agent::now_ms()).map(|c| (c, agent::limits::parse(text, 0).is_some_and(|l| l.billing)));
+            // ---- t3native ---- the input was claimed by a run Heimdall T3's harness engine started in place (its tag
+            // names another run): that run answers it now, and this one leaves it alone (review r3, neon S5).
+            #[cfg(feature = "relay-only")]
+            let claimed = |mine: &Option<String>| input.as_ref().is_some_and(|id| em.open_runs.lock().unwrap().get(id).is_some_and(|tag| tag != mine));
+            #[cfg(not(feature = "relay-only"))]
+            let claimed = |_: &Option<String>| false;
+            // The run the input is in: the one the send named, then the one T3's timeline shows holds it.
+            let mut holds = run.clone();
+            let mut holder: Option<String> = None;
+            let mut unread_since: Option<u64> = None;
             loop {
                 if !current() { return; }
                 let polled = std::time::Instant::now();
-                match t3.outcome(&thread, run.as_deref(), wait).await {
+                let mut outcome = t3.outcome(&thread, run.as_deref(), slice).await;
+                let over = agent::now_ms().saturating_sub(began) >= FOLLOW_MS;
+                // ---- relay turns (bug notes 2026-11-21T19-15-58, 2026-11-21T20-24-03) ---- the turn that holds the input
+                // decides, whatever the named run's outcome (merged review S2): a run id that never settles (a steer T3
+                // folded into the running run), a run reported ended or cancelled while its steered turn goes on, and
+                // every reply the turn wrote, not only its last.
+                let mut turn: Option<Turn> = None;
+                if let Some(m) = message.as_deref() {
+                    let settled = matches!(outcome, Ok(Run::Completed(_) | Run::Failed(_)));
+                    // While the run that holds it runs, its status alone is read (merged review N2).
+                    let still = match &holder {
+                        Some(h) if !settled || run.as_deref() != Some(h.as_str()) => t3.running(&thread, h).await,
+                        _ => false,
+                    };
+                    let waits = still || match t3.turn(&thread, m).await {
+                        Ok(Some(t)) => {
+                            unread_since = None;
+                            holder = Some(t.run.clone());
+                            // The engine's move finds the input by the run that holds it (`moved_in_place`).
+                            #[cfg(feature = "relay-only")]
+                            if let Some(id) = &input {
+                                let mut tags = em.open_runs.lock().unwrap();
+                                if tags.get(id) == Some(&holds) { tags.insert(id.clone(), holder.clone()); holds = holder.clone(); }
+                            }
+                            #[cfg(not(feature = "relay-only"))]
+                            { holds = holder.clone(); }
+                            let waits = !t.ended;
+                            if !waits { turn = Some(t); }
+                            waits
+                        }
+                        // Not readable: tried again before the run's own outcome is believed (merged review S1). An
+                        // input not shown yet is looked for shortly; a failed run whose turn is unknown is reported.
+                        read if settled => {
+                            let patience = match &read {
+                                Err(_) => TURN_RETRY_MS,
+                                _ if matches!(outcome, Ok(Run::Completed(_))) => TURN_UNSEEN_MS,
+                                _ => 0,
+                            };
+                            if let (Err(e), None) = (&read, unread_since) { eprintln!("emergency: a relay turn is unreadable, reading it again: {e:#}"); }
+                            let now = agent::now_ms();
+                            now.saturating_sub(*unread_since.get_or_insert(now)) < patience
+                        }
+                        _ => false,
+                    };
+                    if waits {
+                        if over { break; }
+                        if matches!(outcome, Ok(Run::Working)) { mirror(&em, &*t3, &*side).await; }
+                        if polled.elapsed() < slice / 2 { tokio::time::sleep(TURN_POLL).await; }
+                        continue;
+                    }
+                }
+                // Followed without a message id, or its turn unknown: the run's own turn.
+                if turn.is_none() && matches!(outcome, Ok(Run::Completed(_))) {
+                    match t3.run_turn(&thread, run.as_deref()).await {
+                        Ok(Some(t)) if t.ended => turn = Some(t),
+                        // Its status is a moment behind the wait's.
+                        Ok(Some(_)) if !over => { tokio::time::sleep(TURN_POLL).await; continue; }
+                        Ok(_) => {}
+                        Err(e) => eprintln!("emergency: a relay run's turn is unreadable; its own last reply is taken: {e:#}"),
+                    }
+                }
+                let turn_run = turn.as_ref().map(|t| t.run.clone()).or_else(|| run.clone());
+                if let Some(t) = turn.take() {
+                    let own = run.as_deref() == Some(t.run.as_str());
+                    let error = t.replies.last().is_some_and(|(_, x)| em::harness_error_reply(x));
+                    if !t.completed || error {
+                        // Stopped, failed or only the provider's error: its text is no reply. T3's own outcome of that
+                        // run says why (an account's limit moves the relay) or names the run that continues it.
+                        if !(own && matches!(outcome, Ok(Run::Failed(_)))) { outcome = t3.outcome(&thread, Some(&t.run), Duration::ZERO).await; }
+                    } else {
+                        let said: Vec<&str> = t.replies.iter().map(|(_, x)| x.as_str()).filter(|x| !agent::reply::is_silent(x)).collect();
+                        outcome = Ok(Run::Completed((!said.is_empty()).then(|| said.join("\n\n"))));
+                        turn = Some(t);
+                    }
+                }
+                // ---- end relay turns ----
+                match outcome {
                     Ok(Run::Working) if agent::now_ms().saturating_sub(began) < FOLLOW_MS => {
                         // A long run is mirrored as it goes.
                         mirror(&em, &*t3, &*side).await;
                         // A fake (or a T3 that answers at once) never spins.
-                        if polled.elapsed() < wait / 2 { tokio::time::sleep(wait / 2).await; }
+                        if polled.elapsed() < slice / 2 { tokio::time::sleep(TURN_POLL).await; }
                     }
                     Ok(Run::Completed(reply)) if current() => {
-                        let key = run.clone().unwrap_or_else(|| reply.clone().unwrap_or_default());
+                        let key = turn_run.clone().unwrap_or_else(|| reply.clone().unwrap_or_default());
                         let acting = matches!(em.phase(), Phase::Covering) && em.state.lock().unwrap().thread.as_deref() == Some(thread.as_str());
+                        // ---- downgrade (bug note 2026-11-14T17-22-39): which model T3 ran this run on ----
+                        if let (true, Some(r)) = (acting, turn_run.as_deref()) {
+                            if let Some((asked, served)) = t3.served(&thread, r).await {
+                                let input_text = input.as_ref().and_then(|id| em.open.lock().unwrap().iter().find(|x| &x.id == id).map(|x| x.text.clone()));
+                                let instance = em.state.lock().unwrap().harness.clone().unwrap_or_default();
+                                let _ = em.tx.lock().unwrap().send(Msg::Served { asked, served, instance, input: input_text });
+                            }
+                        }
+                        // ---- end downgrade ----
                         // Whoever takes the input out of `open` owns it: this reply, or Pi after a switch back (never both).
                         // A run that could not run at all (its account's limit): the relay's account failed.
                         if let Some((cause, billing)) = reply.as_deref().filter(|t| em::harness_error_reply(t)).and_then(cause_of).filter(|_| acting) {
                             account_failed = true;
                             // night1114 relay: one report per run, however many inputs it took in.
-                            if run.as_ref().is_none_or(|r| em.replied.lock().unwrap().insert(format!("failed:{thread}:{r}"))) { let _ = em.tx.lock().unwrap().send(Msg::RelayFailed(cause, billing)); }
+                            // ---- fix1203 net ---- never as the account's when the network is suspect (`network_suspect`).
+                            if turn_run.as_ref().is_none_or(|r| em.replied.lock().unwrap().insert(format!("failed:{thread}:{r}"))) { em.relay_run_failed(cause, billing, reply.as_deref().unwrap_or_default()); }
                         }
-                        let mine = !account_failed && input.as_ref().is_none_or(|id| { let mut open = em.open.lock().unwrap(); let n = open.len(); open.retain(|r| &r.id != id); open.len() < n });
+                        let mine = !account_failed && !claimed(&holds) && input.as_ref().is_none_or(|id| { let mut open = em.open.lock().unwrap(); let n = open.len(); open.retain(|r| &r.id != id); open.len() < n });
                         if voice && mine && acting && !cfg!(test) { crate::latency::relay_completed(); }
-                        if let Some(text) = reply.filter(|t| !em::harness_error_reply(t)) {
-                            if acting && mine && em.replied.lock().unwrap().insert(key) {
-                                // The reply names the phone turn only when it answers the turn's delivery.
-                                crate::remote::relay_reply_begins(input.as_deref(), run.as_deref());
-                                side.reply(&text);
-                                crate::remote::relay_reply_said(input.as_deref(), run.as_deref());
-                            } else if acting && mine {
-                                // night1110 phone-core: this run's reply went out under another input it took in; a
-                                // phone turn whose words were among them is answered and ends (bug note 2026-11-09T07-09-41).
-                                crate::remote::relay_reply_said(input.as_deref(), run.as_deref());
+                        if acting && mine {
+                            // Relay turns: each reply is said once, whichever input's follower, and whichever way of
+                            // reading, gets to it first; a sentence an earlier reply of the turn said is not repeated.
+                            let written: Vec<&str> = match &turn {
+                                Some(t) => t.replies.iter().map(|(_, x)| x.as_str()).collect(),
+                                None => reply.as_deref().map(agent::reply::answer).into_iter().collect(),
+                            };
+                            let written: Vec<&str> = written.into_iter().filter(|x| !agent::reply::is_silent(x) && !em::harness_error_reply(x)).collect();
+                            let say = {
+                                let mut seen = em.replied.lock().unwrap();
+                                let mut earlier: Vec<String> = vec![];
+                                let mut fresh: Vec<String> = vec![];
+                                for x in &written {
+                                    if first_said(&mut seen, &thread, turn_run.as_deref(), x) { fresh.extend(not_repeated(x, &earlier)); }
+                                    earlier.push(x.to_string());
+                                }
+                                let settled = format!("settled:{thread}:{key}");
+                                if !fresh.is_empty() { seen.insert(settled); Some(fresh.join("\n\n")) }
+                                // Nothing written for him (NO_REPLY, or `speak` was the last act), or all of it went out
+                                // before a `speak` (re-review R4): the turn still settles once, quietly, so its `speak`
+                                // lines stay with it (merged review S4).
+                                else {
+                                    let nothing_left = written.is_empty() || seen.contains(&format!("early:{thread}:{key}"));
+                                    (nothing_left && seen.insert(settled)).then(|| agent::reply::SILENT.to_owned())
+                                }
+                            };
+                            // The reply names the phone turn only when it answers the turn's delivery.
+                            if say.is_some() { crate::remote::relay_reply_begins(input.as_deref(), run.as_deref()); }
+                            if let Some(text) = &say { side.reply(text); }
+                            // night1110 phone-core: also when this run's reply went out under another input it took in, or
+                            // there was none: a phone turn whose words were among them is answered and ends (bug note
+                            // 2026-11-09T07-09-41).
+                            crate::remote::relay_reply_said(input.as_deref(), run.as_deref());
+                        }
+                        // Relay turns: a steered turn's working text that was never said; the relay hears so once, with
+                        // its next relayed input (`Running::deliver`; merged review B2), so it never takes it as heard
+                        // (bug note 2026-11-21T20-24-03).
+                        if let (Some(t), true) = (&turn, acting && mine && !account_failed) {
+                            if t.inputs > 1 {
+                                // Short narration ("Checking the log.") is no answer and is left out.
+                                for (p, x) in t.before_tools.iter().filter(|(_, x)| x.chars().count() >= UNSAID_MIN && !agent::reply::is_silent(x) && !em::harness_error_reply(x)) {
+                                    let mut seen = em.replied.lock().unwrap();
+                                    if seen.contains(&format!("reply:{thread}:{}:{x}", t.run)) || !seen.insert(format!("unsaid:{thread}:{p}")) { continue; }
+                                    drop(seen);
+                                    let note = unsaid_note(x);
+                                    em.set(|s| {
+                                        s.unsaid.retain(|(to, _)| to == &thread);
+                                        s.unsaid.push((thread.clone(), note.clone()));
+                                        let over = s.unsaid.len().saturating_sub(UNSAID_KEEP);
+                                        s.unsaid.drain(..over);
+                                    });
+                                    side.unsaid(&note);
+                                }
                             }
                         }
                         mirror(&em, &*t3, &*side).await;
@@ -1148,18 +2523,24 @@ impl Running {
                     Ok(Run::Failed(e)) => {
                         // night1114 relay: each input steered into one run follows that run; its failure is one
                         // failure, logged and reported once (10:50:43: three lines and three reports for run 713).
-                        let first = run.as_ref().is_none_or(|r| em.replied.lock().unwrap().insert(format!("failed:{thread}:{r}")));
+                        let first = turn_run.as_ref().is_none_or(|r| em.replied.lock().unwrap().insert(format!("failed:{thread}:{r}")));
                         if first { eprintln!("emergency: a relay run failed: {}", bounded(&e, 300)); }
-                        if let Some((cause, billing)) = cause_of(&e).filter(|_| current()) { account_failed = true; if first { let _ = em.tx.lock().unwrap().send(Msg::RelayFailed(cause, billing)); } }
+                        // ---- fix1203 net ---- the input stays open either way; the account fails only off the network.
+                        if let Some((cause, billing)) = cause_of(&e).filter(|_| current()) { account_failed = true; if first { em.relay_run_failed(cause, billing, &e); } }
                         break;
                     }
                     Ok(Run::Working | Run::Completed(_)) => break,
-                    Err(e) if agent::now_ms().saturating_sub(began) < FOLLOW_MS => { eprintln!("emergency: a relay run is unreadable, looking again: {e:#}"); tokio::time::sleep(wait / 10).await; }
+                    Err(e) if agent::now_ms().saturating_sub(began) < FOLLOW_MS => { eprintln!("emergency: a relay run is unreadable, looking again: {e:#}"); tokio::time::sleep(TURN_POLL * 5).await; }
                     Err(_) => break,
                 }
             }
-            if current() {
+            if current() && !claimed(&holds) {
                 if let Some(id) = input.as_ref().filter(|_| !account_failed) { em.open.lock().unwrap().retain(|r| &r.id != id); }
+                // ---- t3native ---- left open for the run Heimdall T3's harness engine starts in place (`moved_in_place`).
+                #[cfg(feature = "relay-only")]
+                if let Some(id) = input.as_ref().filter(|_| account_failed) { em.strand(id); let _ = em.tx.lock().unwrap().send(Msg::Stranded); }
+            }
+            if current() {
                 if em.runs.fetch_sub(1, Ordering::AcqRel) == 1 { side.working(false); let _ = em.tx.lock().unwrap().send(Msg::Idle); }
             }
         });
@@ -1232,6 +2613,8 @@ impl Running {
     }
     /// The user answered a card.
     async fn answer(&mut self, request_id: &str, label: &str) {
+        #[cfg(feature = "relay-only")]
+        if self.outage_answer(request_id, label) { return; }
         let s = self.em.state.lock().unwrap().clone();
         if let Some(open) = s.choice.clone().filter(|c| c.request_id == request_id) {
             if s.phase != Phase::Choosing { return; }
@@ -1243,6 +2626,9 @@ impl Running {
                     order.extend(open.order.iter().filter(|x| **x != r).map(Route::harness));
                     self.search(order).await;
                 }
+                // An outage card's own (`outage`), never on this one.
+                #[cfg(feature = "relay-only")]
+                Some(Pick::SignIn(_) | Pick::More | Pick::Recheck | Pick::Cancel | Pick::Force | Pick::Others) => {}
                 // The pipeline switches the agent to the local model (the menu's path); its start ends this.
                 Some(Pick::Local { .. }) => {
                     self.close_cards();
@@ -1277,6 +2663,55 @@ impl Running {
             if back { self.go_back().await } else { self.stay().await }
         }
     }
+    /// ---- t3native ---- A run Heimdall T3's harness engine started on the acting relay thread in place: the relay is
+    /// named by where it runs now, the inputs its failed run left open are this run's to answer (the newest is followed;
+    /// the others are answered by the same run and leave `open`, so nothing replays them later), and the run is followed
+    /// to its end like any relay run: working shown, its answer spoken and shown (integration review 21 Nov, F03).
+    /// Review r3 (neon S5): the inputs are claimed by run from `open` itself (those that went into `failed`), not only
+    /// from `stranded`, so a move seen before the failed run's follower ended still settles them; each claimed input is
+    /// retagged to this run, so that follower leaves it alone. A stranded input of another failed run waits for its own.
+    #[cfg(feature = "relay-only")]
+    fn moved_in_place(&mut self, thread: String, run: Option<String>, failed: Option<String>, instance: String, model: String) {
+        let s = self.em.state.lock().unwrap().clone();
+        if s.phase != Phase::Covering || s.thread.as_deref() != Some(thread.as_str()) { return; }
+        let name = t3::harness::name(&instance);
+        self.em.set(|s| {
+            s.harness = Some(format!("{name} ({model})"));
+            if let Some(r) = s.route.as_mut() { r.instance = instance.clone(); r.model = model.clone(); r.name = name.clone(); }
+        });
+        let stranded = std::mem::take(&mut *self.em.stranded.lock().unwrap());
+        let input = {
+            let mut open = self.em.open.lock().unwrap();
+            let mut tags = self.em.open_runs.lock().unwrap();
+            // Ours: an input that went into the failed run; a stranded one whose run is not known (or any stranded one
+            // when the engine names no failed run, as its rebind).
+            let ours = |id: &str| match (&failed, tags.get(id)) {
+                (Some(f), Some(Some(tag))) => tag == f,
+                (Some(_), _) => stranded.iter().any(|s| s == id),
+                (None, _) => stranded.iter().any(|s| s == id),
+            };
+            let claimed: Vec<String> = open.iter().filter(|r| ours(&r.id)).map(|r| r.id.clone()).collect();
+            let newest = claimed.last().cloned();
+            // Bug note 2026-11-29T07-16-27: the older ones are kept with the newest until its run has answered.
+            if let Some(n) = &newest {
+                let mut carried = self.em.carried.lock().unwrap();
+                let mut older: Vec<Relayed> = vec![];
+                for r in open.iter().filter(|r| claimed.contains(&r.id)) {
+                    older.extend(carried.remove(&r.id).unwrap_or_default());
+                    if &r.id != n { older.push(r.clone()); }
+                }
+                if !older.is_empty() { carried.insert(n.clone(), older); }
+            }
+            open.retain(|r| !claimed.contains(&r.id) || Some(&r.id) == newest.as_ref());
+            let still: Vec<String> = open.iter().map(|r| r.id.clone()).collect();
+            // A stranded input of another failed run stays stranded for its own continuation.
+            self.em.stranded.lock().unwrap().extend(stranded.iter().filter(|id| !claimed.contains(id) && still.contains(id)).cloned());
+            for id in &claimed { tags.insert(id.clone(), run.clone()); }
+            newest
+        };
+        eprintln!("emergency: the harness engine continued the relay in place on {name} ({model}); following its run");
+        self.follow(thread, run, input, false);
+    }
     /// The relay's own account failed (its quota, a rejected sign-in): it stops, what it had not finished waits for
     /// the next one, and the recovery card offers what can take over. The original is what the user had when this chain
     /// of failures began: the first account in it, relay mode's own when it was relay mode (bug note
@@ -1284,6 +2719,20 @@ impl Running {
     async fn relay_failed(&mut self, cause: Cause, billing: bool) {
         let s = self.em.state.lock().unwrap().clone();
         if s.phase != Phase::Covering { return; }
+        // ---- t3native ---- Heimdall T3's harness engine moves the relay thread in place through T3 (another account,
+        // then Codex or Grok; `crate::harness_t3n`): this path would launch a second thread over it. Kept for a
+        // Heimdall T3 whose engine is not running (no T3 client yet).
+        #[cfg(feature = "relay-only")]
+        if self.em.engine_owns() {
+            eprintln!("emergency: the relay's account fails ({}); the harness engine moves the thread in place", cause.sentence());
+            // night1126 crew-switchover (bug note 2026-11-24T08-09-51): now, not after the engine's next 30 s wait.
+            crate::harness_t3n::wake();
+            let _ = billing;
+            return;
+        }
+        // ---- t3native: journal ---- the relay's account failed and the relay moves to another thread (integrator wiring 4).
+        #[cfg(feature = "relay-only")]
+        heimdall_journal::hook::harness(s.thread.as_deref(), json!(s.harness), Value::Null, &format!("relay failover: {}", cause.sentence()));
         eprintln!("emergency: the relay's account fails: {}", cause.sentence());
         // A relay reused or restored without its route: found again by its harness ("Claude (claude-opus-5-5)").
         let route = match s.route.clone() {
@@ -1545,11 +2994,13 @@ impl Running {
     }
     async fn timer(&mut self) {
         let now = agent::now_ms();
+        #[cfg(feature = "relay-only")]
+        self.outage_timer();
         if self.grace_until.is_some_and(|t| t <= now) { self.revoke().await; }
         if self.em.phase() == Phase::Covering && !self.pending.is_empty() && self.retry_ms.is_none_or(|t| t <= now) {
             self.retry_ms = None;
             while let Some(r) = self.pending.pop_front() {
-                if let Err(r) = self.deliver(r).await { self.pending.push_front(r); self.retry_ms = Some(agent::now_ms() + 30_000); break; }
+                if let Err(r) = self.deliver(r).await { if !self.requeue(r) { break; } }
             }
         }
         if self.relaunch_ms.is_some_and(|t| t <= now) && self.em.phase() == Phase::NoCover {
@@ -1675,7 +3126,7 @@ impl Running {
     async fn issue_scoped(&mut self, thread: &str, allow: Allow, gate: Arc<agent::delivery::DeliveryGate>) {
         self.revoke().await;
         let token = em::new_token();
-        let own = Arc::new(Own { em: self.em.clone(), side: self.side.clone() });
+        let own = Arc::new(Own { em: self.em.clone(), t3: self.t3.clone(), side: self.side.clone() });
         let scope = Scope { token: token.clone(), allow, own };
         match McpServer::start_scoped(self.host.clone(), self.archive.clone(), gate, scope).await {
             Ok(server) => {
@@ -1717,33 +3168,131 @@ fn tool_digests() -> std::collections::BTreeMap<String, String> {
 /// tools by name, and how to load them again. None when nothing changed. A thread that learned none (state written
 /// before this field) is told every definition may be old.
 pub(crate) fn tools_note(learned: &std::collections::BTreeMap<String, String>, now: &std::collections::BTreeMap<String, String>) -> Option<String> {
-    let reload = "Any definition of them earlier in this conversation is out of date: load them again before you use them (in Claude Code, ToolSearch with select:";
-    // Bug note 2026-11-04T23-37-22: the relay reloaded `ask` with ToolSearch after the 4 Nov update and still had the
-    // definition Claude Code loaded on 3 Nov (no `grant`). The CLI reads the server's list as it is now.
-    let other = " Without ToolSearch, or when the definition you load still lacks a field a note, error or Heimdall's docs name (Claude Code can keep the one it loaded when this thread began), use his CLI: its `tools` lists the current definitions and `call <tool> '<json>'` runs one, checked by Heimdall's server itself.";
+    // MCP rebuild (20 Nov): every Heimdall tool is loaded up front (`_meta["anthropic/alwaysLoad"]`) and the session is
+    // told to list again on a change, so the note no longer sends the relay to ToolSearch (the 15 Nov spike); it names
+    // what changed and the CLI as the fallback when a field still seems missing.
+    let fresh = "Their current definitions were sent to you again with this update; use those, not any copy earlier in this conversation.";
+    // Bug note 2026-11-04T23-37-22: a harness can keep the definition it loaded when the thread began.
+    let other = " If a definition you have still lacks a field a note, error or Heimdall's docs name, use his CLI: its `tools` lists the current definitions and `call <tool> '<json>'` runs one, checked by Heimdall's server itself.";
     if learned.is_empty() {
-        return Some(format!("{TOOLS_NOTE} Its tools may have changed since you loaded them. {reload}mcp__heimdall__<name>, or a keyword search).{other}"));
+        return Some(format!("{TOOLS_NOTE} Its tools may have changed since you loaded them. {fresh}{other}"));
     }
     let changed: Vec<&str> = now.iter().filter(|(n, d)| learned.get(*n) != Some(*d)).map(|(n, _)| n.as_str()).collect();
     if changed.is_empty() { return None; }
-    let select = changed.iter().map(|n| format!("mcp__heimdall__{n}")).collect::<Vec<_>>().join(",");
-    Some(format!("{TOOLS_NOTE} These tools changed: {}. {reload}{select}).{other}", changed.join(", ")))
+    Some(format!("{TOOLS_NOTE} These tools changed: {}. {fresh}{other}", changed.join(", ")))
 }
 
+// ---- relay rules (merged review B3) ----
+/// The relay threads whose rules are remembered (the covering one, the ones it may go back to).
+const RULES_THREADS: usize = 16;
+/// The head of the rules update. It begins as the tools note does, so the mirror knows it as Heimdall's own.
+const RULES_NOTE: &str = "[Heimdall was updated] Your standing rules changed.";
+/// The prompt's sections that state what the relay's messages no longer repeat, and how a reply is said.
+const RULE_SECTIONS: &[&str] = &["Your replies", "Each message", "Messages that wake you", "Your reply", "Talking while you work"];
+/// The paragraph that says what a finished task's notice no longer says.
+const RULE_CLOSING: &str = "Only live work stays in T3";
+/// Those sections of `prompt`, as written. `None` when one is missing: the thread keeps the old envelope.
+fn changed_rules(prompt: &str) -> Option<String> {
+    let mut parts: Vec<&str> = vec![];
+    for name in RULE_SECTIONS {
+        let heading = format!("\n## {name}\n");
+        let start = prompt.find(&heading)? + 1;
+        let body = start + heading.len() - 1;
+        let end = prompt[body..].find("\n## ").map_or(prompt.len(), |n| body + n);
+        parts.push(prompt[start..end].trim_end());
+    }
+    let start = prompt.find(RULE_CLOSING)?;
+    let end = prompt[start..].find("\n\n").map_or(prompt.len(), |n| start + n);
+    parts.push(prompt[start..end].trim_end());
+    Some(parts.join("\n\n"))
+}
+/// Which rules this build's prompt states: a digest of those sections, so a change to one is sent once by itself.
+fn rules_version() -> &'static str {
+    static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    VERSION.get_or_init(|| {
+        use sha2::Digest;
+        let rules = changed_rules(agent::relay_prompt::TEMPLATE).unwrap_or_default();
+        sha2::Sha256::digest(rules.as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect()
+    })
+}
+/// The update a thread briefed by an older build reads once, from this build's filled `prompt`.
+fn rules_note(prompt: &str) -> Option<String> {
+    let rules = changed_rules(prompt)?;
+    Some(format!("{RULES_NOTE} What follows replaces those parts of the prompt this thread started with; everything else there stands. Later messages rely on it: a voice turn arrives as its transcript lines alone, and no message repeats these rules. There is nothing to answer about the update itself.\n\n{rules}\n\n[End of the update. This turn's message follows.]"))
+}
+// ---- end relay rules ----
+
+// ---- t3native ---- parity gaps 14 and 15 (21 Nov): Heimdall T3's relay is its agent for as long as Heimdall T3 runs
+// (no built-in agent to switch back to), so `emergency_status` and `emergency_end` say so. `emergency_end` stays: when
+// the relay's account fails, a cover thread on another account runs in emergency mode and hands back with it (the
+// failover tests); only the chosen relay itself has nothing to hand back to.
+/// `emergency_end`'s answer to Heimdall T3's own relay (relay mode), which has nothing to hand back to.
+const T3_NO_END: &str = "NOT_CHANGED: Heimdall has no built-in agent to hand back to: you are its agent for as long as it runs. Keep acting for the user.";
+/// The relay's own tools: `emergency_status` and `emergency_end`, worded for Heimdall T3 when `t3`.
+fn own_definitions(t3: bool) -> Vec<Value> {
+    let none = json!({"type":"object","properties":{},"additionalProperties":false});
+    let status = if t3 {
+        "Who you are acting as (Heimdall's agent, its relay thread) and since when, the client you connected with, and, while an account fails, when Heimdall checks it again.".to_owned()
+    } else {
+        "Who you are acting as and why (relay mode, or what failed and since when), the client you connected with, and when Heimdall checks his agent again.".to_owned()
+    };
+    let mut out = vec![json!({"name":"emergency_status","description":status,"inputSchema":none,
+        "annotations":{"title":"Relay status","readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}})];
+    let end = if t3 {
+        "Emergency mode only (you cover while the relay's account fails): hand back to Heimdall's relay with a summary of what you did. Heimdall checks that account first and says if it still fails.".to_owned()
+    } else {
+        "Emergency mode: hand back to Heimdall with a summary of what you did. He checks his agent first and says if it still fails.".to_owned()
+    };
+    out.push(json!({"name":"emergency_end","description":end,
+        "inputSchema":{"type":"object","properties":{"summary":{"type":"string","minLength":1,"maxLength":4000}},"required":["summary"],"additionalProperties":false},
+        "annotations":{"title":"End the relay","readOnlyHint":false,"destructiveHint":true,"idempotentHint":true,"openWorldHint":false}}));
+    out
+}
+/// `emergency_status` in relay mode (the chosen relay): the relay-only app words it without a built-in agent.
+fn chosen_status(t3: bool, since: &str, user: &str, harness: &str, thread: &str, client: &str) -> String {
+    if t3 {
+        format!("Relay since {since}: you are Heimdall's agent, {harness} in T3 thread {thread}. Heimdall has no built-in agent; you act for {user} for as long as it runs.{client}")
+    } else {
+        format!("Relay mode since {since}: {user} chose to run Heimdall's agent as you, {harness} in T3 thread {thread}. It lasts until he switches back.{client}")
+    }
+}
+#[cfg(test)]
+mod t3_own_tools_tests {
+    use super::*;
+    #[test]
+    fn heimdall_t3s_relay_tools_never_speak_of_a_built_in_agent() {
+        let names = |t3| own_definitions(t3).iter().map(|d| d["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        assert_eq!(names(false), ["emergency_status", "emergency_end"]);
+        assert_eq!(names(true), ["emergency_status", "emergency_end"], "a cover thread hands back with emergency_end");
+        let defs = own_definitions(true);
+        let (status, end) = (defs[0]["description"].as_str().unwrap(), defs[1]["description"].as_str().unwrap());
+        let line = chosen_status(true, "09:12", "User", "claudeAgent", "th-1", "");
+        for text in [status, end, line.as_str(), T3_NO_END] {
+            assert!(!text.contains("switches back") && !text.contains("checks his agent"), "{text}");
+        }
+        assert!(line.contains("no built-in agent") && line.contains("th-1"), "{line}");
+        assert!(T3_NO_END.contains("no built-in agent"));
+        assert!(chosen_status(false, "09:12", "User", "claudeAgent", "th-1", "").contains("until he switches back"), "the personal edition's line is unchanged");
+    }
+}
+// ---- end t3native ----
+
 /// The relay agent's own tools and the record of everything it does.
-struct Own { em: Arc<Emergency>, side: Arc<dyn Side> }
+struct Own { em: Arc<Emergency>, t3: Arc<dyn CoverT3>, side: Arc<dyn Side> }
 #[async_trait]
 impl ScopedTools for Own {
     fn definitions(&self) -> Vec<Value> {
-        let none = json!({"type":"object","properties":{},"additionalProperties":false});
-        vec![
-            json!({"name":"emergency_status","description":"Who you are acting as and why (relay mode, or what failed and since when), and when Heimdall checks his agent again.","inputSchema":none}),
-            json!({"name":"emergency_end","description":"Emergency mode: hand back to Heimdall with a summary of what you did. He checks his agent first and says if it still fails.",
-                "inputSchema":{"type":"object","properties":{"summary":{"type":"string","minLength":1,"maxLength":4000}},"required":["summary"],"additionalProperties":false}}),
-        ]
+        own_definitions(crate::edition::RELAY_ONLY)
     }
     async fn call(&self, name: &str, args: &Value, _: &agent::delivery::DeliveryPermit) -> Option<Result<String>> {
         self.em.last_call_ms.store(agent::now_ms(), Ordering::Release);
+        // Asked before the host plays the line (`ScopedTools::call` comes first).
+        if matches!(name, "speak" | "ask") {
+            let line = args["text"].as_str().or_else(|| args["question"].as_str()).unwrap_or("");
+            if tokio::time::timeout(EARLY_WAIT, answers_before_speech(&self.em, &*self.t3, &*self.side, line)).await.is_err() {
+                eprintln!("emergency: the relay's earlier answer not read in time; its line goes first");
+            }
+        }
         match name {
             "emergency_status" => {
                 let s = self.em.state.lock().unwrap().clone();
@@ -1753,8 +3302,10 @@ impl ScopedTools for Own {
                     (_, _, Some((t, h))) => (t.clone(), h.clone()),
                     _ => ("?".into(), "?".into()),
                 };
+                // MCP rebuild (20 Nov): which client (harness) the thread connected with, as its proxy recorded it.
+                let client = heimdall_emergency::mcp::client_line(&self.em.data).map(|l| format!(" {l}")).unwrap_or_default();
                 if s.reason == Reason::Chosen {
-                    return Some(Ok(format!("Relay mode since {}: {} chose to run Heimdall's agent as you, {harness} in T3 thread {thread}. It lasts until he switches back.", em::clock(s.since_ms), agent::identity::user())));
+                    return Some(Ok(chosen_status(crate::edition::RELAY_ONLY, &em::clock(s.since_ms), &agent::identity::user(), &harness, &thread, &client)));
                 }
                 let parsed = Cause::from_json(s.cause.as_ref().unwrap_or(&Value::Null));
                 let cause = parsed.as_ref().map_or_else(|| "unknown".into(), |c| c.sentence());
@@ -1764,7 +3315,9 @@ impl ScopedTools for Own {
                     Some(Cause::Quota { reset_ms: None, .. }) => " The quota's reset time is unknown; the next check is not the reset.".into(),
                     _ => String::new(),
                 };
-                Some(Ok(format!("Emergency mode since {}: {cause} You cover as {harness} in T3 thread {thread}.{reset} Heimdall checks his agent again at {}.",
+                // ---- t3native ---- Heimdall T3 has no built-in agent: what it checks again is the relay's account.
+                let again = if crate::edition::RELAY_ONLY { "Heimdall checks the relay's account again at" } else { "Heimdall checks his agent again at" };
+                Some(Ok(format!("Emergency mode since {}: {cause} You cover as {harness} in T3 thread {thread}.{reset} {again} {}.{client}",
                     em::clock(s.since_ms), em::clock(s.next_probe_ms))))
             }
             "emergency_end" => {
@@ -1781,6 +3334,9 @@ impl ScopedTools for Own {
     fn tool_log(&self) -> Option<std::path::PathBuf> { Some(agent::tool_log::path(&self.em.data)) }
     fn record(&self, name: &str, args: &Value, result: &std::result::Result<String, String>) {
         self.em.last_call_ms.store(agent::now_ms(), Ordering::Release);
+        // ---- night1130 relay-switch ---- a check-in after a switch is seen at once (bug note 2026-11-30T07-24-00 item 4).
+        #[cfg(feature = "relay-only")]
+        crate::harness_t3n::tool_answered();
         if matches!(name, "emergency_status" | "emergency_end") { return; }
         self.side.tool_call(name, args, result);
         let what = describe(name, args);
@@ -1842,10 +3398,11 @@ fn mirror_text(item: &Item, cli: &str) -> Option<String> {
     let bin = cli.split_whitespace().next().unwrap_or("heimdall-emergency").rsplit('/').next().unwrap_or("heimdall-emergency");
     let line = |s: &str| { let first = s.lines().next().unwrap_or("").trim_start_matches("$ "); bounded(first, 160) };
     match item.kind.as_str() {
-        "user_message" if text.starts_with("[For Heimdall,") || text.starts_with(TOOLS_NOTE) || text.starts_with(em::PROMPT_START) || text.starts_with(em::OPENING) || text.starts_with(em::OPENING_RELAY) => None,
+        "user_message" if text.starts_with("[For Heimdall,") || agent::relay_envelope::voice_turn(text) || text.starts_with(TOOLS_NOTE) || text.starts_with(em::PROMPT_START) || text.starts_with(em::OPENING) || text.starts_with(em::OPENING_RELAY) => None,
         "user_message" => Some(format!("[Heimdall to the relay agent] {text}")),
-        "assistant_message" if text.is_empty() => None,
-        "assistant_message" => Some(format!("[Relay agent] {text}")),
+        // A silent reply (NO_REPLY) said nothing: it never enters the record as words (bug note 2026-11-21T20-24-03).
+        "assistant_message" if text.is_empty() || agent::reply::is_silent(text) => None,
+        "assistant_message" => Some(format!("[Relay agent] {}", agent::reply::answer(text))),
         // T3's own bookkeeping, not the agent's actions (live smoke 27 Oct: "Preparing workspace", "checkpoint []").
         "reasoning" | "checkpoint" => None,
         "command_execution" if text.starts_with("$ Preparing workspace") => None,
@@ -1854,7 +3411,7 @@ fn mirror_text(item: &Item, cli: &str) -> Option<String> {
             let v: Value = serde_json::from_str(text).unwrap_or(Value::Null);
             let name = v["toolName"].as_str().unwrap_or("a tool");
             // Heimdall's own tools, through his MCP server or the CLI: recorded live as they ran.
-            if name.contains(bin) || name.starts_with("mcp__heimdall__") { return None; }
+            if name.contains(bin) || heimdall_emergency::mcp::strip_prefix(name).is_some() { return None; }
             Some(format!("[Relay agent used {name}] → {}", item.status))
         }
         "command_execution" if text.contains(bin) => None,
@@ -1889,12 +3446,257 @@ fn describe(name: &str, a: &Value) -> String {
         _ => format!("{name} {}", bounded(&a.to_string(), 300)),
     }
 }
+/// ---- fix1203 ux ---- (bug note 2026-12-03T18-42-24-2) The kind of one message that carries several held inputs
+/// (the same as the network's, `network::HELD_KIND`: the user's own input, which wakes even while quiet).
+const HELD: &str = "held";
+/// Held inputs as one message, oldest first, each with its time and whether it came while the relay was down: a
+/// "Heimdall restarted" notice only when it is the newest of them (a later one says all an earlier one did), a Stop
+/// on its own after it. One input stays as it is. Its id is the newest input's, so a phone turn's answer is found.
+pub(crate) fn fold_held(items: Vec<Relayed>, arrived: &std::collections::HashMap<String, u64>, down: &HashSet<String>) -> Vec<Relayed> {
+    const RESTARTED: &str = "[Heimdall notice: t3-restarted:";
+    let newest_restart = items.iter().rposition(|r| r.text.starts_with(RESTARTED));
+    let items = items.into_iter().enumerate().filter(|(i, r)| !r.text.starts_with(RESTARTED) || Some(*i) == newest_restart).map(|(_, r)| r);
+    let (stops, rest): (Vec<Relayed>, Vec<Relayed>) = items.partition(|r| r.kind == "stop");
+    if rest.len() < 2 { return rest.into_iter().chain(stops).collect(); }
+    let at = |t: u64| agent::limits::when(t, t);
+    let mut text = format!("[Heimdall] {} inputs were kept for you while you could not take them, oldest first. Answer them together, once:", rest.len());
+    for r in &rest {
+        let when = arrived.get(&r.id).map(|t| format!(" at {}", at(*t))).unwrap_or_default();
+        let mark = if down.contains(&r.id) { ", while you were down; nobody has answered it yet" } else { "" };
+        let mut line = agent::relay_envelope::text(&format!("[{}{when}{mark}]", label(&r.kind)), &r.kind, &r.text);
+        // A voice turn is its transcript lines alone (`relay_envelope::text`): the mark goes in front of them.
+        if !mark.is_empty() && !line.contains(&mark[2..]) { line = format!("[{}] {line}", &mark[2..]); }
+        text.push_str(&format!("\n\n{line}"));
+    }
+    let kind = if rest.iter().any(|r| from_user(&r.kind)) { HELD } else { "event" };
+    let folded = Relayed { id: rest.last().map(|r| r.id.clone()).unwrap_or_default(), kind: kind.into(), text, images: rest.iter().flat_map(|r| r.images.iter().cloned()).collect() };
+    std::iter::once(folded).chain(stops).collect()
+}
+/// ---- fix1203 review (opus #4, neon #5) ---- The parked lines (`Running::force_steer`), until each leaves T3's queue
+/// or its `FORCE_MS` ends. A line is promoted only while its target runs; T3 may still park the promotion (no provider
+/// turn yet) and deliver it itself once the turn runs (`deliverDeferredSteers`), so a promotion counts only once the
+/// line is no longer listed. ---- fix1203 review 2 (#3) ---- Promoted once per line: T3 0.1.13's
+/// `dispatchQueuedMessagePromoteToSteer` cancels the queued run and steers it in one command, and nothing shows that
+/// two such commands for one line cannot both pass while it is still queued; a parked promotion is T3's to deliver,
+/// and the queue list does not show whether one is pending. A failed read is tried again.
+async fn force_lines(port: Arc<dyn CoverT3>, mut rx: mpsc::UnboundedReceiver<Force>) {
+    let mut lines: Vec<Force> = vec![];
+    loop {
+        if lines.is_empty() {
+            match rx.recv().await { Some(f) => lines.push(f), None => return }
+        }
+        while let Ok(f) = rx.try_recv() { lines.push(f); }
+        // Threads with an earlier line still waiting: their later lines wait too.
+        let mut waiting: HashSet<String> = HashSet::new();
+        let mut kept = vec![];
+        for mut f in std::mem::take(&mut lines) {
+            let now = agent::now_ms();
+            if now >= f.until_ms {
+                eprintln!("emergency: a message T3 queued ({}) could not be steered in within {} s; it stays the next turn ({})", f.run, FORCE_MS / 1000, bounded(&f.last, 200));
+                continue;
+            }
+            if waiting.contains(&f.thread) { kept.push(f); continue; }
+            match port.parked(&f.thread, &f.run).await {
+                Ok(Parked::No) => {
+                    if f.promoted_ms.is_some() { eprintln!("emergency: a message T3 queued went into the running turn as a steer ({})", f.run); }
+                    continue;
+                }
+                Ok(Parked::Behind { target, running: true }) => {
+                    if f.promoted_ms.is_none() {
+                        match port.promote(&f.thread, &f.run, &target).await {
+                            Ok(()) => { f.promoted_ms = Some(now); f.last = format!("promoted into {target}, still listed (T3 delivers it when the turn runs)"); }
+                            Err(e) => f.last = format!("{e:#}"),
+                        }
+                    }
+                }
+                Ok(Parked::Behind { target, running: false }) => f.last = format!("{target} is not running yet"),
+                Ok(Parked::Idle) => f.last = "no run is active".into(),
+                Err(e) => f.last = format!("{e:#}"),
+            }
+            waiting.insert(f.thread.clone());
+            kept.push(f);
+        }
+        lines = kept;
+        if !lines.is_empty() { tokio::time::sleep(Duration::from_millis(FORCE_POLL_MS)).await; }
+    }
+}
 fn label(kind: &str) -> String {
     let user = agent::identity::user();
     match kind { "stop" => format!("{user} pressed Stop"), "wake" => format!("{user} said"), "typed" => format!("{user} typed"), "answer" => format!("{user} clicked"),
-        "question" => "a T3 thread asks".into(), "result" => "a task finished".into(), "scheduled" => "a scheduled wake".into(), _ => "a notice".into() }
+        "question" => "a T3 thread asks".into(), "result" => "a task finished".into(), "scheduled" => "a scheduled wake".into(),
+        // ---- night1201 network ---- everything kept while the internet was down, in one message.
+        // ---- fix1203 ux ---- the network's held message and `fold_held`'s alike.
+        "held" => "what was kept for you".into(),
+        _ => "a notice".into() }
 }
 use em::bounded;
+/// Whether held input that failed `failures` times goes behind the `waiting` others: once, after `SEND_ROTATE_AFTER`.
+pub(crate) fn goes_behind(failures: u32, waiting: usize, already: bool) -> bool {
+    failures >= SEND_ROTATE_AFTER && waiting > 0 && !already
+}
+/// The user's own input (his words, typing, a card answer, Stop), as against notices, results and wakes.
+// night1201 network: "held" carries his words kept while the internet was down; never dropped to make room.
+fn from_user(kind: &str) -> bool { matches!(kind, "stop" | "wake" | "typed" | "answer" | "held") }
+/// T3 answered the call and turned it down (a JSON-RPC error, a failed or unknown tool). T3 unreachable, a transport
+/// failure, a timeout or a missing pairing is an outage: never counted against the input, which waits in order however
+/// long it lasts (review 24 Nov: a plain outage gave held input up after an hour and reordered it after five minutes).
+pub(crate) fn t3_rejected(error: &str) -> bool {
+    ["T3_RPC_ERROR", "T3_TOOL_FAILED", "T3_TOOL_UNKNOWN"].iter().any(|code| error.contains(code))
+}
+/// Each held input's failed sends that count (`t3_rejected`), and the inputs already moved behind the others once.
+#[derive(Default)]
+pub(crate) struct SendLedger {
+    failures: std::collections::HashMap<String, u32>,
+    rotated: HashSet<String>,
+}
+impl SendLedger {
+    /// `id` went in or left the queue.
+    pub(crate) fn forget(&mut self, id: &str) {
+        self.failures.remove(id);
+        self.rotated.remove(id);
+    }
+    pub(crate) fn failures(&self, id: &str) -> u32 { self.failures.get(id).copied().unwrap_or(0) }
+    /// A send of `id` failed with `error`. `Some(why)`: it leaves the queue now, refused outright (`refused`) or turned
+    /// down by T3 `SEND_GIVE_UP_AFTER` times. An outage is not counted and never gives anything up.
+    pub(crate) fn failed(&mut self, id: &str, error: &str) -> Option<String> {
+        if refused(error) { return Some(format!("T3 refused it: {error}")); }
+        if !t3_rejected(error) { return None; }
+        let n = self.failures.entry(id.to_owned()).or_insert(0);
+        *n += 1;
+        (*n >= SEND_GIVE_UP_AFTER).then(|| format!("T3 turned it down {n} times; last: {error}"))
+    }
+}
+/// Held input that did not go in, back in `pending`: first, unless T3 turned it down `SEND_ROTATE_AFTER` times while
+/// other input waits; then it goes behind that input, once, so one stuck item never holds the rest. The user's own input
+/// never goes behind his later input, so his words always arrive in the order he gave them. True when it went behind
+/// other input, which is tried next without waiting. Each input goes behind at most once per pass unless it is a
+/// notice held while Heimdall T3 stays quiet, and that only while input that wakes it waits: a pass always ends.
+pub(crate) fn requeue_into(pending: &mut VecDeque<Relayed>, r: Relayed, sends: &mut SendLedger) -> bool {
+    // ---- t3native ---- a notice waiting while Heimdall T3 stays quiet never holds the user's own input behind it (F07).
+    let quiet_wait = !crate::listener_guard::wakes_now(&r.kind) && pending.iter().any(|p| crate::listener_guard::wakes_now(&p.kind));
+    let passable = if from_user(&r.kind) && pending.iter().any(|p| from_user(&p.kind)) { 0 } else { pending.len() };
+    if quiet_wait {
+        pending.push_back(r);
+        true
+    } else if goes_behind(sends.failures(&r.id), passable, sends.rotated.contains(&r.id)) {
+        sends.rotated.insert(r.id.clone());
+        eprintln!("emergency: held input {} keeps being turned down; the {} after it go first", r.id, pending.len());
+        pending.push_back(r);
+        true
+    } else {
+        pending.push_front(r);
+        false
+    }
+}
+/// The id suffix of the notice that tells the relay an input could not be delivered (`Running::give_up`).
+const UNDELIVERED: &str = "-undelivered";
+/// A message's length as T3 measures it (a JavaScript string: UTF-16 units).
+pub(crate) fn units(s: &str) -> usize { s.encode_utf16().count() }
+/// T3 refused the message itself (invalid parameters, such as a message over its length limit): sending the same
+/// message again cannot work. Any other JSON-RPC error (`T3_RPC_ERROR` alone: a busy or restarting server, an internal
+/// error) may pass and is retried like any failure; "T3 is not answering" and timeouts are not refusals either.
+pub(crate) fn refused(error: &str) -> bool {
+    error.contains("Invalid parameters") || error.contains("Invalid params") || error.contains("length of at most")
+}
+/// What an input was about, for the notice that it could not be delivered: its newest lines (the user's request is last),
+/// at most 300 characters, never a data URI.
+pub(crate) fn about_of(text: &str) -> String {
+    let text = without_data_uris(text);
+    let mut picked: Vec<&str> = vec![];
+    let mut len = 0;
+    for line in text.lines().rev().map(str::trim).filter(|l| !l.is_empty() && *l != "]") {
+        if len > 0 && len + line.chars().count() > 300 { break; }
+        len += line.chars().count();
+        picked.push(line);
+    }
+    picked.reverse();
+    // Over the bound, the end is kept: that is where the request is.
+    let joined = picked.join(" / ");
+    let chars: Vec<char> = joined.chars().collect();
+    if chars.len() <= 300 { joined } else { format!("…{}", chars[chars.len() - 300..].iter().collect::<String>()) }
+}
+/// Every inline `data:<type>;base64,<payload>` longer than a short token, replaced by a short stand-in (P0 23 Nov
+/// 23:19: a 92 KB base64 image rode inside a relay message). The file it came from is named elsewhere in the message.
+pub(crate) fn without_data_uris(text: &str) -> String {
+    const KEEP: usize = 256;
+    let mut out = String::with_capacity(text.len().min(1 << 20));
+    let mut rest = text;
+    while let Some(at) = rest.find("data:") {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        let end = tail.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | '>' | ']')).unwrap_or(tail.len());
+        let uri = &tail[..end];
+        match uri.split_once(";base64,").filter(|_| uri.len() > KEEP) {
+            Some((kind, _)) => out.push_str(&format!("[inline {} data, {} bytes, left out]", &kind[5..].chars().take(60).collect::<String>(), uri.len())),
+            None => out.push_str(uri),
+        }
+        // `end` is at least 5: "data:" holds none of the characters that end a URI.
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
+/// The relay message: `prefix` (the rules and tools notes), `body` (the input) and `suffix` (image paths) within
+/// `RELAY_MESSAGE_MAX`. The input keeps at least `RELAY_BODY_KEEP` (all of it when shorter); notes too long for what
+/// is left are cut at their end, with a marker; then the input is fitted to the rest (`fit_message`).
+pub(crate) fn fit_relay(prefix: &str, body: &str, suffix: &str) -> String {
+    let max = RELAY_MESSAGE_MAX.saturating_sub(units(suffix));
+    let keep = units(body).min(RELAY_BODY_KEEP).min(max);
+    let prefix = if units(prefix) + keep <= max { prefix.to_owned() } else {
+        let marker = "\n[… the rest of this note was cut so the message fits T3's limit …]\n\n";
+        let room = (max - keep).saturating_sub(units(marker));
+        let mut cut = String::new();
+        let mut taken = 0;
+        for c in prefix.chars() {
+            if taken + c.len_utf16() > room { break; }
+            taken += c.len_utf16();
+            cut.push(c);
+        }
+        eprintln!("emergency: the notes before an input ({} characters) were cut to fit T3's limit", units(prefix));
+        format!("{cut}{marker}")
+    };
+    let body = fit_message(body, max.saturating_sub(units(&prefix)));
+    format!("{prefix}{body}{suffix}")
+}
+/// `text` within `max` UTF-16 units (T3's measure). Over it, the oldest part is cut: the first lines (headers, notes,
+/// up to `RELAY_HEAD_KEEP`) stay, then a marker, then as many of the newest lines as fit, so the user's latest words and
+/// his request (always last) are kept whole. One line too long to fit keeps its end.
+pub(crate) fn fit_message(text: &str, max: usize) -> String {
+    let total = units(text);
+    if total <= max { return text.to_owned(); }
+    let marker = |n: usize| format!("[… {n} characters of older context cut here so the message fits T3's limit …]\n");
+    let reserve = units(&marker(total)) + 2;
+    let room = max.saturating_sub(reserve);
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    // The newest lines first, as many as fit in what the head leaves.
+    let head_room = RELAY_HEAD_KEEP.min(room / 4);
+    let mut head = String::new();
+    let mut first = 0;
+    for line in &lines {
+        if units(&head) + units(line) > head_room { break; }
+        head.push_str(line);
+        first += 1;
+    }
+    let mut tail_units = 0;
+    let mut start = lines.len();
+    while start > first && tail_units + units(lines[start - 1]) <= room - units(&head) {
+        start -= 1;
+        tail_units += units(lines[start]);
+    }
+    let mut tail: String = lines[start..].concat();
+    if start == lines.len() {
+        // The newest line alone is too long: its end is kept (where an utterance's request is).
+        let keep = room - units(&head);
+        let chars: Vec<char> = lines[lines.len() - 1].chars().collect();
+        let mut taken = 0;
+        let mut from = chars.len();
+        while from > 0 && taken + chars[from - 1].len_utf16() <= keep { from -= 1; taken += chars[from].len_utf16(); }
+        tail = chars[from..].iter().collect();
+    }
+    let cut = total - units(&head) - units(&tail);
+    let head = if head.is_empty() || head.ends_with('\n') { head } else { format!("{head}\n") };
+    format!("{head}{}{tail}", marker(cut))
+}
 fn safe(id: &str) -> String { id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).take(80).collect() }
 fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -1931,7 +3733,28 @@ const QUOTA_WAIT: Duration = Duration::from_secs(20);
 const QUOTA_AGE: Duration = Duration::from_secs(60);
 /// What the relay thread is told when relay mode ends or moves (`{user}`: `relay_worded` names the user).
 pub(crate) const SWITCHED_BACK: &str = "{user} switched Heimdall back to his built-in agent. Stop acting for him now; his tools stop working for you.";
+/// ---- t3native ---- The note into a relay thread moved in place by the user's pick: its next turns run on `name (model)`;
+/// `bind` is the binding's words for a harness without thread ids (empty on Claude).
+#[cfg(feature = "relay-only")]
+pub(crate) fn moved_here(name: &str, model: &str, bind: &str) -> String {
+    format!("[Heimdall] {{user}} moved this thread to {name} ({model}); it stays his agent and keeps its whole conversation.{bind} Then call Heimdall's islands_list tool once: a read-only check that Heimdall's tools answer you, and carry on.")
+}
+// ---- night1130 relay-switch (bug note 2026-11-30T07-36-39) ----
+/// The handover a new relay thread gets after a move between apps:, "give them some information as
+/// how it was and some old transcript and stuff like that — current state and previous harness and then current
+/// state". `tasks`: the T3 work Heimdall follows, in lines.
+#[cfg(feature = "relay-only")]
+pub(crate) fn handover_note(from: Option<&Route>, old: Option<&str>, why: &str, tasks: &str) -> String {
+    let user = agent::identity::user_start();
+    let from = from.map_or_else(|| "another app".to_owned(), |r| r.label());
+    let old = old.map_or_else(String::new, |t| format!(" in T3 thread {t}, which holds the earlier conversation (t3_thread_read; read it only when you need something older than your context)"));
+    let tasks = if tasks.trim().is_empty() { "nothing Heimdall follows".to_owned() } else { bounded(tasks.trim(), 1_500) };
+    format!("## Handover\n\nUntil now you ran on {from}{old}. Heimdall moved you to this new thread because {why}; a new thread, so this app starts a fresh session. Running now: {tasks}. {user}'s recent words are in the conversation above; what he said while the agent was down follows as messages, each marked with its time.\n\nYour first step, before any other tool, command or diagnosis: call Heimdall's islands_list tool once (as an MCP tool; through Heimdall's CLI only if you have no MCP tools). That check-in tells Heimdall you took over.")
+}
+// ---- end night1130 relay-switch ----
 pub(crate) const SWITCHED_MODEL: &str = "{user} switched the relay to another model. Stop acting for him now; his tools stop working for you.";
+/// Bug note 2026-11-14T17-22-39: the old thread's last message when T3 ran it on another model than configured.
+pub(crate) const DOWNGRADED: &str = "Your provider ran this thread on another model than the configured one, so Heimdall continues in a new thread. Stop acting for {user} now; his tools stop working for you.";
 pub(crate) const WENT_BACK: &str = "{user} went back to his original account. Stop acting for him now; his tools stop working for you.";
 pub(crate) const WRAP_UP: &str = "Heimdall's agent answers again. Wrap up: stop acting for him and don't speak to {user} again. His tools stop working for you now.";
 
@@ -1944,6 +3767,10 @@ pub struct T3Cover(pub Arc<t3::Client>);
 #[async_trait]
 impl CoverT3 for T3Cover {
     async fn catalog(&self) -> Result<Value> { self.0.call("orchestrator_capabilities", json!({})).await }
+    #[cfg(feature = "relay-only")]
+    async fn configure(&self, thread: &str, h: &Harness) -> Result<()> {
+        self.0.call("t3_thread_configure", json!({"threadId":thread,"modelSelection":{"instanceId":h.instance,"model":h.model}})).await.map(|_| ())
+    }
     /// The background jobs' reader (`agent::accounts`, `background_fallback::quota_board`): a reading at most a minute
     /// old, refreshed and waited for up to `QUOTA_WAIT`; none (a failed read, the public edition): unknown.
     async fn quotas(&self) -> Quotas {
@@ -1951,33 +3778,29 @@ impl CoverT3 for T3Cover {
         tokio::task::spawn_blocking(move || board.fresh(QUOTA_AGE, QUOTA_WAIT)).await.ok().flatten()
             .map(|a| routing::quotas_from(&a)).unwrap_or_default()
     }
-    async fn launch(&self, title: &str, message: &str, h: &Harness) -> Result<(String, Option<String>)> {
-        let message = &relay_worded(message, &agent::identity::current());
+    async fn launch(&self, title: &str, message: &str, h: &Harness) -> Result<(String, Option<String>)> { self.launch_in(title, message, h, "full-access").await }
+    #[cfg(feature = "relay-only")]
+    async fn launch_check(&self, title: &str, message: &str, h: &Harness, mode: &str) -> Result<(String, Option<String>)> { self.launch_in(title, message, h, mode).await }
+    #[cfg(feature = "relay-only")]
+    async fn check_threads(&self, title: &str) -> Result<Vec<(String, String)>> {
         let project = self.vault_project().await?;
-        let args = json!({"projectId":project,"title":title,"message":message,"modelSelection":{"instanceId":h.instance,"model":h.model},"runtimeMode":"full-access","workspaceStrategy":{"type":"root"}});
-        let r = self.0.call_deadline("t3_thread_launch", args, Duration::from_secs(60)).await?;
-        Ok((r["threadId"].as_str().context("T3 launch lacks a thread id")?.into(), r["runId"].as_str().map(str::to_owned)))
+        let page = self.0.call("t3_thread_list", json!({"projectId":project,"titleContains":title,"limit":50})).await?;
+        Ok(page["threads"].as_array().into_iter().flatten()
+            .filter(|t| t["archived"] != true && t["archivedAt"].as_str().is_none_or(str::is_empty))
+            .filter_map(|t| Some((t["threadId"].as_str()?.to_owned(), t["title"].as_str().filter(|x| x.starts_with(title))?.to_owned()))).collect())
     }
-    async fn send(&self, thread: &str, message: &str) -> Result<Option<String>> {
-        let message = &relay_worded(message, &agent::identity::current());
-        let send = |mode: &str| self.0.call("t3_thread_send", json!({"threadId":thread,"message":message,"mode":mode,"clientRequestId":uuid::Uuid::new_v4().to_string()}));
-        let r = match send("auto").await {
-            // Live smoke 27 Oct: right after the user's Stop interrupted it, a run "is stopping and cannot be steered"; the
-            // message goes in as the next turn instead of waiting 30 s for a retry.
-            Err(e) if format!("{e:#}").contains("cannot be steered") => send("queue").await?,
-            r => r?,
-        };
-        Ok(r["runId"].as_str().map(str::to_owned))
-    }
+    async fn send(&self, thread: &str, message: &str) -> Result<Option<String>> { Ok(self.send_tracked(thread, message, false).await?.run) }
     async fn outcome(&self, thread: &str, run: Option<&str>, wait: Duration) -> Result<Run> {
         let run = match run {
             Some(r) => r.to_owned(),
             None => self.0.call("t3_thread_read", json!({"threadId":thread,"limit":1})).await?["thread"]["latestRunId"].as_str().context("no run yet")?.to_owned(),
         };
         let r = self.0.call_deadline("t3_thread_wait", json!({"threadId":thread,"runId":run,"timeoutMs":wait.as_millis() as u64}), wait + Duration::from_secs(15)).await?;
+        t3::journal_triggers::fire("t3_thread_wait", &json!({"threadId": thread}), &r); // t3native: a finished run
         if r["timedOut"] == true { return Ok(Run::Working); }
         let status = r["status"].as_str().unwrap_or("");
-        let reply = self.latest_reply(thread).await.ok().flatten();
+        // Only a completed run has a reply, and it is that run's own (merged review S1).
+        let reply = if status == "completed" { self.reply_of(thread, &run).await.ok().flatten() } else { None };
         Ok(match status {
             "completed" => match &reply {
                 // Claude Code ends a turn it could not run with the provider's error as its reply.
@@ -1989,6 +3812,40 @@ impl CoverT3 for T3Cover {
             other => ended(other, None),
         })
     }
+    // ---- relay turns (bug notes 2026-11-21T19-15-58, 2026-11-21T20-24-03) ----
+    async fn send_tracked(&self, thread: &str, message: &str, queued: bool) -> Result<Sent> {
+        let message = &relay_worded(message, &agent::identity::current());
+        let send = |mode: &str| self.0.call("t3_thread_send", json!({"threadId":thread,"message":message,"mode":mode,"clientRequestId":uuid::Uuid::new_v4().to_string()}));
+        let mut fell_back = queued;
+        let r = if queued { send("queue").await } else {
+            match send("auto").await {
+                // Live smoke 27 Oct: right after the user's Stop interrupted it, a run "is stopping and cannot be steered";
+                // the message goes in as the next turn instead of waiting 30 s for a retry.
+                Err(e) if format!("{e:#}").contains("cannot be steered") => { fell_back = true; send("queue").await }
+                r => r,
+            }
+        }.inspect_err(|e| t3::journal_triggers::refused("t3_thread_send", &format!("{e:#}")))?;
+        t3::journal_triggers::fire("t3_thread_send", &json!({"threadId": thread}), &r); // t3native: capture reads it
+        Ok(Sent { run: r["runId"].as_str().map(str::to_owned), message: r["messageId"].as_str().map(str::to_owned), queued: fell_back })
+    }
+    async fn turn(&self, thread: &str, message: &str) -> Result<Option<Turn>> { self.turn_at(thread, At::Message(message)).await }
+    async fn run_turn(&self, thread: &str, run: Option<&str>) -> Result<Option<Turn>> {
+        let run = match run {
+            Some(r) => r.to_owned(),
+            None => self.0.call("t3_thread_read", json!({"threadId":thread,"limit":1})).await?["thread"]["latestRunId"].as_str().context("no run yet")?.to_owned(),
+        };
+        self.turn_at(thread, At::Run(&run)).await
+    }
+    async fn running(&self, thread: &str, run: &str) -> bool {
+        // Unreadable is "not running": the timeline is read then, which retries.
+        let Ok(head) = self.0.call("t3_thread_read", json!({"threadId":thread,"limit":1,"maxCharsPerItem":1,"runLimit":TURN_RUNS})).await else { return false };
+        head["recentRuns"].as_array().is_some_and(|runs| runs.iter().any(|r| r["runId"] == run && r["status"] == "running"))
+    }
+    // ---- end relay turns ----
+    async fn served(&self, thread: &str, run: &str) -> Option<(String, String)> {
+        let r = self.0.call("t3_thread_read", json!({"threadId":thread,"limit":1,"maxCharsPerItem":1,"runLimit":5})).await.ok()?;
+        agent::downgrade::served_of(&r, run)
+    }
     async fn latest_reply(&self, thread: &str) -> Result<Option<String>> {
         let head = self.0.call("t3_thread_read", json!({"threadId":thread,"limit":1})).await?;
         let count = head["thread"]["itemCount"].as_u64().unwrap_or(0);
@@ -1997,6 +3854,34 @@ impl CoverT3 for T3Cover {
     }
     async fn archive(&self, thread: &str) -> Result<()> { self.0.call("t3_thread_organize", json!({"threadId":thread,"action":"archive"})).await.map(|_| ()) }
     async fn interrupt(&self, thread: &str) -> Result<()> { self.0.call("t3_thread_interrupt", json!({"threadId":thread})).await.map(|_| ()) }
+    async fn queue(&self, thread: &str, message: &str) -> Result<Option<String>> { Ok(self.send_tracked(thread, message, true).await?.run) }
+    // ---- fix1203 ux ---- (bug notes 2026-12-03T13-41-05, 2026-12-03T18-53-24)
+    async fn parked(&self, thread: &str, run: &str) -> Result<Parked> {
+        // A T3 without the queue tools: nothing to promote. ---- fix1203 review (neon #5) ---- any other failed read is
+        // an error, read again (it was taken for "not queued", and the line ran as a turn of its own).
+        let list = match self.0.call("t3_queue", json!({"action":"list","threadId":thread,"limit":100})).await {
+            Ok(list) => list,
+            Err(e) if no_queue_tools(&format!("{e:#}")) => return Ok(Parked::No),
+            Err(e) => return Err(e),
+        };
+        let head = self.0.call("t3_thread_read", json!({"threadId":thread,"limit":1,"maxCharsPerItem":1,"runLimit":1})).await?;
+        Ok(parked_of(&list, head["thread"]["activeRunId"].as_str(), head["thread"]["status"] == "running", run))
+    }
+    async fn promote(&self, thread: &str, queued: &str, target: &str) -> Result<()> {
+        self.0.call("t3_queue", json!({"action":"promote_to_steer","threadId":thread,"queuedRunId":queued,"targetRunId":target})).await.map(|_| ())
+    }
+    async fn compacting(&self, thread: &str) -> bool {
+        let read = async {
+            let head = self.0.call("t3_thread_read", json!({"threadId":thread,"limit":1})).await?;
+            let Some(active) = head["thread"]["activeRunId"].as_str() else { return Ok(false) };
+            let count = head["thread"]["itemCount"].as_u64().unwrap_or(0);
+            compacting_paged(count, active, |after, limit| async move {
+                let page = self.0.call("t3_thread_read", json!({"threadId":thread,"view":"activity","afterPosition":after,"limit":limit,"maxCharsPerItem":1,"runLimit":1})).await?;
+                anyhow::Ok(page["items"].as_array().cloned().unwrap_or_default())
+            }).await
+        };
+        read.await.unwrap_or_else(|e| { eprintln!("emergency: the relay thread's compaction state is unreadable; sending as usual: {e:#}"); false })
+    }
     async fn activity(&self, thread: &str, after: u64) -> Result<Vec<Item>> {
         let mut out = Vec::new();
         let mut position = after;
@@ -2025,9 +3910,67 @@ impl CoverT3 for T3Cover {
         Ok(out)
     }
 }
+/// The user's Stop, while it is fresh (an old one replayed after a restart only goes in as words).
+fn is_fresh_stop(r: &Relayed) -> bool {
+    r.kind == "stop" && r.id.strip_prefix("stop-").and_then(|t| t.parse::<u64>().ok()).is_none_or(|at| agent::now_ms().saturating_sub(at) < 30_000)
+}
+/// One page of the timeline read backwards while a running compaction is looked for.
+const COMPACTION_ITEMS: u64 = 64;
+/// The most timeline items a compaction is looked for in, newest first: during one, only the input held or queued
+/// behind it follows it, and that can be many items (review n16: 17 were read, so 17 queued items hid it).
+const COMPACTION_WINDOW: u64 = 256;
+/// Whether `items` (`t3_thread_read`'s activity view) hold a compaction of `active_run` that has not ended: T3 adds the
+/// `compaction` item as `running` when Claude Code reports `status: compacting` and ends it `completed`, `failed` or
+/// `interrupted` with the result (lab/compaction-hold/FINDING.md). Another run's running item is stale, never a hold.
+pub(crate) fn compacting_in(items: &[Value], active_run: &str) -> bool {
+    compaction_in(items, active_run) == Some(true)
+}
+/// The latest compaction item of `active_run` in `items`: whether it still runs, or None when there is none.
+fn compaction_in(items: &[Value], active_run: &str) -> Option<bool> {
+    items.iter().rev().find(|i| i["type"] == "compaction" && i["runId"] == active_run).map(|i| i["status"] == "running")
+}
+/// Whether the latest compaction of `active_run` still runs, reading a timeline of `count` items backwards a page at a
+/// time (`read(after_position, limit)`) until a compaction item of that run is found, the run's start is passed (an item
+/// of an older run before the run's first item, or nothing), or `COMPACTION_WINDOW` items were read.
+pub(crate) async fn compacting_paged<F, Fut>(count: u64, active_run: &str, read: F) -> Result<bool>
+where F: Fn(u64, u64) -> Fut, Fut: std::future::Future<Output = Result<Vec<Value>>> {
+    let floor = count.saturating_sub(COMPACTION_WINDOW);
+    let mut end = count;
+    while end > floor {
+        let after = end.saturating_sub(COMPACTION_ITEMS).max(floor);
+        let items = read(after, end - after + 1).await?;
+        if let Some(running) = compaction_in(&items, active_run) { return Ok(running); }
+        // The run began in this page (an item of another run before its first item): nothing older is its own. Items of
+        // another run after it (input queued as the next turn) do not end the search.
+        let first = items.iter().position(|i| i["runId"] == active_run);
+        let started = first.is_some_and(|f| items[..f].iter().any(|i| i["runId"].as_str().is_some_and(|run| run != active_run)));
+        if items.is_empty() || started { break; }
+        end = after;
+    }
+    Ok(false)
+}
 /// The last timeline items a failure is looked for in.
 const FAILURE_ITEMS: u64 = 16;
 impl T3Cover {
+    /// The timeline's reader for a turn: whole texts, from `after` on.
+    async fn turn_page(&self, thread: &str, after: u64, limit: u64) -> Result<Value> {
+        self.0.call("t3_thread_read", json!({"threadId":thread,"view":"activity","afterPosition":after_position(after),"limit":limit,"maxCharsPerItem":20_000,"runLimit":1})).await
+    }
+    /// The turn looked for by `at`. The statuses are read before the items: a run seen ended has written all it will.
+    async fn turn_at(&self, thread: &str, at: At<'_>) -> Result<Option<Turn>> {
+        let head = self.0.call("t3_thread_read", json!({"threadId":thread,"limit":1,"maxCharsPerItem":1,"runLimit":TURN_RUNS})).await?;
+        let count = head["thread"]["itemCount"].as_u64().unwrap_or(0);
+        let items = turn_items(count, at, |after, limit| self.turn_page(thread, after, limit)).await?;
+        let runs = head["recentRuns"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        Ok(match at { At::Message(m) => turn_of(&items, runs, m), At::Run(r) => turn_in(&items, runs, r) })
+    }
+    /// `run`'s own last reply, among the timeline's last `REPLY_ITEMS`.
+    async fn reply_of(&self, thread: &str, run: &str) -> Result<Option<String>> {
+        let head = self.0.call("t3_thread_read", json!({"threadId":thread,"limit":1})).await?;
+        let count = head["thread"]["itemCount"].as_u64().unwrap_or(0);
+        let items = items_from(count.saturating_sub(REPLY_ITEMS), u64::MAX, &|after, limit| self.turn_page(thread, after, limit)).await?;
+        Ok(last_reply(&items, run))
+    }
     /// Why `run` failed, as T3 0.1.6 keeps it in the thread's activity (read live, 2 Nov): its `system_notice` (a
     /// usage limit, its id ending `usage-limit:…:<window>:<reset seconds>`), its `error` items ("Usage limit
     /// reached: …", "Provider error: API error (status 402 Payment Required): …") and Claude Code's reply ("You've
@@ -2039,15 +3982,79 @@ impl T3Cover {
         failure_text(page["items"].as_array()?, run)
     }
     /// The home folder's registered project (the deepest one containing Heimdall's home, docs/home.md).
+    async fn launch_in(&self, title: &str, message: &str, h: &Harness, mode: &str) -> Result<(String, Option<String>)> {
+        let message = &relay_worded(message, &agent::identity::current());
+        let project = self.vault_project().await?;
+        let args = json!({"projectId":project,"title":title,"message":message,"modelSelection":{"instanceId":h.instance,"model":h.model},"runtimeMode":mode,"workspaceStrategy":{"type":"root"}});
+        let r = self.0.call_deadline("t3_thread_launch", args, Duration::from_secs(60)).await
+            .inspect_err(|e| t3::journal_triggers::refused("t3_thread_launch", &format!("{e:#}")))?;
+        t3::journal_triggers::fire("t3_thread_launch", &Value::Null, &r); // t3native: capture reads the new relay
+        Ok((r["threadId"].as_str().context("T3 launch lacks a thread id")?.into(), r["runId"].as_str().map(str::to_owned)))
+    }
     async fn vault_project(&self) -> Result<String> {
         let vault = std::fs::canonicalize(heimdall_home::home_dir())?;
-        let page = self.0.call("t3_project_list", json!({"limit":100})).await?;
-        page["projects"].as_array().into_iter().flatten()
-            .filter_map(|p| Some((p["id"].as_str()?, std::fs::canonicalize(p["workspaceRoot"].as_str()?).ok()?)))
-            .filter(|(_, root)| vault.starts_with(root))
-            .max_by_key(|(_, root)| root.as_os_str().len())
-            .map(|(id, _)| id.to_owned()).context("PROJECT_NOT_FOUND: no T3 project contains Heimdall's home folder")
+        let mut page = self.0.call("t3_project_list", json!({"limit":100})).await?;
+        let found = containing_project(&page, &vault);
+        // ---- public-t3 (t3pub/edition, 28 Nov) ---- A new user's T3 Code has no project at all (VM: PROJECT_NOT_FOUND, so
+        // the agent could never start, account or not). The relay-only public edition makes one, after the user's
+        // Connect (this client's consent gate), at `relay_root`, and only once every page of the list was read.
+        if found.is_none() && crate::edition::PUBLIC && crate::edition::RELAY_ONLY {
+            let user = std::fs::canonicalize(heimdall_home::Env::current().user_home)?;
+            let root = relay_root(&vault, &user, &heimdall_home::data_dir());
+            crate::settings::private_dir(&root)?;
+            let root = std::fs::canonicalize(&root)?;
+            for _ in 0..20 {
+                if let Some(id) = containing_project(&page, &vault).or_else(|| project_at(&page, &root)) { return Ok(id); }
+                if page["nextCursor"].is_null() { return self.make_project(&root).await; }
+                page = self.0.call("t3_project_list", json!({"limit":100,"cursor":page["nextCursor"]})).await?;
+            }
+        }
+        found.context("PROJECT_NOT_FOUND: no T3 project contains Heimdall's home folder")
     }
+}
+
+impl T3Cover {
+    /// ---- public-t3 ---- The relay's own T3 project at `root`. T3 may have made it although its answer did not come
+    /// (`T3_TIMEOUT`: "a mutation may have been accepted"), so the list is read again before this fails.
+    async fn make_project(&self, root: &std::path::Path) -> Result<String> {
+        let made = self.0.call_deadline("t3_project_create", json!({"title":"Heimdall","workspaceRoot":root.display().to_string()}), std::time::Duration::from_secs(30)).await;
+        let mut id = made.as_ref().ok().and_then(crate::background_call::t3::created_id);
+        for _ in 0..3 {
+            if id.is_some() { break; }
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            let Ok(page) = self.0.call("t3_project_list", json!({"limit":100})).await else { continue };
+            id = project_at(&page, root);
+        }
+        if let Some(id) = id {
+            eprintln!("relay: T3 project ready at {}", root.display());
+            return Ok(id);
+        }
+        made.context("T3 Code did not make a project for Heimdall")?;
+        anyhow::bail!("T3 Code made a project for Heimdall but does not list it")
+    }
+}
+
+/// ---- public-t3 ---- Where the relay's own T3 project goes: Heimdall's home folder, unless that is the user's whole
+/// home (or above it). T3 Code reads a project's folders, so there macOS asked to let T3 Code into Documents (VM,
+/// 28 Nov); a private folder of Heimdall's own asks for nothing.
+fn relay_root(home: &std::path::Path, user_home: &std::path::Path, data: &std::path::Path) -> std::path::PathBuf {
+    if user_home.starts_with(home) { data.join("agent").join("t3-workspace") } else { home.to_path_buf() }
+}
+
+/// The project of a `t3_project_list` page whose folder is exactly `root`.
+fn project_at(page: &Value, root: &std::path::Path) -> Option<String> {
+    page["projects"].as_array().into_iter().flatten()
+        .find(|p| p["workspaceRoot"].as_str().and_then(|r| std::fs::canonicalize(r).ok()).as_deref() == Some(root))
+        .and_then(|p| p["id"].as_str()).map(str::to_owned)
+}
+
+/// The deepest project of a `t3_project_list` page that contains `home`.
+fn containing_project(page: &Value, home: &std::path::Path) -> Option<String> {
+    page["projects"].as_array().into_iter().flatten()
+        .filter_map(|p| Some((p["id"].as_str()?, std::fs::canonicalize(p["workspaceRoot"].as_str()?).ok()?)))
+        .filter(|(_, root)| home.starts_with(root))
+        .max_by_key(|(_, root)| root.as_os_str().len())
+        .map(|(id, _)| id.to_owned())
 }
 
 /// A run that ended without completing, with what T3 kept about why (bug note 2026-11-02T14-47-37: "run failed" was
@@ -2131,7 +4138,9 @@ impl Side for AppSide {
         if let Some(t) = self.tools.upgrade() { if let Err(e) = t.emergency_record(&format!("{}{}", agent::notice::EMERGENCY_LATE, r.id), &text) { eprintln!("emergency: unfinished input not passed on: {e:#}"); } }
     }
     fn context(&self, bytes: usize) -> (String, String, String) {
-        let conversation = self.session.lock().unwrap().as_ref().and_then(|p| conversation_tail(p, bytes).ok()).unwrap_or_default();
+        // ---- t3native ---- Heimdall T3 has no Pi session: its own record (`crate::record`).
+        let conversation = if crate::edition::RELAY_ONLY { crate::record::tail(bytes) }
+            else { self.session.lock().unwrap().as_ref().and_then(|p| conversation_tail(p, bytes).ok()).unwrap_or_default() };
         let tasks = self.tools.upgrade().and_then(|t| t.emergency_tasks()).unwrap_or_default();
         (conversation, plan_text(&self.data), tasks)
     }
@@ -2144,15 +4153,25 @@ impl Side for AppSide {
     fn reply(&self, text: &str) {
         if let Some(t) = self.tools.upgrade() { if let Err(e) = t.agent_final_answer(text, "stop") { eprintln!("emergency: the relay's reply not passed on: {e:#}"); } }
     }
+    fn unsaid(&self, note: &str) {
+        if let Some(t) = self.tools.upgrade() { if let Err(e) = t.context_note(RELAY_UNSAID, note.to_owned()) { eprintln!("emergency: the relay's unsaid text not noted: {e:#}"); } }
+    }
     fn tool_call(&self, name: &str, args: &Value, result: &std::result::Result<String, String>) {
         crate::chat_history::relay_call(name, args, result, agent::now_ms());
     }
     fn pause_background(&self, reset: Option<Option<u64>>) { crate::background_gate::emergency_pause(reset); }
     fn no_relay(&self, reset: Option<u64>) {
+        // ---- t3native ---- Heimdall T3 has no local engine to offer: the waiting line alone; input stays queued.
+        if crate::edition::RELAY_ONLY {
+            if let Some(t) = self.tools.upgrade() { t.emergency_ui(ui::UiUpdate::AgentNotice(crate::emergency_local::waiting(reset))); }
+            return;
+        }
         if let Some(t) = self.tools.upgrade() { crate::emergency_local::offer(&t, reset); }
     }
     fn restore_model(&self, model: &agent::provider::ApiModel) {
         // Asked, never switched (30 Oct 01:2x): the island's "Back to …?" Yes picks it (`pipeline/actions.rs`).
+        // ---- t3native ---- Heimdall T3 has no built-in model to go back to.
+        if crate::edition::RELAY_ONLY { return; }
         if let Some(t) = self.tools.upgrade() { crate::emergency_local::offer_back(&t, model); }
     }
     fn notice(&self, card: ui::agent_notice::AgentNotice) {
@@ -2163,8 +4182,10 @@ impl Side for AppSide {
     }
     /// The engine on this Mac, its model ready or still to download (no network in a quick scan: the catalog's size).
     fn local_engine(&self) -> Option<rec::Local> {
+        // ---- t3native ---- no local engine in Heimdall T3: the recovery card never offers one.
+        if crate::edition::RELAY_ONLY { return None; }
         let model = crate::settings::Settings::load(&self.data.join("settings.json")).map(|s| s.engine_model).unwrap_or_default();
-        match crate::emergency_local::engine(&self.data, &model, &crate::emergency_local::hub(), &|_, _| None) {
+        match crate::emergency_local::engine(&self.data, &model, &crate::emergency_local::hub(&self.data), &|_, _| None) {
             crate::emergency_local::Engine::Ready { model, label } => Some(rec::Local { model, label, ready: true, download_bytes: None }),
             crate::emergency_local::Engine::Download { model, label, download_bytes, .. } => Some(rec::Local { model, label, ready: false, download_bytes }),
             crate::emergency_local::Engine::Missing => None,
@@ -2176,8 +4197,21 @@ impl Side for AppSide {
     }
     /// One settings change (one restart): relay mode on this account, with its model when it is a Claude account (the
     /// menu's relay model is a Claude model).
+    #[cfg(feature = "relay-only")]
+    fn move_relay(&self, thread: &str, route: &Route, at_ms: u64) {
+        crate::harness_autonomy::ensure_relay_entry(&self.data, &route.instance);
+        t3::harness::ask_move(thread, t3::harness::Asked { instance: route.instance.clone(), model: Some(route.model.clone()), effort: None, at_ms });
+        crate::harness_t3n::wake();
+    }
+    #[cfg(feature = "relay-only")]
+    fn drop_move(&self, thread: &str) { t3::harness::drop_move(thread); crate::harness_t3n::wake(); }
+    #[cfg(feature = "relay-only")]
+    fn force_move(&self, thread: &str, at_ms: u64) { t3::harness::force_move(thread, at_ms); crate::harness_t3n::wake(); }
+    #[cfg(feature = "relay-only")]
+    fn accounts(&self) -> Arc<dyn crate::account_watch::Accounts> { Arc::new(crate::account_watch::Cli) }
     fn keep_relay(&self, route: &Route) {
-        let model = route.driver.to_ascii_lowercase().contains("claude").then(|| route.model.clone());
+        // ---- t3native ---- Heimdall T3's model list holds every T3 agent's models, so any route keeps its model.
+        let model = (crate::edition::RELAY_ONLY || route.driver.to_ascii_lowercase().contains("claude")).then(|| route.model.clone());
         if let Some(t) = self.tools.upgrade() { t.emergency_select(ui::UiAction::SelectRelayRoute { model, account: route.instance.clone() }); }
     }
 }

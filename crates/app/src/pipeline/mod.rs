@@ -2,6 +2,8 @@ mod barge_in;
 pub(crate) mod heimdall_voice;
 mod mic_voice;
 mod resilience;
+// Bug note 2026-11-24T13-33-01: a picked mic that delivers nothing, or a failed capture start, falls back.
+pub(crate) mod mic_fallback;
 mod ack;
 mod send_worker;
 /// Decider ▸ precision: the status the menu shows and the hot-swap (owner-thread half in `decider_swap`).
@@ -20,6 +22,8 @@ mod speaker_tracks;
 mod settings_apply;
 mod menu_problem;
 mod actions;
+#[cfg(not(feature = "public"))]
+mod loki;
 pub(crate) use actions::app_owns_card;
 pub(crate) mod engine_models;
 /// [chrome] n1022 stage 3: naming "Speaker N" from the transcript window.
@@ -32,15 +36,21 @@ pub(crate) const LATEST_VOICE: &[&str] = &["latest", "last", "most recent"];
 mod suggest;
 mod hotkeys;
 mod listen_to;
+mod room_voice;
 // Night pass 3 (delivery): one utterance heard on two microphones is one utterance.
 mod heard_twice;
+// night 1128 phone mic wins (lane E): the phone's copy of a line wins over the Mac's.
+mod phone_wins;
 mod playback;
+// ---- echo (night 1127, bug note 2026-11-27T19-36-02): the Mac's output heard on a microphone, by its sound ----
+mod playback_echo;
 // Drops onto the notch: held for the user's words or sent alone (24 Oct).
 pub(crate) mod drops;
 pub(crate) mod output_route;
 pub(crate) mod echo_guard;
 // Dictating to Vella: archived and given as context, never a wake (docs/vella.md).
 mod vella;
+pub(crate) mod write_command;
 mod catch_up;
 mod model_downloads;
 pub(crate) mod setup_phrase;
@@ -198,6 +208,8 @@ pub struct Pipeline {
     // The last settings write failed; the settings tick retries it. Noted once per failure run.
     save_failed: bool,
     save_failure_noted: bool,
+    // The settings as the last successful save wrote them (`save_settings`); `action` saves whenever memory differs.
+    settings_saved: Option<Settings>,
     pub data: PathBuf,
     pub session: PathBuf,
     pub models: PathBuf,
@@ -236,6 +248,8 @@ pub struct Pipeline {
     agent: Option<AgentRuntime>,
     sources: HashMap<String, capture::SourceInfo>,
     effective_primary_uid: Option<String>,
+    /// The last working microphone, a fallback in force, and a failed capture start's retry (pipeline/mic_fallback.rs).
+    pub(crate) mic_fallback: mic_fallback::MicFallback,
     /// What the Microphone and App Audio submenus list now: the `settings` tool finds devices and apps by these names.
     menu_lists: (ui::Microphones, ui::AppAudio),
     primary_reported: bool,
@@ -251,11 +265,15 @@ pub struct Pipeline {
     early_ids: HashMap<(String,u64),u64>,
     dispatched_through:u64,
     early_sends: HashMap<String,(Option<agent::delivery::DeliveryPermit>,u64)>,
+    /// Finals Loki took (`loki_route`), by utterance id, newest last: an early send of his is never Heimdall's at its final.
+    loki_took: VecDeque<String>,
     completed_commands: VecDeque<CompletedCommand>,
     /// Utterances (observation and turn ids) that named a fixed stop phrase in an explicit address: the harness
     /// stopped, and no wake may carry them to the model (E3.7).
     /// Microphone finals kept to recognise the same speech heard on a second microphone (`heard_twice`).
     heard_twice: heard_twice::HeardTwice,
+    /// night 1128 lane E: Mac finals held for the phone's copy, and the last `mic_source` (`phone_wins`).
+    phone_wins: phone_wins::PhoneWins,
     /// Screen pixels pinned when a screenshot phrase is detected, until its decision.
     pub(crate) screen_holds: screen::ScreenHolds,
     /// The user talking while Heimdall speaks, until the decider judges it (pipeline/barge_in.rs).
@@ -449,6 +467,12 @@ impl Pipeline {
         tools.api.set_ui(ui);
         if ui.is_some() { crate::bridge::attach_speech_level(ui, Arc::downgrade(&tools)); }
         tools.api.set_settings(&settings);
+        // Persona agents (23 Nov, personal edition): persona mode's conductor, with these tools and this data folder.
+        #[cfg(not(feature = "public"))]
+        if !replay { crate::persona::attach(&tools, &data); }
+        // Loki, Heimdall's private mode (loki/app.rs): his mode (a crash's span closed here), lane and body.
+        #[cfg(not(feature = "public"))]
+        if !replay { crate::loki::app::attach(&tools, &data, &settings); }
         {
             // A connected, replaced or forgotten key restarts an agent running on that provider.
             let weak = Arc::downgrade(&tools);
@@ -501,7 +525,8 @@ impl Pipeline {
         *tools.tts_backend.lock().unwrap() = settings.tts_backend.clone();
         tools.set_screen_off(settings.screen_off, true);
         tools.voice_speed.store(settings.voice_speed_percent, Ordering::Release);
-        crate::background_model::publish(&settings.background_model, &settings.background_off); // read by every background job from launch
+        crate::background_model::publish(&settings.background_model, &settings.background_off_now()); // read by every background job from launch (night1130 accounts-routing: All Background Tasks off counts)
+        settings.publish_accounts(); // night1130 accounts-routing
         crate::background_model::publish_efforts(&settings.background_efforts);
         crate::background_model::publish_tasks(&settings.task_models);
         crate::background_model::publish_engine(settings.engine_on);
@@ -515,6 +540,20 @@ impl Pipeline {
             // A background task off its pick (a spent quota, a backend down): Background Tasks' small sign.
             let routes = Arc::downgrade(&tools);
             crate::background_fallback::set_routes_sink(Arc::new(move |r| if let Some(t) = routes.upgrade() { t.emergency_ui(ui::UiUpdate::BackgroundRoutes(r)) }));
+            // ---- night1130 accounts-routing ---- the agent hears once when an account cannot answer (it is skipped, never
+            // removed) and once when a background job pauses with nowhere else to run (bug notes 2026-11-30T12-00-06, 07-13-55).
+            let told = Arc::downgrade(&tools);
+            crate::background_fallback::set_notice_sink(Arc::new(move |id, text| {
+                let Some(t) = told.upgrade() else { return };
+                if let Err(e) = t.agent_enabled.permit().and_then(|permit| t.notice(id, text, &permit)) { eprintln!("Background tasks: the pause notice was not delivered: {e:#}"); }
+            }));
+            let told = Arc::downgrade(&tools);
+            agent::accounts::set_gone_listener(Arc::new(move |instance, g| {
+                let Some(t) = told.upgrade() else { return };
+                let text = crate::background_fallback::gone_text(instance, g);
+                if let Err(e) = t.agent_enabled.permit().and_then(|permit| t.notice(format!("account-gone:{instance}:{}", g.since_ms), text, &permit)) { eprintln!("Accounts: the notice was not delivered: {e:#}"); }
+            }));
+            // ---- end night1130 accounts-routing ----
             // The Claude and Codex accounts' quota, read only when a fallback's or the relay's choice depends on it, at most
             // every 20 minutes for the fallback, 5 for the relay (personal edition: the Vault's `Tools/subscription_quota.py`).
             #[cfg(not(test))]
@@ -580,6 +619,7 @@ impl Pipeline {
             applying_file: false,
             save_failed: false,
             save_failure_noted: false,
+            settings_saved: None,
             settings,
             data,
             session: session.clone(),
@@ -609,6 +649,7 @@ impl Pipeline {
             agent: None,
             sources: HashMap::new(),
             effective_primary_uid: None,
+            mic_fallback: Default::default(),
             menu_lists: Default::default(),
             primary_reported: false,
             active: HashMap::new(),
@@ -617,9 +658,10 @@ impl Pipeline {
             command_screen: screen::PhraseMatcher::new(COMMAND_PHRASES),
             command_window: screen::PhraseMatcher::new(COMMAND_PHRASES),
             command_candidates: VecDeque::new(),
-            command_inflight:HashMap::new(), command_deferred:HashMap::new(), early_ids:HashMap::new(),dispatched_through:0,early_sends:HashMap::new(),
+            command_inflight:HashMap::new(), command_deferred:HashMap::new(), early_ids:HashMap::new(),dispatched_through:0,early_sends:HashMap::new(),loki_took:VecDeque::new(),
             completed_commands: VecDeque::new(),
             heard_twice: Default::default(),
+            phone_wins: Default::default(),
             screen_holds: screen::ScreenHolds::new(if replay { None } else { screen::native_grabber() }),
             barge: None,
             barge_rest_until: 0,
@@ -957,6 +999,13 @@ pub fn language(t: &str) -> &'static str {
         "en"
     }
 }
+/// ---- rename (pub1204/rename) ---- The first start after Heimdall T3.app became Heimdall.app: the app's own login item
+/// (same app ID, Launch at Login already on) is registered once more, so the system's record names the new bundle path.
+/// Unverified: whether macOS needs it after a move (it keys the item by app ID); registering an enabled item again is
+/// harmless either way (lab/rename-1204/runbook.md, "Login item").
+pub(crate) fn refresh_login() -> Result<()> {
+    set_login(true)
+}
 fn set_login(enabled: bool) -> Result<()> {
     // The native service owns login registration; no shell-generated launch agent.
     #[cfg(target_os = "macos")]
@@ -1022,6 +1071,10 @@ mod tests;
 #[cfg(test)]
 #[path = "tests/plumbing_tests.rs"]
 mod plumbing_tests;
+// ---- hands (n1122/gestures, review S12) ---- (Heimdall T3 only) the settings route's test (crate::hand_bar) drives a real pipeline.
+#[cfg(all(test, feature = "t3native", feature = "camera"))]
+pub(crate) use plumbing_tests::rig as test_rig;
+// ---- end hands ----
 #[cfg(test)]
 #[path = "tests/start_latency_tests.rs"]
 mod start_latency_tests;
@@ -1056,6 +1109,9 @@ mod drop_tests;
 #[path = "tests/listen_to_tests.rs"]
 mod listen_to_tests;
 #[cfg(test)]
+#[path = "tests/room_voice_tests.rs"]
+mod room_voice_tests;
+#[cfg(test)]
 #[path = "tests/heimdall_voice_tests.rs"]
 mod heimdall_voice_tests;
 #[cfg(test)]
@@ -1065,6 +1121,9 @@ mod heimdall_voice_replay;
 #[path = "tests/vella_tests.rs"]
 mod vella_tests;
 #[cfg(test)]
+#[path = "tests/write_command_tests.rs"]
+mod write_command_tests;
+#[cfg(test)]
 #[path = "tests/first_run_greeting_tests.rs"]
 mod first_run_greeting_tests;
 #[cfg(test)]
@@ -1073,6 +1132,25 @@ mod hotkeys_tests;
 #[cfg(test)]
 #[path = "tests/mic_voice_tests.rs"]
 mod mic_voice_tests;
+// ---- night1130 voice-identity (bug notes 2026-11-29T08-17-16, 2026-11-29T00-19-22) ----
+#[cfg(test)]
+#[path = "tests/voice_identity_tests.rs"]
+mod voice_identity_tests;
+// ---- pub1204: a new user's voice wakes until their print identifies them (Morgan, 3 Dec) ----
+#[cfg(test)]
+#[path = "tests/new_user_voice_tests.rs"]
+mod new_user_voice_tests;
+// ---- echo (night 1127, bug note 2026-11-27T19-36-02) ----
+#[cfg(test)]
+#[path = "tests/playback_echo_tests.rs"]
+mod playback_echo_tests;
+// ---- end echo ----
+#[cfg(all(test, not(feature = "public")))]
+#[path = "tests/loki_tests.rs"]
+mod loki_tests;
+#[cfg(all(test, not(feature = "public")))]
+#[path = "tests/loki_fix_tests.rs"]
+mod loki_fix_tests;
 #[cfg(test)]
 #[cfg(feature = "phone")]
 #[path = "tests/phone_mic_tests.rs"]

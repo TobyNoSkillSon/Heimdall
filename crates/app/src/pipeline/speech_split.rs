@@ -35,7 +35,11 @@ pub(super) struct State {
     job_calls: HashMap<String, (String, u64)>,
     call_cpu: HashMap<(String, u64), f64>,
     call_asr_cpu: HashMap<(String, u64), f64>,
+    /// The correction work's shape at the last tick it changed, and when (review 1202 #5: `correction_tick`).
+    progress: Option<(Progress, Instant)>,
 }
+/// Outstanding, pending, decoded, in flight, decoded slots transcribed, submitted.
+type Progress = (usize, usize, usize, usize, usize, usize);
 #[derive(Default)]
 struct Timeline {
     scanned: u64,
@@ -365,6 +369,9 @@ fn overlaps(
 }
 // At most two CPU/ASR jobs may retain PCM anywhere in the parent/worker lanes.
 const MAX_RETAINED_JOBS: usize = 2;
+/// Review 1202 #5: the separation helper (about 1.3 GB with its models kept loaded) is unloaded when its work has not
+/// moved for this long, whatever is still waiting.
+const CORRECTION_IDLE: std::time::Duration = std::time::Duration::from_secs(120);
 const JOB_BYTES: usize = 3 * 128000 * std::mem::size_of::<f32>();
 const MAX_RETAINED_BYTES: usize = 4 * 1024 * 1024;
 #[derive(Clone)]
@@ -774,8 +781,28 @@ impl Pipeline {
             }
         }
         // A live call leaves the helper nothing to do until it ends: unload it rather than hold its memory.
+        // Review 1202 #5: since the helper keeps its models loaded (energy audit, 1 Dec), it is unloaded too whenever
+        // no job can move: no live listening worker to transcribe the separated tracks (Listening off, or none
+        // started), or nothing changed for `CORRECTION_IDLE`. Separated jobs stay parked (their reservations bound
+        // them) and go to side ASR when a worker is back (`correction_worker_ended`).
+        let can_decode = !yields && self.live_worker.as_ref().is_some_and(|w| !w.is_finished());
+        let state = &self.speech_split;
+        let shape: Progress = (
+            state.outstanding,
+            state.pending.len(),
+            state.decoded.len(),
+            state.inflight.len(),
+            state.decoded.values().map(|j| j.words.iter().filter(|w| w.is_some()).count()).sum(),
+            state.submitted.len(),
+        );
+        if state.progress.as_ref().is_none_or(|(was, _)| *was != shape) {
+            self.speech_split.progress = Some((shape, Instant::now()));
+        }
+        let idle = self.speech_split.progress.as_ref().is_some_and(|(_, at)| at.elapsed() >= CORRECTION_IDLE);
         if self.speech_split.outstanding == 0
             && (yields
+                || !can_decode
+                || idle
                 || (self.speech_split.pending.is_empty()
                     && self.speech_split.decoded.is_empty()
                     && self.speech_split.inflight.is_empty()))

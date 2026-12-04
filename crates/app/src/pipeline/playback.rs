@@ -4,6 +4,8 @@
 //! earlier ("Hey internets…", archived as `audio`). Its voice check had no verdict (the line ran over Heimdall's
 //! reply, and the clip of his kept words came back empty), and no verdict leaves his microphone his.
 //!
+//! A third rule judges the sound itself, against the apps' and Heimdall's own taps (playback_echo.rs, 27 Nov).
+//!
 //! Two rules, both from the apps' own audio (every recorded app but Heimdall's own output, calls included):
 //! - **Same words.** A line on any Mac microphone whose words are mostly (`COVERED`) inside runs of `RUN` or more
 //!   words in a row that an app said around the same time (`PAD_NS`) is that app's playback: "Unknown", context only,
@@ -117,9 +119,16 @@ impl Pipeline {
         out.dedup_by(|a, b| a.start_ns == b.start_ns && a.text == b.text);
         out
     }
-    /// An app was talking around [from, to].
+    /// An app was talking around [from, to]: its words, or (night 1127, bug note 2026-11-27T19-36-02) an utterance of
+    /// an app still open over it, whose words come only at its final (on 27 Nov 19:35 a browser interview's 49-second
+    /// utterance had none yet when the Shure's line over it was judged, so the line kept the benefit of the doubt).
     pub(super) fn app_audible(&self, from: u64, to: u64) -> bool {
-        !self.app_words_around(from, to).is_empty()
+        let open = self.active.iter().any(|(s, u)| {
+            !self.user_source(s) && !self.own_audio(s) && self.sources.contains_key(s)
+                && u.start <= to.saturating_add(PAD_NS)
+                && self.quiet_since.get(s).is_none_or(|q| q.saturating_add(PAD_NS) >= from)
+        });
+        open || !self.app_words_around(from, to).is_empty()
     }
     /// The line `words` on Mac microphone `source` repeats what an app played around it.
     pub(super) fn playback_on_mic(&self, source: &str, words: &[Word]) -> bool {

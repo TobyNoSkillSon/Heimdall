@@ -2,6 +2,10 @@
 pub mod coverage;
 pub mod gpu_recovery;
 pub mod drama3;
+// Quoted voices: another person's voice for a quoted span (personal edition only, docs/personal/quoted-voices.md).
+// `quoted_voices` (build.rs): the file is here and this is not the public edition; an export without it still builds.
+#[cfg(quoted_voices)]
+pub mod quoted_voices;
 // Jarvis gives way to Phonon S when memory runs short (bug note 2026-11-03T22-38-44).
 pub mod memory_line;
 pub mod compute_flag;
@@ -358,6 +362,9 @@ pub trait Synthesizer: Send + 'static {
     fn synthesize(&mut self, text: &str, lang: &str, cancel: &dyn Fn() -> bool) -> Result<Audio>;
     /// The speed its audio is played at relative to natural speech (Speaking ▸ Speed), read at each job.
     fn pace(&self) -> f32 { 1. }
+    /// Night 1127 review: this synthesis is Drama 3 on the GPU, so a reply raises Arsenal's red (`Ahead::hold_red`).
+    /// The lighter voices and previews say false; fakes keep the default.
+    fn gpu_heavy(&self) -> bool { true }
     fn stream(&mut self, text: &str, lang: &str, cancel: &dyn Fn() -> bool,
               emit: &mut dyn FnMut(&Audio) -> Result<()>) -> Result<Audio> {
         let mut all=Audio{samples:vec![],sample_rate:44100,first_audio_ms:0.,synthesis_ms:0.};
@@ -372,12 +379,16 @@ pub trait Synthesizer: Send + 'static {
     }
     fn stream_packets(&mut self,text:&str,lang:&str,cancel:&dyn Fn()->bool,
         emit:&mut dyn FnMut(SpeechPacket)->Result<()>)->Result<Audio> {
+        // The queue keeps Drama 3's delivery tags for Jarvis (`drama3::strip_other_tags`); a voice that does not
+        // override this never sees them, nor does its island label (21 Nov).
+        let text=drama3::strip_tags(text);let text=text.as_str();
         emit(SpeechPacket::Sentence(text.into()))?;
         self.stream(text,lang,cancel,&mut |audio|emit(SpeechPacket::Audio(audio.clone())))
     }
 
 }
 impl Synthesizer for Supertonic {
+    fn gpu_heavy(&self) -> bool { false }
     fn synthesize(&mut self, t: &str, l: &str, c: &dyn Fn() -> bool) -> Result<Audio> {
         self.render_cancel(t, l, c)
     }
@@ -413,15 +424,133 @@ pub struct SpeechQueue {
     ids: AtomicU64,
     /// Jobs accepted and not yet finished (queued, synthesizing or playing), cancelled ones included.
     pending: Arc<AtomicU64>,
+    /// Jobs cancelled one by one (`cancel_jobs`).
+    dropped: Arc<Dropped>,
     worker: Option<JoinHandle<()>>,
     pub events: mpsc::Receiver<SpeechEvent>,
+}
+/// One job with its synthesis running: the chunks it makes, their restart generation, and the producer to join.
+struct Prepared {
+    job: Job,
+    chunks: mpsc::Receiver<PlaybackChunk>,
+    generation: Arc<AtomicU64>,
+    producer: JoinHandle<Result<(f64, f64)>>,
+    pace: f32,
+}
+
+/// The queue's synthesizer and its waiting jobs, shared with the producers so a job's synthesis starts as soon as the
+/// one before it is synthesized, while that one is still playing (23 Nov, the user 19:54: "sometimes there'll be one
+/// sentence and then we have to wait"): a reply queued in stretches (a persona's answer as it streams) plays with no
+/// gap at the joins. One synthesis at a time still; the job order is kept.
+struct Ahead<S> {
+    synth: std::sync::Mutex<S>,
+    jobs: std::sync::Mutex<mpsc::Receiver<Job>>,
+    /// The next jobs, their synthesis already started, in queue order (a producer that finishes before the job ahead of it was taken adds behind it).
+    next: std::sync::Mutex<std::collections::VecDeque<Prepared>>,
+    epoch: Arc<AtomicU64>,
+    /// Jobs cancelled one by one (`SpeechQueue::cancel_jobs`), the rest of the queue untouched.
+    dropped: Arc<Dropped>,
+    /// arsenal-yield (bug notes 2026-11-26T03-25-30, 2026-11-26T03-25-53): Arsenal's red for the whole reply, raised
+    /// when the first job's synthesis starts and dropped once no job is queued, synthesizing or playing (then the
+    /// flag's linger), so Arsenal never takes the GPU between the lines of one reply.
+    reply_red: std::sync::Mutex<Option<compute_flag::Red>>,
+    /// The flag to raise; None: the app's (`compute_flag::installed`), looked up at each raise. Tests give their own.
+    flag: Option<Arc<compute_flag::Flag>>,
+}
+
+/// The ids of jobs cancelled one by one, until each settles.
+#[derive(Default)]
+struct Dropped(std::sync::Mutex<std::collections::HashSet<u64>>);
+impl Dropped {
+    fn has(&self, id: u64) -> bool { relock(&self.0).contains(&id) }
+}
+
+/// Locks `m` even when a panicking synthesis poisoned it: the panic fails only its own job, never the queue (a
+/// poisoned synthesizer lock used to kill the worker and silence all later speech).
+fn relock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl<S: Synthesizer> Ahead<S> {
+    /// Starts `j`'s synthesis on its own thread. Once it is synthesized, the job queued behind it (if one is already
+    /// waiting) starts the same way and waits in `next`.
+    /// Red goes up for the reply (once; later jobs of it keep the same red) and is renewed while audio comes.
+    fn hold_red(&self, heavy: bool) {
+        let mut red = relock(&self.reply_red);
+        if !heavy { return }
+        if red.is_none() {
+            *red = self.flag.clone().or_else(compute_flag::installed).map(|flag| flag.raise("Jarvis speech"));
+        }
+    }
+    fn progress(&self) {
+        if let Some(red) = relock(&self.reply_red).as_ref() {
+            red.progress();
+        }
+    }
+    fn produce(ctx: &Arc<Self>, j: Job) -> Prepared {
+        let (pace, heavy) = { let synth = relock(&ctx.synth); (synth.pace(), synth.gpu_heavy()) };
+        ctx.hold_red(heavy);
+        // Unbounded (voice-drop sweep 27 Nov, bug note 2026-11-27T19-28-10): a job synthesized ahead has no reader
+        // until the job before it has played out. With eight slots its producer, Drama 3's request loop, blocked on
+        // the ninth chunk for the rest of that playback and could not answer the worker's word-check request, whose
+        // 4 s deadline then threw away a good take of the stretch's next sentence ("word coverage deadline", six times
+        // in persona mode 18:41-19:23) and left a gap while it was said again. A reply's audio is a few MB.
+        let (tx, chunks) = mpsc::channel::<PlaybackChunk>();
+        let generation = Arc::new(AtomicU64::new(0));
+        let producer_generation = generation.clone();
+        let (me, text, lang, epoch, id) = (ctx.clone(), j.text.clone(), j.lang.clone(), j.epoch, j.id);
+        let producer = thread::spawn(move || -> Result<(f64, f64)> {
+            let started = Instant::now();
+            let cancel = || me.epoch.load(Ordering::Acquire) != epoch || me.dropped.has(id);
+            let generated = (|| -> Result<(f64, f64)> {
+                if cancel() { anyhow::bail!("speech interrupted"); }
+                let mut first_audio = None;
+                let mut label: Option<Arc<str>> = None;
+                let audio = relock(&me.synth).stream_packets(&text, &lang, &cancel, &mut |packet| {
+                    if cancel() { anyhow::bail!("speech interrupted"); }
+                    match packet {
+                        SpeechPacket::RestartFirst => { label = None; producer_generation.fetch_add(1, Ordering::AcqRel); Ok(()) }
+                        SpeechPacket::Sentence(text) => { label = Some(text.into()); Ok(()) }
+                        SpeechPacket::Audio(audio) => {
+                            first_audio.get_or_insert(started.elapsed().as_secs_f64() * 1000.);
+                            me.progress();
+                            let sent = tx.send(PlaybackChunk { audio, generation: producer_generation.load(Ordering::Acquire), label: label.take() })
+                                .map_err(|_| anyhow::anyhow!("speech output closed"));
+                            // Handed over (the channel is unbounded, so this tracks generation, not playback): still speech.
+                            // Generation that ends long before playback lets the stall rule lower red; playback needs no GPU.
+                            me.progress();
+                            sent
+                        }
+                    }
+                })?;
+                Ok((first_audio.unwrap_or(0.), audio.synthesis_ms / 1000. / audio.duration_s()))
+            })();
+            // Synthesized while its audio still plays: the next waiting job starts now (never after a failure or a
+            // cancel; the worker takes jobs itself while it waits for one).
+            if generated.is_ok() && !cancel() {
+                // Under the `next` lock: the job's producer, which may finish first, adds its own successor behind it.
+                let mut next = relock(&me.next);
+                let waiting = me.jobs.try_lock().ok().and_then(|jobs| jobs.try_recv().ok());
+                if let Some(job) = waiting {
+                    next.push_back(Ahead::produce(&me, job));
+                }
+            }
+            generated
+        });
+        Prepared { job: j, chunks, generation, producer, pace }
+    }
 }
 impl SpeechQueue {
     pub fn new(synth: impl Synthesizer, output: impl AudioOutput) -> Self {
         Self::new_speaking(synth, output, playback::global_speaking(), playback::SPEAKING_LINGER)
     }
     /// The queue with its speaking flag and linger given (tests observe their own flag).
-    pub(crate) fn new_speaking(mut synth: impl Synthesizer, mut output: impl AudioOutput, owner: Arc<playback::Speaking>, linger: std::time::Duration) -> Self {
+    pub(crate) fn new_speaking(synth: impl Synthesizer, output: impl AudioOutput, owner: Arc<playback::Speaking>, linger: std::time::Duration) -> Self {
+        Self::new_with_flag(synth, output, owner, linger, None)
+    }
+    /// The queue raising `flag` for its replies instead of the app's (tests).
+    pub(crate) fn new_with_flag(synth: impl Synthesizer, mut output: impl AudioOutput, owner: Arc<playback::Speaking>, linger: std::time::Duration,
+        flag: Option<Arc<compute_flag::Flag>>) -> Self {
         let speaking = playback::SpeakingHold::new(owner, linger);
         let worker_speaking = speaking.clone();
         let (tx, rx) = mpsc::sync_channel::<Job>(32);
@@ -430,74 +559,84 @@ impl SpeechQueue {
         let worker_epoch = epoch.clone();
         let pending = Arc::new(AtomicU64::new(0));
         let worker_pending = pending.clone();
+        let dropped = Arc::new(Dropped::default());
+        let worker_dropped = dropped.clone();
+        let ctx = Arc::new(Ahead {
+            synth: std::sync::Mutex::new(synth),
+            jobs: std::sync::Mutex::new(rx),
+            next: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            epoch: worker_epoch.clone(),
+            dropped: worker_dropped.clone(),
+            reply_red: std::sync::Mutex::new(None),
+            flag,
+        });
         let worker = thread::spawn(move || {
             loop {
-                // While the reply's claim is held, wait only until its linger runs out: a job that arrives in time
-                // keeps the claim through its synthesis gap.
-                let j = match worker_speaking.deadline() {
-                    Some(due) => match rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
-                        Ok(job) => job,
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            worker_speaking.release_if_due(Instant::now());
-                            continue;
+                // A job whose synthesis already started while the last one played (`Ahead`), else the next to come.
+                let prepared = relock(&ctx.next).pop_front();
+                let p = match prepared {
+                    Some(p) => p,
+                    None => {
+                        let jobs = relock(&ctx.jobs);
+                        // The reply is over when nothing is queued, synthesizing or playing: Arsenal's red drops
+                        // (green follows after the flag's linger; a job arriving within it keeps the same red).
+                        let waiting = match jobs.try_recv() {
+                            Ok(job) => Some(job),
+                            Err(mpsc::TryRecvError::Empty) => { relock(&ctx.reply_red).take(); None }
+                            Err(mpsc::TryRecvError::Disconnected) => { relock(&ctx.reply_red).take(); break }
+                        };
+                        if let Some(job) = waiting {
+                            drop(jobs);
+                            Ahead::produce(&ctx, job)
+                        } else {
+                        // While the reply's claim is held, wait only until its linger runs out: a job that arrives in
+                        // time keeps the claim through its synthesis gap.
+                        let j = match worker_speaking.deadline() {
+                            Some(due) => match jobs.recv_timeout(due.saturating_duration_since(Instant::now())) {
+                                Ok(job) => job,
+                                Err(mpsc::RecvTimeoutError::Timeout) => {
+                                    worker_speaking.release_if_due(Instant::now());
+                                    continue;
+                                }
+                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            },
+                            None => match jobs.recv() {
+                                Ok(job) => job,
+                                Err(_) => break,
+                            },
+                        };
+                        drop(jobs);
+                        Ahead::produce(&ctx, j)
                         }
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    },
-                    None => match rx.recv() {
-                        Ok(job) => job,
-                        Err(_) => break,
-                    },
+                    }
                 };
                 // Every exit from this iteration, cancelled or not, settles the job.
-                struct Settle<'a>(&'a AtomicU64);
+                struct Settle<'a>(&'a AtomicU64, &'a Dropped, u64);
                 impl Drop for Settle<'_> {
                     fn drop(&mut self) {
+                        relock(&self.1 .0).remove(&self.2);
                         self.0.fetch_sub(1, Ordering::AcqRel);
                     }
                 }
-                let _settle = Settle(&worker_pending);
-                let cancel = || worker_epoch.load(Ordering::Acquire) != j.epoch;
+                let _settle = Settle(&worker_pending, &worker_dropped, p.job.id);
+                let Prepared { job: j, chunks, generation, producer, pace } = p;
+                let cancel = || worker_epoch.load(Ordering::Acquire) != j.epoch || worker_dropped.has(j.id);
                 if cancel() {
+                    // Its producer stops on the cancel (or on the closed channel) and starts nothing after it.
+                    drop(chunks);
+                    let _ = producer.join();
                     let _ = et.send(SpeechEvent::Cancelled {job:j.id,heard:false});
                     continue;
                 }
-                let started = Instant::now();
                 let mut heard = false;
-                let pace = synth.pace();
-                let result = std::thread::scope(|scope| {
-                    let (tx,rx)=mpsc::sync_channel::<PlaybackChunk>(8);
-                    let generation=Arc::new(AtomicU64::new(0));let producer_generation=generation.clone();
-                    let synth=&mut synth;
-                    let cancel=&cancel;
-                    let producer=scope.spawn(move || -> Result<(f64,f64)> {
-                        let mut first_audio=None;
-                        let mut synthesis_ms=0.;
-                        let mut audio_seconds=0.;
-                        if cancel() {anyhow::bail!("speech interrupted");}
-                        let mut label:Option<Arc<str>>=None;
-                        let audio=synth.stream_packets(&j.text,&j.lang,cancel,&mut |packet| {
-                            if cancel() {anyhow::bail!("speech interrupted");}
-                            match packet {
-                                SpeechPacket::RestartFirst=>{label=None;producer_generation.fetch_add(1,Ordering::AcqRel);Ok(())},
-                                SpeechPacket::Sentence(text)=>{label=Some(text.into());Ok(())},
-                                SpeechPacket::Audio(audio)=>{
-                                    first_audio.get_or_insert(started.elapsed().as_secs_f64()*1000.);
-                                    tx.send(PlaybackChunk {audio,generation:producer_generation.load(Ordering::Acquire),label:label.take()})
-                                        .map_err(|_|anyhow::anyhow!("speech output closed"))
-                                },
-                            }
-                        })?;
-                        synthesis_ms+=audio.synthesis_ms;
-                        audio_seconds+=audio.duration_s();
-                        Ok((first_audio.unwrap_or(0.),synthesis_ms/1000./audio_seconds))
-                    });
-                    // One device stream for the whole utterance. The producer runs
-                    // ahead by at most eight codec chunks, with bounded host memory.
-                    let epoch=worker_epoch.clone();let expected=j.epoch;
-                    let signal=Cancellation::new(move||epoch.load(Ordering::Acquire)!=expected);
-                    let stream=PlaybackStream::new(rx,generation).with_speaking(worker_speaking.clone()).with_pace(pace);
+                let result = (|| -> Result<(f64,f64)> {
+                    // One device stream for the whole utterance. The producer never waits on playback
+                    // (`Ahead::produce`): a reply's audio is held in full if it is made faster than it plays.
+                    let epoch=worker_epoch.clone();let expected=j.epoch;let (dropped,id)=(worker_dropped.clone(),j.id);
+                    let signal=Cancellation::new(move||epoch.load(Ordering::Acquire)!=expected||dropped.has(id));
+                    let stream=PlaybackStream::new(chunks,generation).with_speaking(worker_speaking.clone()).with_pace(pace);
                     let played=stream.playback_receipt();
-                    let playback=output.output_stream(stream,cancel,signal);
+                    let playback=output.output_stream(stream,&cancel,signal);
                     heard=played.load(Ordering::Acquire);
                     if heard {
                         let _ = et.send(SpeechEvent::PlaybackEnded {completed_at:Instant::now()});
@@ -505,7 +644,7 @@ impl SpeechQueue {
                     let generated=producer.join().map_err(|_|anyhow::anyhow!("speech producer panicked"))?;
                     playback?;
                     generated
-                });
+                })();
                 if cancel() {
                     let _ = et.send(SpeechEvent::Cancelled {job:j.id,heard});
                     continue;
@@ -535,6 +674,7 @@ impl SpeechQueue {
             epoch,
             ids: AtomicU64::new(1),
             pending,
+            dropped,
             worker: Some(worker),
             events: er,
         }
@@ -547,8 +687,9 @@ impl SpeechQueue {
             "empty or excessive speech"
         );
         // Strip whole tags before punctuation-based chunking can split a tag. The rest of the punctuation stays
-        // for the island's text; each voice normalizes what it says.
-        let text = drama3::strip_tags(&text);
+        // for the island's text; each voice normalizes what it says. Drama 3's delivery tags stay for Jarvis
+        // (`drama3::voiced_sentences`); every voice and the island drop them (21 Nov).
+        let text = drama3::strip_other_tags(&text);
         ensure!(!drama3::normalize(&text).is_empty(), "no spoken text");
         let id = self.ids.fetch_add(1, Ordering::Relaxed);
         self.pending.fetch_add(1, Ordering::AcqRel);
@@ -567,6 +708,11 @@ impl SpeechQueue {
     /// True while any accepted job is queued, synthesizing or playing.
     pub fn busy(&self) -> bool {
         self.pending.load(Ordering::Acquire) > 0
+    }
+    /// Cancels these jobs only, queued or playing (each ends with `Cancelled`); the jobs around them go on. Persona mode
+    /// ending drops the persona's lines still to be said (fresh review 23 Nov).
+    pub fn cancel_jobs(&self, ids: &[u64]) {
+        relock(&self.dropped.0).extend(ids.iter().copied().filter(|&id| id < self.ids.load(Ordering::Acquire)));
     }
     /// Call at the user's speech onset. Cancels playback and all previously queued jobs.
     pub fn interrupt(&self) {
@@ -647,6 +793,37 @@ mod queue_tests {
         assert!(matches!(events.as_slice(),[SpeechEvent::Failed {..}]));Ok(())
     }
     #[test]
+    fn a_panicking_synthesis_fails_only_its_own_job() -> Result<()> {
+        // The first line panics inside the synthesizer (poisoning its lock); the lines after it still speak.
+        struct PanicsOnce(bool);
+        impl Synthesizer for PanicsOnce {
+            fn synthesize(&mut self,_:&str,_:&str,_:&dyn Fn()->bool)->Result<Audio> {
+                if !self.0 { self.0=true; panic!("injected synthesis panic"); }
+                Ok(Audio {samples:vec![0.1;16],sample_rate:16000,first_audio_ms:0.,synthesis_ms:1.})
+            }
+        }
+        let q=SpeechQueue::new(PanicsOnce(false),Null);
+        let first=q.speak("This one panics.","en")?;settle(&q);
+        let second=q.speak("This one speaks.","en")?;let third=q.speak("So does this one.","en")?;settle(&q);
+        let events:Vec<_>=q.events.try_iter().collect();
+        assert!(events.iter().any(|e|matches!(e,SpeechEvent::Failed {job,..} if *job==first)),"{events:?}");
+        for id in [second,third] {
+            assert!(events.iter().any(|e|matches!(e,SpeechEvent::Complete {job,..} if *job==id)),"{id}: {events:?}");
+        }
+        Ok(())
+    }
+    #[test]
+    fn cancelled_jobs_alone_are_dropped() -> Result<()> {
+        let q=SpeechQueue::new(Slow,Null);
+        let first=q.speak("His first line.","en")?;let second=q.speak("His second line.","en")?;let third=q.speak("Heimdall's line.","en")?;
+        q.cancel_jobs(&[first,second]);settle(&q);
+        let events:Vec<_>=q.events.try_iter().collect();
+        for id in [first,second] {assert!(events.iter().any(|e|matches!(e,SpeechEvent::Cancelled {job,..} if *job==id)),"{id}: {events:?}");}
+        assert!(events.iter().any(|e|matches!(e,SpeechEvent::Complete {job,..} if *job==third)),"{events:?}");
+        assert!(relock(&q.dropped.0).is_empty(),"settled ids leave the set");
+        Ok(())
+    }
+    #[test]
     fn output_failure_before_first_sample_never_emits_playback_ended() -> Result<()> {
         struct One;
         impl Synthesizer for One {fn synthesize(&mut self,_:&str,_:&str,_:&dyn Fn()->bool)->Result<Audio> {Ok(Audio {samples:vec![0.1;16],sample_rate:16000,first_audio_ms:0.,synthesis_ms:0.})}}
@@ -717,6 +894,187 @@ mod queue_tests {
             thread::sleep(std::time::Duration::from_millis(1));
         }
     }
+    /// 23 Nov (the user 19:54, "one sentence and then we have to wait"): a reply queued in stretches plays with no gap at
+    /// the joins. Each job's synthesis (60 ms) starts while the job before it still plays (150 ms), so the next audio is
+    /// ready when the last ends. Before: every join waited the whole synthesis.
+    #[test]
+    fn the_next_job_is_synthesized_while_the_last_one_plays() {
+        struct Synth60(Arc<std::sync::Mutex<Vec<Instant>>>);
+        impl Synthesizer for Synth60 {
+            fn synthesize(&mut self, _: &str, _: &str, cancel: &dyn Fn() -> bool) -> Result<Audio> {
+                self.0.lock().unwrap().push(Instant::now());
+                thread::sleep(std::time::Duration::from_millis(60));
+                ensure!(!cancel(), "speech interrupted");
+                Ok(Audio { samples: vec![0.5; 640], sample_rate: 16_000, first_audio_ms: 0., synthesis_ms: 60. })
+            }
+        }
+        /// Plays each chunk for 150 ms and keeps when each played.
+        struct Plays(Arc<std::sync::Mutex<Vec<(Instant, Instant)>>>);
+        impl AudioOutput for Plays {
+            fn output(&mut self, _: &Audio, _: &dyn Fn() -> bool) -> Result<()> { Ok(()) }
+            fn output_stream(&mut self, mut chunks: PlaybackStream, cancel: &dyn Fn() -> bool, _: Cancellation) -> Result<()> {
+                loop {
+                    if cancel() { return Ok(()) }
+                    match chunks.recv(std::time::Duration::from_millis(1)) {
+                        Ok(_) => {
+                            let start = Instant::now();
+                            thread::sleep(std::time::Duration::from_millis(150));
+                            self.0.lock().unwrap().push((start, Instant::now()));
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                    }
+                }
+            }
+        }
+        let (synths, plays) = (Arc::new(std::sync::Mutex::new(vec![])), Arc::new(std::sync::Mutex::new(vec![])));
+        let (owner, _log) = flag_log();
+        let q = SpeechQueue::new_speaking(Synth60(synths.clone()), Plays(plays.clone()), owner, SCALED_LINGER);
+        for stretch in ["First stretch.", "Second stretch.", "Third stretch.", "Fourth stretch."] {
+            q.speak(stretch, "en").unwrap();
+        }
+        settle(&q);
+        let (plays, synths) = (plays.lock().unwrap().clone(), synths.lock().unwrap().clone());
+        assert_eq!((plays.len(), synths.len()), (4, 4));
+        for k in 1..4 {
+            assert!(synths[k] < plays[k - 1].1, "job {k} was synthesized while job {} played", k - 1);
+            let gap = plays[k].0.saturating_duration_since(plays[k - 1].1);
+            assert!(gap < std::time::Duration::from_millis(30), "join {k}: {gap:?} of silence");
+        }
+        // A cancel still drops everything queued, the job synthesized ahead included.
+        for stretch in ["One.", "Two.", "Three."] { q.speak(stretch, "en").unwrap(); }
+        thread::sleep(std::time::Duration::from_millis(100));
+        q.interrupt();
+        settle(&q);
+        assert!(plays.len() + 1 >= 4 && q.events.try_iter().any(|e| matches!(e, SpeechEvent::Cancelled { .. })));
+    }
+
+    /// arsenal-yield (bug notes 2026-11-26T03-25-30, 2026-11-26T03-25-53; the user: "generate the entire response and only
+    /// after your response is generated the arsenal should take over"): one red from the first job's synthesis to the
+    /// end of the reply. The second part arrives while the first still plays, long after the flag's linger, and finds
+    /// the same red; green comes only after the whole reply.
+    #[test]
+    fn arsenal_stays_paused_for_the_whole_reply_not_one_line() {
+        use compute_flag::{Flag, FlagFile, State, Timing};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flag.json");
+        let read = |p: &std::path::Path| serde_json::from_slice::<FlagFile>(&std::fs::read(p).unwrap()).unwrap();
+        let timing = Timing { ttl: std::time::Duration::from_secs(2), refresh: std::time::Duration::from_millis(20),
+            linger: std::time::Duration::from_millis(40), stall: std::time::Duration::from_secs(5) };
+        let flag = Flag::start_with(path.clone(), timing);
+        /// Synthesizes in 60 ms and notes whether red was on disk when it started.
+        struct Synth(std::path::PathBuf, Arc<std::sync::Mutex<Vec<bool>>>);
+        impl Synthesizer for Synth {
+            fn synthesize(&mut self, _: &str, _: &str, _: &dyn Fn() -> bool) -> Result<Audio> {
+                let red = serde_json::from_slice::<FlagFile>(&std::fs::read(&self.0)?)?.state == State::Red;
+                self.1.lock().unwrap().push(red);
+                thread::sleep(std::time::Duration::from_millis(60));
+                Ok(Audio { samples: vec![0.5; 640], sample_rate: 16_000, first_audio_ms: 0., synthesis_ms: 60. })
+            }
+        }
+        /// Plays each chunk for 300 ms.
+        struct Plays;
+        impl AudioOutput for Plays {
+            fn output(&mut self, _: &Audio, _: &dyn Fn() -> bool) -> Result<()> { Ok(()) }
+            fn output_stream(&mut self, mut chunks: PlaybackStream, cancel: &dyn Fn() -> bool, _: Cancellation) -> Result<()> {
+                loop {
+                    if cancel() { return Ok(()) }
+                    match chunks.recv(std::time::Duration::from_millis(1)) {
+                        Ok(_) => thread::sleep(std::time::Duration::from_millis(300)),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                    }
+                }
+            }
+        }
+        let red_at_synth = Arc::new(std::sync::Mutex::new(vec![]));
+        let (owner, _log) = flag_log();
+        let q = SpeechQueue::new_with_flag(Synth(path.clone(), red_at_synth.clone()), Plays, owner, SCALED_LINGER, Some(flag.clone()));
+        assert_eq!(read(&path).state, State::Green);
+        q.speak("The first part of the reply.", "en").unwrap();
+        // The first part is synthesized by ~60 ms and plays to ~360 ms; the second comes at 200 ms, 140 ms after the
+        // first part's synthesis ended (more than three lingers).
+        let mut seen = vec![];
+        let start = Instant::now();
+        while start.elapsed() < std::time::Duration::from_millis(200) {
+            seen.push(read(&path));
+            thread::sleep(std::time::Duration::from_millis(3));
+        }
+        q.speak("The second part, which the agent sent later.", "en").unwrap();
+        while q.busy() {
+            seen.push(read(&path));
+            thread::sleep(std::time::Duration::from_millis(3));
+        }
+        let first_red = seen.iter().position(|f| f.state == State::Red).expect("red went up");
+        assert!(seen[first_red..].iter().all(|f| f.state == State::Red && f.seq == 1), "one red through the reply, no green between its parts");
+        assert_eq!(*red_at_synth.lock().unwrap(), [true, true], "red was on disk before each part synthesized");
+        wait_for(std::time::Duration::from_secs(2), || read(&path).state == State::Green);
+        // The next reply is a new red.
+        q.speak("Another reply.", "en").unwrap();
+        settle(&q);
+        assert!(read(&path).seq == 2);
+    }
+
+    /// Voice-drop sweep 27 Nov (bug note 2026-11-27T19-28-10, persona mode): a stretch synthesized ahead while the
+    /// one before it still plays must never wait on playback. Drama 3's request loop is that producer, and the worker
+    /// gives each word-check request 4 s: blocked on a full channel behind a long stretch, the loop missed it and a
+    /// good take was thrown away (`word coverage deadline`). Here the second stretch makes 40 chunks while the first
+    /// is held playing; every one is handed over at once.
+    #[test]
+    fn a_stretch_made_ahead_never_waits_on_the_one_playing() {
+        use std::sync::atomic::AtomicBool;
+        struct Stretches(Arc<AtomicBool>, Arc<std::sync::Mutex<Option<std::time::Duration>>>);
+        impl Synthesizer for Stretches {
+            fn synthesize(&mut self, _: &str, _: &str, _: &dyn Fn() -> bool) -> Result<Audio> { anyhow::bail!("buffered path was used") }
+            fn stream_packets(&mut self, text: &str, _: &str, _: &dyn Fn() -> bool, emit: &mut dyn FnMut(SpeechPacket) -> Result<()>) -> Result<Audio> {
+                let audio = || Audio { samples: vec![0.3; 64], sample_rate: 44_100, first_audio_ms: 0., synthesis_ms: 0. };
+                emit(SpeechPacket::Sentence(text.into()))?;
+                if text.starts_with("First") {
+                    emit(SpeechPacket::Audio(audio()))?;
+                    // The second stretch is queued before this one's synthesis ends, so it is made ahead.
+                    thread::sleep(std::time::Duration::from_millis(30));
+                    return Ok(audio());
+                }
+                let began = Instant::now();
+                for _ in 0..40 { emit(SpeechPacket::Audio(audio()))?; }
+                *self.1.lock().unwrap() = Some(began.elapsed());
+                self.0.store(true, Ordering::Release);
+                Ok(audio())
+            }
+        }
+        /// Holds the first stretch playing until the second has made all its chunks (at most 1.5 s).
+        struct Holds(Arc<AtomicBool>, Arc<std::sync::Mutex<Vec<bool>>>);
+        impl AudioOutput for Holds {
+            fn output(&mut self, _: &Audio, _: &dyn Fn() -> bool) -> Result<()> { Ok(()) }
+            fn output_stream(&mut self, mut chunks: PlaybackStream, cancel: &dyn Fn() -> bool, _: Cancellation) -> Result<()> {
+                let first = self.1.lock().unwrap().is_empty();
+                if first {
+                    let deadline = Instant::now() + std::time::Duration::from_millis(1500);
+                    while !self.0.load(Ordering::Acquire) && Instant::now() < deadline { thread::sleep(std::time::Duration::from_millis(1)); }
+                    self.1.lock().unwrap().push(self.0.load(Ordering::Acquire));
+                } else {
+                    self.1.lock().unwrap().push(true);
+                }
+                loop {
+                    if cancel() { return Ok(()) }
+                    match chunks.recv(std::time::Duration::from_millis(1)) {
+                        Ok(_) => chunks.played.store(true, Ordering::Release),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                    }
+                }
+            }
+        }
+        let (made, took, held) = (Arc::new(AtomicBool::new(false)), Arc::new(std::sync::Mutex::new(None)), Arc::new(std::sync::Mutex::new(vec![])));
+        let q = SpeechQueue::new(Stretches(made.clone(), took.clone()), Holds(made, held.clone()));
+        q.speak("First stretch.", "en").unwrap();
+        q.speak("Second stretch.", "en").unwrap();
+        settle(&q);
+        assert_eq!(*held.lock().unwrap(), [true, true], "the second stretch waited for the first to finish playing");
+        let took = took.lock().unwrap().unwrap();
+        assert!(took < std::time::Duration::from_millis(200), "handing over 40 chunks took {took:?}");
+    }
+
     /// Three sentences queued back to back: one continuous speaking span through the synthesis gaps, which end
     /// `SCALED_LINGER` after the last sample of the last one.
     #[test]

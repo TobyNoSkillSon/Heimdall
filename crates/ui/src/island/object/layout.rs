@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 
-use super::geom::{Display, Rect, FLARE};
+use super::geom::{Display, Rect, FLARE, NOTCH_H};
 use super::measure::{wrap, wrap_even, Font, Measure};
 use super::prose::{self, TextRow};
 use super::{Capsule, Content, Fx, Mark, Placed, Rgba, Target, Token, NOTE_GAP, NOTE_HEAD};
@@ -160,6 +160,9 @@ const ASK_CHIP_H: f64 = 26.0;
 const ASK_CHIP_GAP: f64 = 6.0;
 const ASK_Q_LINE: f64 = 22.0;
 const ASK_OPT_H: f64 = 36.0;
+/// A question's context line (bug note 2026-11-23T21-16-48): its gap under the question and its height (13 pt).
+const ASK_CONTEXT_GAP: f64 = 3.0;
+const ASK_CONTEXT_LINE: f64 = 18.0;
 /// The header symbol's size and the column it holds: the question, the option labels and the field start after it.
 const ASK_SYMBOL: f64 = 18.0;
 const ASK_SYMBOL_ROOM: f64 = 28.0;
@@ -176,6 +179,16 @@ const GRANT_LINE: f64 = 17.0;
 const GRANT_ITEM_GAP: f64 = 3.0;
 const GRANT_INDENT: f64 = 20.0;
 const GRANT_BELOW: f64 = 12.0;
+/// A grant's delete list shows at most this many lines; more scroll inside the well (bug note 2026-11-17T12-10-53;
+/// `agent::actions` counts a list as this many at most).
+pub(crate) const GRANT_LIST_LINES: usize = 12;
+/// On a short display (a "Larger Text" scaling, Morgan item 3) a card whose grant list would reach past the island's
+/// window shows fewer of its names at a time, never fewer than this; the rest scroll in the well as before.
+pub(crate) const GRANT_LIST_MIN: usize = 4;
+/// A batch's names hang this far under their folder.
+const GRANT_NAME_IN: f64 = 14.0;
+/// The fade at a scrolling list's cut edges.
+const GRANT_FADE: f64 = 14.0;
 /// The well runs from the label's column less its padding to 12 pt inside the row: the text gets the rest.
 const GRANT_TEXT_W: f64 = ASK_INNER - 28.0 + GRANT_PAD_X - 12.0 - 2.0 * GRANT_PAD_X - GRANT_INDENT;
 /// The system blue (#0A84FF), the accent every island uses for the one thing to act on (islands climb, 11 Nov).
@@ -208,6 +221,8 @@ const NAME_AFTER_PAD: f64 = 16.0;
 pub const Q_DOCK_TOP: f64 = 16.0;
 /// A status row above a body (question, note, reader) pushes it down this far.
 pub const STATUS_ROW: f64 = 30.0;
+/// Persona mode's header row in the pull-down (his name and Back).
+pub const PERSONA_ROW: f64 = 34.0;
 /// Spoken sentences wrap at this width.
 pub const SPEAK_W: f64 = 420.0;
 /// The speaking row's (and a line to read's) most lines.
@@ -263,6 +278,8 @@ pub enum Ear {
     Spinner,
     /// A numeral (the reader's speed and time left).
     Num(String),
+    /// The thinking dots, small (a persona preparing his answer, `island::persona`).
+    Dots,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -311,6 +328,14 @@ pub struct Speech {
     pub stopped: bool,
 }
 
+/// Persona mode's header in the pull-down (`island::persona`): his name and his accent (Heimdall's glyphs in it, the
+/// panel's tint); Back sits at the header's left (`Target::PersonaBack`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PersonaHead {
+    pub name: String,
+    pub accent: Rgba,
+}
+
 /// A question docked in another state: its id and card.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Ask {
@@ -327,6 +352,8 @@ pub struct Card {
     pub look: QLook,
     /// A countdown card's time left (`NoticeAction::Ask::countdown`); None for every other card.
     pub countdown: Option<crate::agent_notice::Countdown>,
+    /// How far the user scrolled each grant list, by question and option (bug note 2026-11-17T12-10-53).
+    pub well_scroll: Vec<(usize, usize, f64)>,
 }
 
 /// What the reader's centre shows.
@@ -347,7 +374,8 @@ pub enum Scene {
     Lines { text: String },
     /// Helmet · waveform in the ears, the reply's sentences below as they are spoken (each added, none replaced), a
     /// moment as a status row above them.
-    Speaking { sentences: Vec<String>, status: Option<(Glyph, String)>, stopped: bool, level: u16 },
+    /// `accent`: a persona's own line (`island::persona`): Stop in his accent, everything else Heimdall's.
+    Speaking { sentences: Vec<String>, status: Option<(Glyph, String)>, stopped: bool, level: u16, accent: Option<Rgba> },
     /// The last turn pulled down: the voice's ears (flat bars when it is quiet), the whole reply as written
     /// (paragraphs), then the notes the agent showed in that turn (each with its close X), all scrolling as one when
     /// long, the lip band.
@@ -356,7 +384,7 @@ pub enum Scene {
     /// A question open while the user has the conversation pulled down docks at its bottom (`ask`), above the band.
     /// `working`: the agent's turn runs (Pi's or the relay's, docs/claude-relay.md): the thinking dots sit under the
     /// conversation, above the composer (bug note 30 Oct 03:00).
-    Reply { paragraphs: Vec<String>, notes: Vec<NoteView>, chat: crate::island::chat::Around, follow: bool, tail: bool, ask: Option<Ask>, status: Option<(Glyph, String)>, level: u16, flat: bool, scroll: f64, hot: bool, composer_empty: bool, secret: bool, secret_empty_said: bool, attached: Vec<crate::island::drop::DropItem>, working: bool, copied: bool },
+    Reply { paragraphs: Vec<String>, notes: Vec<NoteView>, chat: crate::island::chat::Around, follow: bool, tail: bool, ask: Option<Ask>, status: Option<(Glyph, String)>, level: u16, flat: bool, scroll: f64, hot: bool, composer_empty: bool, secret: bool, secret_empty_said: bool, attached: Vec<crate::island::drop::DropItem>, working: bool, copied: bool, persona: Option<PersonaHead> },
     Listening,
     /// A question card; while Heimdall speaks (`speech`), his words stay on top and the card docks below them (the user, 23
     /// Oct 22:07: "I should see you talking, and the decision goes down").
@@ -426,12 +454,15 @@ pub struct Layout {
     /// Words on screen a Copy can take, each with where it shows: a message of the pulled-down conversation, the turn's
     /// reply (bug note 2026-10-30T22-16-36: "he couldn't select or copy it").
     pub copies: Vec<(Rect, String)>,
+    /// Each grant list that scrolls (bug note 2026-11-17T12-10-53): its option (`Target::AskPick`), the rect it shows
+    /// in, and how far it scrolls. The scene keeps a wheel over it within that (`Island::clamp_well_scroll`).
+    pub wells: Vec<(Target, Rect, f64)>,
 }
 
 impl Layout {
     pub fn rest(d: &Display) -> Layout {
         let s = d.rest();
-        Layout { w: s.w, h: s.h, flare: s.flare, items: vec![], targets: vec![], loop_fps: 0.0, class: Class::Rest, ear_reach: 0.0, scroll_max: 0.0, scroll_at: 0.0, copies: vec![] }
+        Layout { w: s.w, h: s.h, flare: s.flare, items: vec![], targets: vec![], loop_fps: 0.0, class: Class::Rest, ear_reach: 0.0, scroll_max: 0.0, scroll_at: 0.0, copies: vec![], wells: vec![] }
     }
     pub fn is_rest(&self) -> bool {
         self.class == Class::Rest
@@ -450,6 +481,8 @@ struct B<'a> {
     copies: Vec<(Rect, String)>,
     /// The island window's height (`Display::island_max_h`): a granting option drawn past it takes no click.
     max_h: f64,
+    /// The grant lists that scroll (`Layout::wells`).
+    wells: Vec<(Target, Rect, f64)>,
 }
 
 impl B<'_> {
@@ -512,6 +545,9 @@ impl B<'_> {
             Ear::Spinner => {
                 self.push(id, Content::Spinner, Rect::centered(cx, cy, 18.0, 18.0)).ear = true;
             }
+            Ear::Dots => {
+                self.push(&format!("{id}.dots"), Content::Dots, Rect::centered(cx, cy, 36.0, 8.0)).ear = true;
+            }
             Ear::Num(text) => {
                 let tw = self.width(text, Font::EarNum).clamp(1.0, EAR - 4.0);
                 let t = self.push(&format!("{id}.num"), Content::Text { lines: vec![text.clone()], font: Font::EarNum, color: Rgba::white(0.8), line_h: 16.0 }, Rect::centered(cx, cy, tw, 16.0));
@@ -523,16 +559,21 @@ impl B<'_> {
     /// The left ear while the voice shows: Stop while it plays (a press cuts it, `Target::StopSpeech`). Once quiet,
     /// the voice's own look (`helmet` false) keeps Stop dimmed with nothing to press, so the ears never swap as a pair
     /// for the grace; the pull-down (`helmet` true) has the helmet back. Still: only the waveform beside it moves.
-    fn stop_ear(&mut self, playing: bool, helmet: bool) {
+    /// `accent`: a persona's (`island::persona`), the glyph in his colour; else Heimdall's white.
+    fn stop_ear(&mut self, playing: bool, helmet: bool, accent: Option<Rgba>) {
+        let tint = |g: Glyph| match accent {
+            Some(a) => g.colors(&[a]),
+            None => g,
+        };
         if !playing && !helmet {
-            self.ear(-1.0, &Ear::Glyph(Glyph::new(STOP).alpha(0.35)), "voice.helmet");
+            self.ear(-1.0, &Ear::Glyph(tint(Glyph::new(STOP)).alpha(0.35)), "voice.helmet");
         } else if playing {
-            self.ear(-1.0, &Ear::Glyph(Glyph::new(STOP)), "voice.helmet");
+            self.ear(-1.0, &Ear::Glyph(tint(Glyph::new(STOP))), "voice.helmet");
             let ex = self.ear_x();
             // Around the glyph, not the whole ear: with no words the shape is the ear pair alone, its corners rounded.
             self.targets.push((Target::StopSpeech, Rect::centered(-ex, self.nh / 2.0, STOP_HIT.0, STOP_HIT.1)));
         } else {
-            self.ear(-1.0, &Ear::Glyph(Glyph::new(HELMET)), "voice.helmet");
+            self.ear(-1.0, &Ear::Glyph(tint(Glyph::new(HELMET))), "voice.helmet");
         }
     }
     /// An icon and words on one line centred at `cy`; returns its width.
@@ -587,6 +628,40 @@ impl B<'_> {
     /// `top` is the card's top edge; returns the card's width and its bottom. `name` prefixes its elements' ids, so a
     /// card docked somewhere else is another element and cross-fades rather than gliding over what leaves.
     fn ask(&mut self, name: &str, id: &str, card: &Card, top: f64) -> (f64, f64) {
+        // On its own the card hangs under the notch and ends in its lip band.
+        let reserve = self.nh - PAD_BOTTOM_MAX + 8.0 + LIP_BAND;
+        self.ask_fit(name, id, card, top, reserve)
+    }
+    /// `ask`, with `reserve` points of the shape outside the card (the notch and the lip band; docked in the
+    /// conversation, its smallest window, the composer and the band).
+    fn ask_fit(&mut self, name: &str, id: &str, card: &Card, top: f64, reserve: f64) -> (f64, f64) {
+        // A grant's list shows `GRANT_LIST_LINES` names at a time; on a display too short for the card that makes, it
+        // shows fewer (down to `GRANT_LIST_MIN`), so the card and its lip stay inside the island's window and every
+        // option takes its click (Morgan item 3: on a "Larger Text" 14" a 12-line list ran past the window's foot).
+        // The fit is the card's own height and its `reserve`, wherever it sits, so a docked card's dry layout and its
+        // real one agree.
+        // Only below the default scalings (`Display::below_default`): at a default size or taller the card is laid
+        // out as it always was. One relayout at most: each list that scrolls (its rows already past
+        // `GRANT_LIST_LINES`) gives up the same number of lines; a card with none cannot shorten and stays as it is
+        // (a grant drawn whole and taller than the window takes no click, `whole` in `ask_card`).
+        let mark = (self.items.len(), self.targets.len(), self.wells.len(), self.copies.len());
+        let (w, bottom) = self.ask_card(name, id, card, top, GRANT_LIST_LINES);
+        let over = reserve + (bottom - top) - self.max_h * super::geom::SHAPE_FIT;
+        let short = self.max_h < super::geom::window_h(super::geom::DEFAULT_H);
+        let lists = self.items[mark.0..].iter().filter(|i| i.id.ends_with(".grant.list")).count();
+        if over <= 0.0 || !short || lists == 0 {
+            return (w, bottom);
+        }
+        let fewer = (over / (GRANT_LINE * lists as f64)).ceil() as usize;
+        let cap = GRANT_LIST_LINES.saturating_sub(fewer).max(GRANT_LIST_MIN);
+        self.items.truncate(mark.0);
+        self.targets.truncate(mark.1);
+        self.wells.truncate(mark.2);
+        self.copies.truncate(mark.3);
+        self.ask_card(name, id, card, top, cap)
+    }
+    /// The card itself (`ask`), its grant lists showing at most `cap` names at a time.
+    fn ask_card(&mut self, name: &str, id: &str, card: &Card, top: f64, cap: usize) -> (f64, f64) {
         let from = self.items.len();
         let n = card.questions.len();
         let Some(tab) = (n > 0).then(|| card.tab.min(n - 1)) else { return (ASK_W, top) };
@@ -682,6 +757,23 @@ impl B<'_> {
             self.push(&qid, Content::Text { lines, font: Font::Question, color, line_h: ASK_Q_LINE }, Rect::new(q_x, first - ASK_Q_LINE / 2.0, lw, ASK_Q_LINE * count as f64));
         }
         let qbottom = first + ASK_Q_LINE * (count - 1) as f64 + ASK_Q_LINE / 2.0;
+        // ---- night1126 mic-neon-cards ---- bug note 2026-11-23T21-16-48 ("I had no idea that you
+        // even asked me that"): what the question decides, quiet under it, in the question's column.
+        let qbottom = match q.context.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+            Some(c) => {
+                // Two lines hold the longest the agent may send (`CONTEXT_CHARS`, 100): cut at one line, the 22 Nov card's
+                // "go to their…" lost what mattered (render, 26 Nov).
+                let (lines, _) = wrap(self.m, c, Font::Describe, q_w, 2);
+                let w = lines.iter().map(|l| self.width(l, Font::Describe)).fold(1.0, f64::max).clamp(1.0, q_w);
+                let h = ASK_CONTEXT_LINE * lines.len().max(1) as f64;
+                let cid = if dim { format!("{name}.context.dim") } else { format!("{name}.context") };
+                let top = qbottom + ASK_CONTEXT_GAP;
+                self.push(&cid, Content::Text { lines, font: Font::Describe, color: Rgba::white(if dim { 0.40 } else { 0.62 }), line_h: ASK_CONTEXT_LINE }, Rect::new(q_x, top, w, h));
+                top + h
+            }
+            None => qbottom,
+        };
+        // ---- end night1126 mic-neon-cards ----
         // An expired or unavailable card keeps its question and offers Dismiss alone.
         if dim {
             let rect = self.capsule(&format!("{name}.dismiss"), "Dismiss", None, None, Capsule::Quiet, right - 45.0, first, 90.0, 30.0);
@@ -727,8 +819,8 @@ impl B<'_> {
             let a = if chosen.is_some() && !on { 0.35 } else { 1.0 };
             // An option that grants (approval grants, 4 Nov): the row grows by a well that names each path and login
             // item in full, so the user sees exactly what his click approves.
-            let well = self.grant_lines(&o.grant);
-            let well_h = grant_well_h(&well);
+            let well = self.grant_lines(&o.grant, cap);
+            let well_h = well.h();
             // One row height per question: a question with a description anywhere keeps all its rows at the taller height.
             let oh = if q.options.iter().any(|o| o.description.is_some()) { ASK_OPT_DESC_H } else { ASK_OPT_H };
             let row = Rect::new(left, y, ASK_INNER, oh + if well.is_empty() { 0.0 } else { well_h + GRANT_BELOW });
@@ -768,7 +860,9 @@ impl B<'_> {
                 self.glyph(&format!("{name}.o{i}.tick"), &Glyph::new("checkmark").colors(&[Rgba::WHITE]).bold(), 11.0, cx, cy).free = true;
             }
             if !well.is_empty() {
-                self.grant_well(&format!("{name}.o{i}.grant"), &well, a, text_x - GRANT_PAD_X, y + oh, right - 12.0);
+                let scroll = card.well_scroll.iter().find(|(q, k, _)| *q == tab && *k == i).map_or(0.0, |w| w.2);
+                let pick = Target::AskPick { id: id.into(), question: tab, option: i };
+                self.grant_well(&format!("{name}.o{i}.grant"), &well, a, text_x - GRANT_PAD_X, y + oh, right - 12.0, scroll, pick);
             }
             // A grant cut off by the window's bottom is not one the user could read: it takes no click (review 4 Nov
             // evening; `agent::actions` keeps a card's grants short enough to fit).
@@ -867,29 +961,138 @@ impl B<'_> {
             self.targets.push((Target::AskSend(id.into()), Rect::centered(cx, cy, ASK_TARGET, ASK_TARGET)));
         }
     }
-    /// An option's grant as the well draws it: per item its symbol and its lines (`measure::wrap_path`), never cut.
-    fn grant_lines(&self, grant: &[GrantItem]) -> Vec<(&'static str, Vec<String>)> {
+    /// An option's grant as the well draws it (bug note 2026-11-17T12-10-53): the deletes' count and size, then their
+    /// list (each batch's folder once with its names under it, other paths whole), then login items and the keychain
+    /// each whole beside its symbol. Every path is wrapped, never cut (`measure::wrap_path`).
+    fn grant_lines(&self, grant: &[GrantItem], cap: usize) -> Well {
         let room = GRANT_TEXT_W;
-        grant.iter().map(|g| match g {
-            GrantItem::Delete(p) => ("trash", super::measure::wrap_path(self.m, p, Font::Path, room)),
-            GrantItem::LoginItem(n) => ("power", super::measure::wrap_path(self.m, n, Font::Path, room)),
-            GrantItem::Keychain(p) => ("key", super::measure::wrap_path(self.m, p, Font::Path, room)),
-        }).collect()
+        let wrap = |t: &str, w: f64| super::measure::wrap_path(self.m, t, Font::Path, w);
+        let cap = cap.clamp(GRANT_LIST_MIN.min(GRANT_LIST_LINES), GRANT_LIST_LINES);
+        let mut well = Well { list: cap, ..Well::default() };
+        let (mut count, mut size) = (0, None);
+        let mut rows: Vec<(String, f64, bool)> = vec![];
+        for g in grant {
+            match g {
+                GrantItem::Size { count: c, bytes, complete } => size = Some((*c, *bytes, *complete)),
+                GrantItem::Delete(p) => {
+                    count += 1;
+                    rows.extend(wrap(p, room).into_iter().map(|l| (l, 0.0, false)));
+                }
+                GrantItem::Batch { folder, names } => {
+                    count += names.len();
+                    // The start every name shares (`models--mlx-community--`) goes up with the folder, so each name is
+                    // one line where it can be; the folder line and a name together are still its exact path.
+                    let shared = shared_start(names);
+                    let head: String = names.first().map(|n| n.chars().take(shared).collect()).unwrap_or_default();
+                    rows.extend(wrap(&format!("{}/{head}", folder.trim_end_matches('/')), room).into_iter().map(|l| (l, 0.0, true)));
+                    for n in names {
+                        let rest: String = n.chars().skip(shared).collect();
+                        rows.extend(wrap(&rest, room - GRANT_NAME_IN).into_iter().map(|l| (l, GRANT_NAME_IN, false)));
+                    }
+                }
+                GrantItem::LoginItem(n) => well.fixed.push(("power", wrap(n, room))),
+                GrantItem::Keychain(p) => well.fixed.push(("key", wrap(p, room))),
+                // ---- night1201 system ----
+                GrantItem::LaunchAgent { label, plist } => well.fixed.push(("gearshape", wrap(label, room).into_iter().chain(wrap(plist, room)).collect())),
+                GrantItem::Prune(lines) => well.fixed.push(("archivebox", lines.iter().flat_map(|l| wrap(l, room)).collect())),
+                // ---- end night1201 system ----
+            }
+        }
+        let count = size.map_or(count, |s| s.0.max(count));
+        well.summary = match (count, size) {
+            (0, _) => None,
+            (1, Some((_, b, done))) => Some(bytes_text(b, done)),
+            (1, None) => None,
+            (n, Some((_, b, done))) => Some(format!("{n} items  ·  {}", bytes_text(b, done))),
+            (n, None) => Some(format!("{n} items")),
+        };
+        // Only one batch's names ever scroll, and only they (review 18 Nov: a folder line or a loose path below the
+        // window was granted unseen). One batch: its folder is pinned above the list and every loose path below it,
+        // so the names scroll under the folder. Several batches, or loose paths alone, are drawn whole: `agent::actions`
+        // refuses such a grant longer than the window, and one taller than the island takes no click.
+        let batches = grant.iter().filter(|g| matches!(g, GrantItem::Batch { .. })).count();
+        let loose = grant.iter().any(|g| matches!(g, GrantItem::Delete(_)));
+        if batches == 1 && (!loose || rows.len() > cap) {
+            // Folder lines are dim, names indented, loose paths neither (in whatever order the grant gave them).
+            let (head, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut rows).into_iter().partition(|r| r.2);
+            let (names, tail): (Vec<_>, Vec<_>) = rest.into_iter().partition(|r| r.1 > 0.0);
+            well.head = head.into_iter().map(|r| r.0).collect();
+            well.tail = tail.into_iter().map(|r| r.0).collect();
+            rows = names;
+            well.scroll = rows.len() > cap;
+        }
+        well.rows = rows.into_iter().enumerate().map(|(k, (text, x, dim))| TextRow { text, x, y: k as f64 * GRANT_LINE, strong: false, dim }).collect();
+        well
     }
-    /// The well under a granting option, from `x` to `right` at `top`: a recessed panel, and per item a dim symbol
-    /// beside its monospaced lines, one element per line (left-aligned).
-    fn grant_well(&mut self, name: &str, well: &[(&'static str, Vec<String>)], a: f64, x: f64, top: f64, right: f64) {
-        let h = grant_well_h(well);
+    /// The well under a granting option, from `x` to `right` at `top`: a recessed panel; the deletes' summary beside a
+    /// dim symbol; the list, scrolled by `scroll` inside a window of at most `Well::list` lines with a fade at each cut
+    /// edge; then each login item and keychain beside its symbol. `pick` is the option's target, for `Layout::wells`.
+    #[allow(clippy::too_many_arguments)]
+    fn grant_well(&mut self, name: &str, well: &Well, a: f64, x: f64, top: f64, right: f64, scroll: f64, pick: Target) {
+        let h = well.h();
         self.push(&format!("{name}.well"), Content::Panel { fill: Rgba([0, 0, 0, (0.32 * 255.0 * a) as u8]), ring: Some((Rgba::white(0.06 * a), 1.0)), radius: 10.0 }, Rect::new(x, top, right - x, h));
+        let text_x = x + GRANT_PAD_X + GRANT_INDENT;
+        let symbol_x = x + GRANT_PAD_X + 6.0;
         let mut ly = top + GRANT_PAD_Y;
-        for (k, (symbol, lines)) in well.iter().enumerate() {
-            self.glyph(&format!("{name}.{k}.symbol"), &Glyph::new(symbol).colors(&[Rgba::white(0.5 * a)]), 10.5, x + GRANT_PAD_X + 6.0, ly + GRANT_LINE / 2.0).free = true;
-            for (j, line) in lines.iter().enumerate() {
-                let w = self.width(line, Font::Path).clamp(1.0, GRANT_TEXT_W);
-                self.push(&format!("{name}.{k}.{j}"), Content::Text { lines: vec![line.clone()], font: Font::Path, color: Rgba::white(0.88 * a), line_h: GRANT_LINE }, Rect::new(x + GRANT_PAD_X + GRANT_INDENT, ly, w, GRANT_LINE));
+        let mut gap = false;
+        let ink = Rgba::white(0.88 * a);
+        let faint = Rgba::white(0.52 * a);
+        if !well.rows.is_empty() || !well.head.is_empty() {
+            self.glyph(&format!("{name}.trash"), &Glyph::new("trash").colors(&[Rgba::white(0.5 * a)]), 10.5, symbol_x, ly + GRANT_LINE / 2.0).free = true;
+            if let Some(t) = &well.summary {
+                let w = self.width(t, Font::Describe).clamp(1.0, GRANT_TEXT_W);
+                self.push(&format!("{name}.summary"), Content::Text { lines: vec![t.clone()], font: Font::Describe, color: Rgba::white(0.72 * a), line_h: GRANT_LINE }, Rect::new(text_x, ly, w, GRANT_LINE));
                 ly += GRANT_LINE;
             }
-            ly += GRANT_ITEM_GAP;
+            for (j, line) in well.head.iter().enumerate() {
+                let w = self.width(line, Font::Path).clamp(1.0, GRANT_TEXT_W);
+                self.push(&format!("{name}.head.{j}"), Content::Text { lines: vec![line.clone()], font: Font::Path, color: faint, line_h: GRANT_LINE }, Rect::new(text_x, ly, w, GRANT_LINE));
+                ly += GRANT_LINE;
+            }
+            let shown = if well.scroll { well.list } else { well.rows.len() };
+            let window = shown as f64 * GRANT_LINE;
+            let full = well.rows.len() as f64 * GRANT_LINE;
+            if !well.scroll {
+                // Drawn whole: one text element per line, as before.
+                for (j, r) in well.rows.iter().enumerate() {
+                    let w = self.width(&r.text, Font::Path).clamp(1.0, GRANT_TEXT_W - r.x);
+                    self.push(&format!("{name}.{j}"), Content::Text { lines: vec![r.text.clone()], font: Font::Path, color: if r.dim { faint } else { ink }, line_h: GRANT_LINE }, Rect::new(text_x + r.x, ly + r.y, w, GRANT_LINE));
+                }
+            } else {
+                // A long list scrolls in place under the wheel (scrolling is a change in place, never a motion).
+                let max = (full - window).max(0.0);
+                let at = if scroll.is_finite() { scroll.clamp(0.0, max) } else { 0.0 };
+                let rect = Rect::new(text_x, ly, GRANT_TEXT_W, window);
+                let body = Content::Body { lines: well.rows.clone(), font: Font::Path, color: ink, line_h: GRANT_LINE, h: window, scroll: at, notes: vec![], marks: vec![], veil: 0.0 };
+                let item = self.push(&format!("{name}.list"), body, rect);
+                item.live = true;
+                let fade_w = right - x - 2.0;
+                let fade = self.push(&format!("{name}.fade"), Content::Fade { on: at < max - 0.5 }, Rect::new(x + 1.0, ly + window - GRANT_FADE, fade_w, GRANT_FADE));
+                fade.live = true;
+                let fade_top = self.push(&format!("{name}.fade.top"), Content::FadeTop { on: at > 0.5 }, Rect::new(x + 1.0, ly, fade_w, GRANT_FADE));
+                fade_top.live = true;
+                self.wells.push((pick, Rect::new(x, top, right - x, h), max));
+            }
+            ly += window;
+            // Loose paths beside a scrolling batch: pinned under the window, whole.
+            for (j, line) in well.tail.iter().enumerate() {
+                let w = self.width(line, Font::Path).clamp(1.0, GRANT_TEXT_W);
+                self.push(&format!("{name}.tail.{j}"), Content::Text { lines: vec![line.clone()], font: Font::Path, color: ink, line_h: GRANT_LINE }, Rect::new(text_x, ly, w, GRANT_LINE));
+                ly += GRANT_LINE;
+            }
+            gap = true;
+        }
+        for (k, (symbol, lines)) in well.fixed.iter().enumerate() {
+            if gap {
+                ly += GRANT_ITEM_GAP;
+            }
+            gap = true;
+            self.glyph(&format!("{name}.{k}.symbol"), &Glyph::new(symbol).colors(&[Rgba::white(0.5 * a)]), 10.5, symbol_x, ly + GRANT_LINE / 2.0).free = true;
+            for (j, line) in lines.iter().enumerate() {
+                let w = self.width(line, Font::Path).clamp(1.0, GRANT_TEXT_W);
+                self.push(&format!("{name}.{k}.{j}"), Content::Text { lines: vec![line.clone()], font: Font::Path, color: ink, line_h: GRANT_LINE }, Rect::new(text_x, ly, w, GRANT_LINE));
+                ly += GRANT_LINE;
+            }
         }
     }
     fn button_w(&self, label: &str) -> f64 {
@@ -897,19 +1100,200 @@ impl B<'_> {
     }
 }
 
-/// A grant well's height: its padding, every line, and the gaps between items.
-fn grant_well_h(well: &[(&'static str, Vec<String>)]) -> f64 {
-    if well.is_empty() {
-        return 0.0;
+/// A granting option's well as `B::grant_well` draws it (`B::grant_lines`).
+#[derive(Default)]
+struct Well {
+    /// The deletes' count and size ("40 items · 28.6 GB").
+    summary: Option<String>,
+    /// One batch's folder, held above its scrolling names.
+    head: Vec<String>,
+    /// The delete list: folders (dim), their names (indented) and other paths whole, a line each; with `head`, that
+    /// one batch's names only.
+    rows: Vec<TextRow>,
+    /// The loose paths beside one batch, held below its names.
+    tail: Vec<String>,
+    /// `rows` (one batch's names) scroll in a window of `list` lines; else every row is drawn.
+    scroll: bool,
+    /// The scrolling window's lines: `GRANT_LIST_LINES`, fewer on a display too short for them (`B::ask`).
+    list: usize,
+    /// Login items and the keychain: a symbol and their lines each.
+    fixed: Vec<(&'static str, Vec<String>)>,
+}
+impl Well {
+    fn is_empty(&self) -> bool {
+        self.rows.is_empty() && self.head.is_empty() && self.tail.is_empty() && self.fixed.is_empty()
     }
-    let lines: usize = well.iter().map(|(_, l)| l.len()).sum();
-    2.0 * GRANT_PAD_Y + GRANT_LINE * lines as f64 + GRANT_ITEM_GAP * (well.len() - 1) as f64
+    /// Its height: padding, the summary, the folder, the list's window, each fixed item and the gaps between them.
+    fn h(&self) -> f64 {
+        if self.is_empty() {
+            return 0.0;
+        }
+        let deletes = !self.rows.is_empty() || !self.head.is_empty();
+        let list = if self.scroll { self.list } else { self.rows.len() };
+        let lines = if deletes { usize::from(self.summary.is_some()) + self.head.len() + list + self.tail.len() } else { 0 }
+            + self.fixed.iter().map(|(_, l)| l.len()).sum::<usize>();
+        let parts = usize::from(deletes) + self.fixed.len();
+        2.0 * GRANT_PAD_Y + GRANT_LINE * lines as f64 + GRANT_ITEM_GAP * parts.saturating_sub(1) as f64
+    }
+}
+
+/// How many leading characters every name shares, up to and including a `-`, `_`, `.` or space (so a word is never
+/// split), when that is at least 8 and leaves every name something of its own; else 0.
+fn shared_start(names: &[String]) -> usize {
+    let Some(first) = names.first().filter(|_| names.len() >= 2) else { return 0 };
+    let first: Vec<char> = first.chars().collect();
+    let mut n = first.len();
+    for name in &names[1..] {
+        n = n.min(name.chars().zip(&first).take_while(|(a, b)| a == *b).count());
+    }
+    let n = (0..n).rev().find(|&k| matches!(first[k], '-' | '_' | '.' | ' ')).map_or(0, |k| k + 1);
+    let own = names.iter().all(|m| m.chars().count() > n);
+    if n >= 8 && own { n } else { 0 }
+}
+
+/// A size on disk as the card says it: decimal units as Finder counts them, one decimal under 100 ("28.6 GB"), and
+/// "at least" while the count is not `complete`.
+pub(crate) fn bytes_text(bytes: u64, complete: bool) -> String {
+    let b = bytes as f64;
+    let (v, unit) = if b >= 1e12 { (b / 1e12, "TB") } else if b >= 1e9 { (b / 1e9, "GB") } else if b >= 1e6 { (b / 1e6, "MB") } else if b >= 1e3 { (b / 1e3, "KB") } else { (b, "bytes") };
+    let n = if unit == "bytes" || v >= 100.0 { format!("{v:.0}") } else { format!("{v:.1}") };
+    if complete { format!("{n} {unit}") } else { format!("at least {n} {unit}") }
 }
 
 /// Lays `scene` out for `d`, measuring with `m`.
+///
+/// The template's rows are placed for the design's 32 pt notch (`NOTCH_H`: the user's MacBook Pro at its default scaling).
+/// The notch is a fixed piece of glass, so in points it changes with the display's scaling (System Settings ▸
+/// Displays, "Larger Text" to "More Space"): about 24 pt deep at a 14" Larger Text, about 38 pt at a 16" More Space.
+/// Morgan item 3 (3 Dec): every row below the notch moves with its bottom edge, the ears stay centred in its band,
+/// and the depth budgets shrink by the same amount, so nothing sits under the camera housing or past the window. At a
+/// 32 pt notch (and on every display without one) this is the template exactly.
 pub fn layout(scene: &Scene, d: &Display, m: &dyn Measure) -> Layout {
+    let (_, nh) = d.notch_size();
+    let dy = nh - NOTCH_H;
+    if matches!(scene, Scene::Rest) || dy.abs() < 1e-9 {
+        return layout_on(scene, d, m);
+    }
+    // The template on the same display with a 32 pt notch, its height less twice the difference so every depth
+    // budget (`island_max_h`, half the screen for the conversation) is `dy` smaller once the rows move down by `dy`.
+    let template = Display { height: (d.height - 2.0 * dy).max(240.0), notch: d.notch.map(|(w, _)| (w, NOTCH_H)), ..*d };
+    let mut l = layout_on(scene, &template, m);
+    below_notch(&mut l, dy);
+    l
+}
+
+/// Moves a template layout (laid out on a 32 pt notch) onto a notch `dy` deeper (shallower when negative): what is
+/// below the band moves down by `dy`, what sits inside it moves by half (it stays centred in the band), a rect from
+/// the top edge into the band or through it grows by `dy`, and the shape is `dy` deeper.
+fn below_notch(l: &mut Layout, dy: f64) {
+    const EPS: f64 = 0.5;
+    let shift = |r: &mut Rect| {
+        if r.h <= 0.0 && r.y <= EPS {
+            // A placeholder with no height at the top (a veil while none shows): it stays one.
+            return;
+        }
+        if r.y >= NOTCH_H - EPS {
+            r.y += dy;
+        } else if r.y <= EPS {
+            // From the top edge: a band target (the ears, the notch) or a panel through the whole shape.
+            r.h = (r.h + dy).max(0.0);
+        } else if r.max_y() <= NOTCH_H + EPS {
+            r.y += dy / 2.0;
+        } else {
+            // Starts inside the band and reaches below it: its top stays centred, its bottom follows the rows.
+            r.y += dy / 2.0;
+            r.h = (r.h + dy / 2.0).max(0.0);
+        }
+    };
+    for it in &mut l.items {
+        if let Content::Body { veil, .. } = &*it.content {
+            if *veil > 0.0 {
+                veil_below_notch(it, dy);
+                continue;
+            }
+        }
+        shift(&mut it.rect);
+    }
+    let h = (l.h + dy).max(0.0);
+    for (_, r) in &mut l.targets {
+        let (band, before) = (r.y <= EPS, *r);
+        shift(r);
+        // One that starts inside the band and reaches below it (the peek lip's tap band) never shrinks under a tap:
+        // it grows back upward, its foot where the rows put it.
+        let floor = MIN_TAP_H.min(before.h);
+        if !band && r.h < floor && r.max_y() - floor >= 0.0 {
+            r.y = r.max_y() - floor;
+            r.h = floor;
+        }
+        // A band target (the notch, the ears) on a shallow notch (24 pt at a 14" Larger Text) keeps a trackpad tap's
+        // depth (the simulator's I11: 24 pt), as long as the shape is that deep.
+        if band && before.h > 0.0 && r.h < MIN_TAP_H.min(h) {
+            r.h = MIN_TAP_H.min(h);
+            // Its foot now reaches the shape's bottom corners: kept clear of them.
+            r.x += TAP_CORNER_IN;
+            r.w = (r.w - 2.0 * TAP_CORNER_IN).max(0.0);
+        }
+    }
+    for (r, _) in &mut l.copies {
+        shift(r);
+    }
+    for (_, r, _) in &mut l.wells {
+        shift(r);
+    }
+    l.h = h;
+}
+
+/// The shortest target a trackpad tap finds reliably (`sim` I11).
+pub(crate) const MIN_TAP_H: f64 = 24.0;
+/// How much further in from each side a band target grown to `MIN_TAP_H` sits, clear of the shape's bottom corners.
+pub(crate) const TAP_CORNER_IN: f64 = 6.0;
+
+/// A veil (the pulled-down conversation scrolled up under the top bar, drawn blurred: `Content::Body`'s `veil`) on a
+/// notch `dy` deeper than the template's. Its blurred lines must sit exactly over the sharp ones, which moved down by
+/// `dy`: its band's edge moves by `dy`; one hung from the shape's top grows by `dy` and shows its body from `dy`
+/// further up (from the body's start, lower, when less than `dy` of it is above); one lower down moves by `dy`, cut at
+/// the shape's top. One with no height stays as it is.
+fn veil_below_notch(it: &mut Item, dy: f64) {
+    const EPS: f64 = 0.5;
+    let mut c = (*it.content).clone();
+    if let Content::Body { veil, h, scroll, .. } = &mut c {
+        *veil += dy;
+        if it.rect.h > 0.0 {
+            let r = &mut it.rect;
+            if r.y <= EPS {
+                let from = *scroll - dy;
+                if from >= 0.0 {
+                    *scroll = from;
+                    *h += dy;
+                } else {
+                    r.y = -from;
+                    *scroll = 0.0;
+                    *h += dy + from;
+                }
+            } else {
+                r.y += dy;
+                if r.y < 0.0 {
+                    let cut = -r.y;
+                    r.y = 0.0;
+                    *scroll += cut;
+                    *h -= cut;
+                }
+            }
+            if *h <= 0.0 {
+                *h = 0.0;
+                *scroll = 0.0;
+                r.y = 0.0;
+            }
+            r.h = *h;
+        }
+    }
+    it.key = c.key();
+    it.content = Arc::new(c);
+}
+
+fn layout_on(scene: &Scene, d: &Display, m: &dyn Measure) -> Layout {
     let (nw, nh) = d.notch_size();
-    let mut b = B { m, items: vec![], targets: vec![], loop_fps: 0.0, nw, nh, scroll_max: 0.0, scroll_at: 0.0, copies: vec![], max_h: d.island_max_h() };
+    let mut b = B { m, items: vec![], targets: vec![], loop_fps: 0.0, nw, nh, scroll_max: 0.0, scroll_at: 0.0, copies: vec![], max_h: d.island_max_h(), wells: vec![] };
     let pair = nw + 2.0 * EAR;
     let (w, h, class) = match scene {
         Scene::Rest => return Layout::rest(d),
@@ -1031,8 +1415,8 @@ pub fn layout(scene: &Scene, d: &Display, m: &dyn Measure) -> Layout {
             }
             (b.col_w(if p.rows.is_empty() { 0.0 } else { w }), 53.0 + p.height.max(LINE), Class::Lines)
         }
-        Scene::Speaking { sentences, status, stopped, level } => {
-            b.stop_ear(!*stopped, false);
+        Scene::Speaking { sentences, status, stopped, level, accent } => {
+            b.stop_ear(!*stopped, false, *accent);
             b.ear(1.0, &Ear::Wave { level: *level, flat: *stopped }, "voice");
             let mut widest: f64 = 0.0;
             let top = match status {
@@ -1066,16 +1450,39 @@ pub fn layout(scene: &Scene, d: &Display, m: &dyn Measure) -> Layout {
                 (b.col_w(widest).max(pair), last + 23.0, Class::Row)
             }
         }
-        Scene::Reply { paragraphs, notes, chat, follow, tail, ask, status, level, flat, scroll, hot, composer_empty, secret, secret_empty_said, attached, working, copied } => {
-            b.stop_ear(!*flat, true);
+        Scene::Reply { paragraphs, notes, chat, follow, tail, ask, status, level, flat, scroll, hot, composer_empty, secret, secret_empty_said, attached, working, copied, persona } => {
+            // Persona mode: Heimdall's own ears in his accent (helmet quiet, Stop while he speaks). Quiet, they keep
+            // the notch's ids (`ear.l`, `ear.r`: the same helmet and waveform at rest), so they glide.
+            match persona {
+                Some(p) if *flat => b.ear(-1.0, &Ear::Glyph(Glyph::new(HELMET).colors(&[p.accent])), "ear.l"),
+                _ => b.stop_ear(!*flat, true, persona.as_ref().map(|p| p.accent)),
+            }
             // The live bars while the voice plays; quiet, the system's waveform glyph (flat bars read as an
             // ellipsis, "still loading").
-            if *flat {
+            if let (Some(p), true) = (persona, *flat) {
+                b.ear(1.0, &Ear::Glyph(Glyph::new("waveform").colors(&[p.accent])), "ear.r");
+            } else if *flat {
                 b.ear(1.0, &Ear::Glyph(Glyph::new("waveform")), "reply.voice");
             } else {
                 b.ear(1.0, &Ear::Wave { level: *level, flat: false }, "voice");
             }
-            let top = b.status(status);
+            // Persona mode: his header (Back and his name) heads the panel, a moment rides below it.
+            let top = match persona {
+                Some(p) => {
+                    // His name centred in the row; Back at the row's left (laid out with the width, below).
+                    let nw = b.width(&p.name, Font::Label).clamp(1.0, 360.0);
+                    let name = super::measure::ellipsize(b.m, &p.name, Font::Label, nw + 0.5, false);
+                    b.push("persona.name", Content::Text { lines: vec![name], font: Font::Label, color: Rgba::WHITE, line_h: LINE }, Rect::new(-nw / 2.0, 50.0 - LINE / 2.0, nw, LINE));
+                    match status {
+                        Some((g, words)) => {
+                            b.inline("status", g, words, 15.0, 50.0 + STATUS_ROW, 400.0);
+                            PERSONA_ROW + STATUS_ROW
+                        }
+                        None => PERSONA_ROW,
+                    }
+                }
+                None => b.status(status),
+            };
             // The whole reply as written, left-aligned in a column centred under the notch: its line breaks,
             // paragraph gaps and list items kept, the answer bold (`prose`, bug note 2026-10-21T19-21-01).
             let p = prose::lay(b.m, paragraphs, SPEAK_W, LINE);
@@ -1110,7 +1517,7 @@ pub fn layout(scene: &Scene, d: &Display, m: &dyn Measure) -> Layout {
             if lines.last().is_some_and(|r| r.y + LINE > room) {
                 lines.retain(|r| r.y + 2.0 * LINE <= room);
                 let y = lines.last().map_or(0.0, |r| r.y + LINE);
-                lines.push(TextRow { text: REPLY_CUT.into(), x: 0.0, y, strong: false });
+                lines.push(TextRow { text: REPLY_CUT.into(), x: 0.0, y, strong: false, dim: false });
                 widest = widest.max(b.width(REPLY_CUT, Font::Spoken).min(SPEAK_W));
             }
             let mut doc_w = widest;
@@ -1133,7 +1540,7 @@ pub fn layout(scene: &Scene, d: &Display, m: &dyn Measure) -> Layout {
                 if lines.last().is_some_and(|r| r.y + LINE > room) {
                     lines.retain(|r| r.y + 2.0 * LINE <= room);
                     let y = lines.last().map_or(0.0, |r| r.y + LINE);
-                    lines.push(TextRow { text: REPLY_CUT.into(), x: 0.0, y, strong: false });
+                    lines.push(TextRow { text: REPLY_CUT.into(), x: 0.0, y, strong: false, dim: false });
                     widest = widest.max(b.width(REPLY_CUT, Font::Spoken).min(doc_w));
                 }
             }
@@ -1170,13 +1577,16 @@ pub fn layout(scene: &Scene, d: &Display, m: &dyn Measure) -> Layout {
             // A question docked under the conversation: its height, from a dry layout (it is laid out for real below).
             // The dock's height is that of the open card: answering it retracts the dock as one piece, not by stepping the
             // conversation's height down under the motion.
+            let work_h = if *working { WORKING_ROW } else { 0.0 };
+            // What the pull-down needs besides a docked card at its smallest: the top bar, three lines of conversation,
+            // the working row, the composer and the band (a grant's list shortens to leave it, `B::ask_fit`).
+            let dock_reserve = y0 + LINE * 3.0 + work_h + Q_DOCK_TOP + COMPOSER_GAP + attach_row(attached) + COMPOSER_H + 8.0 + LIP_BAND;
             let dock = ask.as_ref().map(|a| {
                 let mut open = a.card.clone();
                 open.look = QLook::Open;
-                let mut dry = B { m: b.m, items: vec![], targets: vec![], loop_fps: 0.0, nw, nh, scroll_max: 0.0, scroll_at: 0.0, copies: vec![], max_h: b.max_h };
-                dry.ask("q.dock", &a.id, &open, 0.0).1 + Q_DOCK_TOP
+                let mut dry = B { m: b.m, items: vec![], targets: vec![], loop_fps: 0.0, nw, nh, scroll_max: 0.0, scroll_at: 0.0, copies: vec![], max_h: b.max_h, wells: vec![] };
+                dry.ask_fit("q.dock", &a.id, &open, 0.0, dock_reserve).1 + Q_DOCK_TOP
             });
-            let work_h = if *working { WORKING_ROW } else { 0.0 };
             let max_h = (d.height / 2.0 - y0 - 8.0 - LIP_BAND - dock.unwrap_or(0.0) - work_h - COMPOSER_GAP - COMPOSER_H - attach_row(attached)).max(LINE * 3.0);
             let visible = if placed.is_empty() && !talk { full.min((max_h / LINE).floor() * LINE) } else { full.min(max_h.floor()) };
             b.scroll_max = (full - visible).max(0.0);
@@ -1305,7 +1715,7 @@ pub fn layout(scene: &Scene, d: &Display, m: &dyn Measure) -> Layout {
             // The question, below the window and outside its scroll: always in reach.
             if let Some(a) = ask {
                 let from = b.items.len();
-                b.ask("q.dock", &a.id, &a.card, y0 + visible + work_h + Q_DOCK_TOP);
+                b.ask_fit("q.dock", &a.id, &a.card, y0 + visible + work_h + Q_DOCK_TOP, dock_reserve);
                 // It rides with the window's bottom edge as one piece (a cut, as the band's grabber and pin do): its
                 // words never glide over its own buttons while the conversation resizes.
                 for it in &mut b.items[from..] {
@@ -1324,6 +1734,11 @@ pub fn layout(scene: &Scene, d: &Display, m: &dyn Measure) -> Layout {
             let cw = (width - 2.0 * PAD).max(160.0);
             let composer = Rect::new(-cw / 2.0, comp_top, cw, COMPOSER_H + row);
             let comp_from = b.items.len();
+            // G1122 [secret glow]: locked, the whole composer glows ("it's special, it's not a normal
+            // message"), under its fill; unlocked nothing is drawn. It arrives and leaves with the lock's motion.
+            if *secret {
+                b.push("reply.composer.glow", Content::Glow { color: SECRET_GLOW, radius: COMPOSER_H / 2.0, spread: SECRET_GLOW_SPREAD }, composer.inset(-SECRET_GLOW_SPREAD));
+            }
             b.push("reply.composer.fill", Content::Panel { fill: Rgba::white(0.08), ring: None, radius: COMPOSER_H / 2.0 }, composer);
             attachments(&mut b, attached, composer);
             // Night 1111 [input]: the lock at the composer's right end (bug note 2026-11-10T16-30-03). Locked, the
@@ -1335,9 +1750,10 @@ pub fn layout(scene: &Scene, d: &Display, m: &dyn Measure) -> Layout {
             b.glyph(if *secret { "reply.composer.lock.on" } else { "reply.composer.lock" }, &lock, LOCK_SIZE, lock_x, lock_y).free = true;
             b.targets.push((Target::ComposerLock, Rect::centered(lock_x, lock_y, 28.0, COMPOSER_H)));
             let field = Rect::new(-cw / 2.0 + 16.0, comp_top + row + 7.0, cw - 32.0 - LOCK_SIZE - 8.0, 22.0);
-            let (owner, message) = match (*secret, *secret_empty_said) {
-                (true, true) => (Target::ComposerSecret, SECRET_EMPTY_PLACEHOLDER.to_string()),
-                (true, false) => (Target::ComposerSecret, SECRET_PLACEHOLDER.to_string()),
+            let (owner, message) = match (*secret, *secret_empty_said, persona) {
+                (true, true, _) => (Target::ComposerSecret, SECRET_EMPTY_PLACEHOLDER.to_string()),
+                (true, false, _) => (Target::ComposerSecret, SECRET_PLACEHOLDER.to_string()),
+                (false, _, Some(p)) => (Target::Composer, format!("Message {}", p.name)),
                 _ => (Target::Composer, composer_placeholder()),
             };
             b.push("reply.composer", Content::Field { font: Font::Field, owner, text: None, focus_until_ms: 0 }, field);
@@ -1376,6 +1792,21 @@ pub fn layout(scene: &Scene, d: &Display, m: &dyn Measure) -> Layout {
                 b.targets.push((Target::ReplyCopy, Rect::centered(cx, cy - 4.0, 28.0, 24.0)));
             }
             b.targets.push((Target::ReplyBand, band(width, h)));
+            if let Some(p) = persona {
+                // Back, at the header's left edge.
+                let (bx, by) = (-width / 2.0 + PIN_INSET, 50.0);
+                let back = b.glyph("persona.back", &Glyph::new("chevron.left").alpha(0.7), 13.0, bx, by);
+                back.free = true;
+                b.targets.push((Target::PersonaBack, Rect::centered(bx + 6.0, by, 44.0, STATUS_ROW + 6.0)));
+                // His accent washes the whole panel, under everything (clipped by the shape as it moves).
+                // Wider than the panel (the outline's own edge and flare), it fades in with the motion, as a card does.
+                let tint = b.push("persona.tint", Content::Panel { fill: p.accent.with_alpha(crate::island::persona::TINT), ring: None, radius: 0.0 }, Rect::new(-width / 2.0 - 80.0, 0.0, width + 160.0, h));
+                tint.clip = true;
+                tint.free = true;
+                tint.gate_top = true;
+                let tint = b.items.pop().expect("pushed");
+                b.items.insert(0, tint);
+            }
             (width, h, Class::Reply)
         }
         Scene::Listening => {
@@ -1400,20 +1831,27 @@ pub fn layout(scene: &Scene, d: &Display, m: &dyn Measure) -> Layout {
                     b.ear(-1.0, &Ear::Glyph(Glyph::new(HELMET)), "voice.helmet");
                     b.ear(1.0, &Ear::Wave { level: sp.level, flat: sp.stopped }, "voice");
                     // The most his words may take above the card: the newest sentences whose lines still leave the card
-                    // inside the bound a shape may reach on this display (`height / 2 + 120`, the sim's I10). A normal
-                    // display keeps all six lines; a short one keeps fewer, so the card stays whole.
-                    let mut probe = B { m: b.m, items: vec![], targets: vec![], loop_fps: 0.0, nw: b.nw, nh: b.nh, scroll_max: 0.0, scroll_at: 0.0, copies: vec![], max_h: b.max_h };
+                    // inside the deepest a shape may be on this display (`Display::shape_max_h`, the island window less
+                    // the spring's overshoot; the sim's I10). A normal display keeps all six lines; a short one (a
+                    // "Larger Text" scaling, Morgan item 3) keeps fewer, so the card stays whole.
+                    let mut probe = B { m: b.m, items: vec![], targets: vec![], loop_fps: 0.0, nw: b.nw, nh: b.nh, scroll_max: 0.0, scroll_at: 0.0, copies: vec![], max_h: b.max_h, wells: vec![] };
                     let card_h = probe.ask("q.under", id, card, 0.0).1;
-                    // 3 % under the bound: the height spring overshoots its target by a few points (random-962 peaked at
-                    // 524.8 for a 519.5 target against 520).
-                    let limit = (d.height / 2.0 + 120.0) * 0.97;
+                    // At the default scalings and taller, as tuned: `(height / 2 + 120) × 0.97`. Below them (Morgan
+                    // item 3) that bound is deeper than the window (`height / 2 + 80`) and the card's foot was cut
+                    // off, so there the bound is the window less the spring's overshoot, the card's lip included (an
+                    // open card under a notch ends in its lip band, laid out further down).
+                    let (limit, lip) = if d.below_default() {
+                        (d.shape_max_h(), if card.look == QLook::Open && d.has_notch() { 8.0 + LIP_BAND - PAD_BOTTOM_MAX } else { 0.0 })
+                    } else {
+                        ((d.height / 2.0 + 120.0) * 0.97, 0.0)
+                    };
                     let speech_top = 50.0 + top;
                     let lines = (0..=SPEAK_LINES)
                         .rev()
                         .find(|&k| {
                             let n: usize = newest_sentences(b.m, &sp.sentences, k).iter().map(|s| s.1.len()).sum();
                             let card_top = if n == 0 { nh + top } else { speech_top + (n - 1) as f64 * LINE + LINE / 2.0 + Q_DOCK_GAP };
-                            card_top + card_h <= limit
+                            card_top + card_h + lip <= limit
                         })
                         .unwrap_or(0);
                     let (_, last) = b.sentences_max(&sp.sentences, speech_top, lines);
@@ -1561,7 +1999,8 @@ pub fn layout(scene: &Scene, d: &Display, m: &dyn Measure) -> Layout {
     };
     // The shape holds every element: wider for content that needs it (up to 480), and anything still too big is
     // clipped by the shape rather than drawn past it.
-    let reach = b.items.iter().filter(|i| !i.ear).map(|i| i.rect.x.abs().max(i.rect.max_x().abs())).fold(0.0, f64::max);
+    // A persona's tint is the shape's own wash, wider than any shape: it never sizes it.
+    let reach = b.items.iter().filter(|i| !i.ear && &*i.id != "persona.tint").map(|i| i.rect.x.abs().max(i.rect.max_x().abs())).fold(0.0, f64::max);
     // The reader keeps its one width: a unit past `CHUNK_SIDE` is clipped, never a wider reader (I21).
     let w = if class == Class::Reader { w } else { w.max(2.0 * reach + 2.0 * 12.0) };
     let most = most_w(class, d);
@@ -1586,7 +2025,7 @@ pub fn layout(scene: &Scene, d: &Display, m: &dyn Measure) -> Layout {
         b.targets.push((target, Rect::new(-w / 2.0 + c, 0.0, w - 2.0 * c, h - 1.0)));
     }
     let ear_reach = b.items.iter().filter(|i| i.ear).map(|i| i.rect.x.abs().max(i.rect.max_x().abs())).fold(0.0, f64::max);
-    Layout { w, h, flare: FLARE, items: b.items, targets: b.targets, loop_fps: b.loop_fps, class, ear_reach, scroll_max: b.scroll_max, scroll_at: b.scroll_at, copies: b.copies }
+    Layout { w, h, flare: FLARE, items: b.items, targets: b.targets, loop_fps: b.loop_fps, class, ear_reach, scroll_max: b.scroll_max, scroll_at: b.scroll_at, copies: b.copies, wells: b.wells }
 }
 
 /// The composer's placeholder, the one place its words come from: the island draws it while the composer is empty
@@ -1594,6 +2033,10 @@ pub fn layout(scene: &Scene, d: &Display, m: &dyn Measure) -> Layout {
 /// Night 1111 [input]: the lock glyph's size (points) and the locked composer's placeholder.
 const LOCK_SIZE: f64 = 12.0;
 pub const SECRET_PLACEHOLDER: &str = "Secret";
+/// G1122 [secret glow]: the locked composer's light, the island's system blue (the question mark's), and how far its
+/// halo reaches past the composer's edge, points.
+pub const SECRET_GLOW: Rgba = Rgba::BLUE;
+pub const SECRET_GLOW_SPREAD: f64 = 10.0;
 /// Review nit (night 1111): the locked composer's placeholder after a Return with nothing in it.
 pub const SECRET_EMPTY_PLACEHOLDER: &str = "Empty secret, nothing sent";
 

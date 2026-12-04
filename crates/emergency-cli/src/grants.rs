@@ -17,16 +17,19 @@
 //! On in the personal edition (`ENABLED`, 4 Nov evening: the user turned them on) now that both review blockers have
 //! landed: the island draws each grant's paths and login items in full under its option (`ui::island::object::layout`,
 //! the ask card), and only a real pointer click counts (`ui::island::click_source`: a mouse-down and mouse-up from the
-//! HID system, never an accessibility press, a key, his voice, typed Other or an event another process posted). The
-//! public edition keeps them off (`public` feature): there `write` refuses and the hook reads no grant.
+//! HID system, never an accessibility press, a key, his voice, typed Other or an event another process posted). Since
+//! 4 Dec the public edition has them too (the public code "really similar… but without the data"):
+//! the feature holds no one's data. Only the transcript prune's grant stays personal (it checks copies in one user's
+//! own archive): the public `ask` schema does not offer it (`agent::mcp_contract`) and the public app never starts
+//! its watcher.
 use serde_json::{json, Value};
 use std::{
     io::Write,
     path::{Component, Path, PathBuf},
 };
 
-/// Whether clicks grant anything in this build: the personal edition, not the public one (module notes).
-pub const ENABLED: bool = !cfg!(feature = "public");
+/// Whether clicks grant anything in this build: every edition since 4 Dec (module notes). Kept as the one switch.
+pub const ENABLED: bool = true;
 fn on() -> bool { ENABLED || cfg!(test) }
 
 /// `heimdall-emergency grants status`: whether this build's clicks grant anything, read-only.
@@ -40,8 +43,13 @@ const USED: &str = "used";
 pub const LIFETIME_MS: u64 = 30 * 60 * 1000;
 /// How long the command that used a scope may run again.
 pub const REPEAT_MS: u64 = 2 * 60 * 1000;
-/// The most paths, and login items, one option may grant.
-pub const MAX_PATHS: usize = 8;
+/// The most paths, and login items, one option may grant (bug note 2026-11-17T12-10-53: a reviewed clean-up of 40
+/// cache folders took ten cards of four). Paths beyond `MAX_LOOSE` must come as batches: siblings in one narrow folder
+/// (`batch_folder`), which the card shows once with their names under it (`grant_batch`).
+pub const MAX_PATHS: usize = 64;
+/// The most paths of one grant that are not in a batch (each drawn whole on the card), and the most batch folders.
+pub const MAX_LOOSE: usize = 8;
+pub const MAX_FOLDERS: usize = 8;
 pub const MAX_LOGIN_ITEMS: usize = 4;
 
 pub const TOUCHES: &str = "Heimdall's deny list: only Heimdall writes the user's grants, from their click on an ask card. Leave \
@@ -62,6 +70,19 @@ pub enum Scope {
     /// One click on Heimdall's own Quit menu item while a build is staged (review 1110 item 3, `write_quit`): written
     /// by the app itself when Heimdall sends a task `GO INSTALL`, never from a card. Lasts `QUIT_LIFETIME_MS`.
     QuitInstall,
+    // ---- night1201 system: launch agents and the transcript prune ----
+    /// `launchctl bootout` of exactly this service target, `gui/<uid>/<label>` (bug note 2026-11-30T15-01-46): one
+    /// launch agent of the user's own, never a system-wide daemon. Only for the session the card was for
+    /// (`Ledger::launch_agents_only_for`).
+    Bootout(String),
+    /// Deleting exactly this plist right inside `~/Library/LaunchAgents`, beside its `Bootout` (same note).
+    LaunchAgentPlist(PathBuf),
+    /// One run of `heimdall-emergency prune-transcripts` (bug note 2026-11-30T13-19-30, `prune.rs`): only transcripts
+    /// whose archive copy is byte-exact at run time.
+    PruneTranscripts,
+    /// Turning on the daily prune (`prune::schedule_on`), the user's to give.
+    PruneSchedule,
+    // ---- end night1201 system ----
 }
 impl Scope {
     fn key(&self) -> String {
@@ -70,8 +91,14 @@ impl Scope {
             Scope::LoginItem(n) => format!("login-item\n{n}"),
             Scope::Keychain(p) => format!("keychain\n{}", p.display()),
             Scope::QuitInstall => "quit-install".into(),
+            Scope::Bootout(t) => format!("bootout\n{t}"),
+            Scope::LaunchAgentPlist(p) => format!("launch-agent-plist\n{}", p.display()),
+            Scope::PruneTranscripts => "prune-transcripts".into(),
+            Scope::PruneSchedule => "prune-schedule".into(),
         }
     }
+    /// A launch agent's scopes, which hold only for the grant's session.
+    fn launch_agent(&self) -> bool { matches!(self, Scope::Bootout(_) | Scope::LaunchAgentPlist(_)) }
 }
 
 /// Home folders a grant never deletes whole (their contents, by exact path, it may).
@@ -117,6 +144,7 @@ pub fn grant_path(raw: &str, user: &Path, vault: &Path) -> Result<PathBuf, Strin
         return Err(format!("grant.delete: {raw:?} must not contain . or .."));
     }
     let path: PathBuf = path.components().collect();
+    if let Some(e) = launch_agent(raw, &path, user) { return Err(e); }
     let (p, home, vault) = (folded(&path), folded(user), folded(vault));
     let depth = path.components().count() - 1;
     let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
@@ -132,6 +160,163 @@ pub fn grant_path(raw: &str, user: &Path, vault: &Path) -> Result<PathBuf, Strin
         || (within(&p, "/users") && !within(&p, &home));
     if broad { return Err(format!("grant.delete: {raw:?} is too broad to delete whole; name the folders inside it")); }
     Ok(path)
+}
+
+// ---- Launch agents cannot be granted (bug note 2026-11-10T16-13-07) ----
+/// The folders whose files no click can grant deleting: the deny list refuses every change in ~/Library/LaunchAgents,
+/// /Library/LaunchAgents and /Library/LaunchDaemons as a system change (`deny.rs`, `system_path`), and a grant covers only deletes, so a card
+/// offering one asked for a click that could not be honoured (10 Nov: two plists in ~/Library/LaunchAgents refused
+/// after the user clicked "Delete them"). Refused up front instead, in plain words. No deletion rule is loosened.
+const LAUNCH_FOLDERS: [&str; 2] = ["/library/launchagents", "/library/launchdaemons"];
+pub const LAUNCH_AGENT: &str = "is a launch agent's plist (a program macOS starts at login), and deleting it cannot be granted through grant.delete. To remove one of the user's own launch agents, use grant.launchAgent {label, plist} instead: their click then allows exactly launchctl bootout gui/<uid>/<label> and rm of that plist, once each (night1201, bug note 2026-11-30T15-01-46). Launch daemons and /Library/LaunchAgents are never granted";
+fn launch_agent(raw: &str, path: &Path, user: &Path) -> Option<String> {
+    // The same roots the deny list protects, compared without case as APFS does.
+    let p = folded(path);
+    let mine = format!("{}/library/launchagents", folded(user));
+    (within(&p, &mine) || LAUNCH_FOLDERS.iter().any(|r| within(&p, r))).then(|| format!("grant.delete: {raw:?} {LAUNCH_AGENT}"))
+}
+// ---- end launch agents ----
+
+// ---- night1201 system: a launch agent's grant (bug note 2026-11-30T15-01-46) ----
+/// The user clicked "Remove it" on a card about Agon's idle Ghidra launch agent (30 Nov 15:03), and the deny list still
+/// refused the `launchctl bootout`: no grant could name a launch agent. Now one can, exactly: one of the user's own
+/// launch agents, by its label and its plist right inside `~/Library/LaunchAgents`. His click allows `launchctl bootout
+/// gui/<uid>/<label>` and `rm` of that plist, once each, for the session the card was for. Never `/Library/LaunchAgents`
+/// or a launch daemon (system-wide), never another domain (`system/`, `user/`), never `load`, `enable` or a write.
+/// A label as launchd keeps it: 1 to 255 letters, digits, `.`, `-` or `_`, not starting with `.` or `-`.
+pub fn grant_label(raw: &str) -> Result<String, String> {
+    let label = raw.trim();
+    let ok = !label.is_empty() && label.len() <= 255 && !label.starts_with(['.', '-'])
+        && label.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+    if !ok { return Err(format!("grant.launchAgent.label: {raw:?} must be the agent's label (letters, digits, . - _), as launchctl list shows it")); }
+    Ok(label.to_owned())
+}
+/// The plist of one of the user's own launch agents: an exact path (`~/` is the home folder) right inside
+/// `~/Library/LaunchAgents`, a plain name ending in `.plist`, with no symlinked folder on the way.
+pub fn grant_launch_plist(raw: &str, user: &Path) -> Result<PathBuf, String> {
+    let shown = raw.trim();
+    let bad = |why: &str| Err(format!("grant.launchAgent.plist: {shown:?} {why}"));
+    if shown.is_empty() || shown.chars().count() > 1024 || shown.chars().any(hidden_char) || shown.contains(['*', '?', '[', ']', '{', '}', '$', '`', '\\', '"', '\'']) {
+        return bad("must be one exact path, with no wildcard, variable, quote or hidden character");
+    }
+    let path = if let Some(rest) = shown.strip_prefix("~/") { user.join(rest) } else if shown.starts_with('/') { PathBuf::from(shown) } else {
+        return bad("must be absolute (or start with ~/)");
+    };
+    if path.components().any(|c| matches!(c, Component::CurDir | Component::ParentDir)) || shown.contains("//") || shown.ends_with('/') {
+        return bad("must not contain . , .. or //");
+    }
+    let path: PathBuf = path.components().collect();
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let parent = path.parent().map(Path::to_path_buf).unwrap_or_default();
+    if folded(&parent) != folded(&user.join("Library/LaunchAgents")) {
+        return bad("must lie right inside ~/Library/LaunchAgents (the user's own launch agents; never /Library or a launch daemon)");
+    }
+    if name.len() <= ".plist".len() || !name.to_lowercase().ends_with(".plist") || name.starts_with('.') {
+        return bad("must name one .plist file");
+    }
+    // The folder itself must be the real one (a link from it could point anywhere).
+    if std::fs::canonicalize(&parent).is_ok_and(|real| folded(&real) != folded(&parent)) { return bad("has a symlinked folder on the way"); }
+    Ok(path)
+}
+/// One launch agent a grant removes: its bootout target `gui/<uid>/<label>` and its plist.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaunchAgent { pub label: String, pub plist: PathBuf }
+impl LaunchAgent {
+    /// Checks both as the card shows them.
+    pub fn new(label: &str, plist: &str, user: &Path) -> Result<LaunchAgent, String> {
+        Ok(LaunchAgent { label: grant_label(label)?, plist: grant_launch_plist(plist, user)? })
+    }
+    /// What `launchctl bootout` names for it in the GUI domain of `uid`.
+    pub fn target(&self, uid: u32) -> String { format!("gui/{uid}/{}", self.label) }
+}
+/// The user id the app and its agents run as: the owner of the home folder (the grant's `gui/<uid>` domain).
+pub fn user_uid(user: &Path) -> Option<u32> {
+    std::fs::metadata(user).ok().map(|m| std::os::unix::fs::MetadataExt::uid(&m))
+}
+// ---- end night1201 system ----
+
+/// A folder whose children one grant may delete as a batch, shown once on the card above their names: exact, as
+/// `grant_path` reads a path, and narrow. Never the root, a top-level folder or the first two levels of `/Users`,
+/// `/Volumes` or `/Library`, the user's home or a folder above it, the Vault, a folder above it or right inside it
+/// (`~/Work/Projects`), nor a folder whose
+/// children a grant may not delete (`~/Library`, the Keychains, the system): every child must pass `grant_path`.
+pub fn batch_folder(raw: &str, user: &Path, vault: &Path) -> Result<PathBuf, String> {
+    let shown = raw.trim();
+    let probe = format!("{}/probe", shown.trim_end_matches('/'));
+    let broad = || Err(format!("grant.folder: {shown:?} is too broad to hold a batch; name the folder right above the paths"));
+    // Its own spelling first (no wildcard, variable, . or ..), as a delete path's.
+    let child = grant_path(&probe, user, vault).map_err(|e| if e.contains("too broad") { format!("grant.folder: {shown:?} is too broad to hold a batch; name the folder right above the paths") } else { e.replace("grant.delete", "grant.folder") })?;
+    let folder = child.parent().map(Path::to_path_buf).unwrap_or_default();
+    let (f, home, v) = (folded(&folder), folded(user), folded(vault));
+    let depth = folder.components().count().saturating_sub(1);
+    // Never the Vault nor a folder right inside it (`~/Work/Projects`): one click would delete many projects (review
+    // 18 Nov). A project's own folders may still hold a batch.
+    let in_vault_top = within(&f, &v) && depth <= v.matches('/').count() + 1;
+    if depth < 2 || within(&home, &f) || within(&v, &f) || in_vault_top || SHALLOW.iter().any(|s| within(&f, s) && depth <= 2) { return broad(); }
+    Ok(folder)
+}
+
+/// One grant's delete paths as the card shows them (bug note 2026-11-17T12-10-53): batches of two or more siblings in
+/// a narrow folder (`batch_folder`), each folder once with its children's names, and the rest whole (`loose`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Batch {
+    /// Every path, exact and normalised, in the order given.
+    pub paths: Vec<PathBuf>,
+    /// Each batch folder with the names of its children in the grant, in the order first given.
+    pub folders: Vec<(PathBuf, Vec<String>)>,
+    /// Paths drawn whole: alone in their folder, or in one too broad to show as a batch.
+    pub loose: Vec<PathBuf>,
+}
+
+/// Checks and groups one grant's delete paths. `folder`, when given, is the one folder every path must lie right
+/// inside (`batch_folder`); a path may then be just a name in it. Without it, siblings in a narrow folder still form a
+/// batch. At most `MAX_PATHS` paths, `MAX_LOOSE` of them outside a batch and `MAX_FOLDERS` batch folders, each named
+/// once. The grant still covers exactly these paths: the folder is only how the card shows them.
+pub fn grant_batch(folder: Option<&str>, delete: &[String], user: &Path, vault: &Path) -> Result<Batch, String> {
+    let folder = folder.map(|f| batch_folder(f, user, vault)).transpose()?;
+    if delete.len() > MAX_PATHS { return Err(format!("grant.delete: at most {MAX_PATHS} paths")); }
+    let mut paths = Vec::with_capacity(delete.len());
+    for raw in delete {
+        let raw = raw.trim();
+        let path = match &folder {
+            // A name (or a short path) inside the folder: one literal component, never `.`, `..` or a wildcard.
+            Some(f) if !raw.starts_with('/') && !raw.starts_with("~/") => {
+                if raw.is_empty() || raw.contains('/') || raw == "." || raw == ".." {
+                    return Err(format!("grant.delete: {raw:?} must be a name right inside grant.folder, or an exact path"));
+                }
+                grant_path(&format!("{}/{raw}", f.display()), user, vault)?
+            }
+            _ => grant_path(raw, user, vault)?,
+        };
+        if let Some(f) = &folder {
+            if path.parent().map(folded) != Some(folded(f)) {
+                return Err(format!("grant.delete: {raw:?} is not right inside grant.folder {}; one batch is one folder's children", f.display()));
+            }
+        }
+        if paths.iter().any(|p: &PathBuf| folded(p) == folded(&path)) { return Err(format!("grant.delete: {raw:?} is named twice")); }
+        paths.push(path);
+    }
+    let mut folders: Vec<(PathBuf, Vec<String>)> = vec![];
+    let mut loose = vec![];
+    for p in &paths {
+        let parent = p.parent().map(Path::to_path_buf).unwrap_or_default();
+        let siblings = paths.iter().filter(|q| q.parent().map(folded) == Some(folded(&parent))).count();
+        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let narrow = || batch_folder(&parent.display().to_string(), user, vault).is_ok();
+        if folder.is_some() || (siblings >= 2 && narrow()) {
+            match folders.iter_mut().find(|(f, _)| folded(f) == folded(&parent)) {
+                Some((_, names)) => names.push(name),
+                None => folders.push((parent, vec![name])),
+            }
+        } else {
+            loose.push(p.clone());
+        }
+    }
+    if loose.len() > MAX_LOOSE {
+        return Err(format!("grant.delete: at most {MAX_LOOSE} paths outside a batch (these are {}); put many paths in one folder's batch: grant.folder with the names inside it", loose.len()));
+    }
+    if folders.len() > MAX_FOLDERS { return Err(format!("grant.delete: at most {MAX_FOLDERS} batch folders (these are {})", folders.len())); }
+    Ok(Batch { paths, folders, loose })
 }
 
 /// A login item's name as a grant keeps it: 1 to 128 characters, no quote, backslash or new line.
@@ -200,7 +385,7 @@ pub fn write_quit(data: &Path, thread: &str, now_ms: u64) -> Result<PathBuf, Str
     let scopes = [Scope::QuitInstall];
     let dir = data.join(DIR);
     private_dir(&dir)?;
-    prune(&dir, now_ms);
+    prune_old(&dir, now_ms);
     let key = key(&dir, true)?;
     let expires_ms = now_ms + QUIT_LIFETIME_MS;
     let mac = hex(&hmac(&key, signed_text(&card, option, now_ms, expires_ms, &scopes).as_bytes()));
@@ -225,11 +410,19 @@ struct Grant {
     /// Its signature: what its use marks are keyed by, so a renamed or copied file is the same grant.
     mac: String,
     scopes: Vec<Scope>,
+    /// The T3 thread a launch agent's scopes are for (night1201 system).
+    thread: Option<String>,
 }
 
 fn signed_text(card: &str, option: &str, clicked_ms: u64, expires_ms: u64, scopes: &[Scope]) -> String {
+    signed_text_for(card, option, clicked_ms, expires_ms, scopes, None)
+}
+/// The signed text, with the session a launch agent's grant is for (night1201 system) after the scopes, so a grant
+/// moved to another thread by hand no longer reads back. Without one it is the text grants have always had.
+fn signed_text_for(card: &str, option: &str, clicked_ms: u64, expires_ms: u64, scopes: &[Scope], thread: Option<&str>) -> String {
     let mut text = format!("heimdall-grant-v2\n{card}\n{option}\n{clicked_ms}\n{expires_ms}\n");
     for s in scopes { text.push_str(&s.key()); text.push('\0'); }
+    if let Some(t) = thread { text.push_str(&format!("thread\n{t}\0")); }
     text
 }
 
@@ -245,33 +438,82 @@ pub fn write(data: &Path, user: &Path, vault: &Path, card: &str, question: &str,
 /// that already exists is refused: the grant is only for one the user's click lets an agent make.
 #[allow(clippy::too_many_arguments)]
 pub fn write_with(data: &Path, user: &Path, vault: &Path, card: &str, question: &str, label: &str, delete: &[String], login_items: &[String], keychain: Option<&str>, now_ms: u64) -> Result<PathBuf, String> {
+    write_grant(data, user, vault, card, question, label, &Extra { delete, login_items, keychain, ..Default::default() }, now_ms)
+}
+
+// ---- night1201 system ----
+/// Everything one clicked option may grant (`write_grant`).
+#[derive(Default)]
+pub struct Extra<'a> {
+    pub delete: &'a [String],
+    pub login_items: &'a [String],
+    pub keychain: Option<&'a str>,
+    /// One launch agent of the user's own, as (label, plist) (bug note 2026-11-30T15-01-46).
+    pub launch_agent: Option<(&'a str, &'a str)>,
+    /// The T3 thread the card was for: a launch agent's scopes hold only there and in its `delegate_task` children
+    /// (`Ledger::launch_agents_only_for`). Required with a launch agent.
+    pub thread: Option<&'a str>,
+    /// The user id whose GUI domain the bootout names (`user_uid`).
+    pub uid: Option<u32>,
+    /// One prune of archived transcripts (`prune.rs`), and whether the click also turns on the daily prune.
+    pub prune: bool,
+    pub prune_daily: bool,
+}
+// ---- end night1201 system ----
+
+/// Writes the grant for the user's click (the app only): every scope `extra` names, checked again here.
+#[allow(clippy::too_many_arguments)]
+pub fn write_grant(data: &Path, user: &Path, vault: &Path, card: &str, question: &str, label: &str, extra: &Extra, now_ms: u64) -> Result<PathBuf, String> {
+    let Extra { delete, login_items, keychain, launch_agent, thread, uid, prune, prune_daily } = *extra;
     if !on() { return Err("grants are switched off in this build (heimdall_emergency::grants::ENABLED)".into()); }
     let option = format!("{question}\n{label}");
     let option = option.as_str();
-    if delete.is_empty() && login_items.is_empty() && keychain.is_none() { return Err("a grant names a path, a login item or a new keychain".into()); }
+    if delete.is_empty() && login_items.is_empty() && keychain.is_none() && launch_agent.is_none() && !prune && !prune_daily {
+        return Err("a grant names a path, a login item, a new keychain, a launch agent or the transcript prune".into());
+    }
     if delete.len() > MAX_PATHS || login_items.len() > MAX_LOGIN_ITEMS { return Err(format!("a grant names at most {MAX_PATHS} paths and {MAX_LOGIN_ITEMS} login items")); }
     let mut scopes = Vec::new();
-    for p in delete { scopes.push(Scope::Delete(grant_path(p, user, vault)?)); }
+    // Checked again as the card showed them (bug note 2026-11-17T12-10-53): at most `MAX_LOOSE` outside a batch.
+    for p in grant_batch(None, delete, user, vault)?.paths { scopes.push(Scope::Delete(p)); }
     for n in login_items { scopes.push(Scope::LoginItem(grant_login_item(n)?)); }
     if let Some(k) = keychain {
         let path = grant_keychain(k, user, vault)?;
         if std::fs::symlink_metadata(&path).is_ok() { return Err(format!("grant.keychain: {} already exists; a grant makes only a new keychain", path.display())); }
         scopes.push(Scope::Keychain(path));
     }
+    // ---- night1201 system ----
+    let thread = thread.map(quit_thread).filter(|t| !t.is_empty());
+    let mut agent_json = Value::Null;
+    if let Some((l, p)) = launch_agent {
+        let agent = LaunchAgent::new(l, p, user)?;
+        let uid = uid.or_else(|| user_uid(user)).ok_or("grant.launchAgent: the user's id is unknown")?;
+        let Some(t) = &thread else { return Err("grant.launchAgent: the card names no session it is for".into()) };
+        scopes.push(Scope::Bootout(agent.target(uid)));
+        scopes.push(Scope::LaunchAgentPlist(agent.plist.clone()));
+        agent_json = json!({"label": agent.label, "plist": agent.plist.display().to_string(), "target": agent.target(uid), "thread": t});
+    }
+    if prune || prune_daily { scopes.push(Scope::PruneTranscripts); }
+    if prune_daily { scopes.push(Scope::PruneSchedule); }
+    let bound = launch_agent.and(thread.clone());
+    // ---- end night1201 system ----
     let dir = data.join(DIR);
     private_dir(&dir)?;
-    prune(&dir, now_ms);
+    prune_old(&dir, now_ms);
     let key = key(&dir, true)?;
     let expires_ms = now_ms + LIFETIME_MS;
-    let mac = hex(&hmac(&key, signed_text(card, option, now_ms, expires_ms, &scopes).as_bytes()));
+    let mac = hex(&hmac(&key, signed_text_for(card, option, now_ms, expires_ms, &scopes, bound.as_deref()).as_bytes()));
     let id = hex(&sha(format!("{card}\n{option}\n{now_ms}").as_bytes())[..12]);
-    let body = json!({
+    let mut body = json!({
         "card": card, "option": option, "clickedMs": now_ms, "expiresMs": expires_ms,
         "delete": scopes.iter().filter_map(|s| match s { Scope::Delete(p) => Some(p.display().to_string()), _ => None }).collect::<Vec<_>>(),
         "loginItems": scopes.iter().filter_map(|s| match s { Scope::LoginItem(n) => Some(n.clone()), _ => None }).collect::<Vec<_>>(),
         "keychain": scopes.iter().filter_map(|s| match s { Scope::Keychain(p) => Some(p.display().to_string()), _ => None }).collect::<Vec<_>>(),
         "mac": mac,
     });
+    // ---- night1201 system ----
+    if !agent_json.is_null() { body["launchAgent"] = agent_json; }
+    if prune || prune_daily { body["pruneTranscripts"] = json!(if prune_daily { "daily" } else { "once" }); }
+    // ---- end night1201 system ----
     let path = dir.join(format!("{id}.json"));
     write_private(&dir, &path, (serde_json::to_string_pretty(&body).map_err(|e| e.to_string())? + "\n").as_bytes())?;
     Ok(path)
@@ -339,6 +581,31 @@ impl Ledger {
         Ok(cards)
     }
     pub fn is_empty(&self) -> bool { self.grants.is_empty() }
+    // ---- night1201 system ----
+    /// Keeps a launch agent's scopes only for the session its card was for (bug note 2026-11-30T15-01-46): the caller's
+    /// T3 thread (`T3CODE_THREAD_ID`) is the grant's, or a `delegate_task` child of it at any depth
+    /// (`approvals::delegate_parent`). A caller with no thread id, or any other thread, finds none.
+    pub fn launch_agents_only_for(&mut self, caller: Option<&str>) {
+        let caller = caller.map(quit_thread).filter(|c| !c.is_empty());
+        for g in &mut self.grants {
+            let ours = match (&g.thread, &caller) {
+                (Some(t), Some(me)) => {
+                    let mut id = Some(me.clone());
+                    let mut found = false;
+                    for _ in 0..8 {
+                        let Some(x) = id.take() else { break };
+                        if &x == t { found = true; break; }
+                        id = crate::approvals::delegate_parent(&x);
+                    }
+                    found
+                }
+                _ => false,
+            };
+            if !ours { g.scopes.retain(|s| !s.launch_agent()); }
+        }
+        self.grants.retain(|g| !g.scopes.is_empty());
+    }
+    // ---- end night1201 system ----
     /// Second review 1110, should-fix 1: keeps a quit grant only for the session that received its GO INSTALL.
     /// `received(thread, clicked_ms)` answers for the grant written when Heimdall sent `thread` its GO INSTALL at
     /// `clicked_ms`; any other session finds no quit grant at all (nor its repeat window).
@@ -370,11 +637,24 @@ fn read(dir: &Path, key: &[u8], now_ms: u64) -> Vec<Grant> {
         scopes.extend(strings("keychain").into_iter().map(|p| Scope::Keychain(PathBuf::from(p))));
         let quit = v["quitInstall"] == true;
         if quit { scopes.push(Scope::QuitInstall); }
-        let expected = hex(&hmac(key, signed_text(card, option, clicked_ms, expires_ms, &scopes).as_bytes()));
+        // ---- night1201 system ---- in the order `write_grant` signs them.
+        let agent = &v["launchAgent"];
+        let thread = agent["thread"].as_str().map(str::to_owned);
+        if let (Some(target), Some(plist)) = (agent["target"].as_str(), agent["plist"].as_str()) {
+            scopes.push(Scope::Bootout(target.into()));
+            scopes.push(Scope::LaunchAgentPlist(PathBuf::from(plist)));
+        }
+        match v["pruneTranscripts"].as_str() {
+            Some("once") => scopes.push(Scope::PruneTranscripts),
+            Some("daily") => { scopes.push(Scope::PruneTranscripts); scopes.push(Scope::PruneSchedule); }
+            _ => {}
+        }
+        // ---- end night1201 system ----
+        let expected = hex(&hmac(key, signed_text_for(card, option, clicked_ms, expires_ms, &scopes, thread.as_deref()).as_bytes()));
         if !equal(expected.as_bytes(), mac.as_bytes()) { continue; }
         let longest = if quit { QUIT_LIFETIME_MS } else { LIFETIME_MS };
         if clicked_ms > now_ms + 60_000 || now_ms >= expires_ms || expires_ms.saturating_sub(clicked_ms) > longest { continue; }
-        out.push(Grant { card: card.into(), clicked_ms, mac: mac.to_owned(), scopes });
+        out.push(Grant { card: card.into(), clicked_ms, mac: mac.to_owned(), scopes, thread });
     }
     out
 }
@@ -392,7 +672,7 @@ fn new_since(path: &Path, clicked_ms: u64) -> bool {
 }
 
 /// Removes grants a day past their time and use marks a day old.
-fn prune(dir: &Path, now_ms: u64) {
+fn prune_old(dir: &Path, now_ms: u64) {
     const DAY: u64 = 24 * 60 * 60 * 1000;
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let p = e.path();
@@ -540,9 +820,8 @@ mod tests {
     }
 
     #[test]
-    fn grants_are_on_in_the_personal_edition_only() {
-        assert_eq!(ENABLED, !cfg!(feature = "public"));
-        assert_eq!(status(), if ENABLED { "grants: on" } else { "grants: off" });
+    fn grants_are_on_in_every_edition() {
+        assert_eq!(status(), "grants: on");
     }
 
     #[test]
@@ -568,6 +847,120 @@ mod tests {
             assert!(grant_path(bad, &user(), &vault()).is_err(), "{bad:?}");
             assert!(grant_login_item(&bad[2..]).is_err(), "{bad:?}");
         }
+    }
+
+    /// Bug note 2026-11-10T16-13-07: a launch agent's plist (or a launch daemon's) is refused up front, in plain words,
+    /// since the deny list would refuse its delete after the click anyway.
+    #[test]
+    fn launch_agents_cannot_be_granted() {
+        for bad in ["/Users/t/Library/LaunchAgents/com.owner.friend-gateway.caddy.plist", "~/Library/LaunchAgents/com.owner.friend-gateway.tailscaled.plist",
+            "~/library/launchagents/x.plist", "/Library/LaunchAgents/com.example.agent.plist", "/Library/LaunchDaemons/com.example.daemon.plist"] {
+            let e = grant_path(bad, &user(), &vault()).unwrap_err();
+            assert!(e.starts_with("grant.delete:") && e.contains("is a launch agent") && e.contains("cannot be granted"), "{bad}: {e}");
+        }
+        let e = batch_folder("~/Library/LaunchAgents", &user(), &vault()).unwrap_err();
+        assert!(e.contains("launch agent"), "{e}");
+        assert!(grant_batch(None, &["~/Library/LaunchAgents/a.plist".into(), "~/Library/LaunchAgents/b.plist".into()], &user(), &vault()).is_err());
+        // What the 10 Nov card held besides the plists still passes: only launch agents are refused.
+        assert!(grant_path("/Users/t/.friend-gateway", &user(), &vault()).is_ok());
+        assert!(grant_path("~/Library/Application Support/LaunchAgentsHelper", &user(), &vault()).is_ok(), "a name merely containing it");
+        // Review 19 Nov: only the roots the deny list protects; a project's or an app bundle's own LaunchAgents folder
+        // is an ordinary delete.
+        assert!(grant_path("/Users/t/Work/Projects/X/lab/LaunchAgents/x.plist", &user(), &vault()).is_ok());
+        assert!(grant_path("/Applications/Old.app/Contents/Library/LaunchAgents/x.plist", &user(), &vault()).is_ok());
+    }
+
+    /// Bug note 2026-11-30T15-01-46: a launch agent's grant names one of the user's own agents, by label and its plist
+    /// right inside ~/Library/LaunchAgents; never a daemon, /Library, another folder or anything vague.
+    #[test]
+    fn only_the_users_own_launch_agent_can_be_granted() {
+        let a = LaunchAgent::new("local.gamerust.ghidra-mcp", "~/Library/LaunchAgents/local.gamerust.ghidra-mcp.plist", &user()).unwrap();
+        assert_eq!(a.plist, PathBuf::from("/Users/t/Library/LaunchAgents/local.gamerust.ghidra-mcp.plist"));
+        assert_eq!(a.target(501), "gui/501/local.gamerust.ghidra-mcp");
+        assert!(LaunchAgent::new("com.owner.friend-gateway.caddy", "/Users/t/library/launchagents/com.owner.friend-gateway.caddy.plist", &user()).is_ok(), "case folded");
+        for bad in ["", "-x", ".x", "a b", "a/b", "a;b", "$X", "a*", "gui/501/x", &"a".repeat(256)] {
+            assert!(grant_label(bad).is_err(), "{bad:?}");
+        }
+        for bad in ["/Library/LaunchAgents/x.plist", "/Library/LaunchDaemons/x.plist", "/System/Library/LaunchDaemons/x.plist", "~/Library/LaunchAgents",
+            "~/Library/LaunchAgents/", "~/Library/LaunchAgents/sub/x.plist", "~/Library/LaunchAgents/x.txt", "~/Library/LaunchAgents/.plist",
+            "~/Library/LaunchAgents/*.plist", "~/Library/LaunchAgents/../LaunchAgents/x.plist", "~/Library/LaunchAgents/$X.plist", "Library/LaunchAgents/x.plist",
+            "/Users/other/Library/LaunchAgents/x.plist", "~/Work/Projects/X/lab/LaunchAgents/x.plist", "~/Library/LaunchAgents//x.plist"] {
+            assert!(grant_launch_plist(bad, &user()).is_err(), "{bad:?}");
+        }
+        // Written only with the session it is for; read back with its bootout and plist, for that session only.
+        let dir = tempfile::tempdir().unwrap();
+        let now = 1_000_000_000_000;
+        let la = ("local.gamerust.ghidra-mcp", "~/Library/LaunchAgents/local.gamerust.ghidra-mcp.plist");
+        let mut extra = Extra { launch_agent: Some(la), uid: Some(501), ..Default::default() };
+        assert!(write_grant(dir.path(), &user(), &vault(), "ask-la", "q1", "Remove it", &extra, now).is_err(), "no session named");
+        extra.thread = Some("thread-relay");
+        let file = write_grant(dir.path(), &user(), &vault(), "ask-la", "q1", "Remove it", &extra, now).unwrap();
+        let bootout = Scope::Bootout("gui/501/local.gamerust.ghidra-mcp".into());
+        let plist = Scope::LaunchAgentPlist(PathBuf::from("/Users/t/Library/LaunchAgents/local.gamerust.ghidra-mcp.plist"));
+        let load = |caller: Option<&str>| { let mut l = Ledger::load(dir.path(), "x", now + 1); l.launch_agents_only_for(caller); l };
+        let mine = load(Some("thread-relay"));
+        assert!(mine.covers(&bootout) && mine.covers(&plist));
+        let child = "thread:delegated-task:command%3Athread-relay%3Adelegate-task%3At1";
+        assert!(load(Some(child)).covers(&bootout), "a delegate_task child of the card's session");
+        assert!(load(Some("thread-other")).is_empty() && load(None).is_empty(), "any other session, or none, finds nothing");
+        // Moved to another session by hand: no longer signed.
+        let text = std::fs::read_to_string(&file).unwrap().replace("thread-relay", "thread-other");
+        std::fs::write(&file, text).unwrap();
+        assert!(load(Some("thread-other")).is_empty() && load(Some("thread-relay")).is_empty());
+    }
+
+    /// Bug note 2026-11-17T12-10-53: a batch is one narrow folder's children, shown once with their names.
+    #[test]
+    fn a_batch_is_one_narrow_folders_children() {
+        for ok in ["~/.cache/huggingface/hub", "/Users/t/.cache/huggingface/hub/", "~/Library/Caches", "~/Downloads", "/Applications/Old Tools",
+            "/Users/t/Work/Projects/P/build", "~/Work/Assistant/Temp/x", "/Volumes/Disk/old"] {
+            assert!(batch_folder(ok, &user(), &vault()).is_ok(), "{ok}");
+        }
+        for bad in ["/", "~", "~/", "/Users", "/Users/t", "/USERS/T", "/Applications", "/Volumes/Disk", "/Library/Caches", "~/Library",
+            "~/Library/Keychains", "/Users/t/Work", "/Users/t/Work/Projects", "~/Work/Projects/", "/USERS/T/WORK/PROJECTS", "~/Work/Assistant",
+            "/Users/other/x", "/System/Library", "/private/tmp", "~/.cache/*", "~/$X", "~/a/../b", "relative"] {
+            assert!(batch_folder(bad, &user(), &vault()).is_err(), "{bad}");
+        }
+        let hub = "~/.cache/huggingface/hub";
+        let names: Vec<String> = (0..40).map(|k| format!("models--org--model-{k}")).collect();
+        let b = grant_batch(Some(hub), &names, &user(), &vault()).unwrap();
+        assert_eq!(b.paths.len(), 40);
+        assert_eq!(b.folders, vec![(PathBuf::from("/Users/t/.cache/huggingface/hub"), names.clone())]);
+        assert!(b.loose.is_empty());
+        // The same paths in full form the same batch without naming the folder.
+        let full: Vec<String> = names.iter().map(|n| format!("/Users/t/.cache/huggingface/hub/{n}")).collect();
+        assert_eq!(grant_batch(None, &full, &user(), &vault()).unwrap(), b);
+        // Mixed folders: each narrow folder of two or more is a batch; one alone, or in the home folder, stays whole.
+        let mixed: Vec<String> = ["~/.cache/a/x", "~/.cache/a/y", "~/Library/Caches/p/1", "~/Library/Caches/p/2", "~/old.log", "~/old2.log", "~/Backups/one"]
+            .iter().map(|s| s.to_string()).collect();
+        let m = grant_batch(None, &mixed, &user(), &vault()).unwrap();
+        assert_eq!(m.folders.len(), 2);
+        assert_eq!(m.loose, vec![PathBuf::from("/Users/t/old.log"), PathBuf::from("/Users/t/old2.log"), PathBuf::from("/Users/t/Backups/one")]);
+        for (folder, delete, why) in [
+            (Some(hub), vec!["~/.cache/other/x"], "outside the folder"),
+            (Some(hub), vec!["/Users/t/.cache/huggingface/hub/a/b"], "below a child"),
+            (Some(hub), vec![".."], "a dot-dot name"),
+            (Some(hub), vec!["a/b"], "a nested name"),
+            (Some(hub), vec!["m*"], "a wildcard"),
+            (Some(hub), vec!["a", "A"], "the same name twice, in another case"),
+            (Some("~"), vec!["a", "b"], "the home folder"),
+            (Some("/Applications"), vec!["A.app", "B.app"], "a top-level folder"),
+            (Some("~/Work/Projects"), vec!["A", "B"], "the Vault's projects folder"),
+            (None, vec!["~/.cache/*"], "a wildcard path"),
+        ] {
+            let d: Vec<String> = delete.iter().map(|s| s.to_string()).collect();
+            assert!(grant_batch(folder, &d, &user(), &vault()).is_err(), "{why}");
+        }
+        // Projects named in full are never a batch under ~/Work/Projects: each is drawn whole, at most `MAX_LOOSE`.
+        let projects: Vec<String> = ["~/Work/Projects/A", "~/Work/Projects/B"].iter().map(|s| s.to_string()).collect();
+        let p = grant_batch(None, &projects, &user(), &vault()).unwrap();
+        assert!(p.folders.is_empty() && p.loose.len() == 2, "{p:?}");
+        let many: Vec<String> = (0..65).map(|k| format!("m{k}")).collect();
+        assert!(grant_batch(Some(hub), &many[..64], &user(), &vault()).is_ok());
+        assert!(grant_batch(Some(hub), &many, &user(), &vault()).is_err(), "at most 64");
+        let loose: Vec<String> = (0..9).map(|k| format!("~/Backups-{k}/old.app")).collect();
+        assert!(grant_batch(None, &loose[..8], &user(), &vault()).is_ok());
+        assert!(grant_batch(None, &loose, &user(), &vault()).unwrap_err().contains("outside a batch"));
     }
 
     #[test]

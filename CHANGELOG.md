@@ -1,5 +1,79 @@
 # Changelog
 
+## 0.2.0 (date set at release)
+
+**One agent, through T3 Code.** Heimdall now hands every conversation to an agent thread in
+[T3 Code](https://github.com/pingdotgg/t3code) instead of running its own. Use the agent account you have there:
+Claude Code, Codex, Grok or Antigravity. If T3 Code is missing, Setup downloads it from its makers and checks their
+signature; Heimdall never ships a copy. The helpers Heimdall starts for a job are T3 Code threads too, so you can open
+any of them and read what it did.
+
+**Updating from 0.1.0-alpha.2 keeps your data.** Same app, same folder, same settings. Your conversation with the old
+built-in agent is carried into the new conversation record at the first launch, and the old files are left as they
+were, so 0.1.0-alpha.2 still opens them if you go back. Setup opens once, on Connect T3 Code.
+
+**Removed: the built-in agent.** The bundled Node and Pi runtime, the API providers and their keys (ChatGPT, OpenCode
+Go, Anthropic) and the local language engine are gone. Keys you saved stay in your Keychain, untouched.
+
+**Your own model server, through T3 Code.** Agent and Model ▸ Custom Provider… takes any OpenAI-compatible endpoint
+(a gateway, a self-hosted model, a server on this Mac): paste its URL and, if it needs one, its key. Heimdall checks
+it, installs OpenCode if it is missing and turns it on in T3 Code, and its models serve the agent and the background
+tasks.
+
+**Pick the agent's model at a glance.** Agent and Model lists every account and model T3 Code offers, each with its
+maker's mark (Claude, ChatGPT, Grok, Gemini, Antigravity, Custom), and the same picker chooses the background tasks'
+model.
+
+**Decider V8.** The wake decision runs Decider V8 in 4-bit, downloaded at Setup from
+[Toby-NoSkillSon/heimdall-d1-v8](https://huggingface.co/Toby-NoSkillSon/heimdall-d1-v8). V7 stays one setting away.
+
+**Your voice wakes it from the first day.** A voice print now counts only once it has matched you: until then any
+voice may wake Heimdall, and a print carried over from 0.1.0-alpha.2 starts unmatched, so an update never silences
+you.
+
+**Setup.** Connect T3 Code finds the coding agents T3 Code finds and writes Heimdall's entry into each with that one
+click; the button says Continue once the agent can answer. Homebrew installs show their steps, every download is
+HTTPS, and Arsenal is offered as Not now unless you want it. A copy opened from outside Applications offers to move
+itself there.
+
+**Approval grants.** Clicking an option on Heimdall's question card approves the one action it names.
+
+**No agent account yet?** Setup says what to sign in to in T3 Code. Listening, the archive, memory search and islands
+keep working meanwhile; the agent answers once an account is there.
+
+**Islands you can read at a glance.** Goals shows the road ahead; Scheduled sits on one midnight scale; a Crew island
+shows the helpers at work; job islands show what each task is doing.
+
+**Write where the cursor is.** Say "write ..." and Heimdall puts the words at the caret, checks the field first and
+reads it back; "send" presses Return only when you asked for it.
+
+**Forget a stretch of the screen recording.** Ask Heimdall to forget a time range and the screen images in it are
+removed.
+
+**Steadier conversation.** Your words are held while the agent's thread compacts, never lost; a stopped background job
+is said plainly and its task stays open.
+
+**Quieter speech.** Heimdall never reads out links, paths, ids or code.
+
+**Viewer.** A page never changes under you; an open page marks a new version.
+
+**Lighter at rest.** The menu bar icon redraws only when it changes.
+
+**The Homebrew cask is now `heimdall`.** `brew install --cask tobynoskillson/tap/heimdall`. An install under the old
+name, `heimdall-alpha`, moves to `heimdall` at the next `brew update` (or run `brew migrate --cask heimdall-alpha`);
+the app, its folder and settings stay as they are.
+
+### Known limits
+
+- macOS asks for the microphone, screen and accessibility again after this update, because the app is ad-hoc signed.
+- T3 Code is beta and changes often; Heimdall refuses versions older than 0.0.46. Cursor is not offered; OpenCode
+  runs only as the Custom provider's route.
+- Without an agent account in T3 Code, Heimdall listens and records but nobody answers.
+- After going back to 0.1.0-alpha.2, it cannot read the T3 Code connection this version made ("Saved key unreadable ·
+  T3"); connect again there.
+- Messages still waiting for the old agent when it was replaced are not carried over.
+- Setup no longer offers Arsenal: it only gave Arsenal's tools to the removed built-in agent.
+
 ## 0.1.0-alpha.2 (14 Nov 2026)
 
 What changed since alpha.1, in plain words.

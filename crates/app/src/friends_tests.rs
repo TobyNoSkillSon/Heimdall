@@ -439,3 +439,21 @@ fn a_big_screenshot_is_not_read_but_a_small_one_and_an_invite_file_are() {
     assert!(!worth_scanning(&dir.path().join("missing.png")), "an unreadable file is not read");
 }
 
+/// The guest's key is the Anthropic provider's item in this edition's own store: "Heimdall T3 API provider: Anthropic"
+/// in Heimdall T3 (what the Keychain handover writes, `t3native_secrets::PAIRS`), "Heimdall API provider: Anthropic" in
+/// the personal edition. No item: `None`, so every question goes to the user as before.
+#[test]
+fn the_guest_reads_the_anthropic_key_under_this_editions_own_name() {
+    let p = agent::provider::provider(agent::provider::ANTHROPIC).unwrap();
+    if std::env::var(p.key_env).is_ok() { return; } // a lab key in the environment wins over any store
+    let want = if crate::edition::T3_IDENTITY { "Heimdall T3 API provider: Anthropic" } else { "Heimdall API provider: Anthropic" };
+    assert_eq!(p.keychain_service, want);
+    let store = keychain::Store::memory();
+    keychain::scoped(&store, || {
+        assert_eq!(super::live::anthropic_key(), None);
+        store.write(if crate::edition::T3_IDENTITY { "Heimdall API provider: Anthropic" } else { "Heimdall T3 API provider: Anthropic" }, p.id, "x", b"sk-other-edition").unwrap();
+        assert_eq!(super::live::anthropic_key(), None, "the other edition's item is never read");
+        store.write(want, p.id, want, b"sk-ant-guest").unwrap();
+        assert_eq!(super::live::anthropic_key().as_deref(), Some("sk-ant-guest"));
+    });
+}

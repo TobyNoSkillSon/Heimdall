@@ -45,13 +45,25 @@ calls `Emergency::choose(true)`. Picking any other model row turns it off. Do no
 
 | | Pi | Relay thread |
 |---|---|---|
-| Input | wakes, typed text, notices, task results, scheduled wakes, images | the same, one `t3_thread_send` each, in order, headed `[For Heimdall, …]`; images as private files (0600) |
+| Input | wakes, typed text, notices, task results, scheduled wakes, images | the same, one `t3_thread_send` each, in order, headed `[For Heimdall, …]` (a voice turn is its transcript lines alone; a thread an older build briefed first gets the changed rules once, `emergency::rules_note`, and the old envelope until that send worked) and without the lines every message would repeat (`agent::relay_envelope`: no `Transcript:`, standing wake instruction, notice id or typed-message line); images as private files (0600) |
 | Tools | the main MCP server, as `mcp__heimdall__*` | the same tools, names and definitions (`mcp_contract::tools()`) plus `emergency_status` and `emergency_end`, as `mcp__heimdall__*` through `heimdall-emergency mcp`; the CLI's `call` as the fallback |
-| Replies | the final answer is spoken and shown | the run's last assistant message goes through `Tools::agent_final_answer`: spoken, shown, `NO_REPLY` silent, de-duplicated against `speak` |
+| Replies | the final answer is spoken and shown | every reply the input's turn wrote after its last tool call and, in a turn that took more than one message, each answer before its later tool calls (each once; `emergency::turn_in`). A turn with one message never says its working notes; a steered turn's unsaid text reaches the relay with its next input; goes through `Tools::agent_final_answer`: spoken, shown, `NO_REPLY` silent, de-duplicated against `speak` |
 | Island | send arrow, working dots, ready | send arrow on each relayed input, working while the T3 run runs, ready when it ends |
 | Stop | aborts the turn | `t3_thread_interrupt` on the running run, plus the Stop line in the thread |
 | Record | Pi's session | Pi's session too, mirrored (below): every input, message and action, never a turn |
 | Prompt | `crates/agent/prompt/heimdall.md` with its runtime fills, and the skills index | the same prompt, fills and skills index, plus `crates/agent/prompt/relay.md`, whole at the top of the first message |
+
+**Steers wait for a compaction**. Input goes in with `mode: "auto"`, so it steers a running
+turn; Claude Code aborts a running compaction on any steer (15 Nov 09:56: three steers, three aborted compactions,
+[lab/compaction-failure-2026-11-15.md](../lab/compaction-failure-2026-11-15.md)). Before each send Heimdall reads the
+thread's activity backwards, a page at a time, to the active run's latest `compaction` item (at most 256 items, so
+input queued behind it cannot hide it); while that item is still `running`
+([lab/compaction-hold/FINDING.md](../lab/compaction-hold/FINDING.md)), input is held and looked at again every 2 s,
+then goes in, in order, as soon as the compaction has ended. A fresh Stop still interrupts at once and lets what was
+held follow. A compaction still running after 5 minutes lets what is held in with `mode: "queue"` (the next turn),
+never as a steer. Held input is kept in `emergency/held.json` (private) while it waits; when Heimdall quits or restarts
+it goes in with `mode: "queue"`, and what T3 cannot take then goes in at the next start (dropped if older than 30
+minutes). Everywhere else steers interrupt as before.
 
 Pi keeps running as the record: it takes context appends (local, no model call) so that Heimdall has everything when
 Pi answers again. While the relay acts, Pi makes no model calls of its own: cache pings and idle compactions are held in
@@ -281,6 +293,92 @@ Yes switches Agent ▸ Model to the engine model (`Emergency::local_fallback` re
 
 If the relay's own harness runs out in relay mode, the recovery card above runs; with nothing left, the no-relay
 triangle shows.
+
+### Network drop (t3 edition)
+
+A relay run that fails because the internet dropped (`agent::net::is_network_drop`: ENOTFOUND, EAI_AGAIN, ECONNREFUSED,
+ECONNRESET, a timeout, "Can't reach the API server", offline, a DNS failure) is not an outage, and no account is to
+blame (`agent::accounts::gone_reason` answers nothing for it; `t3::text::Down::Network`).
+
+- **Watch.** One watcher (`agent::net::Net::watch`, started with the harness engine) resolves `api.anthropic.com` and
+  opens a TCP connection to it: at once when a failure looks like a drop, then after 1, 2, 4 and 8 s, every 8 s, until
+  it answers. No model call. Each change starts the engine's pass at once.
+- **Hold.** The engine holds the relay (`t3::harness::NetHold`): no "Your last run failed" retry, no account check, no
+  card, no move or hop. The controller says once "The network is down; I'll carry on when it's back." and keeps every
+  input (the user's words and the wakes) in order. An input that arrives while the network is known down is kept the
+  same way before any run fails.
+- **Back.** Once the host answers, one message goes into the same thread: the drop's times, that the last run failed on
+  it, and every kept input with its time, the failed run's own first. That is the failed run's one resume. A drop again
+  within 5 minutes while the host answers is handled as any failure (`NET_STRIKE_MS`).
+- **Crew and background jobs.** While the network is down the crew's pass sends nothing into a crew thread and keeps a
+  failed turn's resume (`t3::crew::waits_for_network`); background jobs skip quietly (`background_gate::Offline`) and wake
+  when it is back. Neither marks a backend or an account.
+
+### Relay outage (t3 edition)
+
+When the relay's account cannot serve it, Heimdall the program asks where it goes; the agent takes no part.
+`t3::harness` detects it and makes every move; `crates/app/src/emergency_outage.rs` checks, asks and replays.
+
+- **Detection.** A failed sign-in, a payment past due, an ended subscription, a spent quota and a provider that cannot
+  start (`t3::text::down`, `agent::accounts::gone_reason`) count after one failed turn, and the account that failed is
+  never tried again; any other failure after one retry. The engine keeps the outage
+  (`RelayDown`) over restarts until a run works or a move passes its tool check. Every instance is considered each
+  time: an account that was left is out by its own `spent` entry, never by a bar on all moves.
+- **Choices.** Each outage has its own scan. Each enabled instance with a model, except those known spent, gets one
+  tiny run in a throwaway thread, all at once, 60 s each from its own launch. The failed account is checked too unless
+  it is gone (a dead sign-in, a payment past due, an ended subscription, a spent quota); a later scan checks it and
+  offers it if it passes, but never resumes it by itself. Heimdall says within about 4 s that it is checking. At about 20 s (or once every check has ended)
+  the card shows what has passed. Later passes join the same card unsaid, and the countdown starts with the first one.
+  The card also has "Sign in again" when a Claude sign-in is the cause, "Wait for …" when there is room, and "More
+  choices" when there is not. The choices are said again only when they change, or when the user asks or speaks.
+- **A passing error.** If the failed account answers its check, the relay resumes where it is, at most twice in 30
+  minutes. If that happens before the first spoken line, there is no card and nothing is said.
+- **Picks.** A click, or a turn that is one line of the user's, without images, and only names the choice (`named`): an
+  account's name or a clear pick ("switch to Grok", "weź Codex"), or another choice's whole label. A sign-in is never
+  spoken.
+- **Unanswered.** A minute after the card, it moves to the first choice that passed in this run of Heimdall. It never
+  signs in by itself, and never moves by itself to an account that failed in the last 30 minutes (quota aside:
+  `Memory`). A choice that fails its move drops out, and the card comes back; for 30 minutes a check that passes does
+  not bring it back (`Memory::handover_failed`).
+- **Another app, a new thread**. A pick within the relay's app (another Claude account or model)
+  moves the thread in place. A pick in another app (Claude Code, Codex, Grok, Antigravity; `t3::harness::same_app`),
+  from the card or the Agent menu, opens a new relay thread instead, so that app never resumes a stale session of its
+  own there. The new thread gets the whole brief plus a handover: where it ran and why it moved, the old thread's id,
+  what runs, and that its first step is a check-in through Heimdall's tools. It takes over once it checks in; then the
+  outage is over and what nobody answered goes in. If it does not take over, the old thread stays the relay and the
+  card comes back without that choice. There are no daily rollovers.
+- **Check-in.** Either route counts: an MCP call (its client record) or a call through `heimdall-emergency call` from
+  the relay's own thread (`emergency/cli-call.json`). A Heimdall tool call while a check-in is awaited starts the
+  engine's pass at once (`harness_t3n::tool_answered`). A move the user makes in the Agent menu speaks its answer and
+  supersedes any move still waiting for its check.
+- **Live work.** A move waits for a run or background work in the thread, and a card says what it waits for. "Move
+  anyway" (the user only) stops that work. The user's own pick waits 5 minutes, then the choices come back. The
+  countdown's waits up to 2 hours and never stops the work; then the card stays, and nothing moves by itself until the
+  user picks or speaks. Resuming in place waits for a run but not for background work.
+- **Check threads** run in the narrowest mode the instance offers (`approval-required` first) and are stopped and
+  archived after a result, a timeout or an error. One whose launch failed is found by its title. If archiving fails, it
+  is retried, then tried again after 1, 10 and 60 minutes, at every scan and at the next start.
+- **Sign in again.** On a click only: `claude auth login` with that account's `CLAUDE_CONFIG_DIR` (5 minutes, can be
+  cancelled; its output is never read), then a check, then the relay resumes where it is. For Codex, Grok or
+  Antigravity, Heimdall names the app to sign in to.
+- **Nothing works.** Said only once every check has ended, with each instance's reason and what to do, on a card that
+  stays. It looks again when the user speaks (every 3 minutes at most), by itself with a backoff (3 to 30 minutes) and
+  after the first reset. If T3's list cannot be read, it says that instead.
+- **Input.** Nothing goes into a relay that is down. Held input, and input whose run failed, are kept in
+  `emergency/held.json` with their times, however old. They go in once, in order, after the tool check, marked as said
+  while the agent was down. The move's own run answers its failed run's input, which is not replayed.
+- **Warnings ahead** (`account_watch.rs`). A login that expires within 24 hours (`claude auth status --json`, read at
+  start and every 3 hours; only `loggedIn` and `loginExpiresAt` are used) and a subscription that ends within 24 hours
+  are spoken once and stay on the island. The CLI does not report subscription ends: they come from
+  `<data>/agent/account-ends.json`, read every 5 minutes, as `{"<T3 instance>": "<RFC 3339 time>"}`, for example
+  `{"claudeAgent_2": "2026-11-30T02:00:00+01:00"}`. Past its end, an account comes last and is offered only
+  if a check made since then passed.
+- **Personas** run on Claude only (`persona/choice.rs`): the same failures show the Claude accounts and models that
+  pass, and "Sign in again". A pick takes effect at once (the account until Heimdall restarts) and the unanswered words
+  go to the persona once. An expired or dismissed card comes back at the next words and keeps the earlier ones. If none
+  works, Heimdall says so and takes over; unanswered words go to it when the mode ends.
+- `heimdall --relay-choices` prints each enabled instance and whether its check passed, then whether each check's
+  thread was archived. It changes no state.
 
 ## Limits
 

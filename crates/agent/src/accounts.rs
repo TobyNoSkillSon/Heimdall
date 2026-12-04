@@ -46,9 +46,13 @@ pub struct AccountQuota {
     pub windows: Vec<Window>,
     /// Codex: the limit it says is reached (`rateLimitReachedType`), if any.
     pub reached: Option<String>,
-    /// Why the read failed (unknown quota, not spent).
+    /// Why the numbers are not current: the read failed (unknown quota, not spent), or "stale since …" beside an old
+    /// reading's windows (bug note 2026-11-21T14-37-24: ranked as unknown, a used-up window still counts as spent).
     pub error: Option<String>,
 }
+
+/// How `AccountQuota::error` begins for an old reading.
+pub const STALE: &str = "stale since";
 
 /// The Codex sign-in's instance name in `AccountQuota`.
 pub const CODEX: &str = "codex";
@@ -56,6 +60,10 @@ pub const CODEX: &str = "codex";
 /// T3's Claude instances and their `CLAUDE_CONFIG_DIR`: the user's first account in `~/.claude`, the second in
 /// `~/.claude-account2`. A caller with more accounts passes its own list.
 pub fn default_config_dirs(home: &Path) -> Vec<(String, PathBuf)> {
+    // ---- public-t3 ---- the public edition assumes only the first account; T3's settings name any other.
+    #[cfg(feature = "public")]
+    return vec![("claudeAgent".into(), home.join(".claude"))];
+    #[cfg(not(feature = "public"))]
     vec![("claudeAgent".into(), home.join(".claude")), ("claudeAgent_2".into(), home.join(".claude-account2"))]
 }
 
@@ -106,7 +114,8 @@ pub fn parse(json: &Value, dirs: &[(String, PathBuf)], home: &Path) -> Vec<Accou
             used_percent: w["used_percent"].as_f64(),
             resets_at_ms: time_ms(&w["resets_at"]),
         }).collect();
-        Some(AccountQuota { instance, kind, windows, reached: a["reached"].as_str().map(str::to_owned), error: a["error"].as_str().map(str::to_owned) })
+        let error = a["error"].as_str().map(str::to_owned).or_else(|| a["stale_since"].as_str().map(|since| format!("{STALE} {since}")));
+        Some(AccountQuota { instance, kind, windows, reached: a["reached"].as_str().map(str::to_owned), error })
     }).collect()
 }
 
@@ -286,8 +295,17 @@ impl Board {
             s.refreshing = false;
             match read {
                 Ok(accounts) => { let now = crate::now_ms(); s.accounts = accounts; s.at_ms = Some(now); s.good_ms = Some(now); }
-                // Tried: the next try waits a TTL too.
-                Err(e) => { eprintln!("Account quota not read: {e:#}"); s.at_ms = Some(crate::now_ms()); }
+                // Tried: the next try waits a TTL too. The last good reading stays, marked stale since it was taken
+                // (bug note 2026-11-21T14-37-24: an old reading looked current).
+                Err(e) => {
+                    eprintln!("Account quota not read: {e:#}");
+                    let now = crate::now_ms();
+                    s.at_ms = Some(now);
+                    if let Some(taken) = s.good_ms {
+                        let stale = format!("{STALE} {}", crate::limits::when(taken, now));
+                        for a in s.accounts.iter_mut().filter(|a| a.error.is_none()) { a.error = Some(stale.clone()); }
+                    }
+                }
             }
         }).ok();
     }
@@ -300,6 +318,209 @@ impl Board {
     pub fn refreshing(&self) -> bool { self.state.lock().unwrap().refreshing }
 }
 
+// ---- night1130 relay-switch (bug notes 2026-11-30T07-24-00 item 1, 2026-11-29T07-16-27) ----
+/// Why an account cannot serve at all, so trying it again is a wasted turn: when quotas reach zero or the sign-in
+/// disappears, Heimdall detects it and offers the user another account to switch to. On 30 Nov 06:44 Claude's "a payment is past due" was read as a passing
+/// glitch and the dead account was tried again for 24 s before anything was offered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GoneReason {
+    /// The subscription cannot be used: a payment past due, a billing page to visit, a subscription that ended.
+    Billing,
+    /// The sign-in expired, was revoked or cannot be renewed, or the account is signed out.
+    SignIn,
+    /// The quota (a usage window, credits or a prepaid balance) is used up.
+    Quota,
+}
+impl GoneReason {
+    /// The reason as Heimdall says it ("Claude code 2: its payment is past due.").
+    pub fn said(self) -> &'static str {
+        match self { GoneReason::Billing => "its payment is past due", GoneReason::SignIn => "its sign-in expired", GoneReason::Quota => "out of quota" }
+    }
+}
+/// `GoneReason` of a failed run's (or check's, or background job's) own error text; `None` for anything that may
+/// pass by itself (a timeout, an overloaded server, a dropped stream).
+pub fn gone_reason(error_text: &str) -> Option<GoneReason> {
+    // ---- night1201 network ---- bug note 2026-11-30T16-06-00: a network drop is never an account's fault, whatever
+    // else its text says ("OAuth token refresh failed: getaddrinfo ENOTFOUND" is the network, not the sign-in).
+    if crate::net::is_network_drop(error_text) { return None; }
+    let low = error_text.to_lowercase().replace('\u{2019}', "'");
+    let any = |words: &[&str]| words.iter().any(|w| low.contains(w));
+    // Claude Code, 30 Nov 06:44: "Claude Code can't use your Claude subscription, usually because a payment is past due.
+    // Update your billing at claude.ai/settings/billing".
+    if any(&["payment is past due", "payment past due", "past due", "can't use your claude subscription", "cannot use your claude subscription",
+             "settings/billing", "update your billing", "update your payment", "payment method was declined", "payment failed", "billing issue",
+             "subscription has ended", "subscription ended", "subscription has expired", "subscription expired", "subscription is not active",
+             "subscription is inactive", "subscription was cancelled", "subscription was canceled", "no active subscription", "does not have access to claude",
+             "past_due", "payment is overdue", "payment required", "billing_error", "payment method"]) {
+        return Some(GoneReason::Billing);
+    }
+    if crate::limits::parse(error_text, 0).is_some()
+        || any(&["quota exceeded", "exceeded your current quota", "insufficient_quota", "out of credits", "credits exhausted",
+                 "weekly limit", "5-hour limit", "usage limit", "you've hit your", "you have hit your", "you've reached your", "rate_limit_reached"])
+        || crate::notice::quota_exhausted(&low) || crate::provider::says_credits_exhausted(&low) {
+        return Some(GoneReason::Quota);
+    }
+    // Claude Code, 29 Nov 05:20: "Failed to authenticate: this login reached its time limit and cannot be renewed."
+    if any(&["failed to authenticate", "could not authenticate", "login reached its time limit", "cannot be renewed", "could not be refreshed",
+             "oauth token revoked", "oauth token has been revoked", "oauth session expired", "oauth token has expired", "authentication_error",
+             "invalid api key", "please run /login", "401 unauthorized", "not logged in", "not signed in", "sign in again", "log in again",
+             "please log in", "please sign in", "refresh token was revoked", "refresh token was already used", "refresh token has expired",
+             "token_expired", "login expired", "login has expired", "session expired", "invalid x-api-key"])
+        || low.trim_start().starts_with("401") || low.contains("api error: 401") || low.contains("status 401") {
+        return Some(GoneReason::SignIn);
+    }
+    None
+}
+#[cfg(test)]
+mod night1130_gone {
+    use super::*;
+    #[test]
+    fn a_dead_account_is_named_by_its_reason_and_a_glitch_is_not() {
+        let billing = "Claude Code can't use your Claude subscription, usually because a payment is past due. Update your billing at claude.ai/settings/billing";
+        assert_eq!(gone_reason(billing), Some(GoneReason::Billing));
+        assert_eq!(gone_reason("Your subscription has ended."), Some(GoneReason::Billing));
+        let expired = "Failed to authenticate: this login reached its time limit and cannot be renewed. Run `claude auth login` to sign in again";
+        assert_eq!(gone_reason(expired), Some(GoneReason::SignIn));
+        assert_eq!(gone_reason("Claude could not authenticate. For subscription login, run `claude auth login`"), Some(GoneReason::SignIn));
+        assert_eq!(gone_reason("You've hit your weekly limit · resets Dec 3, 1pm"), Some(GoneReason::Quota));
+        assert_eq!(gone_reason("API Error: Claude usage limit reached"), Some(GoneReason::Quota));
+        for glitch in ["Rate limit reached for gpt-6 on tokens per min. Please try again in 2s.", "API Error: 529 Overloaded", "stream disconnected before completion", "request timed out", "Error: connect ECONNREFUSED", "it failed twice in a row"] {
+            assert_eq!(gone_reason(glitch), None, "{glitch}");
+        }
+        assert_eq!(GoneReason::Billing.said(), "its payment is past due");
+    }
+    /// ---- night1201 network ---- bug note 2026-11-30T16-06-00: a drop names no dead account, even beside sign-in words.
+    #[test]
+    fn a_network_drop_is_never_an_account_gone() {
+        for drop in ["API Error: Can't reach the API server (ENOTFOUND)", "getaddrinfo ENOTFOUND api.anthropic.com",
+                     "OAuth token refresh failed: getaddrinfo ENOTFOUND platform.claude.com", "Request timed out."] {
+            assert_eq!(gone_reason(drop), None, "{drop}");
+        }
+    }
+}
+// ---- end night1130 relay-switch ----
+// night1130 accounts-routing: `gone_reason` is lane relay-switch's above (merged with this lane's phrases).
+
+// ---- night1130 accounts-routing ----
+// Only the accounts the user allows are used, and that holds until they change it; the agent asks when it needs
+// another. Dead accounts stay in T3 Code and on the user's list; Heimdall only skips one that cannot answer and says
+// so once.
+//
+// Two process-wide rules every account choice reads: delegate_task and its failover (`t3::workers`), the crew's harness
+// engine (`t3::harness::targets`), the relay's and the outage's pickers (`routing`), and the background jobs' fallback
+// (`app::background_fallback`).
+// - The allowed list (`set_allowed`, from Settings ▸ allowed_accounts): `None` or empty, every account; else only the
+//   T3 provider instances it names. An account outside it is never picked by itself; the agent asks the user first.
+// - Accounts that cannot answer (`mark_gone`): seen failing on billing, sign-in or quota. Skipped while `until_ms` is
+//   ahead (`GONE_RECHECK_MS` after the last failure, or the quota's reset), then tried again by ordinary use; a success
+//   ends the record (`back`). Never removed from T3 or from the list. A new record calls the listener once (the app's
+//   one notice to the agent).
+
+/// How long an account that failed on billing or sign-in is skipped before ordinary use tries it again.
+pub const GONE_RECHECK_MS: u64 = 60 * 60_000;
+
+/// An account seen unable to answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Gone {
+    pub reason: GoneReason,
+    /// The provider's own words (first line, short).
+    pub why: String,
+    pub since_ms: u64,
+    /// Skipped until then; after it, the next use tries it again.
+    pub until_ms: u64,
+}
+
+/// Called once per new record: (instance, record).
+pub type GoneListener = std::sync::Arc<dyn Fn(&str, &Gone) + Send + Sync>;
+
+#[derive(Default, Clone)]
+struct Rules {
+    allowed: Option<Vec<String>>,
+    gone: std::collections::BTreeMap<String, Gone>,
+    listener: Option<GoneListener>,
+}
+
+static RULES: Mutex<Option<Rules>> = Mutex::new(None);
+thread_local! {
+    /// Tests: a thread that called `isolate_this_thread` keeps its own rules, so tests running side by side never see
+    /// each other's lists or records.
+    static THREAD_RULES: std::cell::RefCell<Option<Rules>> = const { std::cell::RefCell::new(None) };
+}
+fn rules<T>(f: impl FnOnce(&mut Rules) -> T) -> T {
+    let mut f = Some(f);
+    let local = THREAD_RULES.with(|r| r.borrow_mut().as_mut().map(|r| (f.take().unwrap())(r)));
+    match local {
+        Some(v) => v,
+        None => f.take().unwrap()(RULES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Rules::default)),
+    }
+}
+/// Tests: this thread gets empty rules of its own from now on.
+#[doc(hidden)]
+pub fn isolate_this_thread() { THREAD_RULES.with(|r| *r.borrow_mut() = Some(Rules::default())) }
+
+/// The accounts Heimdall may use (`None`: all). Blank names are dropped; an empty list means all.
+pub fn set_allowed(list: Option<Vec<String>>) {
+    let list = list.map(|l| l.into_iter().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect::<Vec<_>>()).filter(|l| !l.is_empty());
+    rules(|r| r.allowed = list);
+}
+/// The allowed list as set (`None`: every account).
+pub fn allowed_list() -> Option<Vec<String>> { rules(|r| r.allowed.clone()) }
+/// Whether `instance` is on `list` (`None` or empty: every account is).
+pub fn allowed_in(list: Option<&[String]>, instance: &str) -> bool {
+    list.is_none_or(|l| l.is_empty() || l.iter().any(|a| a == instance))
+}
+/// Whether Heimdall may pick `instance` by itself.
+pub fn allowed(instance: &str) -> bool { rules(|r| allowed_in(r.allowed.as_deref(), instance)) }
+
+/// The listener new records go to (the app's notice to the agent).
+pub fn set_gone_listener(l: GoneListener) { rules(|r| r.listener = Some(l)); }
+
+/// `instance` failed on `reason` (`why`: the provider's words). Skipped until `until_ms` (none: `GONE_RECHECK_MS` from
+/// now). True when the record is new: the listener was called, once; a later failure only moves the time on.
+pub fn mark_gone(instance: &str, reason: GoneReason, why: &str, until_ms: Option<u64>, now_ms: u64) -> bool {
+    let why: String = why.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").chars().take(200).collect();
+    let until_ms = until_ms.filter(|u| *u > now_ms).unwrap_or(now_ms + GONE_RECHECK_MS);
+    let (new, listener, record) = rules(|r| {
+        let new = !r.gone.contains_key(instance);
+        let e = r.gone.entry(instance.to_owned()).or_insert(Gone { reason, why: why.clone(), since_ms: now_ms, until_ms });
+        e.reason = reason;
+        e.why = why;
+        // A new failure sets the next try from now (a failed try waits another `GONE_RECHECK_MS`).
+        e.until_ms = until_ms;
+        (new, r.listener.clone(), e.clone())
+    });
+    if new {
+        eprintln!("Accounts: {instance} is skipped: {} ({})", reason.said(), record.why);
+        if let Some(l) = listener { l(instance, &record); }
+    }
+    new
+}
+/// The record that keeps `instance` from being picked at `now_ms`, if one does.
+pub fn gone(instance: &str, now_ms: u64) -> Option<Gone> {
+    rules(|r| r.gone.get(instance).filter(|g| g.until_ms > now_ms).cloned())
+}
+/// The record of `instance`, skipped now or due for its next try.
+pub fn gone_record(instance: &str) -> Option<Gone> { rules(|r| r.gone.get(instance).cloned()) }
+/// `instance` answered: its record ends. True when it had one.
+pub fn back(instance: &str) -> bool {
+    let had = rules(|r| r.gone.remove(instance)).is_some();
+    if had { eprintln!("Accounts: {instance} answers again"); }
+    had
+}
+/// Whether Heimdall may route to `instance` now: allowed, and not skipped.
+pub fn routable(instance: &str, now_ms: u64) -> bool { allowed(instance) && gone(instance, now_ms).is_none() }
+
+/// A quota reading whose read failed on billing or sign-in marks that account (bug note 2026-11-30T12-00-06: Heimdall
+/// notices a dead account by itself). The new records' instances.
+pub fn gone_from_reading(accounts: &[AccountQuota], now_ms: u64) -> Vec<String> {
+    accounts.iter().filter_map(|a| {
+        let why = a.error.as_deref().filter(|e| !e.starts_with(STALE))?;
+        let reason = gone_reason(why).filter(|r| *r != GoneReason::Quota)?;
+        mark_gone(&a.instance, reason, why, None, now_ms).then(|| a.instance.clone())
+    }).collect()
+}
+// ---- end night1130 accounts-routing ----
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -307,11 +528,13 @@ mod tests {
     fn home() -> PathBuf { PathBuf::from("/Users/t") }
     /// Read live on 30 Oct 07:42 (`subscription_quota.py --claude-dir ~/.claude-account2`, read-only, no prompt).
     fn sample() -> Value { serde_json::from_str(include_str!("accounts_sample.json")).unwrap() }
+    /// Two accounts, as T3 lists them on a Mac with a second one (the public edition's default knows only the first).
+    fn two(h: &Path) -> Vec<(String, PathBuf)> { vec![("claudeAgent".into(), h.join(".claude")), ("claudeAgent_2".into(), h.join(".claude-account2"))] }
     fn at(s: &str) -> u64 { time_ms(&Value::String(s.into())).unwrap() }
 
     #[test]
     fn the_scripts_json_is_read_with_t3_instances() {
-        let a = parse(&sample(), &default_config_dirs(&home()), &home());
+        let a = parse(&sample(), &two(&home()), &home());
         assert_eq!(a.iter().map(|a| (a.instance.as_str(), a.kind)).collect::<Vec<_>>(),
             [("claudeAgent", Kind::Claude), ("claudeAgent_2", Kind::Claude), ("codex", Kind::Codex)]);
         assert_eq!(a[0].windows[1], Window { name: "weekly".into(), used_percent: Some(94.0), resets_at_ms: Some(at("2026-11-02T13:00+01:00")) });
@@ -326,7 +549,7 @@ mod tests {
     #[test]
     fn spent_accounts_wait_for_their_reset_and_the_soonest_reset_goes_first() {
         let now = at("2026-10-30T08:00+01:00");
-        let a = parse(&sample(), &default_config_dirs(&home()), &home());
+        let a = parse(&sample(), &two(&home()), &home());
         assert!(a.iter().all(|a| usable(a, now)), "94% is not spent");
         // Account 1's 5-hour window renewed at 07:50, so its next reset is the weekly one (2 Nov); account 2's is 09:00;
         // Codex's 08:13.
@@ -416,6 +639,32 @@ mod tests {
         assert_eq!(b.fresh(Duration::from_secs(60), Duration::from_secs(5)), None, "failed just now: not run again");
     }
 
+    /// Bug note 2026-11-21T14-37-24: after a failed read the kept reading says since when it is stale.
+    #[test]
+    fn a_reading_kept_after_a_failed_read_says_it_is_stale() {
+        let old = AccountQuota { instance: "claudeAgent".into(), kind: Kind::Claude, windows: vec![], reached: None, error: None };
+        let taken = crate::now_ms() - 3_600_000;
+        let b = Board::with(Arc::new(Failing), vec![old], taken);
+        assert_eq!(b.cached().unwrap()[0].error, None, "not tried since: the reading is the latest");
+        assert_eq!(b.fresh(Duration::from_secs(60), Duration::from_secs(5)), None);
+        assert!(b.cached().unwrap()[0].error.as_deref().unwrap().starts_with(STALE));
+    }
+
+    /// Bug note 2026-11-21T14-37-24: the script's stale marker comes through: shown, never ranked as known headroom,
+    /// and a used-up window in it still counts as spent.
+    #[test]
+    fn the_scripts_stale_marker_is_carried() {
+        let mut v = sample();
+        v["accounts"][0]["stale_since"] = "2026-10-30T07:06+01:00".into();
+        v["accounts"][0]["windows"][1]["used_percent"] = 100.into();
+        let a = parse(&v, &default_config_dirs(&home()), &home());
+        assert_eq!(a[0].error.as_deref(), Some("stale since 2026-10-30T07:06+01:00"));
+        assert!(!usable(&a[0], at("2026-10-30T08:00+01:00")), "still spent");
+        let q = &crate::routing::quotas_from(&a)["claudeAgent"];
+        assert!(!q.known() && q.exhausted());
+        assert_eq!(q.line(&|_| String::new()), "quota stale since 2026-10-30T07:06+01:00");
+    }
+
     #[test]
     fn the_board_never_blocks_and_reads_at_most_once_per_ttl() {
         let accounts = parse(&sample(), &default_config_dirs(&home()), &home());
@@ -431,3 +680,71 @@ mod tests {
         assert_eq!(source.0.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }
+
+// ---- night1130 accounts-routing ----
+#[cfg(test)]
+mod night1130_accounts_routing_tests {
+    use super::*;
+
+    /// The failures of 30 Nov, and others that say nothing about the account.
+    #[test]
+    fn a_failure_says_whether_the_account_itself_is_gone() {
+        assert_eq!(gone_reason("Claude Code can't use your Claude subscription, usually because a payment is past due"), Some(GoneReason::Billing));
+        assert_eq!(gone_reason("Claude Code can\u{2019}t use your Claude subscription"), Some(GoneReason::Billing));
+        assert_eq!(gone_reason("Failed to authenticate: OAuth session expired and could not be refreshed"), Some(GoneReason::SignIn));
+        assert_eq!(gone_reason("Invalid API key · Please run /login"), Some(GoneReason::SignIn));
+        assert_eq!(gone_reason("You've hit your weekly limit · resets Dec 2 at 1pm"), Some(GoneReason::Quota));
+        assert_eq!(gone_reason("Claude AI usage limit reached|1793066649"), Some(GoneReason::Quota));
+        for no in ["API Error: 500 Internal server error", "connection refused", "The build failed: 3 tests", "Done: the weekly report is in Reports/."] {
+            assert_eq!(gone_reason(no), None, "{no}");
+        }
+    }
+
+    /// Only the accounts the user named; none named, every one.
+    #[test]
+    fn only_the_listed_accounts_are_allowed() {
+        isolate_this_thread();
+        assert!(allowed("claudeAgent") && allowed("claudeAgent_2"), "no list: all");
+        set_allowed(Some(vec!["claudeAgent".into(), " codex ".into(), "".into()]));
+        assert_eq!(allowed_list(), Some(vec!["claudeAgent".to_string(), "codex".to_string()]));
+        assert!(allowed("claudeAgent") && allowed("codex") && !allowed("claudeAgent_2"));
+        set_allowed(Some(vec![]));
+        assert!(allowed("claudeAgent_2") && allowed_list().is_none(), "an empty list is no list");
+    }
+
+    /// A dead account is skipped and told once, tried again after the recheck, and back on its first success; it is
+    /// never taken off the list.
+    #[test]
+    fn a_dead_account_is_skipped_told_once_and_comes_back() {
+        isolate_this_thread();
+        let told = Arc::new(Mutex::new(Vec::<(String, GoneReason)>::new()));
+        let t = told.clone();
+        set_gone_listener(Arc::new(move |i, g| t.lock().unwrap().push((i.to_owned(), g.reason))));
+        set_allowed(Some(vec!["claudeAgent".into(), "claudeAgent_2".into()]));
+        let two = "claudeAgent_2";
+        let now = 1_000_000;
+        assert!(mark_gone(two, GoneReason::Billing, "Claude Code can't use your Claude subscription\nmore", None, now));
+        assert!(!routable(two, now + 1) && routable("claudeAgent", now + 1));
+        assert_eq!(gone(two, now).unwrap().why, "Claude Code can't use your Claude subscription");
+        assert!(!mark_gone(two, GoneReason::Billing, "again", None, now + 10), "the same episode: no second notice");
+        assert_eq!(told.lock().unwrap().len(), 1);
+        assert!(routable(two, now + 10 + GONE_RECHECK_MS), "due for its next try");
+        assert!(allowed_list().unwrap().contains(&two.to_string()), "still on the list");
+        assert!(back(two) && gone_record(two).is_none() && !back(two));
+        // A quota record waits for its reset.
+        mark_gone(two, GoneReason::Quota, "You've hit your weekly limit", Some(now + 5), now);
+        assert!(routable(two, now + 5));
+    }
+
+    /// A reading whose read failed on billing marks that account; a stale marker or a plain failure does not.
+    #[test]
+    fn a_reading_that_fails_on_billing_marks_the_account() {
+        isolate_this_thread();
+        let a = |i: &str, e: &str| AccountQuota { instance: i.into(), kind: Kind::Claude, windows: vec![], reached: None, error: Some(e.into()) };
+        let r = [a("claudeAgent_2", "Claude Code can't use your Claude subscription, usually because a payment is past due"),
+            a("claudeAgent", "no get_usage reply"), a("claudeAgent_three", "stale since 2026-11-30T07:06+01:00")];
+        assert_eq!(gone_from_reading(&r, 10), ["claudeAgent_2"]);
+        assert!(gone("claudeAgent", 10).is_none() && gone("claudeAgent_three", 10).is_none());
+    }
+}
+// ---- end night1130 accounts-routing ----

@@ -79,7 +79,8 @@ async fn real_loopback_mcp_tools_and_auth() {
     assert!(
         list.contains("timeline_search")
             && list.contains("speak")
-            && list.contains("screen_frames")
+            && list.contains("\"name\":\"more\"")
+            && !list.contains("\"name\":\"screen_frames\""), "screen_frames is a hidden older name (20 Nov)"
     );
     let speech=rpc(&server,json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"speak","arguments":{"text":"hello","language":"pl"}}}),true).await;
     assert!(speech.contains("Speech queued: 42"));
@@ -330,8 +331,17 @@ async fn initialization_origin_protocol_envelopes_notifications_and_unknown_tool
     assert!(rpc(&server, init.clone(), true)
         .await
         .contains("2025-06-18"));
+    // Night 1203: another revision asked is answered with ours (MCP lifecycle), never refused;
+    // an initialize without a version or clientInfo still is.
+    let mut other = init.clone();
+    other["params"]["protocolVersion"] = json!("2026-07-28");
+    let answered = rpc(&server, other, true).await;
+    assert!(answered.contains(r#""protocolVersion":"2025-06-18""#) && !answered.contains("-32602"), "{answered}");
+    let mut wrong = init.clone();
+    wrong["params"].as_object_mut().unwrap().remove("protocolVersion");
+    assert!(rpc(&server, wrong, true).await.contains("-32602"));
     let mut wrong = init;
-    wrong["params"]["protocolVersion"] = json!("2026-07-28");
+    wrong["params"].as_object_mut().unwrap().remove("clientInfo");
     assert!(rpc(&server, wrong, true).await.contains("-32602"));
     assert!(raw(&server, "{", "").await.contains("-32700"));
     assert!(raw(&server, "{}", "").await.contains("-32600"));
@@ -390,6 +400,7 @@ impl agent::mcp::TranscriptSearch for JsonArchive {
         Ok(json!({"search_mode":"literal","anchor":"9","hits":[{"h":"h1","start":"2026-10-19T10:30:07Z","label":"Mic · User","text":"the chart is wrong"}],"next_cursor":"c1"}))
     }
 }
+#[cfg_attr(feature = "public", ignore = "personal edition: the owner's wording and labels (public says the user)")]
 #[tokio::test]
 async fn every_tool_result_reaches_the_model_as_plain_lines() {
     let server = McpServer::start(Arc::new(JsonHost), Arc::new(JsonArchive), Arc::new(agent::delivery::DeliveryGate::new(true))).await.unwrap();

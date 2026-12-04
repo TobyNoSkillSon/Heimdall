@@ -8,35 +8,185 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const QUOTA_LINE: &str = "ChatGPT's five-hour limit is used up; it resets at 03:04.";
 
 #[derive(Default)]
-struct FakeT3 {
+pub(super) struct FakeT3 {
     /// Instances whose threads fail at once (a quota-dead harness).
-    failing: Mutex<Vec<String>>,
-    log: Mutex<Vec<String>>,
+    pub(super) failing: Mutex<Vec<String>>,
+    pub(super) log: Mutex<Vec<String>>,
     /// The model each launch asked for, in order.
     models: Mutex<Vec<String>>,
     first: Mutex<Vec<(String, String)>>,
-    sent: Mutex<Vec<(String, String)>>,
+    pub(super) sent: Mutex<Vec<(String, String)>>,
     /// The answer wait lasts while this is set (the cover agent is already at work through its CLI).
-    hold: AtomicBool,
+    pub(super) hold: AtomicBool,
     /// Runs complete with the reply (else they keep working).
-    complete: AtomicBool,
+    pub(super) complete: AtomicBool,
     /// No assistant message yet (a thread that has not written anything).
     quiet: AtomicBool,
     /// Each thread's timeline, as `activity` serves it.
     items: Mutex<Vec<(String, Item)>>,
     /// Sends fail (T3 unreachable for a moment): relayed input waits to be delivered.
-    send_fails: AtomicBool,
+    pub(super) send_fails: AtomicBool,
     /// More provider instances after the three (a second Claude account).
-    extra: Mutex<Vec<Value>>,
+    pub(super) extra: Mutex<Vec<Value>>,
     /// Each account's live quota, as the quick scan reads it.
-    quotas: Mutex<agent::routing::Quotas>,
+    pub(super) quotas: Mutex<agent::routing::Quotas>,
     /// What a failing thread's run reports (T3's notice, error and reply); default: Claude Code's old reply.
-    fail_text: Mutex<Option<String>>,
+    pub(super) fail_text: Mutex<Option<String>>,
+    /// The relay thread's turn is compacting (T3's `compaction` item running): a steer now aborts it, as Claude Code's
+    /// `priority: "now"` did three times at 09:56 on 15 Nov.
+    compacting: AtomicBool,
+    /// Steers that reached the thread while it compacted: each one an aborted compaction.
+    aborted: Mutex<Vec<String>>,
+    /// Messages sent queued (`t3_thread_send` mode `queue`), as the next turn.
+    queued: Mutex<Vec<String>>,
+    /// Bug note 2026-11-14T17-22-39: what each run asked for and what T3 says ran it (`None`: not known).
+    served: Mutex<Option<(String, String)>>,
+    /// Account checks (`outage`): what an instance's check fails with, and those that never end.
+    pub(super) check_fails: Mutex<std::collections::HashMap<String, String>>,
+    pub(super) check_hangs: Mutex<Vec<String>>,
+    /// T3's list cannot be read.
+    pub(super) no_catalog: AtomicBool,
+    /// How long T3's list takes, instances whose launch errs after its thread was made, how many archives still fail,
+    /// and each check launched: (thread, title, runtime mode).
+    pub(super) slow_catalog_ms: AtomicU64,
+    pub(super) launch_errs: Mutex<Vec<String>>,
+    pub(super) archive_fails: AtomicU64,
+    pub(super) checks: Mutex<Vec<(String, String, String)>>,
+    /// Runs that fail (with `fail_text`), whatever their thread (review r3: two runs of one thread told apart).
+    pub(super) failed_runs: Mutex<Vec<String>>,
+    /// ---- t3native ---- T3 moves a thread in place (`t3_thread_configure`), and what it moved: (thread, instance, model).
+    #[cfg(feature = "relay-only")]
+    configures: AtomicBool,
+    #[cfg(feature = "relay-only")]
+    configured: Mutex<Vec<(String, String, String)>>,
+    // ---- relay turns (bug notes 2026-11-21T19-15-58, 2026-11-21T20-24-03) ----
+    /// T3 names each sent message and serves the thread's timeline (`send_tracked`, `turn`).
+    tracked: AtomicBool,
+    /// The timeline as T3's activity view serves it, and the runs with their statuses.
+    turn_items: Mutex<Vec<Value>>,
+    turn_runs: Mutex<Vec<Value>>,
+    /// The run a tracked message goes into, and the run id the send reports (when T3 names another).
+    turn_run: Mutex<String>,
+    reported_run: Mutex<Option<String>>,
+    /// Merged review S1/N2: turn reads that fail, the reads made, and whether `running` answers.
+    turn_fails: std::sync::atomic::AtomicUsize,
+    turn_reads: std::sync::atomic::AtomicUsize,
+    /// The run of each message id whose turn T3 cannot show.
+    unreadable: Mutex<Vec<String>>,
+    /// P0 23 Nov: T3 refuses a message longer than this (0: no limit), as `t3_thread_send` does over 120,000.
+    max_len: std::sync::atomic::AtomicUsize,
+    /// night1130 relay-switch: instances whose relay thread's run fails (its check threads pass).
+    pub(super) hop_fails: Mutex<Vec<String>>,
+    // ---- fix1203 ux ---- T3's queue: runs it parked, the thread's active run and its status, and promotions made.
+    parked_runs: Mutex<Vec<String>>,
+    active_run: Mutex<Option<(String, String)>>,
+    promoted: Mutex<Vec<(String, String)>>,
+    // ---- fix1203 review ---- the running turn has no provider turn yet (a promotion is parked again, as T3 0.1.13
+    // does), promotions asked, queue reads that fail, and a run stopping after Stop (a steer goes in queued).
+    no_turn: AtomicBool,
+    /// Promotions T3 parked (`steerWhenReadyRunId`): (queued, target), delivered by `deliver_deferred`.
+    deferred: Mutex<Vec<(String, String)>>,
+    promotes: std::sync::atomic::AtomicUsize,
+    parked_fails: std::sync::atomic::AtomicUsize,
+    stopping: AtomicBool,
+}
+impl FakeT3 {
+    fn refuses(&self, message: &str) -> Result<()> {
+        anyhow::ensure!(!self.send_fails.load(Ordering::SeqCst), "T3 is not answering");
+        let max = self.max_len.load(Ordering::SeqCst);
+        anyhow::ensure!(max == 0 || message.encode_utf16().count() <= max,
+            "T3_RPC_ERROR: request rejected (Invalid parameters for tool 't3_thread_send': Expected a value with a length of at most {max}\n  at [\"message\"]); refresh catalog and correct arguments");
+        Ok(())
+    }
+}
+impl FakeT3 {
+    /// One timeline item of `run`, after the others.
+    fn item(&self, run: &str, kind: &str, text: &str) {
+        let mut items = self.turn_items.lock().unwrap();
+        let position = items.len() as u64 + 1;
+        items.push(json!({"position":position,"type":kind,"runId":run,"text":text,"status":"completed"}));
+    }
+    /// ---- fix1203 review 2 ---- T3's `deliverDeferredSteers` once the turn runs: each parked promotion goes in.
+    fn deliver_deferred(&self) {
+        for (queued, target) in std::mem::take(&mut *self.deferred.lock().unwrap()) {
+            self.parked_runs.lock().unwrap().retain(|r| *r != queued);
+            self.promoted.lock().unwrap().push((queued, target));
+        }
+    }
+    fn run_status(&self, run: &str, status: &str) {
+        let mut runs = self.turn_runs.lock().unwrap();
+        runs.retain(|r| r["runId"] != run);
+        runs.push(json!({"runId":run,"status":status}));
+    }
 }
 #[async_trait]
 impl CoverT3 for FakeT3 {
+    async fn send_tracked(&self, thread: &str, message: &str, queued: bool) -> Result<Sent> {
+        // A run stopping after Stop "cannot be steered": the message goes in queued (`CoverT3` for T3, `send_tracked`).
+        let queued = queued || self.stopping.load(Ordering::SeqCst);
+        let run = if queued { self.queue(thread, message).await? } else { self.send(thread, message).await? };
+        if !self.tracked.load(Ordering::SeqCst) { return Ok(Sent { run, message: None, queued }); }
+        let into = self.turn_run.lock().unwrap().clone();
+        let id = { let mut items = self.turn_items.lock().unwrap(); let id = format!("m{}", items.len() + 1); let position = items.len() as u64 + 1;
+            items.push(json!({"position":position,"type":"user_message","runId":into,"messageId":id,"text":message,"status":"completed"})); id };
+        if !self.turn_runs.lock().unwrap().iter().any(|r| r["runId"] == into.as_str()) { self.run_status(&into, "running"); }
+        Ok(Sent { run: self.reported_run.lock().unwrap().clone().or(Some(into)), message: Some(id), queued })
+    }
+    async fn turn(&self, _: &str, message: &str) -> Result<Option<Turn>> {
+        if !self.tracked.load(Ordering::SeqCst) { return Ok(None); }
+        self.turn_reads.fetch_add(1, Ordering::SeqCst);
+        let failing = self.turn_fails.load(Ordering::SeqCst) > 0;
+        if failing { self.turn_fails.fetch_sub(1, Ordering::SeqCst); }
+        anyhow::ensure!(!failing && !self.unreadable.lock().unwrap().iter().any(|m| m == message), "the timeline cannot be read");
+        Ok(super::turn_of(&self.turn_items.lock().unwrap(), &self.turn_runs.lock().unwrap(), message))
+    }
+    async fn run_turn(&self, _: &str, run: Option<&str>) -> Result<Option<Turn>> {
+        if !self.tracked.load(Ordering::SeqCst) { return Ok(None); }
+        anyhow::ensure!(self.unreadable.lock().unwrap().is_empty(), "the timeline cannot be read");
+        Ok(run.and_then(|run| super::turn_in(&self.turn_items.lock().unwrap(), &self.turn_runs.lock().unwrap(), run)))
+    }
+    async fn running(&self, _: &str, run: &str) -> bool {
+        self.tracked.load(Ordering::SeqCst) && self.turn_runs.lock().unwrap().iter().any(|r| r["runId"] == run && r["status"] == "running")
+    }
+    #[cfg(feature = "relay-only")]
+    async fn configure(&self, thread: &str, h: &Harness) -> Result<()> {
+        anyhow::ensure!(self.configures.load(Ordering::SeqCst), "this T3 cannot move a thread in place");
+        self.configured.lock().unwrap().push((thread.into(), h.instance.clone(), h.model.clone()));
+        Ok(())
+    }
+    // ---- fix1203 ux ---- as T3 0.1.13: a steer into a run that is not running yet waits in the queue. ---- fix1203
+    // review (opus #4) ---- and as its `dispatchQueuedMessagePromoteToSteer`: a promotion into a run that is preparing,
+    // starting, or running with no provider turn is accepted and parked again (`steerWhenReadyRunId`), still listed.
+    async fn parked(&self, _: &str, run: &str) -> Result<Parked> {
+        anyhow::ensure!(self.parked_fails.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_err(), "T3_TIMEOUT: no answer within 15000 ms");
+        let list = json!({"items": self.parked_runs.lock().unwrap().iter().map(|r| json!({"queuedRunId": r})).collect::<Vec<_>>()});
+        let active = self.active_run.lock().unwrap().clone();
+        Ok(super::parked_of(&list, active.as_ref().map(|(r, _)| r.as_str()), active.as_ref().is_some_and(|(_, st)| st == "running"), run))
+    }
+    async fn promote(&self, _: &str, queued: &str, target: &str) -> Result<()> {
+        self.promotes.fetch_add(1, Ordering::SeqCst);
+        let active = self.active_run.lock().unwrap().clone();
+        anyhow::ensure!(self.parked_runs.lock().unwrap().iter().any(|r| r == queued), "Queued run {queued} is not queued.");
+        if !active.as_ref().is_some_and(|(r, st)| r == target && st == "running") || self.no_turn.load(Ordering::SeqCst) {
+            self.deferred.lock().unwrap().push((queued.into(), target.into()));
+            return Ok(());
+        }
+        self.parked_runs.lock().unwrap().retain(|r| r != queued);
+        self.promoted.lock().unwrap().push((queued.into(), target.into()));
+        Ok(())
+    }
+    async fn served(&self, _: &str, _: &str) -> Option<(String, String)> { self.served.lock().unwrap().clone() }
+    async fn compacting(&self, _: &str) -> bool { self.compacting.load(Ordering::SeqCst) }
+    async fn queue(&self, thread: &str, message: &str) -> Result<Option<String>> {
+        self.refuses(message)?;
+        self.queued.lock().unwrap().push(message.into());
+        self.sent.lock().unwrap().push((thread.into(), message.into()));
+        Ok(Some("run-3".into()))
+    }
     async fn quotas(&self) -> agent::routing::Quotas { self.quotas.lock().unwrap().clone() }
     async fn catalog(&self) -> Result<Value> {
+        tokio::time::sleep(Duration::from_millis(self.slow_catalog_ms.load(Ordering::SeqCst))).await;
+        anyhow::ensure!(!self.no_catalog.load(Ordering::SeqCst), "T3 is not answering");
         let mut c = json!({"providers":[
             {"providerInstanceId":"codex","driverKind":"codex","displayName":"Codex","models":[{"id":"codex-a"}],"constraints":[]},
             {"providerInstanceId":"grok","driverKind":"grok","displayName":"Grok","models":[{"id":"grok-a"}],"runtimeModes":["full-access"],"constraints":[]},
@@ -45,9 +195,22 @@ impl CoverT3 for FakeT3 {
         c["providers"].as_array_mut().unwrap().extend(self.extra.lock().unwrap().iter().cloned());
         Ok(c)
     }
+    #[cfg(feature = "relay-only")]
+    async fn launch_check(&self, title: &str, message: &str, h: &Harness, mode: &str) -> Result<(String, Option<String>)> {
+        self.checks.lock().unwrap().push((format!("check-{}", h.instance), title.into(), mode.into()));
+        let made = self.launch(title, message, h).await?;
+        anyhow::ensure!(!self.launch_errs.lock().unwrap().contains(&h.instance), "T3_TIMEOUT: no answer within 60000 ms");
+        Ok(made)
+    }
+    #[cfg(feature = "relay-only")]
+    async fn check_threads(&self, title: &str) -> Result<Vec<(String, String)>> {
+        let log = self.log.lock().unwrap().clone();
+        let open = |t: &str| log.iter().filter(|e| **e == format!("check:{}", &t[6..])).count() > log.iter().filter(|e| **e == format!("archive:{t}")).count();
+        Ok(self.checks.lock().unwrap().iter().filter(|(t, x, _)| x.starts_with(title) && open(t)).map(|(t, x, _)| (t.clone(), x.clone())).collect())
+    }
     async fn launch(&self, title: &str, message: &str, h: &Harness) -> Result<(String, Option<String>)> {
         // Fresh review S3: the account check's throwaway thread, kept apart from the relay launches.
-        if title == ACCOUNT_CHECK_TITLE {
+        if title.starts_with(ACCOUNT_CHECK_TITLE) {
             self.log.lock().unwrap().push(format!("check:{}", h.instance));
             return Ok((format!("check-{}", h.instance), Some("run-check".into())));
         }
@@ -58,24 +221,35 @@ impl CoverT3 for FakeT3 {
         Ok((thread, Some("run-1".into())))
     }
     async fn send(&self, thread: &str, message: &str) -> Result<Option<String>> {
-        anyhow::ensure!(!self.send_fails.load(Ordering::SeqCst), "T3 is not answering");
+        self.refuses(message)?;
+        if self.compacting.load(Ordering::SeqCst) { self.aborted.lock().unwrap().push(message.into()); }
         self.sent.lock().unwrap().push((thread.into(), message.into()));
         Ok(Some("run-2".into()))
     }
-    async fn outcome(&self, thread: &str, _: Option<&str>, _: Duration) -> Result<Run> {
+    async fn outcome(&self, thread: &str, run: Option<&str>, _: Duration) -> Result<Run> {
         while self.hold.load(Ordering::SeqCst) { tokio::time::sleep(Duration::from_millis(10)).await; }
-        Ok(if self.failing.lock().unwrap().iter().any(|i| thread == format!("thread-{i}") || thread == format!("check-{i}")) {
+        if let Some(i) = thread.strip_prefix("check-") {
+            if let Some(e) = self.check_fails.lock().unwrap().get(i) { return Ok(Run::Failed(e.clone())); }
+            if self.check_hangs.lock().unwrap().iter().any(|h| h == i) { return Ok(Run::Working); }
+            if !self.failing.lock().unwrap().iter().any(|f| f == i) { return Ok(Run::Completed(Some("OK".into()))); }
+        }
+        if self.hop_fails.lock().unwrap().iter().any(|i| thread == format!("thread-{i}")) { return Ok(Run::Failed("it did not start".into())); }
+        let run_fails = run.is_some_and(|r| self.failed_runs.lock().unwrap().iter().any(|f| f == r));
+        Ok(if run_fails || self.failing.lock().unwrap().iter().any(|i| thread == format!("thread-{i}") || thread == format!("check-{i}")) {
             Run::Failed(self.fail_text.lock().unwrap().clone().unwrap_or_else(|| "API Error: Claude usage limit reached".into()))
         } else if self.complete.load(Ordering::SeqCst) { Run::Completed(Some("Told User about the quota.".into())) } else { Run::Working })
     }
     async fn latest_reply(&self, _: &str) -> Result<Option<String>> { Ok((!self.quiet.load(Ordering::SeqCst)).then(|| "Told User about the quota.".into())) }
-    async fn archive(&self, thread: &str) -> Result<()> { self.log.lock().unwrap().push(format!("archive:{thread}")); Ok(()) }
+    async fn archive(&self, thread: &str) -> Result<()> {
+        if thread.starts_with("check-") && self.archive_fails.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() { anyhow::bail!("T3 is busy"); }
+        self.log.lock().unwrap().push(format!("archive:{thread}")); Ok(())
+    }
     async fn interrupt(&self, thread: &str) -> Result<()> { self.log.lock().unwrap().push(format!("interrupt:{thread}")); Ok(()) }
     async fn activity(&self, thread: &str, after: u64) -> Result<Vec<Item>> {
         Ok(self.items.lock().unwrap().iter().filter(|(t, i)| t == thread && i.position > after).map(|(_, i)| i.clone()).collect())
     }
 }
-struct FakeProbe(AtomicBool);
+pub(super) struct FakeProbe(AtomicBool);
 #[async_trait]
 impl MainProbe for FakeProbe {
     async fn probe(&self, _: Option<&agent::provider::ApiModel>) -> std::result::Result<(), String> {
@@ -83,20 +257,49 @@ impl MainProbe for FakeProbe {
     }
 }
 #[derive(Default)]
-struct FakeSide { cues: Mutex<Vec<ui::HealthCue>>, said: Mutex<Vec<String>>, records: Mutex<Vec<(String, String)>>, released: Mutex<Vec<String>>, quiet_releases: Mutex<u32>, late: Mutex<Vec<String>>,
+pub(super) struct FakeSide { pub(super) cues: Mutex<Vec<ui::HealthCue>>, pub(super) said: Mutex<Vec<String>>, records: Mutex<Vec<(String, String)>>, released: Mutex<Vec<String>>, quiet_releases: Mutex<u32>, late: Mutex<Vec<String>>,
     indicators: Mutex<Vec<ui::RelayIndicator>>, sent: Mutex<u32>, working: Mutex<Vec<bool>>, replies: Mutex<Vec<String>>, pauses: Mutex<Vec<Option<Option<u64>>>>,
     no_relay: Mutex<Vec<Option<u64>>>, restored: Mutex<Vec<String>>, relay_models: Mutex<Vec<Vec<ui::RelayModel>>>,
-    notices: Mutex<Vec<ui::agent_notice::AgentNotice>>, dismissed: Mutex<Vec<String>>, kept: Mutex<Vec<crate::emergency_recovery::Route>>, local: Mutex<Option<crate::emergency_recovery::Local>>,
-    spent: Mutex<Vec<(String, Option<u64>)>> }
+    pub(super) notices: Mutex<Vec<ui::agent_notice::AgentNotice>>, pub(super) dismissed: Mutex<Vec<String>>, kept: Mutex<Vec<crate::emergency_recovery::Route>>, local: Mutex<Option<crate::emergency_recovery::Local>>,
+    pub(super) spent: Mutex<Vec<(String, Option<u64>)>>,
+    // ---- t3native ---- review F31: what Background Tasks ▸ Model was handed (`Side::t3_instances`).
+    t3_instances: Mutex<Vec<Vec<ui::T3Instance>>>,
+    // ---- relay turns ---- notes for the relay's next turn about text it wrote that was not said.
+    unsaid: Mutex<Vec<String>>,
+    /// ---- t3native ---- The moves asked of the engine, and the sign-in (`outage`).
+    #[cfg(feature = "relay-only")]
+    pub(super) moves: Mutex<Vec<(String, String)>>,
+    /// Moves taken back, and forced ("Move anyway").
+    #[cfg(feature = "relay-only")]
+    pub(super) drops: Mutex<u32>,
+    #[cfg(feature = "relay-only")]
+    pub(super) forced: Mutex<u32>,
+    #[cfg(feature = "relay-only")]
+    pub(super) logins: Arc<outage::tests::FakeLogins>,
+    /// Replies and the host's `speak` lines in the order they came (`FakeHost`).
+    heard: Arc<Mutex<Vec<String>>> }
 impl Side for FakeSide {
+    #[cfg(feature = "relay-only")]
+    fn move_relay(&self, thread: &str, route: &Route, _: u64) { self.moves.lock().unwrap().push((thread.into(), route.instance.clone())); }
+    #[cfg(feature = "relay-only")]
+    fn drop_move(&self, _: &str) { *self.drops.lock().unwrap() += 1; }
+    /// night1130 relay-switch: a move to another app (a new thread) is a move too, as the card's tests see it.
+    #[cfg(feature = "relay-only")]
+    fn hopping(&self, thread: &str, route: &Route) { self.moves.lock().unwrap().push((thread.into(), route.instance.clone())); }
+    #[cfg(feature = "relay-only")]
+    fn force_move(&self, _: &str, _: u64) { *self.forced.lock().unwrap() += 1; }
+    #[cfg(feature = "relay-only")]
+    fn accounts(&self) -> Arc<dyn crate::account_watch::Accounts> { self.logins.clone() }
+    fn unsaid(&self, note: &str) { self.unsaid.lock().unwrap().push(note.into()); }
     fn indicator(&self, state: ui::RelayIndicator) { self.indicators.lock().unwrap().push(state); }
     fn sent(&self) { *self.sent.lock().unwrap() += 1; }
     fn working(&self, on: bool) { self.working.lock().unwrap().push(on); }
-    fn reply(&self, text: &str) { self.replies.lock().unwrap().push(text.into()); }
+    fn reply(&self, text: &str) { self.replies.lock().unwrap().push(text.into()); self.heard.lock().unwrap().push(format!("reply:{text}")); }
     fn pause_background(&self, reset: Option<Option<u64>>) { self.pauses.lock().unwrap().push(reset); }
     fn no_relay(&self, reset: Option<u64>) { self.no_relay.lock().unwrap().push(reset); }
     fn restore_model(&self, model: &agent::provider::ApiModel) { self.restored.lock().unwrap().push(model.id.clone()); }
     fn relay_models(&self, models: Vec<ui::RelayModel>) { self.relay_models.lock().unwrap().push(models); }
+    fn t3_instances(&self, instances: Vec<ui::T3Instance>) { self.t3_instances.lock().unwrap().push(instances); }
     fn cue(&self, cue: ui::HealthCue) { self.cues.lock().unwrap().push(cue); }
     fn say(&self, text: &str) { self.said.lock().unwrap().push(text.into()); }
     fn record(&self, id: &str, text: &str) { self.records.lock().unwrap().push((id.into(), text.into())); }
@@ -111,29 +314,29 @@ impl Side for FakeSide {
     fn context(&self, _: usize) -> (String, String, String) { ("[23:33] To Heimdall: what's on the plan tonight?".into(), "To do:\n- Ship the build".into(), "- task t1 · 'Fix the menu' · running".into()) }
 }
 #[derive(Default)]
-struct FakeHost(Mutex<Vec<String>>);
+pub(super) struct FakeHost(Mutex<Vec<String>>, Arc<Mutex<Vec<String>>>);
 #[async_trait]
 impl ToolHost for FakeHost {
-    fn speak(&self, text: &str, _: &str, _: &agent::delivery::DeliveryPermit) -> Result<u64> { self.0.lock().unwrap().push(format!("speak:{text}")); Ok(1) }
+    fn speak(&self, text: &str, _: &str, _: &agent::delivery::DeliveryPermit) -> Result<u64> { self.0.lock().unwrap().push(format!("speak:{text}")); self.1.lock().unwrap().push(format!("speak:{text}")); Ok(1) }
     async fn action(&self, name: &str, _: Value, _: &str, _: &agent::delivery::DeliveryPermit) -> Result<String> { self.0.lock().unwrap().push(name.into()); Ok(format!("{name} done.")) }
 }
 
-struct Lab {
+pub(super) struct Lab {
     _dir: tempfile::TempDir,
-    data: PathBuf,
-    em: Arc<Emergency>,
-    t3: Arc<FakeT3>,
-    probe: Arc<FakeProbe>,
-    side: Arc<FakeSide>,
-    host: Arc<FakeHost>,
+    pub(super) data: PathBuf,
+    pub(super) em: Arc<Emergency>,
+    pub(super) t3: Arc<FakeT3>,
+    pub(super) probe: Arc<FakeProbe>,
+    pub(super) side: Arc<FakeSide>,
+    pub(super) host: Arc<FakeHost>,
     /// The agent's delivery gate, as production passes it (`tools.agent_enabled`): Agent off closes it.
-    gate: Arc<agent::delivery::DeliveryGate>,
-    stop: tokio::sync::watch::Sender<bool>,
-    rt: tokio::runtime::Runtime,
+    pub(super) gate: Arc<agent::delivery::DeliveryGate>,
+    pub(super) stop: tokio::sync::watch::Sender<bool>,
+    pub(super) rt: tokio::runtime::Runtime,
 }
 impl Lab {
-    fn new(failing: &[&str]) -> Self { Self::at(tempfile::tempdir().unwrap(), failing) }
-    fn at(dir: tempfile::TempDir, failing: &[&str]) -> Self {
+    pub(super) fn new(failing: &[&str]) -> Self { Self::at(tempfile::tempdir().unwrap(), failing) }
+    pub(super) fn at(dir: tempfile::TempDir, failing: &[&str]) -> Self {
         let data = dir.path().join("data");
         std::fs::create_dir_all(&data).unwrap();
         let em = Emergency::new(&data, format!("heimdall-emergency --data-dir {}", data.display()), "/code/Heimdall/docs/emergency.md".into());
@@ -141,7 +344,7 @@ impl Lab {
         *t3.failing.lock().unwrap() = failing.iter().map(|s| s.to_string()).collect();
         let probe = Arc::new(FakeProbe(AtomicBool::new(false)));
         let side = Arc::new(FakeSide::default());
-        let host = Arc::new(FakeHost::default());
+        let host = Arc::new(FakeHost(Default::default(), side.heard.clone()));
         let (stop, rx) = tokio::sync::watch::channel(false);
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         let gate = Arc::new(agent::delivery::DeliveryGate::new(true));
@@ -154,20 +357,30 @@ impl Lab {
         heimdall_emergency::run_as(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>(), Some(self.data.clone()), thread.as_deref())
     }
     /// One tool by its MCP name, through the CLI.
-    fn call(&self, tool: &str, args: Value) -> (i32, String) { self.cli(&["call", tool, &args.to_string()]) }
-    fn until(&self, what: &str, test: impl Fn(&Self) -> bool) {
+    pub(super) fn call(&self, tool: &str, args: Value) -> (i32, String) { self.cli(&["call", tool, &args.to_string()]) }
+    pub(super) fn until(&self, what: &str, test: impl Fn(&Self) -> bool) {
         let began = std::time::Instant::now();
         while !test(self) {
             assert!(began.elapsed() < Duration::from_secs(10), "{what}");
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+    /// Until the relay acts. ---- t3native ---- a relay on Codex or Grok acts only after a Heimdall tool call (review 21
+    /// Nov, F02), so the thread being tried calls one, as a relay agent does with its first step.
+    fn until_covering(&self, what: &str) {
+        self.until(what, |l| {
+            if cfg!(feature = "relay-only") && l.em.phase() != Phase::Covering && l.em.state.lock().unwrap().trying.is_some() && l.connection().is_some_and(|c| c["thread"].as_str().is_some_and(|t| t.starts_with("thread-"))) {
+                let _ = l.call("emergency_status", json!({}));
+            }
+            l.em.phase() == Phase::Covering
+        });
+    }
     fn connection(&self) -> Option<Value> {
         std::fs::read(self.data.join(em::DIR).join(em::CONNECTION)).ok().map(|b| serde_json::from_slice(&b).unwrap())
     }
     fn poke(&self) { let _ = self.em.tx.lock().unwrap().send(Msg::Answered); }
     /// The newest card shown with this request id prefix and not dismissed: its id and option labels.
-    fn card(&self, prefix: &str) -> Option<(String, Vec<String>)> {
+    pub(super) fn card(&self, prefix: &str) -> Option<(String, Vec<String>)> {
         let dismissed = self.side.dismissed.lock().unwrap().clone();
         self.side.notices.lock().unwrap().iter().rev().find(|n| n.id.starts_with(prefix) && !dismissed.contains(&n.id)).and_then(|n| match &n.action {
             Some(ui::agent_notice::NoticeAction::Ask { request_id, questions, .. }) => Some((request_id.clone(), questions[0].options.iter().map(|o| o.label.clone()).collect())),
@@ -175,7 +388,7 @@ impl Lab {
         })
     }
     /// The user clicks the option starting with `label` on the open card with this prefix; the local model's id when it was that.
-    fn pick(&self, prefix: &str, label: &str) -> Option<String> {
+    pub(super) fn pick(&self, prefix: &str, label: &str) -> Option<String> {
         self.until("the card is open", |l| l.card(prefix).is_some());
         let (id, options) = self.card(prefix).unwrap();
         let option = options.iter().find(|o| o.starts_with(label)).unwrap_or_else(|| panic!("{label} in {options:?}")).clone();
@@ -209,7 +422,7 @@ fn failover_skips_the_failed_subscription_relays_scopes_the_token_and_hands_back
     assert!(out.starts_with(heimdall_emergency::OFF), "{out}");
     lab.em.enter(quota(), Some(chatgpt()));
     assert!(lab.em.holding() || lab.em.phase() == Phase::Off);
-    lab.until("a harness covers", |l| l.em.phase() == Phase::Covering);
+    lab.until_covering("a harness covers");
     assert_eq!(*lab.t3.log.lock().unwrap(), ["launch:claudeAgent", "archive:thread-claudeAgent", "launch:grok"]);
     let first = lab.t3.first.lock().unwrap()[1].1.clone();
     // The relay's whole prompt first (Heimdall's, with Pi's fills and the CLI line), then the protocol.
@@ -236,13 +449,15 @@ fn failover_skips_the_failed_subscription_relays_scopes_the_token_and_hands_back
     // Relay: what would have woken Heimdall, with its screenshot as a private file.
     (lab.em.relay())(Relayed { id: "w1".into(), kind: "wake".into(), text: "[23:40 Mic · User] Are you there?".into(), images: vec![agent::protocol::Attachment { media_type: "image/png".into(), bytes: vec![1, 2, 3] }] });
     (lab.em.relay())(Relayed { id: "n1".into(), kind: "result".into(), text: "Task done".into(), images: vec![] });
-    lab.until("both relayed", |l| l.t3.sent.lock().unwrap().len() == 2);
+    // ---- t3native ---- Grok's binding message went first (F02); it is not relayed input.
+    let relayed = |l: &Lab| l.t3.sent.lock().unwrap().iter().filter(|(_, m)| !m.contains("bind_session")).cloned().collect::<Vec<_>>();
+    lab.until("both relayed", |l| relayed(l).len() == 2);
     // Bug note 2026-10-27 19:48: the user's relayed words animate the send arrow; a task result does not.
     assert_eq!(*lab.side.sent.lock().unwrap(), 1);
     assert!(lab.side.working.lock().unwrap().first() == Some(&true), "a relay run works on the island");
-    let sent = lab.t3.sent.lock().unwrap().clone();
+    let sent = relayed(&lab);
     assert_eq!(sent[0].0, "thread-grok");
-    assert!(sent[0].1.starts_with("[For Heimdall, the user said] [23:40 Mic · User] Are you there?"), "{}", sent[0].1);
+    assert!(sent[0].1.starts_with("[23:40 Mic · User] Are you there?"), "{}", sent[0].1);
     let image = sent[0].1.lines().find_map(|l| l.strip_prefix("Image: ")).unwrap().to_owned();
     assert_eq!(std::fs::read(&image).unwrap(), [1, 2, 3]);
     assert_eq!(std::fs::metadata(&image).unwrap().permissions().mode() & 0o777, 0o600);
@@ -261,7 +476,7 @@ fn failover_skips_the_failed_subscription_relays_scopes_the_token_and_hands_back
     if cfg!(feature = "public") { assert_ne!(bug.0, 0, "{bug:?}") } else { assert_eq!(bug.0, 0) }
     let (code, out) = lab.cli(&["call", "no_such_tool", "{}"]);
     assert_eq!(code, 1);
-    assert!(out.contains("not available to this agent"), "{out}");
+    assert!(out.contains("unknown tool no_such_tool"), "{out}");
     let (code, out) = lab.call("emergency_status", json!({}));
     assert!(code == 0 && out.contains(QUOTA_LINE) && out.contains("thread-grok"), "{out}");
     let ran: &[&str] = if cfg!(feature = "public") { &["speak:Heimdall's agent is out of quota; I'm covering."] } else { &["speak:Heimdall's agent is out of quota; I'm covering.", "bug_note"] };
@@ -338,12 +553,14 @@ fn without_a_cover_input_waits_for_one_and_agent_off_stands_it_down() {
     let lab = Lab::new(&["claudeAgent", "grok"]);
     lab.em.enter(quota(), Some(chatgpt()));
     lab.until("no cover", |l| l.em.phase() == Phase::NoCover);
-    // The user, 19:55: no relay can drive Heimdall: the triangle and the local engine's offer.
+    // The user, 19:55: no relay can drive Heimdall: the triangle and the local engine's offer. Told just after the phase
+    // turns (a load race in the 21 Nov suites: checked the instant the phase flipped).
+    lab.until("the triangle", |l| !l.side.no_relay.lock().unwrap().is_empty());
     assert_eq!(*lab.side.no_relay.lock().unwrap(), [None]);
     assert!(lab.connection().is_none(), "no live grant without a thread");
     (lab.em.relay())(Relayed { id: "w1".into(), kind: "wake".into(), text: "Hello?".into(), images: vec![] });
     lab.t3.failing.lock().unwrap().retain(|i| i != "grok");
-    lab.until("a relaunch covers", |l| l.em.phase() == Phase::Covering);
+    lab.until_covering("a relaunch covers");
     lab.until("the held words arrive", |l| l.t3.sent.lock().unwrap().iter().any(|(t, m)| t == "thread-grok" && m.contains("Hello?")));
     lab.em.end("The user switched Heimdall's agent off");
     lab.until("off", |l| l.em.phase() == Phase::Off);
@@ -406,7 +623,7 @@ fn after_an_update_the_relay_thread_is_told_once_which_tools_changed() {
     lab.until("both relayed", |l| l.t3.sent.lock().unwrap().iter().any(|(_, m)| m.contains("thanks")));
     let sent = lab.t3.sent.lock().unwrap().clone();
     let first = sent.iter().find(|(_, m)| m.contains("schedule website work")).unwrap().1.clone();
-    assert!(first.starts_with("[Heimdall was updated] These tools changed: plan_edit. ") && first.contains("select:mcp__heimdall__plan_edit)"), "{first}");
+    assert!(first.starts_with("[Heimdall was updated] These tools changed: plan_edit. ") && !first.contains("ToolSearch"), "{first}");
     assert!(first.ends_with("[For Heimdall, the user typed] schedule website work tomorrow"), "{first}");
     let second = sent.iter().find(|(_, m)| m.contains("thanks")).unwrap().1.clone();
     assert!(second.starts_with("[For Heimdall, the user typed] thanks"), "told once: {second}");
@@ -416,6 +633,7 @@ fn after_an_update_the_relay_thread_is_told_once_which_tools_changed() {
     let _ = lab.stop.send(true);
 }
 
+#[cfg_attr(feature = "public", ignore = "personal edition: the taste ledger and approval grants are not in public")]
 #[test]
 fn the_tools_note_names_what_changed_and_says_nothing_otherwise() {
     let now = super::tool_digests();
@@ -426,9 +644,8 @@ fn the_tools_note_names_what_changed_and_says_nothing_otherwise() {
     old.insert("plan_edit".into(), "x".into());
     old.insert("gone_tool".into(), "y".into());
     let note = super::tools_note(&old, &now).unwrap();
-    assert!(note.contains("These tools changed: plan_edit, taste_note.") && note.contains("select:mcp__heimdall__plan_edit,mcp__heimdall__taste_note)"), "{note}");
+    assert!(note.contains("These tools changed: plan_edit, taste_note.") && !note.contains("ToolSearch"), "every tool is loaded up front: {note}");
     assert!(super::tools_note(&Default::default(), &now).unwrap().contains("may have changed"));
-    assert!(note.contains("Without ToolSearch"), "a non-Claude relay can act on it too: {note}");
     // Bug note 2026-11-04T23-37-22: a reloaded definition can still be the old one; the CLI reads the live list.
     assert!(note.contains("still lacks a field") && note.contains("call <tool> '<json>'"), "{note}");
 }
@@ -449,6 +666,7 @@ fn a_reused_thread_keeps_the_tools_it_learned() {
 /// The real supervisor and the fixture Pi on a spent ChatGPT quota: the failure turns emergency mode on at once, and
 /// the user's next words become context in Pi's session (marked held) without starting a turn.
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
 fn a_spent_quota_holds_the_agent_s_turns_and_keeps_its_record() -> Result<()> {
     use crate::bridge::{AgentRuntime, Command, Tools};
     let d = tempfile::tempdir()?;
@@ -490,6 +708,7 @@ fn a_spent_quota_holds_the_agent_s_turns_and_keeps_its_record() -> Result<()> {
 /// reaches the real supervisor's hold: one held context entry in Pi's session with its image counted (the same
 /// `hold_input` hands it to the relay once), a `notch_drop` journal record, and no turn of Pi's.
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
 fn relay_mode_holds_a_notch_drop_alone_as_relayed_context_not_a_turn() -> Result<()> {
     use crate::bridge::{AgentRuntime, Command, Tools};
     let d = tempfile::tempdir()?;
@@ -557,6 +776,8 @@ fn emergency_live_lab() {
         async fn archive(&self, thread: &str) -> Result<()> { self.inner.archive(thread).await }
         async fn interrupt(&self, thread: &str) -> Result<()> { self.inner.interrupt(thread).await }
         async fn activity(&self, thread: &str, after: u64) -> Result<Vec<Item>> { self.inner.activity(thread, after).await }
+        async fn compacting(&self, thread: &str) -> bool { self.inner.compacting(thread).await }
+        async fn queue(&self, thread: &str, message: &str) -> Result<Option<String>> { self.inner.queue(thread, message).await }
     }
     let Some(root) = std::env::var_os("HEIMDALL_EMERGENCY_LIVE_LAB").map(PathBuf::from) else { return };
     let bin = std::env::var("HEIMDALL_EMERGENCY_CLI").expect("HEIMDALL_EMERGENCY_CLI");
@@ -756,8 +977,10 @@ fn relay_mode_is_the_same_path_by_choice() {
     assert!(lab.side.pauses.lock().unwrap().is_empty(), "background work keeps running in relay mode");
     assert_eq!(lab.side.indicators.lock().unwrap().last(), Some(&ui::RelayIndicator::Relay));
     let (code, out) = lab.call("emergency_status", json!({}));
-    assert!(code == 0 && out.starts_with("Relay mode since"), "{out}");
-    assert!(lab.call("emergency_end", json!({"summary": "done"})).1.starts_with("Relay mode is the user's choice"));
+    // ---- t3native ---- Heimdall T3 words both without a built-in agent (parity gaps 14-15).
+    assert!(code == 0 && out.starts_with(if crate::edition::RELAY_ONLY { "Relay since" } else { "Relay mode since" }), "{out}");
+    let end = lab.call("emergency_end", json!({"summary": "done"})).1;
+    assert!(end.starts_with(if crate::edition::RELAY_ONLY { T3_NO_END } else { "Relay mode is the user's choice" }), "{end}");
     // Replies: the run's final text goes the way Pi's does, once per run.
     lab.t3.complete.store(true, Ordering::SeqCst);
     (lab.em.relay())(Relayed { id: "w1".into(), kind: "wake".into(), text: "What's next?".into(), images: vec![] });
@@ -798,11 +1021,10 @@ fn the_relay_has_pi_s_whole_tool_surface_and_no_other_thread_can_drive_heimdall(
     // Pi's tools are the main server's list (`mcp_contract::tools()`, registered by heimdall.ts as mcp__heimdall__<name>).
     let mut pi = agent::mcp_contract::tools(); agent::identity::for_agent_json(&mut pi, &agent::identity::current()); let pi = pi.as_array().unwrap().clone();
     let mut listed = rpc("tools/list", json!({}), &relay)["tools"].as_array().unwrap().clone();
-    // Lane S (proposal 4): the relay's most-used tools carry Claude Code's always-load marker; otherwise Pi's definition.
+    // MCP rebuild (20 Nov): every tool carries Claude Code's always-load marker; otherwise Pi's definition.
     for t in listed.iter_mut() {
-        let eager = t["name"].as_str().is_some_and(|n| heimdall_emergency::mcp::ALWAYS_LOADED.contains(&n));
-        assert_eq!(t["_meta"]["anthropic/alwaysLoad"] == true, eager, "{}", t["name"]);
-        if eager { t.as_object_mut().unwrap().remove("_meta"); }
+        assert_eq!(t["_meta"]["anthropic/alwaysLoad"], true, "{}", t["name"]);
+        t.as_object_mut().unwrap().remove("_meta");
     }
     assert_eq!(listed[..pi.len()], pi[..], "every Pi tool, the same definition, in Pi's order");
     let extra: Vec<&str> = listed[pi.len()..].iter().filter_map(|t| t["name"].as_str()).collect();
@@ -827,9 +1049,10 @@ fn the_relay_has_pi_s_whole_tool_surface_and_no_other_thread_can_drive_heimdall(
     assert_eq!(*lab.host.0.lock().unwrap(), ["speak:On it."], "nothing the other thread asked for ran");
     // Its rule says to leave them alone; the relay's prompt says it must use them.
     let init = mcp::handle(&json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}), &lab.data, Some("thread-worker")).unwrap();
-    assert_eq!(init["result"]["instructions"], mcp::RULE);
+    assert!(init["result"]["instructions"].as_str().unwrap().starts_with(mcp::RULE));
     let first = lab.t3.first.lock().unwrap()[0].1.clone();
-    assert!(first.contains("you must use Heimdall's MCP tools, `mcp__heimdall__*`") && first.contains("mcp__heimdall__<tool>"), "{first}");
+    let p = heimdall_emergency::mcp::PREFIX;
+    assert!(first.contains(&format!("you must use Heimdall's MCP tools, `{p}*`")) && first.contains(&format!("{p}<tool>")), "{first}");
     assert!(agent::harness::WORKER_PROMPT.contains("Heimdall's own MCP tools (`mcp__heimdall__*`) may be listed") && agent::harness::WORKER_PROMPT.contains("explicit T3 Code relay"));
     let _ = lab.stop.send(true);
 }
@@ -988,8 +1211,11 @@ fn relay_mode_runs_the_chosen_t3_model_and_moves_when_it_changes() {
     let first = lab.t3.first.lock().unwrap().last().unwrap().1.clone();
     assert!(first.contains("confirming it") && !first.contains("The user asked for this switch"), "{first}");
     lab.em.refresh_relay_models();
-    lab.until("T3's Claude models reach the menu", |l| l.side.relay_models.lock().unwrap().last()
-        .is_some_and(|m| m.iter().map(|m| (m.id.as_str(), m.name.as_str())).collect::<Vec<_>>() == [("claude-a", "Claude A"), ("claude-b", "Claude B")]));
+    // ---- t3native ---- Heimdall T3's model list comes from `relay_catalog` only (review F27: heimdall_t3_menu_refresh_*).
+    if !crate::edition::RELAY_ONLY {
+        lab.until("T3's Claude models reach the menu", |l| l.side.relay_models.lock().unwrap().last()
+            .is_some_and(|m| m.iter().map(|m| (m.id.as_str(), m.name.as_str())).collect::<Vec<_>>() == [("claude-a", "Claude A"), ("claude-b", "Claude B")]));
+    }
     lab.em.choose(false);
     lab.until("off", |l| l.em.phase() == Phase::Off);
     assert!(crate::emergency::reports_provider_problems(&lab.em));
@@ -1056,6 +1282,7 @@ fn a_replaced_controller_picks_up_the_emergency_it_missed() {
 /// running out of quota (19:29, 19:31, 19:38) went nowhere. Now: off at launch, then on, then a spent quota: emergency
 /// mode turns on and a relay is looked for.
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
 fn agent_off_at_launch_then_on_still_gets_emergency_mode() -> Result<()> {
     use crate::bridge::{AgentRuntime, Command, Tools};
     let d = tempfile::tempdir()?;
@@ -1113,7 +1340,7 @@ fn the_relay_thread_is_mirrored_into_pi_s_session_whole_and_nothing_is_handed_of
         (t.clone(), item(10, "command_execution", "$ Preparing workspace\nWorkspace preparation completed.")),
         (t.clone(), item(11, "dynamic_tool", "{\"toolName\":\"ToolSearch\",\"input\":{\"query\":\"x\"}}")),
         // Heimdall's own tool through his MCP server: recorded live when it ran, so not mirrored again.
-        (t.clone(), item(12, "dynamic_tool", "{\"toolName\":\"mcp__heimdall__speak\",\"input\":{\"text\":\"hi\"}}")),
+        (t.clone(), item(12, "dynamic_tool", &format!("{{\"toolName\":\"{}speak\",\"input\":{{\"text\":\"hi\"}}}}", heimdall_emergency::mcp::PREFIX))),
     ];
     lab.t3.complete.store(true, Ordering::SeqCst);
     (lab.em.relay())(Relayed { id: "w1".into(), kind: "wake".into(), text: "Are you there?".into(), images: vec![] });
@@ -1135,7 +1362,7 @@ fn the_relay_thread_is_mirrored_into_pi_s_session_whole_and_nothing_is_handed_of
     lab.until("the second run is sent", |l| l.t3.sent.lock().unwrap().iter().any(|(_, m)| m.contains("Again")));
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(mirrored(&lab).len(), count);
-    assert!(!mirrored(&lab).iter().any(|(_, t)| t.contains("mcp__heimdall__")), "Heimdall's tools are recorded as they run, not mirrored");
+    assert!(!mirrored(&lab).iter().any(|(_, t)| t.contains(heimdall_emergency::mcp::PREFIX)), "Heimdall's tools are recorded as they run, not mirrored");
     // Hand back: no summary of any of it.
     lab.probe.0.store(true, Ordering::SeqCst);
     lab.em.set(|s| s.next_probe_ms = 0);
@@ -1233,6 +1460,8 @@ fn relay_live_smoke() {
         async fn archive(&self, thread: &str) -> Result<()> { self.inner.archive(thread).await }
         async fn interrupt(&self, thread: &str) -> Result<()> { self.inner.interrupt(thread).await }
         async fn activity(&self, thread: &str, after: u64) -> Result<Vec<Item>> { self.inner.activity(thread, after).await }
+        async fn compacting(&self, thread: &str) -> bool { self.inner.compacting(thread).await }
+        async fn queue(&self, thread: &str, message: &str) -> Result<Option<String>> { self.inner.queue(thread, message).await }
     }
     /// The synthetic conversation the takeover carries: its code word is nowhere else.
     struct LabSide(FakeSide);
@@ -1389,6 +1618,7 @@ fn the_relay_s_account_runs_out_and_owner_picks_the_other_account() {
     assert_eq!(launches(&lab), ["launch:claudeAgent"], "nothing launched before he picks or the minute ends");
     // His pick, not the search's first: Grok.
     lab.pick(RECOVERY, "Grok");
+    lab.until_covering("his pick acts");
     lab.until("his pick acts", |l| l.em.phase() == Phase::Covering && launches(l).len() == 2);
     assert_eq!(launches(&lab)[1], "launch:grok", "the pick, not the search order");
     lab.until("the open question reaches it", |l| l.t3.sent.lock().unwrap().iter().any(|(t, m)| t == "thread-grok" && m.contains("Is the build green?") && m.contains("Image: ")));
@@ -1820,8 +2050,10 @@ fn a_sign_in_failure_waits_tests_with_a_run_and_continues_the_same_thread() {
     assert_eq!(notes(&lab), 2, "the second note only after the account check answered");
     let sent = lab.t3.sent.lock().unwrap().clone();
     let after: Vec<&String> = sent.iter().filter(|(t, _)| t == "thread-claudeAgent").map(|(_, m)| m).skip_while(|m| !m.starts_with("[Heimdall] Your last turn stopped")).collect();
+    // ---- fix1203 ux ---- held messages may go in folded into one (`fold_held`): their order is their place in all of it.
+    let joined = after.iter().map(|m| m.as_str()).collect::<Vec<_>>().join("\n\n");
     let order: Vec<usize> = ["Can you check the housing report?", "And show it to me.", "On the left screen.", "Okay, I think it worked."].iter()
-        .map(|t| after.iter().rposition(|m| m.ends_with(t)).unwrap_or_else(|| panic!("{t} not forwarded: {after:?}"))).collect();
+        .map(|t| joined.rfind(t).unwrap_or_else(|| panic!("{t} not forwarded: {after:?}"))).collect();
     assert!(order.windows(2).all(|w| w[0] < w[1]), "in order: {order:?}");
     lab.until("said plainly", |l| l.side.said.lock().unwrap().iter().any(|x| x == "A on Claude works again; carrying on in the same conversation."));
     assert!(lab.side.dismissed.lock().unwrap().iter().any(|d| d.ends_with("waiting")), "the waiting line closes");
@@ -1898,4 +2130,1703 @@ fn relay_messages_name_the_configured_user() {
         assert!(renamed.contains("Ada") && !renamed.contains("User"), "{renamed}");
     }
     assert_eq!(relay_worded(&agent::identity::tokens(SWITCHED_BACK, &ada), &ada), "Ada switched Heimdall back to his built-in agent. Stop acting for him now; his tools stop working for you.");
+}
+
+fn wake(id: &str, text: &str) -> Relayed { Relayed { id: id.into(), kind: "wake".into(), text: text.into(), images: vec![] } }
+/// What reached the relay thread with each of `words`, in the order it arrived.
+fn arrived(lab: &Lab, words: &[&str]) -> Vec<String> {
+    lab.t3.sent.lock().unwrap().iter().filter_map(|(_, m)| words.iter().find(|w| m.contains(*w)).map(|w| w.to_string())).collect()
+}
+const AT_0956: [&str; 3] = ["Heimdall, hello.", "Stop the Decider v7 thingy", "Salvage what you can"];
+
+/// 15 Nov 09:56 (lab/compaction-failure-2026-11-15.md): the relay thread compacts and the user says three things in 31 s.
+/// Each went in as a steer and aborted the compaction. Now (the user, 10:09) they are held while it compacts: no steer
+/// reaches the compacting turn, and when the compaction ends all three go in, in the order he said them.
+#[test]
+fn words_said_while_the_relay_compacts_wait_for_it_and_arrive_in_order() {
+    let lab = Lab::new(&[]);
+    lab.em.choose(true);
+    lab.until("the relay acts", |l| l.em.phase() == Phase::Covering);
+    lab.t3.compacting.store(true, Ordering::SeqCst);
+    for (n, words) in AT_0956.iter().enumerate() {
+        (lab.em.relay())(wake(&format!("w{n}"), words));
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    // Held across many looks (`HOLD_POLL_MS` is 20 ms here): nothing reaches the thread, nothing is aborted.
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(arrived(&lab, &AT_0956).is_empty(), "held while compacting: {:?}", lab.t3.sent.lock().unwrap());
+    assert!(lab.t3.aborted.lock().unwrap().is_empty());
+    lab.t3.compacting.store(false, Ordering::SeqCst);
+    lab.until("all three arrive", |l| arrived(l, &AT_0956).len() == 3);
+    assert_eq!(arrived(&lab, &AT_0956), AT_0956, "in the order he said them");
+    assert!(lab.t3.aborted.lock().unwrap().is_empty(), "no compaction aborted");
+    assert!(lab.t3.queued.lock().unwrap().is_empty(), "after the compaction they steer as usual");
+    assert!(!lab.t3.log.lock().unwrap().iter().any(|e| e.starts_with("interrupt:")), "nothing was interrupted");
+    let _ = lab.stop.send(true);
+}
+
+/// "That's the only exception": with no compaction, the user's words steer into the running turn at once, and his Stop
+/// interrupts it.
+#[test]
+fn without_a_compaction_words_steer_at_once_and_stop_interrupts() {
+    let lab = Lab::new(&[]);
+    lab.em.choose(true);
+    lab.until("the relay acts", |l| l.em.phase() == Phase::Covering);
+    (lab.em.relay())(wake("w1", "Heimdall, hello."));
+    lab.until("steered in at once", |l| arrived(l, &["Heimdall, hello."]).len() == 1);
+    assert!(lab.t3.queued.lock().unwrap().is_empty(), "a steer, not a queued turn");
+    (lab.em.relay())(Relayed { id: format!("stop-{}", agent::now_ms()), kind: "stop".into(), text: "Stop.".into(), images: vec![] });
+    lab.until("interrupted", |l| l.t3.log.lock().unwrap().iter().any(|e| e == "interrupt:thread-claudeAgent"));
+    lab.until("the Stop's words follow", |l| arrived(l, &["Stop."]).len() == 1);
+    let _ = lab.stop.send(true);
+}
+
+// ---- fix1203 ux ---- (bug notes 2026-12-03T13-41-05, 2026-12-03T18-53-24)
+/// 3 Dec 18:51:49: the user's line went out as a steer (mode auto) while the relay's turn was still `preparing` (5.5 s
+/// before Claude's turn began); T3 0.1.13 parked it as a queued run to steer when ready, never promoted it, and it ran
+/// as a turn of its own 40 s later ("Send now" chip). Now Heimdall promotes it into the turn as soon as that runs.
+#[test]
+fn a_line_t3_parks_behind_a_preparing_turn_is_forced_into_it_as_a_steer() {
+    let lab = Lab::new(&[]);
+    lab.em.choose(true);
+    lab.until("the relay acts", |l| l.em.phase() == Phase::Covering);
+    *lab.t3.active_run.lock().unwrap() = Some(("run-1".into(), "preparing".into()));
+    lab.t3.parked_runs.lock().unwrap().push("run-2".into());
+    (lab.em.relay())(wake("w1", "Not English though, which is funny."));
+    lab.until("sent", |l| arrived(l, &["Not English though"]).len() == 1);
+    assert!(lab.t3.queued.lock().unwrap().is_empty(), "sent to steer (mode auto), never queued");
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(lab.t3.promoted.lock().unwrap().is_empty(), "a preparing run cannot take it yet");
+    lab.t3.active_run.lock().unwrap().as_mut().unwrap().1 = "running".into();
+    lab.until("forced into the running turn", |l| l.t3.promoted.lock().unwrap().as_slice() == [("run-2".to_owned(), "run-1".to_owned())]);
+    assert!(lab.t3.parked_runs.lock().unwrap().is_empty(), "nothing left in T3's queue");
+    let _ = lab.stop.send(true);
+}
+
+/// T3's queue list as `t3_queue list` gives it: only a run still listed is parked, behind the active run.
+#[test]
+fn a_parked_run_is_one_t3_still_lists_behind_another_run() {
+    let list = json!({"items":[{"queuedRunId":"run:t:ordinal:8","text":"[18:51:49 Mic · User] Not English though"}]});
+    assert_eq!(parked_of(&list, Some("run:t:ordinal:7"), false, "run:t:ordinal:8"), Parked::Behind { target: "run:t:ordinal:7".into(), running: false });
+    assert_eq!(parked_of(&list, Some("run:t:ordinal:7"), true, "run:t:ordinal:8"), Parked::Behind { target: "run:t:ordinal:7".into(), running: true });
+    assert_eq!(parked_of(&list, Some("run:t:ordinal:7"), true, "run:t:ordinal:7"), Parked::No, "a steer that went into the run");
+    assert_eq!(parked_of(&list, None, false, "run:t:ordinal:8"), Parked::Idle, "nothing runs: T3 starts it");
+    assert_eq!(parked_of(&json!({}), Some("run:t:ordinal:7"), true, "run:t:ordinal:8"), Parked::No);
+}
+
+// ---- fix1203 review (opus #4, neon #5) ----
+/// T3 0.1.13 accepts a promotion into a run with no provider turn yet and parks it (`steerWhenReadyRunId`), delivering
+/// it itself once the turn runs: the line is not in until T3 stops listing it. ---- fix1203 review 2 (#3) ---- It is
+/// promoted once, never again while listed (a second command could steer it twice), and polled until it leaves.
+#[test]
+fn a_parked_promotion_is_made_once_and_polled_until_t3_delivers_it() {
+    let lab = Lab::new(&[]);
+    lab.em.choose(true);
+    lab.until("the relay acts", |l| l.em.phase() == Phase::Covering);
+    *lab.t3.active_run.lock().unwrap() = Some(("run-1".into(), "running".into()));
+    lab.t3.no_turn.store(true, Ordering::SeqCst);
+    lab.t3.parked_runs.lock().unwrap().push("run-2".into());
+    (lab.em.relay())(wake("w1", "and the other one"));
+    lab.until("promoted", |l| l.t3.promotes.load(Ordering::SeqCst) == 1);
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(lab.t3.promotes.load(Ordering::SeqCst), 1, "once, never again while listed");
+    assert!(lab.t3.promoted.lock().unwrap().is_empty() && lab.t3.parked_runs.lock().unwrap().len() == 1, "still listed: not in yet");
+    // The turn runs: T3 delivers the parked promotion itself.
+    lab.t3.no_turn.store(false, Ordering::SeqCst);
+    lab.t3.deliver_deferred();
+    lab.until("in", |l| l.t3.promoted.lock().unwrap().as_slice() == [("run-2".to_owned(), "run-1".to_owned())]);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(lab.t3.promotes.load(Ordering::SeqCst), 1, "one promotion in all");
+    let _ = lab.stop.send(true);
+}
+
+/// ---- fix1203 review 2 (#4) ---- A T3 without the queue tool, its method or its action has nothing to promote.
+#[test]
+fn a_t3_without_the_queue_tool_or_action_has_nothing_to_promote() {
+    for e in ["T3_TOOL_UNKNOWN: t3_queue", "JSON-RPC error -32601: Method not found", "Unknown tool: t3_queue", "T3_RPC_ERROR: unknown action 'list'", "Invalid action \"promote_to_steer\""] {
+        assert!(no_queue_tools(e), "{e}");
+    }
+    for e in ["T3_TIMEOUT: no answer within 15000 ms", "T3 is not answering", "Queued run r is not queued."] {
+        assert!(!no_queue_tools(e), "{e}");
+    }
+}
+
+/// Lines parked in one thread go in in the order sent, each with its own time, and a failed queue read is read again
+/// (it was taken for "not queued"); one forcer, no lock held across lines.
+#[test]
+fn parked_lines_go_in_in_order_and_a_failed_queue_read_is_tried_again() {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let t3 = Arc::new(FakeT3::default());
+    *t3.active_run.lock().unwrap() = Some(("run-1".into(), "preparing".into()));
+    t3.parked_runs.lock().unwrap().extend(["run-2".to_owned(), "run-3".to_owned()]);
+    t3.parked_fails.store(3, Ordering::SeqCst);
+    let (tx, rx) = mpsc::unbounded_channel();
+    for run in ["run-2", "run-3"] {
+        tx.send(Force { thread: "t".into(), run: run.into(), until_ms: agent::now_ms() + FORCE_MS, promoted_ms: None, last: String::new() }).unwrap();
+    }
+    let port: Arc<dyn CoverT3> = t3.clone();
+    rt.block_on(async {
+        let task = tokio::spawn(force_lines(port, rx));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(t3.promoted.lock().unwrap().is_empty(), "nothing into a preparing run");
+        t3.active_run.lock().unwrap().as_mut().unwrap().1 = "running".into();
+        for _ in 0..100 { if t3.promoted.lock().unwrap().len() == 2 { break; } tokio::time::sleep(Duration::from_millis(20)).await; }
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(1), task).await;
+    });
+    assert_eq!(t3.promoted.lock().unwrap().iter().map(|(q, _)| q.as_str()).collect::<Vec<_>>(), ["run-2", "run-3"], "in the order sent");
+    assert_eq!(t3.parked_fails.load(Ordering::SeqCst), 0, "the failed reads were read again");
+}
+
+/// After Stop, T3 refuses a steer into the stopping run and the line goes in queued as the next turn: it is never
+/// forced into the run that is stopping.
+#[test]
+fn a_line_that_went_in_queued_after_stop_is_never_forced_into_the_stopping_run() {
+    let lab = Lab::new(&[]);
+    lab.em.choose(true);
+    lab.until("the relay acts", |l| l.em.phase() == Phase::Covering);
+    *lab.t3.active_run.lock().unwrap() = Some(("run-1".into(), "running".into()));
+    lab.t3.stopping.store(true, Ordering::SeqCst);
+    lab.t3.parked_runs.lock().unwrap().push("run-3".into());
+    (lab.em.relay())(wake("w1", "never mind, do the other thing"));
+    lab.until("queued", |l| l.t3.queued.lock().unwrap().iter().any(|m| m.contains("do the other thing")));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(lab.t3.promotes.load(Ordering::SeqCst), 0, "never promoted into the stopping run");
+    let _ = lab.stop.send(true);
+}
+
+/// Words left over when the controller stops with no compaction holding them went in queued, a later turn of their
+/// own; now they steer into a live run like any input (only a compaction queues them).
+#[test]
+fn words_left_at_a_stop_without_a_compaction_steer_not_queue() {
+    let lab = Lab::new(&[]);
+    lab.em.choose(true);
+    lab.until("the relay acts", |l| l.em.phase() == Phase::Covering);
+    lab.t3.send_fails.store(true, Ordering::SeqCst);
+    (lab.em.relay())(wake("w1", AT_0956[2]));
+    std::thread::sleep(Duration::from_millis(200));
+    lab.t3.send_fails.store(false, Ordering::SeqCst);
+    let _ = lab.stop.send(true);
+    lab.until("it goes in at the stop", |l| arrived(l, &AT_0956[2..]).len() == 1);
+    assert!(lab.t3.queued.lock().unwrap().is_empty(), "a steer, not a queued turn");
+}
+
+/// The user's Stop during a compaction still interrupts, at once; what he said before it is not lost and arrives before
+/// the Stop's own words.
+#[test]
+fn a_stop_during_a_compaction_interrupts_at_once_and_the_held_words_follow_in_order() {
+    let lab = Lab::new(&[]);
+    lab.em.choose(true);
+    lab.until("the relay acts", |l| l.em.phase() == Phase::Covering);
+    lab.t3.compacting.store(true, Ordering::SeqCst);
+    (lab.em.relay())(wake("w1", "Salvage what you can"));
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(arrived(&lab, &["Salvage what you can"]).is_empty(), "held");
+    (lab.em.relay())(Relayed { id: format!("stop-{}", agent::now_ms()), kind: "stop".into(), text: "Stop.".into(), images: vec![] });
+    lab.until("interrupted", |l| l.t3.log.lock().unwrap().iter().any(|e| e == "interrupt:thread-claudeAgent"));
+    lab.until("both arrive", |l| arrived(l, &["Salvage what you can", "Stop."]).len() == 2);
+    assert_eq!(arrived(&lab, &["Salvage what you can", "Stop."]), ["Salvage what you can", "Stop."]);
+    assert_eq!(lab.t3.log.lock().unwrap().iter().filter(|e| e.starts_with("interrupt:")).count(), 1, "one interrupt");
+    let _ = lab.stop.send(true);
+}
+
+/// A compaction T3 never ends (a stuck item): after the longest hold, what is held goes in queued as the next turn,
+/// in order, still never as a steer.
+#[test]
+fn a_compaction_that_never_ends_lets_the_held_words_in_queued_not_steered() {
+    let lab = Lab::new(&[]);
+    lab.em.hold_max_ms.store(150, Ordering::SeqCst);
+    lab.em.choose(true);
+    lab.until("the relay acts", |l| l.em.phase() == Phase::Covering);
+    lab.t3.compacting.store(true, Ordering::SeqCst);
+    (lab.em.relay())(wake("w1", "Heimdall, hello."));
+    (lab.em.relay())(wake("w2", "Stop the Decider v7 thingy"));
+    lab.until("both go in queued", |l| l.t3.queued.lock().unwrap().len() == 2);
+    assert_eq!(arrived(&lab, &AT_0956[..2]), AT_0956[..2]);
+    assert!(lab.t3.aborted.lock().unwrap().is_empty(), "never a steer into the compaction");
+    let _ = lab.stop.send(true);
+}
+
+/// T3's activity view as read from the relay thread on 15 Nov (`t3_thread_read`, item 2336): only a `compaction`
+/// item still `running` in the active run holds input.
+#[test]
+fn a_running_compaction_of_the_active_run_is_what_holds() {
+    let run = "run:thread:mcp%3A345b7743:ordinal:436";
+    let item = |status: &str, run: &str| json!({"position":2336,"type":"compaction","status":status,"title":"Compacting context","runId":run,"text":null});
+    assert!(compacting_in(&[json!({"type":"user_message","status":"completed","runId":run}), item("running", run)], run));
+    for ended in ["completed", "failed", "interrupted"] { assert!(!compacting_in(&[item(ended, run)], run), "{ended}"); }
+    assert!(!compacting_in(&[item("running", "run:old")], run), "another run's item is stale");
+    assert!(!compacting_in(&[json!({"type":"command_execution","status":"running","runId":run})], run));
+}
+
+// ---- review n16: held input outlives the process; the compaction check sees past many queued items ----
+fn held_file(lab: &Lab) -> PathBuf { lab.data.join(em::DIR).join(HELD_FILE) }
+
+/// Words held during a compaction were only in memory: Heimdall quitting or restarting lost them. Now the stop sends
+/// them queued (the next turn, which cannot abort the compaction), and they are on disk while they wait.
+#[test]
+fn words_held_for_a_compaction_go_in_queued_when_heimdall_stops() {
+    let lab = Lab::new(&[]);
+    lab.em.choose(true);
+    lab.until("the relay acts", |l| l.em.phase() == Phase::Covering);
+    lab.t3.compacting.store(true, Ordering::SeqCst);
+    (lab.em.relay())(wake("w1", "Salvage what you can"));
+    lab.until("on disk while held", |l| held_file(l).exists());
+    assert!(arrived(&lab, &["Salvage what you can"]).is_empty(), "held");
+    let _ = lab.stop.send(true);
+    lab.until("queued at the stop", |l| l.t3.queued.lock().unwrap().iter().any(|m| m.contains("Salvage what you can")));
+    assert!(lab.t3.aborted.lock().unwrap().is_empty(), "never a steer into the compaction");
+    lab.until("nothing left on disk", |l| !held_file(l).exists());
+}
+
+/// T3 not answering at the stop: the held words stay on disk and go in at the next start, once, in order.
+#[test]
+fn words_held_at_a_stop_t3_cannot_take_go_in_at_the_next_start() {
+    let lab = Lab::new(&[]);
+    lab.em.choose(true);
+    lab.until("the relay acts", |l| l.em.phase() == Phase::Covering);
+    lab.t3.compacting.store(true, Ordering::SeqCst);
+    (lab.em.relay())(wake("w1", AT_0956[1]));
+    (lab.em.relay())(wake("w2", AT_0956[2]));
+    lab.until("both on disk", |l| std::fs::read_to_string(held_file(l)).is_ok_and(|t| t.contains("\"w2\"")));
+    lab.t3.send_fails.store(true, Ordering::SeqCst);
+    let _ = lab.stop.send(true);
+    lab.until("the controller stopped", |l| l.em.rx.lock().unwrap().is_some());
+    assert!(lab.t3.queued.lock().unwrap().is_empty() && arrived(&lab, &AT_0956).is_empty());
+    assert!(held_file(&lab).exists(), "kept for the next start");
+    // The next start (a restart): the compaction is over and T3 answers.
+    lab.t3.send_fails.store(false, Ordering::SeqCst);
+    lab.t3.compacting.store(false, Ordering::SeqCst);
+    let (_stop, rx) = tokio::sync::watch::channel(false);
+    lab.rt.spawn(lab.em.clone().run(lab.t3.clone(), lab.probe.clone(), lab.side.clone(), lab.host.clone(), Arc::new(agent::mcp::UnavailableArchive), lab.gate.clone(), rx));
+    lab.until("both arrive", |l| arrived(l, &AT_0956).len() == 2);
+    assert_eq!(arrived(&lab, &AT_0956), AT_0956[1..], "in order");
+    lab.until("nothing left on disk", |l| !held_file(l).exists());
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(arrived(&lab, &AT_0956).len(), 2, "once");
+}
+
+/// The compaction check read only the last 17 items, so input queued behind a compaction could hide it. It now reads
+/// back a page at a time to the latest compaction item of the active run, within a bounded window.
+#[test]
+fn a_compaction_behind_many_queued_items_still_holds() {
+    let run = "run:active";
+    let mut items: Vec<Value> = (1..=10).map(|p| json!({"position":p,"type":"user_message","status":"completed","runId":"run:old"})).collect();
+    items.push(json!({"position":11,"type":"user_message","status":"completed","runId":run}));
+    items.push(json!({"position":12,"type":"compaction","status":"running","runId":run}));
+    items.extend((13..=150).map(|p| json!({"position":p,"type":"user_message","status":"queued","runId":null})));
+    let reads = std::sync::atomic::AtomicUsize::new(0);
+    let page = |items: Vec<Value>| {
+        let reads = &reads;
+        move |after: u64, limit: u64| {
+            reads.fetch_add(1, Ordering::SeqCst);
+            let out: Vec<Value> = items.iter().filter(|i| i["position"].as_u64().is_some_and(|p| p > after && p <= after + limit)).cloned().collect();
+            async move { anyhow::Ok(out) }
+        }
+    };
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    assert!(rt.block_on(compacting_paged(150, run, page(items.clone()))).unwrap(), "138 queued items after it");
+    assert!(reads.load(Ordering::SeqCst) <= 3, "{} reads", reads.load(Ordering::SeqCst));
+    assert!(!compacting_in(&items[130..], run), "the old 17-item window missed it");
+    // Ended: the latest compaction item decides.
+    let mut ended = items.clone();
+    ended[11]["status"] = json!("completed");
+    assert!(!rt.block_on(compacting_paged(150, run, page(ended))).unwrap());
+    // No compaction in this run: the search stops at the run's start, not the window's end.
+    let none: Vec<Value> = items.iter().filter(|i| i["type"] != "compaction").cloned().take(11).collect();
+    reads.store(0, Ordering::SeqCst);
+    assert!(!rt.block_on(compacting_paged(11, run, page(none))).unwrap());
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    // Beyond the window it is not looked for.
+    let mut far: Vec<Value> = vec![json!({"position":1,"type":"compaction","status":"running","runId":run})];
+    far.extend((2..=400).map(|p| json!({"position":p,"type":"command_execution","status":"completed","runId":run})));
+    assert!(!rt.block_on(compacting_paged(400, run, page(far))).unwrap(), "bounded");
+}
+
+/// Bug note 2026-11-14T17-22-39 (the user, 17:22: "pack up the entire history, remove the last line, insert a message that
+/// unfortunately the message triggered… security… and right now you are on a new thread, don't ask that question"):
+/// T3 runs the relay's turn on a lower model than configured. Heimdall says so once, naming both models; the relay moves
+/// to a new thread on the configured model whose context has the triggering input replaced by the note; the dropped
+/// input is not delivered again. A second reroute right after the fresh start asks the user and moves nothing.
+#[test]
+fn a_relay_run_on_a_lower_model_is_said_once_and_continues_in_a_new_thread_without_the_trigger() {
+    let lab = Lab::new(&[]);
+    lab.em.choose(true);
+    lab.until("the relay acts", |l| l.em.phase() == Phase::Covering);
+    assert_eq!(launches(&lab).len(), 1);
+    // A run on the configured model: nothing happens.
+    *lab.t3.served.lock().unwrap() = Some(("claude-fable-5-2".into(), "claude-fable-5-2".into()));
+    lab.t3.complete.store(true, Ordering::SeqCst);
+    (lab.em.relay())(Relayed { id: "w0".into(), kind: "wake".into(), text: "Good morning.".into(), images: vec![] });
+    lab.until("the reply is passed on", |l| !l.side.replies.lock().unwrap().is_empty());
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(lab.side.said.lock().unwrap().is_empty() && launches(&lab).len() == 1, "the same model is not news");
+    // The trigger: its run is served by Opus.
+    *lab.t3.served.lock().unwrap() = Some(("claude-fable-5-2".into(), "claude-opus-5-5".into()));
+    (lab.em.relay())(Relayed { id: "w1".into(), kind: "wake".into(), text: "what's on the plan tonight?".into(), images: vec![] });
+    lab.until("a new thread takes over", |l| launches(l).len() == 2 && l.em.phase() == Phase::Covering);
+    let said = lab.side.said.lock().unwrap().clone();
+    // Review 19 Nov: the fake still serves Opus, so the new thread's own takeover run may already have been rerouted
+    // and asked (the "again" line below) by now; the announcement is first either way (a race in the 19 Nov full check).
+    assert!(said.len() == 1 || (said.len() == 2 && said[1].contains("stopped recovering by myself")), "{said:?}");
+    assert!(said[0].starts_with("Anthropic answered with Opus 5.5 instead of Fable 5.2") && said[0].contains("what's on the plan tonight?"), "{said:?}");
+    assert!(lab.t3.sent.lock().unwrap().iter().any(|(t, m)| t == "thread-claudeAgent" && m.starts_with("Your provider ran this thread on another model")));
+    let first = lab.t3.first.lock().unwrap().last().unwrap().1.clone();
+    let context = first.split_once("Heimdall's recent conversation, the last part").unwrap().1;
+    assert!(!context.contains("what's on the plan tonight?"), "the trigger is out of the new thread's context: {context}");
+    assert!(context.contains("Do not ask, rephrase or pursue that request here"), "its note stands there: {context}");
+    // The new thread is rerouted again (its takeover run, or the next input's): the user is asked once, nothing moves.
+    (lab.em.relay())(Relayed { id: "w2".into(), kind: "wake".into(), text: "And tomorrow?".into(), images: vec![] });
+    lab.until("User is asked", |l| l.side.said.lock().unwrap().len() == 2);
+    assert!(lab.side.said.lock().unwrap()[1].contains("stopped recovering by myself"));
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(lab.side.said.lock().unwrap().len(), 2, "asked once");
+    assert_eq!(launches(&lab).len(), 2, "one automatic recovery per trigger");
+    let sends = lab.t3.sent.lock().unwrap().iter().filter(|(_, m)| m.contains("what's on the plan tonight?")).count();
+    assert_eq!(sends, 1, "the dropped request went in once, as User said it, and is never sent again");
+    lab.em.choose(false);
+    lab.until("off", |l| l.em.phase() == Phase::Off);
+    let _ = lab.stop.send(true);
+}
+
+// ---- t3native ---- Heimdall T3 (docs/editions.md): the relay is the only agent.
+
+/// The real supervisor in Heimdall T3 starts no Pi, whatever the saved settings say: relay mode holds from the start,
+/// the delivery store is the relay's, a spoken request starts no turn of any local agent, and with T3 unreachable (the
+/// test build's fake discovery file) the words wait for the relay, kept across a quit in `emergency/held.json`.
+#[test]
+#[cfg(feature = "relay-only")]
+fn heimdall_t3_starts_no_pi_and_holds_every_turn_for_the_relay() -> Result<()> {
+    use crate::bridge::{AgentRuntime, Command, Tools};
+    let d = tempfile::tempdir()?;
+    let data = d.path().join("data");
+    let session = data.join("archive/session-t3native");
+    std::fs::create_dir_all(&data)?;
+    let tools = Arc::new(Tools::new(d.path(), &data));
+    // Relay off and the engine on in the file: Heimdall T3 ignores both.
+    let runtime = AgentRuntime::start(crate::settings::Settings { dry_run: false, agent_relay: false, engine_on: true, ..Default::default() }, data.clone(), session.clone(), tools.clone(), None)?;
+    runtime.barrier()?;
+    assert!(tools.emergency.holding() && tools.emergency.reason() == Reason::Chosen, "relay mode holds from the start");
+    assert!(data.join("relay-spool.sqlite").exists() && !data.join("pi-spool.sqlite").exists(), "the relay's delivery store, no Pi spool");
+    assert!(!data.join("pi-session.jsonl").exists() && !data.join("agent/active-session.json").exists(), "no Pi session");
+    runtime.send(Command::Send { text: "Heimdall, what's on the plan?".into(), steer: false })?;
+    let held = data.join(em::DIR).join("held.json");
+    let began = std::time::Instant::now();
+    while !std::fs::read_to_string(&held).unwrap_or_default().contains("what's on the plan") {
+        anyhow::ensure!(began.elapsed() < Duration::from_secs(10), "the words never waited for the relay");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    runtime.barrier()?;
+    let records = heimdall_archive::Journal::open_read_only(&session)?.records()?;
+    assert!(!records.iter().any(|r| r.kind == "agent_send"), "no turn of a local agent");
+    assert!(!records.iter().any(|r| r.kind.starts_with("agent_transport")), "nothing went to a local agent's transport");
+    drop(runtime);
+    Ok(())
+}
+
+/// Heimdall T3's relay path against a fake T3: the relay thread launches on T3, a wake reaches it as one send, its
+/// reply goes the way Heimdall's own does, Stop interrupts it, and Agent off stands it down without any hand-back to a
+/// built-in agent; a failed account never offers the local engine (there is none).
+#[test]
+#[cfg(feature = "relay-only")]
+fn heimdall_t3_relay_path_with_a_fake_t3() {
+    let lab = Lab::new(&[]);
+    lab.em.choose(true);
+    lab.until("the relay acts", |l| l.em.phase() == Phase::Covering);
+    assert_eq!(launches(&lab), vec!["launch:claudeAgent"]);
+    let first = lab.t3.first.lock().unwrap()[0].1.clone();
+    // (t3-identity) Heimdall T3's own MCP name; the public relay-only edition keeps `heimdall`.
+    if crate::edition::T3_IDENTITY { assert!(first.contains("mcp__heimdall_t3__") && !first.contains("mcp__heimdall__"), "Heimdall T3's own tool names"); }
+    lab.t3.complete.store(true, Ordering::SeqCst);
+    (lab.em.relay())(Relayed { id: "w1".into(), kind: "wake".into(), text: "What's next?".into(), images: vec![] });
+    lab.until("the wake reaches the relay", |l| l.t3.sent.lock().unwrap().iter().any(|(t, m)| t == "thread-claudeAgent" && m.contains("What's next?")));
+    lab.until("the reply is passed on", |l| !l.side.replies.lock().unwrap().is_empty());
+    (lab.em.relay())(Relayed { id: format!("stop-{}", agent::now_ms()), kind: "stop".into(), text: "Stop.".into(), images: vec![] });
+    lab.until("interrupted", |l| l.t3.log.lock().unwrap().iter().any(|e| e == "interrupt:thread-claudeAgent"));
+    lab.em.end("User switched Heimdall's agent off");
+    lab.until("stood down", |l| l.em.phase() == Phase::Off);
+    assert!(lab.side.released.lock().unwrap().is_empty(), "no hand-back to a built-in agent");
+    let _ = lab.stop.send(true);
+    // The app side offers no local engine in Heimdall T3.
+    let side = AppSide { tools: std::sync::Weak::new(), data: lab.data.clone(), session: Mutex::new(None) };
+    assert!(side.local_engine().is_none());
+}
+
+/// A takeover's context in Heimdall T3 is read from Heimdall's own record (`crate::record`), never from a Pi session.
+#[test]
+#[cfg(feature = "relay-only")]
+fn heimdall_t3_takeover_context_comes_from_its_own_record() {
+    use heimdall_journal::{JournalWrite, Kind, Record};
+    let memory = crate::record::tests::memory();
+    memory.append(Record::now(Kind::Heard, "owner", "book the train for Friday")).unwrap();
+    let d = tempfile::tempdir().unwrap();
+    let side = AppSide { tools: std::sync::Weak::new(), data: d.path().into(), session: Mutex::new(Some(d.path().join("pi-session.jsonl"))) };
+    let (conversation, _, _) = side.context(10_000);
+    assert!(conversation.contains("book the train for Friday"), "{conversation}");
+}
+
+// ---- t3native ---- review F27, F29, F31.
+
+/// Review F27: opening the menu asks T3 twice (here and `relay_catalog`); in Heimdall T3 this one never sends a
+/// Claude-only model list over Agent and Model's list of every T3 agent, while Background Tasks still gets every T3
+/// instance it can run on, Codex included (F28; Grok here lists only full-access, which background calls do not use).
+#[test]
+#[cfg(feature = "relay-only")]
+fn heimdall_t3_menu_refresh_keeps_every_agent_and_lists_every_instance() {
+    let lab = Lab::new(&[]);
+    lab.em.refresh_relay_models();
+    lab.until("T3's instances reach Background Tasks", |l| !l.side.t3_instances.lock().unwrap().is_empty());
+    let got: Vec<String> = lab.side.t3_instances.lock().unwrap().last().unwrap().iter().map(|i| i.instance.clone()).collect();
+    assert_eq!(got, ["codex", "claudeAgent"]);
+    assert!(lab.side.relay_models.lock().unwrap().is_empty(), "no Claude-only list over Agent and Model's");
+    let _ = lab.stop.send(true);
+}
+
+/// Review F29: in Heimdall T3 going back to Automatic from a Codex or Grok account moves the running relay; the
+/// personal edition keeps its rule (Automatic never moves a running relay by itself).
+#[test]
+fn back_to_automatic_moves_the_relay_only_in_heimdall_t3() {
+    let o = |a: Option<&str>| Options { order: em::default_order(), skip_relay: false, relay_model: None, relay_account: a.map(str::to_owned) };
+    assert!(o(Some("grok")).moved_account(Some("codex")) && !o(Some("codex")).moved_account(Some("codex")) && !o(None).moved_account(None));
+    assert_eq!(o(None).moved_account(Some("codex")), crate::edition::RELAY_ONLY);
+}
+
+/// ---- t3native ---- Integration review 21 Nov (F03): the harness engine owns the relay's account trouble, so the relay
+/// is not relaunched over it; the run it starts in place is followed, its answer passed on once, the input its failed
+/// run left open is settled (nothing replays it later), and the relay is named by where it runs now.
+#[cfg(feature = "relay-only")]
+#[test]
+fn a_relay_run_the_harness_engine_continues_in_place_is_followed_and_answered_once() {
+    let _owned = crate::harness_t3n::Alive::new();
+    let lab = Lab::new(&[]);
+    lab.em.choose(true);
+    lab.until("the relay acts", |l| l.em.phase() == Phase::Covering);
+    let launches = || lab.t3.log.lock().unwrap().iter().filter(|e| e.starts_with("launch:")).count();
+    let launched = launches();
+    lab.t3.failing.lock().unwrap().push("claudeAgent".into());
+    (lab.em.relay())(Relayed { id: "w1".into(), kind: "wake".into(), text: "What's next?".into(), images: vec![] });
+    lab.until("the failed run's input is left for the engine", |l| l.em.stranded.lock().unwrap().contains(&"w1".to_string()));
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(lab.em.phase(), Phase::Covering, "the relay was not stopped");
+    assert_eq!(launches(), launched, "no second relay launched over the engine's move");
+    lab.t3.failing.lock().unwrap().clear();
+    lab.t3.complete.store(true, Ordering::SeqCst);
+    let before = lab.side.replies.lock().unwrap().len();
+    lab.em.follow_moved("thread-claudeAgent".into(), Some("run-moved".into()), Some("run-2".into()), "codex".into(), "gpt-6.2-sol".into());
+    lab.until("the moved run's answer is passed on", |l| l.side.replies.lock().unwrap().len() == before + 1);
+    lab.until("the island stops working", |l| l.side.working.lock().unwrap().last() == Some(&false));
+    assert!(lab.em.open.lock().unwrap().is_empty(), "nothing is left to replay");
+    assert_eq!(lab.em.state.lock().unwrap().harness.as_deref(), Some("Codex (gpt-6.2-sol)"));
+    // Another thread's run (not the acting relay) is not followed.
+    lab.em.follow_moved("thread-other".into(), Some("run-x".into()), None, "codex".into(), "gpt-6.2-sol".into());
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(lab.side.replies.lock().unwrap().len(), before + 1);
+    let _ = lab.stop.send(true);
+}
+
+/// ---- t3native ---- Integration review 21 Nov (F02): a relay started on Codex or Grok (Setup's pick, the Agent menu)
+/// gets a one-time binding at once, since its sessions carry no T3 thread id, and acts only once a Heimdall tool call
+/// came from it: a reply alone never makes a thread without Heimdall's tools the agent.
+#[cfg(feature = "relay-only")]
+#[test]
+fn a_relay_started_on_codex_is_bound_at_once_and_acts_only_after_a_tool_call() {
+    let lab = Lab::new(&[]);
+    lab.em.configure(Options { order: em::default_order(), skip_relay: false, relay_model: Some("codex-a".into()), relay_account: Some("codex".into()) });
+    lab.t3.complete.store(true, Ordering::SeqCst); // it replies at once, with no tool call
+    lab.em.choose(true);
+    lab.until("launched on Codex", |l| l.t3.log.lock().unwrap().iter().any(|e| e == "launch:codex"));
+    lab.until("the binding's token is sent", |l| l.t3.sent.lock().unwrap().iter().any(|(t, m)| t == "thread-codex" && m.contains("bind_session") && m.contains("hb-")));
+    assert!(heimdall_emergency::binding::pending(&lab.data, "thread-codex", agent::now_ms()).is_some_and(|b| b["harness"] == "codex"));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(lab.em.phase(), Phase::Starting, "a reply alone does not make it the agent");
+    assert_eq!(lab.call("emergency_status", json!({})).0, 0);
+    lab.until("covering after its first tool call", |l| l.em.phase() == Phase::Covering);
+    let _ = lab.stop.send(true);
+}
+
+/// ---- t3native ---- Integration review 21 Nov (F07): while the installed Heimdall listens, Heimdall T3's agent is woken
+/// by nothing but the user's own input; a notice waits, and his typed words do not wait behind it.
+#[cfg(feature = "t3-coexist")]
+#[test]
+fn while_another_heimdall_listens_only_owners_own_input_wakes_the_relay() {
+    let lab = Lab::new(&[]);
+    lab.em.choose(true);
+    lab.until("the relay acts", |l| l.em.phase() == Phase::Covering);
+    t3::quiet::set(true);
+    (lab.em.relay())(Relayed { id: "n1".into(), kind: "notice".into(), text: "A task finished.".into(), images: vec![] });
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!lab.t3.sent.lock().unwrap().iter().any(|(_, m)| m.contains("A task finished.")), "a notice woke the agent while quiet");
+    (lab.em.relay())(Relayed { id: "t1".into(), kind: "typed".into(), text: "Book the train.".into(), images: vec![] });
+    lab.until("User's typed words reach the relay", |l| l.t3.sent.lock().unwrap().iter().any(|(_, m)| m.contains("Book the train.")));
+    assert!(!lab.t3.sent.lock().unwrap().iter().any(|(_, m)| m.contains("A task finished.")));
+    t3::quiet::set(false);
+    let _ = lab.stop.send(true);
+}
+
+/// ---- t3native ---- Review r3 (neon S5): the harness engine may move the relay and hand its run back before the failed
+/// run's follower has seen the failure. The input that went into the failed run is claimed from `open` by run, answered
+/// once by the moved run, and the late follower neither strands it nor leaves it in `open` to be replayed.
+#[cfg(feature = "relay-only")]
+#[test]
+fn a_move_seen_before_the_failed_runs_follower_still_settles_its_input_once() {
+    let _owned = crate::harness_t3n::Alive::new();
+    let lab = Lab::new(&[]);
+    lab.em.choose(true);
+    lab.until("the relay acts", |l| l.em.phase() == Phase::Covering);
+    lab.t3.complete.store(true, Ordering::SeqCst);
+    // The brief's own run is followed once covering began: its answer first, so it is not counted below.
+    lab.until("the brief's run ended", |l| !l.side.replies.lock().unwrap().is_empty() && l.em.runs.load(Ordering::Acquire) == 0);
+    lab.t3.hold.store(true, Ordering::SeqCst); // the follower of run-2 has not looked yet
+    (lab.em.relay())(Relayed { id: "w1".into(), kind: "typed".into(), text: "What's next?".into(), images: vec![] });
+    lab.until("w1 went into run-2", |l| l.em.open.lock().unwrap().iter().any(|r| r.id == "w1"));
+    lab.t3.failed_runs.lock().unwrap().push("run-2".into());
+    let before = lab.side.replies.lock().unwrap().len();
+    lab.em.follow_moved("thread-claudeAgent".into(), Some("run-moved".into()), Some("run-2".into()), "codex".into(), "gpt-6.2-sol".into());
+    lab.until("the move claimed w1", |l| l.em.open_runs.lock().unwrap().get("w1") == Some(&Some("run-moved".to_string())));
+    lab.t3.hold.store(false, Ordering::SeqCst);
+    lab.until("the moved run's answer is passed on", |l| l.side.replies.lock().unwrap().len() == before + 1);
+    lab.until("both runs ended", |l| l.em.runs.load(Ordering::Acquire) == 0);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(lab.em.open.lock().unwrap().is_empty(), "nothing left to replay: {:?}", lab.em.open.lock().unwrap().iter().map(|r| r.id.clone()).collect::<Vec<_>>());
+    assert!(lab.em.stranded.lock().unwrap().is_empty(), "the late follower stranded nothing");
+    assert_eq!(lab.side.replies.lock().unwrap().len(), before + 1, "answered once");
+    let _ = lab.stop.send(true);
+}
+
+/// ---- t3native ---- Review r3 (neon S9): a relay launched on Codex or Grok whose binding cannot be issued (its grant
+/// was never written for the thread) fails that attempt at once: a reply without a Heimdall tool call never makes it
+/// the agent, and nothing waits out `ANSWER_WAIT`.
+#[cfg(feature = "relay-only")]
+#[test]
+fn a_relay_on_codex_whose_binding_cannot_be_issued_fails_at_once_and_never_acts() {
+    let lab = Lab::new(&[]);
+    // The connection file cannot be written (a folder in its place): no grant names the thread, so no binding.
+    std::fs::create_dir_all(lab.data.join(em::DIR).join(em::CONNECTION).join("x")).unwrap();
+    lab.em.configure(Options { order: em::default_order(), skip_relay: false, relay_model: Some("codex-a".into()), relay_account: Some("codex".into()) });
+    lab.t3.complete.store(true, Ordering::SeqCst); // it would reply at once, with no tool call
+    lab.em.choose(true);
+    lab.until("the Codex attempt fails at once", |l| l.t3.log.lock().unwrap().iter().any(|e| e == "archive:thread-codex"));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_ne!(lab.em.state.lock().unwrap().thread.as_deref(), Some("thread-codex"), "a thread without Heimdall's tools never acts as the agent");
+    assert!(!lab.t3.sent.lock().unwrap().iter().any(|(t, m)| t == "thread-codex" && m.contains("bind_session")));
+    let _ = lab.stop.send(true);
+}
+
+/// ---- t3native ---- Review r3 (neon S9): the binding's message that does not reach the Codex thread fails the attempt
+/// at once, instead of waiting `ANSWER_WAIT` (90 s) for a tool call that cannot come.
+#[cfg(feature = "relay-only")]
+#[test]
+fn a_relay_on_codex_whose_binding_message_fails_is_given_up_at_once() {
+    let lab = Lab::new(&[]);
+    lab.em.configure(Options { order: em::default_order(), skip_relay: false, relay_model: Some("codex-a".into()), relay_account: Some("codex".into()) });
+    lab.t3.send_fails.store(true, Ordering::SeqCst);
+    lab.em.choose(true);
+    lab.until("the Codex attempt is given up at once", |l| l.t3.log.lock().unwrap().iter().any(|e| e == "archive:thread-codex"));
+    assert_ne!(lab.em.state.lock().unwrap().thread.as_deref(), Some("thread-codex"));
+    let _ = lab.stop.send(true);
+}
+
+
+/// ---- t3native ---- "we can use any provider that we have signed into T3 Code, because I would
+/// really like to test Neon as an orchestrator." night1130 relay-switch (bug note 2026-11-30T07-36-39), the user, 30 Nov
+/// 07:33: "when we are hopping harnesses ... it does make sense to actually open a new thread in T3 Code and just give
+/// them some information as how it was". A pick of Antigravity opens a new relay thread with Heimdall's whole brief and
+/// a handover, its first step a check-in; the old thread is not moved, and is not reused later.
+#[cfg(feature = "relay-only")]
+#[test]
+fn a_pick_in_another_app_opens_a_new_thread_with_a_handover() {
+    let lab = Lab::new(&[]);
+    lab.t3.extra.lock().unwrap().push(json!({"providerInstanceId":"antigravity","driverKind":"antigravity","displayName":"Antigravity","models":[{"id":"gemini-4-neon","label":"Gemini 4 Neon"}],"runtimeModes":["full-access"],"constraints":[]}));
+    lab.t3.configures.store(true, Ordering::SeqCst);
+    lab.em.choose(true);
+    lab.until("the relay acts on Claude", |l| l.em.phase() == Phase::Covering);
+    lab.em.switch_requested("Antigravity (gemini-4-neon)".into(), true);
+    lab.em.configure(Options { order: em::default_order(), skip_relay: false, relay_model: Some("gemini-4-neon".into()), relay_account: Some("antigravity".into()) });
+    lab.em.choose(true);
+    lab.until("launched on Antigravity", |l| l.t3.log.lock().unwrap().iter().any(|e| e == "launch:antigravity"));
+    let brief = lab.t3.first.lock().unwrap().iter().find(|(t, _)| t == "thread-antigravity").unwrap().1.clone();
+    for part in ["## Handover", "Until now you ran on Claude", "in T3 thread thread-claudeAgent", "picked Antigravity (gemini-4-neon)", "a new thread, so this app starts a fresh session",
+                 "Running now: - task t1 · 'Fix the menu' · running", "Your first step, before any other tool", "islands_list", "what's on the plan tonight?"] {
+        assert!(brief.contains(part), "{part}");
+    }
+    assert!(lab.t3.configured.lock().unwrap().is_empty(), "the old thread is not moved");
+    // Its check-in through Heimdall's CLI: it takes over, and the CLI call is on record for the engine too.
+    lab.until("it takes over", |l| {
+        if l.em.state.lock().unwrap().trying.as_ref().is_some_and(|(t, _)| t == "thread-antigravity") { let _ = l.call("islands_list", json!({})); }
+        l.em.covering_thread().as_deref() == Some("thread-antigravity")
+    });
+    assert_eq!(heimdall_emergency::mcp::cli_record(&lab.data).unwrap()["thread"], "thread-antigravity");
+    let s = lab.em.state.lock().unwrap().clone();
+    assert_eq!((s.harness.as_deref(), s.route.as_ref().map(|r| r.instance.as_str())), (Some("Antigravity (gemini-4-neon)"), Some("antigravity")));
+    assert!(s.last_thread.is_none(), "the old thread on another app is never reused");
+    assert!(!lab.t3.sent.lock().unwrap().iter().any(|(t, _)| t == "thread-claudeAgent"), "nothing more goes into the old thread");
+    // ---- fix1203 ux ---- (bug note 2026-12-03T18-42-24-2) Antigravity's sessions name their thread: no binding run.
+    assert!(!lab.t3.sent.lock().unwrap().iter().any(|(t, m)| t == "thread-antigravity" && m.contains("bind_session")), "{:?}", lab.t3.sent.lock().unwrap());
+    assert!(heimdall_emergency::binding::pending(&lab.data, "thread-antigravity", agent::now_ms()).is_none());
+    let _ = lab.stop.send(true);
+}
+
+/// ---- fix1203 ux ---- (bug note 2026-12-03T18-42-24-2) On 3 Dec at 18:00:51 the new Antigravity relay got eight sends
+/// in 740 ms, two of them "Heimdall restarted" notices from 17:11 and 17:59. What was held is one message: the newest
+/// restart notice only, each input in order with its time, a Stop on its own after it.
+#[test]
+fn held_inputs_fold_into_one_message_with_only_the_newest_restart_notice() {
+    let r = |id: &str, kind: &str, text: &str| Relayed { id: id.into(), kind: kind.into(), text: text.into(), images: vec![] };
+    let items = vec![
+        r("n1", "event", "[Heimdall notice: t3-restarted:1]\nHeimdall restarted. T3 work you still follow: none (17:11)"),
+        r("w1", "wake", "[17:52 Mic · User] are you there?"),
+        r("n2", "event", "[Heimdall notice: t3-restarted:2]\nHeimdall restarted. T3 work you still follow: none (17:59)"),
+        r("s", "stop", "Stop."),
+        r("t1", "typed", "switch to Antigravity"),
+    ];
+    let arrived: std::collections::HashMap<String, u64> = [("w1".to_string(), 1_796_316_720_000)].into();
+    let down: HashSet<String> = ["w1".to_string()].into();
+    let out = fold_held(items, &arrived, &down);
+    assert_eq!(out.iter().map(|x| (x.id.as_str(), x.kind.as_str())).collect::<Vec<_>>(), [("t1", "held"), ("s", "stop")]);
+    let text = &out[0].text;
+    assert!(!text.contains("(17:11)") && text.contains("(17:59)"), "only the newest restart notice: {text}");
+    let at = |w: &str| text.find(w).unwrap_or_else(|| panic!("{w}: {text}"));
+    assert!(at("are you there?") < at("(17:59)") && at("(17:59)") < at("switch to Antigravity"), "in order: {text}");
+    assert!(text.contains("while you were down; nobody has answered it yet"), "{text}");
+    // One input stays as it is.
+    let one = fold_held(vec![r("t1", "typed", "hi")], &arrived, &down);
+    assert_eq!((one.len(), one[0].text.as_str(), one[0].kind.as_str()), (1, "hi", "typed"));
+}
+
+/// ---- night1130 relay-switch ---- A model change within the same app stays in its thread (no rollover), cancels the
+/// engine's older check, and its answer is spoken (bug note 2026-11-30T07-24-00 item 3: the 06:55:29 answer after the
+/// menu move was never said).
+#[cfg(feature = "relay-only")]
+#[test]
+fn a_model_change_in_the_same_app_stays_in_its_thread_and_its_answer_is_spoken() {
+    let lab = Lab::new(&[]);
+    lab.t3.configures.store(true, Ordering::SeqCst);
+    lab.em.choose(true);
+    lab.until("the relay acts on Claude", |l| l.em.phase() == Phase::Covering);
+    lab.t3.complete.store(true, Ordering::SeqCst);
+    lab.until("the brief's run ended", |l| l.em.runs.load(Ordering::Acquire) == 0);
+    let replies = lab.side.replies.lock().unwrap().len();
+    let launches = lab.t3.log.lock().unwrap().iter().filter(|e| e.starts_with("launch:")).count();
+    lab.em.configure(Options { order: em::default_order(), skip_relay: false, relay_model: Some("claude-b".into()), relay_account: Some("claudeAgent".into()) });
+    lab.em.choose(true);
+    lab.until("moved in place", |l| !l.t3.configured.lock().unwrap().is_empty());
+    assert_eq!(lab.t3.configured.lock().unwrap()[0], ("thread-claudeAgent".to_string(), "claudeAgent".to_string(), "claude-b".to_string()));
+    assert_eq!(lab.t3.log.lock().unwrap().iter().filter(|e| e.starts_with("launch:")).count(), launches, "no new thread");
+    lab.until("its answer is spoken", |l| l.side.replies.lock().unwrap().len() > replies);
+    assert!(*lab.side.drops.lock().unwrap() >= 1, "the engine's older ask and check are taken back");
+    let _ = lab.stop.send(true);
+}
+
+/// ---- t3native ---- A T3 that cannot move a thread in place: the pick moves the relay to a new thread, as before.
+#[cfg(feature = "relay-only")]
+#[test]
+fn without_an_in_place_move_a_pick_opens_a_new_thread_as_before() {
+    let lab = Lab::new(&[]);
+    lab.em.choose(true);
+    lab.until("the relay acts", |l| l.em.phase() == Phase::Covering);
+    lab.em.configure(Options { order: em::default_order(), skip_relay: false, relay_model: Some("grok-a".into()), relay_account: Some("grok".into()) });
+    lab.em.choose(true);
+    lab.until("launched on Grok", |l| l.t3.log.lock().unwrap().iter().any(|e| e == "launch:grok"));
+    assert!(lab.t3.configured.lock().unwrap().is_empty());
+    let _ = lab.stop.send(true);
+}
+
+/// ---- t3native ---- The switchover: the first start continues the installed Heimdall's relay
+/// thread, copied with its state; once only.
+#[cfg(feature = "t3-coexist")]
+#[test]
+fn the_first_start_after_a_switchover_continues_the_installed_relay_once() {
+    // The rule on the state: a covering relay is that thread already; one that stood down counts as just stood down.
+    let mut covering = State { phase: Phase::Covering, thread: Some("t-old".into()), ..State::default() };
+    assert!(continue_installed_relay(&mut covering, "t-old", 5));
+    assert!(covering.last_thread.is_none());
+    let mut other = State { phase: Phase::Covering, thread: Some("t-new".into()), ..State::default() };
+    assert!(!continue_installed_relay(&mut other, "t-old", 5), "another relay already covers: left alone");
+    let mut stood_down = State { last_thread: Some(("t-old".into(), "Claude (claude-a)".into(), 1)), ..State::default() };
+    assert!(continue_installed_relay(&mut stood_down, "t-old", 99));
+    assert_eq!(stood_down.last_thread, Some(("t-old".into(), "Claude (claude-a)".into(), 99)));
+    // With the marker, once.
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(d.path().join(heimdall_emergency::takeover::MARKER), r#"{"mcp_server":"heimdall","relay_thread":"t-old"}"#).unwrap();
+    let mut s = State::default();
+    continue_installed_relay_once(d.path(), &mut s, 7);
+    assert_eq!(s.last_thread.as_ref().map(|t| (t.0.as_str(), t.2)), Some(("t-old", 7)));
+    let mut again = State::default();
+    continue_installed_relay_once(d.path(), &mut again, 8);
+    assert!(again.last_thread.is_none(), "a later start follows the usual rule");
+    // No marker (a side-by-side install): nothing.
+    let e = tempfile::tempdir().unwrap();
+    let mut none = State::default();
+    continue_installed_relay_once(e.path(), &mut none, 9);
+    assert!(none.last_thread.is_none());
+}
+
+// ---- relay turns (bug notes 2026-11-21T19-15-58, 2026-11-21T20-24-03) ----
+/// The relay acting on Claude, with T3 naming each message and serving the thread's timeline; inputs go into `run`.
+fn turn_lab(run: &str) -> Lab {
+    let lab = Lab::new(&[]);
+    lab.em.choose(true);
+    lab.until("the relay acts", |l| l.em.phase() == Phase::Covering);
+    // The launch's own run ends first, so every run that works from here on is the test's.
+    lab.t3.complete.store(true, Ordering::SeqCst);
+    lab.until("the launch's run ends", |l| l.side.working.lock().unwrap().last() == Some(&false) && l.em.runs.load(Ordering::Acquire) == 0);
+    lab.t3.complete.store(false, Ordering::SeqCst);
+    lab.side.replies.lock().unwrap().clear();
+    lab.side.working.lock().unwrap().clear();
+    lab.t3.tracked.store(true, Ordering::SeqCst);
+    *lab.t3.turn_run.lock().unwrap() = run.into();
+    lab
+}
+/// `words` are in the thread's timeline and followed (T3 took the message before the agent writes anything after it).
+fn taken(lab: &Lab, words: &str) -> bool {
+    lab.t3.turn_items.lock().unwrap().iter().any(|i| i["type"] == "user_message" && i["text"].as_str().is_some_and(|t| t.contains(words)))
+        && lab.em.open.lock().unwrap().iter().any(|r| r.text.contains(words))
+}
+fn replies(lab: &Lab) -> Vec<String> { lab.side.replies.lock().unwrap().clone() }
+
+/// Bug note 2026-11-21T19-15-58 (Antigravity, 19:12:44–19:15:33): the user asked for a week report, then steered 9 s later
+/// ("schedule it to Neon"). T3 took the steer into the running run but the send named another run, which did not start
+/// until the user spoke again; the run that held both ended with "Sent it to Gemini 4 Neon…", which was never said, and the
+/// thinking animation stayed until his next words. Now the turn that holds the input decides, for every provider.
+#[test]
+fn a_steer_whose_named_run_never_settles_is_answered_when_the_turn_holding_it_ends() {
+    let lab = turn_lab("run-7");
+    (lab.em.relay())(wake("w1", "Make me a report of the whole week."));
+    lab.until("the words reached the thread", |l| taken(l, "Make me a report of the whole week."));
+    // The steer goes into run 7, but T3 names run 8, which never settles here.
+    *lab.t3.reported_run.lock().unwrap() = Some("run-8".into());
+    (lab.em.relay())(wake("w2", "Schedule it to Neon, not Opus."));
+    lab.until("the steer reached the thread", |l| taken(l, "Schedule it to Neon, not Opus."));
+    lab.t3.item("run-7", "command_execution", "$ heimdall-emergency call speak '{\"text\":\"On it.\"}'");
+    lab.t3.item("run-7", "command_execution", "$ python3 - <<'PY' (delegate_task)");
+    lab.t3.item("run-7", "assistant_message", "Sent it to Gemini 4 Neon to pull the whole week together.");
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(replies(&lab).is_empty(), "nothing is said while the turn still runs");
+    lab.t3.run_status("run-7", "completed");
+    lab.until("the reply is said", |l| !replies(l).is_empty());
+    lab.until("the island stops working", |l| l.side.working.lock().unwrap().last() == Some(&false) && l.em.runs.load(Ordering::Acquire) == 0);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(replies(&lab), ["Sent it to Gemini 4 Neon to pull the whole week together."], "said once, for both inputs");
+    assert!(lab.em.open.lock().unwrap().is_empty(), "both inputs are answered");
+    let _ = lab.stop.send(true);
+}
+
+/// Bug note 2026-11-21T20-24-03 (20:22:55–20:23:39): the user's question, then a follow-up 6 s later steered into the same
+/// run. The run wrote the answer, then NO_REPLY (the model took the answer as heard); only the last reply was read, so
+/// the answer was never said. Every reply of the turn is said, once; NO_REPLY is never said or shown as words.
+#[test]
+fn a_steered_turn_says_its_answer_even_when_its_last_reply_is_no_reply() {
+    let lab = turn_lab("run-45");
+    (lab.em.relay())(wake("w1", "Have we lost any data, or is it just not synced?"));
+    lab.until("the question reached the thread", |l| taken(l, "Have we lost any data"));
+    (lab.em.relay())(wake("w2", "And yes, even if they are encrypted, that's fine."));
+    lab.until("the follow-up reached the thread", |l| taken(l, "even if they are encrypted"));
+    lab.t3.item("run-45", "reasoning", "Data loss is the primary concern.");
+    lab.t3.item("run-45", "assistant_message", "Nothing is confirmed lost: it's unsynced and duplicated.");
+    lab.t3.item("run-45", "reasoning", "Encryption is acceptable.");
+    lab.t3.item("run-45", "assistant_message", "\n\nNO_REPLY");
+    lab.t3.item("run-45", "checkpoint", "[]");
+    lab.t3.run_status("run-45", "completed");
+    lab.until("the island stops working", |l| l.side.working.lock().unwrap().last() == Some(&false) && l.em.runs.load(Ordering::Acquire) == 0);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(replies(&lab), ["Nothing is confirmed lost: it's unsynced and duplicated."]);
+    assert!(lab.side.unsaid.lock().unwrap().is_empty(), "nothing was left unsaid");
+    let _ = lab.stop.send(true);
+}
+
+/// A run T3 reports ended while the steered turn goes on (a second prompt continues it) never settles the input with
+/// the thread's old reply: the follower waits for the turn and says what it wrote.
+#[test]
+fn a_run_reported_ended_early_waits_for_its_turn_and_never_says_the_old_reply() {
+    let lab = turn_lab("run-9");
+    lab.t3.complete.store(true, Ordering::SeqCst); // T3 says the run ended, with the thread's previous reply
+    (lab.em.relay())(wake("w1", "What's on the plan tonight?"));
+    lab.until("the words reached the thread", |l| taken(l, "What's on the plan tonight?"));
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(replies(&lab).is_empty(), "the old reply is never said for it");
+    lab.t3.item("run-9", "assistant_message", "Tonight: the relay fixes, then the build.");
+    lab.t3.run_status("run-9", "completed");
+    lab.until("the reply is said", |l| !replies(l).is_empty());
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(replies(&lab), ["Tonight: the relay fixes, then the build."]);
+    let _ = lab.stop.send(true);
+}
+
+/// Merged review B1: a steered turn's answer is said though tool calls followed it, also when the turn then ends
+/// NO_REPLY (bug note 2026-11-21T20-24-03).
+#[test]
+fn a_steered_turns_answer_before_its_tool_calls_is_said() {
+    let lab = turn_lab("run-50");
+    (lab.em.relay())(wake("w1", "Is the archive complete?"));
+    lab.until("the question reached the thread", |l| taken(l, "Is the archive complete?"));
+    (lab.em.relay())(wake("w2", "And file a bug if it is not."));
+    lab.until("the steer reached the thread", |l| taken(l, "And file a bug if it is not."));
+    let answer = "The archive is complete up to 19:00; the last two hours are still in T3 Code's own store.";
+    lab.t3.item("run-50", "assistant_message", answer);
+    lab.t3.item("run-50", "command_execution", "$ heimdall-emergency call bug_note '{}'");
+    lab.t3.item("run-50", "assistant_message", "NO_REPLY");
+    lab.t3.run_status("run-50", "completed");
+    settled(&lab);
+    assert_eq!(replies(&lab), [answer]);
+    assert!(lab.side.unsaid.lock().unwrap().is_empty(), "nothing was left unsaid");
+    let _ = lab.stop.send(true);
+}
+
+/// The user's Stop, or a failed run: what the steered turn had written is never said, and the island still stops working,
+/// though the send named a run that never settles.
+#[test]
+fn a_stopped_turns_text_is_never_said_as_its_reply() {
+    let lab = turn_lab("run-60");
+    *lab.t3.reported_run.lock().unwrap() = Some("run-61".into());
+    (lab.em.relay())(wake("w1", "Tell me about the whole week."));
+    lab.until("the words reached the thread", |l| taken(l, "Tell me about the whole week."));
+    lab.t3.item("run-60", "assistant_message", "The week began with");
+    *lab.t3.fail_text.lock().unwrap() = Some("run interrupted".into());
+    lab.t3.failed_runs.lock().unwrap().push("run-60".into());
+    lab.t3.run_status("run-60", "interrupted");
+    lab.until("the island stops working", |l| l.side.working.lock().unwrap().last() == Some(&false) && l.em.runs.load(Ordering::Acquire) == 0);
+    assert!(replies(&lab).is_empty(), "{:?}", replies(&lab));
+    assert!(lab.em.open.lock().unwrap().is_empty(), "the stopped input is closed");
+    let _ = lab.stop.send(true);
+}
+
+/// Two replies in a turn, the steer arriving between them: whichever input's follower settles first, both are said in
+/// the order they were written, in one go.
+#[test]
+fn a_turns_replies_are_said_in_the_order_written_whichever_input_asks() {
+    let lab = turn_lab("run-70");
+    (lab.em.relay())(wake("w1", "When is the build?"));
+    lab.until("the question reached the thread", |l| taken(l, "When is the build?"));
+    lab.t3.item("run-70", "assistant_message", "The build is at four.");
+    (lab.em.relay())(wake("w2", "And who reviews it?"));
+    lab.until("the steer reached the thread", |l| taken(l, "And who reviews it?"));
+    lab.t3.item("run-70", "assistant_message", "A fresh Opus session reviews it.");
+    lab.t3.run_status("run-70", "completed");
+    lab.until("the island stops working", |l| l.side.working.lock().unwrap().last() == Some(&false) && l.em.runs.load(Ordering::Acquire) == 0);
+    assert_eq!(replies(&lab), ["The build is at four.\n\nA fresh Opus session reviews it."]);
+    let _ = lab.stop.send(true);
+}
+
+/// A long turn (more tool calls than one page holds): its input is still found, and the page's own `hasMore` (T3 cuts a
+/// page by size) never loses the newest items, where the reply is.
+#[tokio::test]
+async fn a_long_turns_input_is_found_pages_back_and_the_newest_items_are_kept() {
+    let all: Vec<Value> = (1..=350u64).map(|p| match p {
+        20 => json!({"position":p,"type":"user_message","runId":"r","messageId":"m","text":"words"}),
+        350 => json!({"position":p,"type":"assistant_message","runId":"r","text":"Done."}),
+        _ => json!({"position":p,"type":"command_execution","runId":"r","text":"$ ls"}),
+    }).collect();
+    let read = |after: u64, limit: u64| {
+        // T3 answers at most 60 items a page here, as when a page is cut by size.
+        let items: Vec<Value> = all.iter().filter(|i| i["position"].as_u64().unwrap() > after).take(limit.min(60) as usize).cloned().collect();
+        let next = items.last().and_then(|i| i["position"].as_u64());
+        async move { anyhow::Ok(json!({"hasMore": next.is_some_and(|n| n < 350), "nextPosition": next, "items": items})) }
+    };
+    let items = super::turn_items(350, super::At::Message("m"), read).await.unwrap();
+    let at: Vec<u64> = items.iter().map(|i| i["position"].as_u64().unwrap()).collect();
+    assert_eq!(at, (1..=350).collect::<Vec<u64>>(), "in order, none twice, none missing");
+    let t = super::turn_of(&items, &[json!({"runId":"r","status":"completed"})], "m").unwrap();
+    assert_eq!(t.replies, [(350, "Done.".to_string())]);
+}
+
+/// The turn read from T3's real item shapes (the 20:22 run 45 of thread mcp:27d5b4a0…): both inputs in one run, the
+/// answer and the trailing NO_REPLY after them, no tool call; another run's items are not its own.
+#[test]
+fn the_turn_of_an_input_is_read_from_t3s_activity_items() {
+    let run = "run:thread:mcp%3A27d5b4a0:ordinal:45";
+    let items = vec![
+        json!({"position":329,"type":"assistant_message","runId":"run:thread:mcp%3A27d5b4a0:ordinal:44","text":"An older reply."}),
+        json!({"position":331,"type":"user_message","runId":run,"messageId":"message:mcp:client:thread-send:21f5","text":"[For Heimdall, the user said] Have we lost anything?"}),
+        json!({"position":332,"type":"user_message","runId":run,"messageId":"message:mcp:client:thread-send:5184","text":"[For Heimdall, the user said] Encrypted is fine."}),
+        json!({"position":333,"type":"reasoning","runId":run,"text":"Data loss is the primary concern."}),
+        json!({"position":334,"type":"assistant_message","runId":run,"messageId":"message:provider:antigravity:turn:45:assistant:0","text":"Nothing is confirmed lost."}),
+        json!({"position":335,"type":"reasoning","runId":run,"text":"Understood."}),
+        json!({"position":336,"type":"assistant_message","runId":run,"text":"\n\nNO_REPLY"}),
+        json!({"position":337,"type":"checkpoint","runId":run,"text":"[]"}),
+    ];
+    let runs = vec![json!({"runId":run,"status":"completed"}), json!({"runId":"run:thread:mcp%3A27d5b4a0:ordinal:44","status":"completed"})];
+    let t = super::turn_of(&items, &runs, "message:mcp:client:thread-send:21f5").unwrap();
+    assert_eq!(t.run, run);
+    assert!(t.ended && t.completed);
+    assert_eq!(t.inputs, 2);
+    assert_eq!(t.replies, [(334, "Nothing is confirmed lost.".to_string()), (336, "NO_REPLY".to_string())]);
+    assert!(t.before_tools.is_empty());
+    // Still running: not ended. An input not among the items, or a run not among the runs: unknown.
+    let running = vec![json!({"runId":run,"status":"running"})];
+    assert!(!super::turn_of(&items, &running, "message:mcp:client:thread-send:5184").unwrap().ended);
+    assert!(super::turn_of(&items, &runs, "message:elsewhere").is_none());
+    assert!(super::turn_of(&items, &[], "message:mcp:client:thread-send:21f5").is_none());
+    // A tool call splits a run with one message: text before it is narration, only what follows is said.
+    let mut tooled = items.clone();
+    tooled.insert(5, json!({"position":334,"type":"command_execution","runId":run,"text":"$ ls"}));
+    tooled.remove(2);
+    let t = super::turn_of(&tooled, &runs, "message:mcp:client:thread-send:21f5").unwrap();
+    assert_eq!((t.inputs, t.before_tools.len(), t.replies.len()), (1, 1, 1));
+}
+
+/// Bug note 2026-11-21T20-24-33: a voice turn has no header now; the mirror still knows it as Heimdall's own message.
+#[test]
+fn a_headerless_voice_turn_is_not_mirrored_back_as_a_message() {
+    let item = |text: &str| Item { position: 1, kind: "user_message".into(), text: text.into(), status: "completed".into() };
+    assert_eq!(super::mirror_text(&item("[20:24:15 Mic · User] Why would we say this so many times?"), "heimdall-emergency"), None);
+    assert_eq!(super::mirror_text(&item("[For Heimdall, the user said] Transcript:\n[20:24:15 Mic · User] An older one."), "heimdall-emergency"), None);
+    assert!(super::mirror_text(&item("Your run stopped: the account is out."), "heimdall-emergency").is_some());
+}
+
+/// A silent reply never enters Heimdall's record as words (bug note 2026-11-21T20-24-03: the user saw "NO_REPLY").
+#[test]
+fn a_silent_relay_reply_is_not_mirrored_as_words() {
+    let item = |text: &str| Item { position: 1, kind: "assistant_message".into(), text: text.into(), status: "completed".into() };
+    assert_eq!(super::mirror_text(&item("\n\nNO_REPLY"), "heimdall-emergency"), None);
+    assert_eq!(super::mirror_text(&item("NO_REPLY"), "heimdall-emergency"), None);
+    assert_eq!(super::mirror_text(&item("Done."), "heimdall-emergency").as_deref(), Some("[Relay agent] Done."));
+}
+// ---- end relay turns ----
+
+// ---- merged review 22 Nov, lane fix-relay ----
+/// The island stopped working and every follower ended, with a moment for anything that would say something twice.
+fn settled(lab: &Lab) {
+    lab.until("the island stops working", |l| l.side.working.lock().unwrap().last() == Some(&false) && l.em.runs.load(Ordering::Acquire) == 0);
+    std::thread::sleep(Duration::from_millis(60));
+}
+/// The run's status changes and every follower has settled on it.
+fn ends(lab: &Lab, run: &str, status: &str) { lab.t3.run_status(run, status); settled(lab); }
+/// What was spoken: the replies that are not the quiet settle.
+fn spoken(lab: &Lab) -> Vec<String> { replies(lab).into_iter().filter(|r| !agent::reply::is_silent(r)).collect() }
+/// 21-22 Nov as T3 stored it (`tests/fixtures/relay-turns-1122.json`).
+fn real_turns() -> Vec<Value> {
+    let all: Value = serde_json::from_str(include_str!("../tests/fixtures/relay-turns-1122.json")).unwrap();
+    all["cases"].as_array().unwrap().clone()
+}
+
+/// B1 and the voice-drop sweep: the fourteen lost replies, the two late ones, the old app's 17:14 one, and two runs
+/// that must stay quiet, by the rule alone, from every input of the run.
+#[test]
+fn the_rule_says_every_reply_the_sweep_found_lost_and_no_working_note() {
+    let cases = real_turns();
+    assert_eq!(cases.len(), 19, "sixteen cases, the old app's, and two quiet runs");
+    for case in &cases {
+        let name = case["case"].as_str().unwrap();
+        let run = format!("run:{}", case["run"]);
+        let items: Vec<Value> = case["items"].as_array().unwrap().iter().map(|i| {
+            let mut i = i.clone();
+            i["runId"] = json!(run);
+            i["messageId"] = json!(format!("m{}", i["position"]));
+            i
+        }).collect();
+        let said: Vec<u64> = serde_json::from_value(case["said"].clone()).unwrap();
+        let lost: Vec<u64> = serde_json::from_value(case["lost"].clone()).unwrap();
+        let runs = [json!({"runId":run,"status":"completed"})];
+        for input in items.iter().filter(|i| i["type"] == "user_message") {
+            let t = super::turn_of(&items, &runs, input["messageId"].as_str().unwrap()).unwrap();
+            let got: Vec<u64> = t.replies.iter().filter(|(_, x)| !agent::reply::is_silent(x)).map(|(p, _)| *p).collect();
+            assert_eq!(got, said, "{name}");
+            assert!(lost.iter().all(|p| got.contains(p)), "{name}: the reply the sweep found lost");
+        }
+    }
+}
+
+/// The same runs through the shipped follower: the inputs relayed and steered where they came, a newer run's reply in
+/// the thread when the turn is read (19:13, 00:31). Each reply is spoken once, in order, within a poll of the run's
+/// end (20:02 and 21:22 took 145 s), the inputs are closed and Working ends.
+#[test]
+fn the_real_runs_replay_through_the_relay_each_reply_once_in_order_and_on_time() {
+    for case in real_turns() {
+        let name = case["case"].as_str().unwrap();
+        let run = format!("run-real-{}", case["run"]);
+        let lab = turn_lab(&run);
+        let said: Vec<u64> = serde_json::from_value(case["said"].clone()).unwrap();
+        let mut want = vec![];
+        for (n, item) in case["items"].as_array().unwrap().iter().enumerate() {
+            match item["type"].as_str().unwrap() {
+                "user_message" => {
+                    let words = format!("input {n} of it.");
+                    (lab.em.relay())(wake(&format!("w{n}"), &words));
+                    lab.until("the input reached the thread", |l| taken(l, &words));
+                }
+                kind => {
+                    let text = item["text"].as_str().unwrap_or("");
+                    lab.t3.item(&run, kind, text);
+                    if said.contains(&item["position"].as_u64().unwrap()) { want.push(agent::reply::answer(text).to_owned()); }
+                }
+            }
+        }
+        assert!(spoken(&lab).is_empty(), "{name}: nothing before the run ends");
+        lab.t3.item("run-newer", "assistant_message", "A newer run's reply.");
+        lab.t3.run_status("run-newer", "completed");
+        let ended = std::time::Instant::now();
+        ends(&lab, &run, "completed");
+        assert!(ended.elapsed() < Duration::from_secs(2), "{name}: late");
+        assert_eq!(spoken(&lab), [want.join("\n\n")], "{name}");
+        assert!(lab.em.open.lock().unwrap().is_empty(), "{name}: every input is answered");
+        let _ = lab.stop.send(true);
+    }
+}
+
+/// Re-review R4: runs 93 and 39 replayed with a `speak` where they spoke, at a tool call after the answer. The answer
+/// plays before that line, once, and the run's end says only what is left.
+#[test]
+fn an_early_answer_plays_before_the_runs_later_speak_line() {
+    for (number, line) in [(93, "On it, kicking off the night pass now."), (39, "Let me pull a few frames.")] {
+        let case = real_turns().into_iter().find(|c| c["run"] == number).unwrap();
+        let run = format!("run-early-{number}");
+        let lab = turn_lab(&run);
+        lab.side.heard.lock().unwrap().clear();
+        let answer_at = case["lost"][0].as_u64().unwrap();
+        let (mut answer, mut last, mut spoke) = (String::new(), String::new(), false);
+        for (n, item) in case["items"].as_array().unwrap().iter().enumerate() {
+            let at = item["position"].as_u64().unwrap();
+            match item["type"].as_str().unwrap() {
+                "user_message" => {
+                    let words = format!("input {n} of it.");
+                    (lab.em.relay())(wake(&format!("w{n}"), &words));
+                    lab.until("the input reached the thread", |l| taken(l, &words));
+                }
+                kind => {
+                    let text = item["text"].as_str().unwrap_or("");
+                    lab.t3.item(&run, kind, text);
+                    if kind == "assistant_message" {
+                        if at == answer_at { answer = agent::reply::answer(text).to_owned(); } else { last = agent::reply::answer(text).to_owned(); }
+                    }
+                    if at > answer_at && kind == "dynamic_tool" && !spoke {
+                        let (code, out) = lab.call("speak", json!({"text": line}));
+                        assert_eq!(code, 0, "{number}: {out}");
+                        spoke = true;
+                        assert_eq!(*lab.side.heard.lock().unwrap(), [format!("reply:{answer}"), format!("speak:{line}")], "{number}");
+                        // A second line says the answer no second time.
+                        assert_eq!(lab.call("speak", json!({"text": "Still on it, one moment."})).0, 0);
+                        assert_eq!(spoken(&lab), [answer.clone()], "{number}");
+                    }
+                }
+            }
+        }
+        assert!(spoke, "{number}");
+        ends(&lab, &run, "completed");
+        assert_eq!(spoken(&lab), [answer, last], "{number}: each once, in order");
+        assert!(lab.em.open.lock().unwrap().is_empty(), "{number}: every input is answered");
+        let _ = lab.stop.send(true);
+    }
+}
+
+/// R4: a run whose only text went out before its `speak` still settles once, and a line that says the answer itself,
+/// or a run with one message, has nothing said before it.
+#[test]
+fn what_goes_out_before_a_speak_line_is_only_an_unsaid_answer() {
+    let answer = "The archive is complete up to 19:00; the last two hours are still in T3 Code's own store.";
+    for (steered, line, want) in [
+        (true, "On it, filing the bug.", vec![answer, agent::reply::SILENT]),
+        (true, answer, vec![answer]),
+        (false, "On it, filing the bug.", vec![agent::reply::SILENT]),
+    ] {
+        let lab = turn_lab("run-52");
+        (lab.em.relay())(wake("w1", "Is the archive complete?"));
+        lab.until("the question reached the thread", |l| taken(l, "Is the archive complete?"));
+        if steered {
+            (lab.em.relay())(wake("w2", "And file a bug if it is not."));
+            lab.until("the steer reached the thread", |l| taken(l, "And file a bug if it is not."));
+        }
+        lab.t3.item("run-52", "assistant_message", answer);
+        lab.t3.item("run-52", "dynamic_tool", "speak");
+        assert_eq!(lab.call("speak", json!({"text": line})).0, 0);
+        // The line that is the answer leaves it to the run's end, where the reply rules drop what was spoken.
+        assert_eq!(spoken(&lab).len(), usize::from(steered && line != answer), "{steered} {line}");
+        ends(&lab, "run-52", "completed");
+        assert_eq!(replies(&lab), want, "{steered} {line}");
+        let _ = lab.stop.send(true);
+    }
+}
+
+/// B1: the synthetic shape the real runs did not have (answer, tools, steer, tools, answer), and what must stay a
+/// working note: short or after a tool before the steer, and everything in a run with one message.
+#[test]
+fn only_a_steered_runs_answers_are_said_before_tool_calls() {
+    let long = "The archive is complete up to 19:00, and the last two hours are in T3 Code's own store.";
+    let turn = |shape: &[(&str, &str)]| {
+        let items: Vec<Value> = shape.iter().enumerate().map(|(n, (kind, text))| json!({"position":n,"type":kind,"runId":"r","text":text,"messageId":format!("m{n}")})).collect();
+        super::turn_in(&items, &[json!({"runId":"r","status":"completed"})], "r").unwrap()
+    };
+    let (u, a, t) = ("user_message", "assistant_message", "command_execution");
+    let said = |t: &Turn| t.replies.iter().map(|(_, x)| x.clone()).collect::<Vec<_>>();
+    assert_eq!(said(&turn(&[(u, ""), (a, long), (t, ""), (u, ""), (t, ""), (a, "Filed it.")])), [long, "Filed it."]);
+    assert_eq!(said(&turn(&[(u, ""), (a, "Checking."), (t, ""), (u, ""), (t, ""), (a, "Filed it.")])), ["Filed it."]);
+    let noted = turn(&[(u, ""), (t, ""), (a, long), (t, ""), (u, ""), (t, ""), (a, "Filed it.")]);
+    assert_eq!((said(&noted), noted.before_tools.len()), (vec!["Filed it.".to_string()], 1));
+    assert_eq!(said(&turn(&[(u, ""), (a, long), (t, ""), (a, "Filed it.")])), ["Filed it."], "one message: notes stay notes");
+}
+
+/// S3: every item type of T3's union. Only a tool call turns the text before it into narration.
+#[test]
+fn t3s_bookkeeping_after_an_answer_never_silences_it() {
+    let turn = |last: &str| {
+        let items = [json!({"position":1,"type":"user_message","runId":"r"}), json!({"position":2,"type":"assistant_message","runId":"r","text":"The build is green."}), json!({"position":3,"type":last,"runId":"r","text":"bookkeeping"})];
+        super::turn_in(&items, &[json!({"runId":"r","status":"completed"})], "r").unwrap()
+    };
+    for kind in ["notification", "handoff", "proposed_plan", "run_interrupt_request", "run_interrupt_result", "fork", "todo_list", "system_notice", "error", "compaction", "checkpoint", "reasoning"] {
+        assert_eq!(turn(kind).replies, [(2, "The build is green.".to_string())], "{kind}");
+    }
+    for kind in ["command_execution", "dynamic_tool", "file_change", "file_search", "web_search", "subagent", "approval_request", "user_input_request", "secret_request", "link_request"] {
+        assert!(turn(kind).replies.is_empty(), "{kind}");
+    }
+}
+
+/// N3: a long steered run is read back to its first input, past an input queued inside it as the next run, and the
+/// thread's first item (position 0, which `afterPosition` 0 leaves out) is read.
+#[tokio::test]
+async fn a_steers_turn_is_read_back_to_the_runs_first_input() {
+    let all: Vec<Value> = (0..=400u64).map(|p| match p {
+        0 | 380 => json!({"position":p,"type":"user_message","runId":"r","messageId":format!("m{p}")}),
+        300 => json!({"position":p,"type":"user_message","runId":"queued","messageId":"q"}),
+        399 => json!({"position":p,"type":"assistant_message","runId":"r","text":"Done."}),
+        _ => json!({"position":p,"type":"command_execution","runId":"r"}),
+    }).collect();
+    let read = |after: u64, limit: u64| {
+        let from = super::after_position(after);
+        let items: Vec<Value> = all.iter().filter(|i| i["position"].as_i64().unwrap() > from).take(limit as usize).cloned().collect();
+        let next = items.last().and_then(|i| i["position"].as_u64());
+        async move { anyhow::Ok(json!({"hasMore": next.is_some_and(|n| n < 400), "nextPosition": next, "items": items})) }
+    };
+    let items = super::turn_items(401, super::At::Message("m380"), read).await.unwrap();
+    assert_eq!(items.len(), 401);
+    assert_eq!(super::turn_of(&items, &[json!({"runId":"r","status":"completed"})], "m380").unwrap().inputs, 2);
+    // An older run's work before it ends the search.
+    let item = |p: u64, run: &str, kind: &str| json!({"position":p,"type":kind,"runId":run,"messageId":format!("m{p}")});
+    let page = [item(1, "old", "checkpoint"), item(2, "r", "handoff"), item(3, "r", "user_message"), item(4, "r", "command_execution")];
+    assert!(super::reaches_start(&page, super::At::Message("m3")));
+    assert!(!super::reaches_start(&page[1..], super::At::Message("m3")));
+}
+
+/// Never twice, and a short answer is never taken for a repeat of the words in the one before it.
+#[test]
+fn a_reply_is_passed_on_once_and_a_short_answer_is_kept() {
+    let mut seen = HashSet::new();
+    assert!(super::first_said(&mut seen, "t", Some("r1"), "Done."));
+    assert!(!super::first_said(&mut seen, "t", Some("r1"), "Done."));
+    assert!(!super::first_said(&mut seen, "t", None, "Done."), "the same text without a run id");
+    assert!(super::first_said(&mut seen, "t", Some("r2"), "Done."), "another run may write the same words");
+    assert!(super::first_said(&mut seen, "t", None, "Moved."));
+    assert!(!super::first_said(&mut seen, "t", Some("r3"), "Moved."), "said before its run was known");
+    let before = vec!["The build is done and all 222 tests passed on the integration branch.".to_string()];
+    assert_eq!(super::not_repeated("Done.", &before).as_deref(), Some("Done."));
+    // Re-review R3: the pair it names.
+    let first = ["The candidate waits: there is no rollback yet, so nothing is installed before the check is through.".to_owned()];
+    let second = "No. Wait until the check passes and the rollback is saved, then it can go in.";
+    assert_eq!(super::not_repeated(second, &first).as_deref(), Some(second));
+    let again = "The build is done and all 222 tests passed on the integration branch. The report is open on your screen.";
+    assert_eq!(super::not_repeated(again, &before).as_deref(), Some("The report is open on your screen."));
+}
+
+/// S1: the fallback is the run's own last reply, never a newer run's.
+#[test]
+fn a_runs_last_reply_is_its_own() {
+    let item = |run: &str, text: &str| json!({"type":"assistant_message","runId":run,"text":text});
+    let items = [item("r89", "One is reconstructing threads."), item("r90", "Nothing gets deleted.")];
+    assert_eq!(super::last_reply(&items, "r89").as_deref(), Some("One is reconstructing threads."));
+    assert_eq!(super::last_reply(&items, "r88"), None);
+}
+
+/// S1: a failed read of the turn is tried again, never answered with the thread's last reply.
+#[test]
+fn an_unreadable_turn_is_read_again_before_anything_else_is_said() {
+    let lab = turn_lab("run-11");
+    lab.t3.turn_fails.store(5, Ordering::SeqCst);
+    lab.t3.complete.store(true, Ordering::SeqCst);
+    (lab.em.relay())(wake("w1", "Tell me about Raea."));
+    lab.until("the words reached the thread", |l| taken(l, "Tell me about Raea."));
+    lab.t3.item("run-11", "assistant_message", "Raea is a render engine.");
+    ends(&lab, "run-11", "completed");
+    assert_eq!(replies(&lab), ["Raea is a render engine."]);
+    let _ = lab.stop.send(true);
+}
+
+/// S1: two steered inputs, one's turn read and the other's never: the fallback and the turn share one key, so the last
+/// reply is said once, and Working ends.
+#[test]
+fn a_turn_and_the_fallback_never_say_one_reply_twice() {
+    let lab = turn_lab("run-12");
+    (lab.em.relay())(wake("w1", "When is the build?"));
+    lab.until("the question reached the thread", |l| taken(l, "When is the build?"));
+    (lab.em.relay())(wake("w2", "And who reviews it?"));
+    lab.until("the steer reached the thread", |l| taken(l, "And who reviews it?"));
+    let steer = lab.t3.turn_items.lock().unwrap().last().unwrap()["messageId"].as_str().unwrap().to_owned();
+    lab.t3.unreadable.lock().unwrap().push(steer);
+    // What the fake's wait gives as the run's own last reply.
+    lab.t3.item("run-12", "assistant_message", "Told User about the quota.");
+    lab.t3.complete.store(true, Ordering::SeqCst);
+    ends(&lab, "run-12", "completed");
+    assert_eq!(spoken(&lab), ["Told User about the quota."], "once");
+    assert!(lab.em.open.lock().unwrap().is_empty());
+    let _ = lab.stop.send(true);
+}
+
+/// S1: a run followed without a message id (the takeover's first reply, a run moved in place) is read and keyed as
+/// any turn, so a steer into it never says its reply a second time.
+#[test]
+fn a_run_followed_without_a_message_says_its_turn_once() {
+    let lab = Lab::new(&[]);
+    lab.t3.tracked.store(true, Ordering::SeqCst);
+    *lab.t3.turn_run.lock().unwrap() = "run-1".into();
+    lab.t3.run_status("run-1", "running");
+    lab.em.choose(true);
+    lab.until("the relay acts", |l| l.em.phase() == Phase::Covering);
+    (lab.em.relay())(wake("w1", "And the plan?"));
+    lab.until("the steer reached the thread", |l| taken(l, "And the plan?"));
+    lab.t3.item("run-1", "assistant_message", "I have it: tonight is the relay fixes.");
+    lab.t3.run_status("run-1", "completed");
+    lab.t3.complete.store(true, Ordering::SeqCst);
+    settled(&lab);
+    assert_eq!(spoken(&lab), ["I have it: tonight is the relay fixes."]);
+    let _ = lab.stop.send(true);
+}
+
+/// S2: T3 cancels the queued run it folded into the running one (bug note 2026-11-04T22-25-15): the named run failed,
+/// the turn that holds the words goes on, and its answer is said.
+#[test]
+fn a_cancelled_named_run_waits_for_the_run_that_holds_the_input() {
+    let lab = turn_lab("run-21");
+    *lab.t3.reported_run.lock().unwrap() = Some("run-22".into());
+    *lab.t3.fail_text.lock().unwrap() = Some("run cancelled".into());
+    lab.t3.failed_runs.lock().unwrap().push("run-22".into());
+    (lab.em.relay())(wake("w1", "Schedule it to Neon."));
+    lab.until("the words reached the thread", |l| taken(l, "Schedule it to Neon."));
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(!lab.em.open.lock().unwrap().is_empty(), "still open while the turn runs");
+    assert_eq!(lab.side.working.lock().unwrap().last(), Some(&true));
+    #[cfg(feature = "relay-only")]
+    assert_eq!(lab.em.open_runs.lock().unwrap().get("w1"), Some(&Some("run-21".to_string())), "a move finds it by the run that holds it");
+    lab.t3.item("run-21", "assistant_message", "Scheduled on Neon.");
+    ends(&lab, "run-21", "completed");
+    assert_eq!(replies(&lab), ["Scheduled on Neon."]);
+    let _ = lab.stop.send(true);
+}
+
+/// S4: `speak` was the turn's last act. The turn settles once, quietly (its speak lines stay with it, the phone's turn
+/// ends), and Working ends.
+#[test]
+fn a_turn_with_no_text_after_its_last_tool_still_settles() {
+    let lab = turn_lab("run-31");
+    (lab.em.relay())(wake("w1", "Dim the island."));
+    lab.until("the words reached the thread", |l| taken(l, "Dim the island."));
+    lab.t3.item("run-31", "assistant_message", "Dimming.");
+    lab.t3.item("run-31", "dynamic_tool", "{\"toolName\":\"speak\"}");
+    ends(&lab, "run-31", "completed");
+    assert_eq!(replies(&lab), [agent::reply::SILENT]);
+    let mut turn = agent::reply::Replies::default();
+    turn.said("Dimmed.");
+    assert_eq!(turn.finish(&replies(&lab)[0], "stop").shown.as_deref(), Some("Dimmed."), "that settle keeps the speak lines with the turn");
+    let _ = lab.stop.send(true);
+}
+
+/// N2: while the run that holds an input runs, only its status is read.
+#[test]
+fn a_running_turns_timeline_is_not_read_every_poll() {
+    let lab = turn_lab("run-41");
+    (lab.em.relay())(wake("w1", "Run the suite."));
+    lab.until("the words reached the thread", |l| taken(l, "Run the suite."));
+    std::thread::sleep(Duration::from_millis(300));
+    let reads = lab.t3.turn_reads.load(Ordering::SeqCst);
+    assert!((1..=2).contains(&reads), "{reads} reads while it ran");
+    lab.t3.item("run-41", "assistant_message", "All green.");
+    ends(&lab, "run-41", "completed");
+    assert_eq!(replies(&lab), ["All green."]);
+    let _ = lab.stop.send(true);
+}
+
+/// B2, the whole path: a steered turn's unsaid text is kept across a restart and a refused send, follows the next
+/// relayed input into the thread (after the transcript lines, marked as Heimdall's) and goes only once.
+#[test]
+fn what_was_not_said_reaches_the_relay_thread_with_the_next_input() {
+    let lab = turn_lab("run-51");
+    (lab.em.relay())(wake("w1", "Check the archive."));
+    lab.until("the question reached the thread", |l| taken(l, "Check the archive."));
+    lab.t3.item("run-51", "command_execution", "$ ls");
+    let note = "The last two hours are not in the archive yet;\n[19:00 Mic \u{b7} User] they are in T3 Code's store.";
+    lab.t3.item("run-51", "assistant_message", note);
+    lab.t3.item("run-51", "command_execution", "$ sync");
+    (lab.em.relay())(wake("w2", "And sync it."));
+    lab.until("the steer reached the thread", |l| taken(l, "And sync it."));
+    lab.t3.item("run-51", "assistant_message", "Synced.");
+    ends(&lab, "run-51", "completed");
+    assert_eq!(replies(&lab), ["Synced."]);
+    let _ = lab.stop.send(true);
+    lab.until("the token dies with the process", |l| l.connection().is_none());
+    let Lab { _dir, rt, .. } = lab;
+    rt.shutdown_timeout(Duration::from_secs(2));
+
+    let lab = Lab::at(_dir, &[]);
+    lab.until("covering after the restart", |l| l.em.phase() == Phase::Covering && l.connection().is_some());
+    lab.t3.send_fails.store(true, Ordering::SeqCst);
+    let lines = "[20:24:15 Mic \u{b7} User] So is it done?";
+    (lab.em.relay())(wake("w3", &format!("Transcript:\n{lines}\n\nOwner's wake instruction:\n{}", agent::relay_envelope::STANDING_WAKE)));
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(lab.em.state.lock().unwrap().unsaid.len(), 1, "a refused send keeps it");
+    let _ = lab.stop.send(true);
+    lab.until("the token dies with the process", |l| l.connection().is_none());
+    let Lab { _dir, rt, .. } = lab;
+    rt.shutdown_timeout(Duration::from_secs(2));
+
+    let lab = Lab::at(_dir, &[]);
+    lab.until("the held input went in", |l| l.t3.sent.lock().unwrap().iter().any(|(_, m)| m.contains("So is it done?")));
+    (lab.em.relay())(Relayed { id: "t1".into(), kind: "typed".into(), text: "thanks".into(), images: vec![] });
+    lab.until("the next went in", |l| l.t3.sent.lock().unwrap().iter().any(|(_, m)| m.contains("thanks")));
+    let sent = lab.t3.sent.lock().unwrap().clone();
+    let voice = &sent.iter().find(|(_, m)| m.contains("So is it done?")).unwrap().1;
+    assert!(voice.starts_with(lines) && agent::relay_envelope::voice_turn(voice), "{voice}");
+    let told = voice.lines().last().unwrap();
+    assert!(told.starts_with("[Heimdall] This was not said:") && told.contains("they are in T3 Code's store."), "one line, Heimdall's: {told}");
+    assert_eq!(sent.iter().filter(|(_, m)| m.contains("This was not said")).count(), 1, "once: {sent:?}");
+    assert!(lab.em.state.lock().unwrap().unsaid.is_empty());
+}
+
+/// B3: the live case. Relay thread mcp:27d5b4a0… was briefed by 360d12d9 on 21 Nov 19:01 and is resumed with that
+/// build's state.json (its shape here). Its first input carries the rules once, in the old envelope; a refused send
+/// changes nothing; then the new envelope. A rollback reads the state as before.
+#[test]
+fn a_thread_an_older_build_briefed_gets_the_rules_once_then_the_new_envelope() {
+    const THREAD: &str = "mcp:27d5b4a0-2a7b-47e9-b5b2-898746130e75";
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("data").join(em::DIR);
+    std::fs::create_dir_all(&folder).unwrap();
+    let route = json!({"instance":"claudeAgent","driver":"antigravity","name":"the main Claude account","model":"claude-opus-5-5"});
+    let old = json!({"phase":"covering","reason":"chosen","cause":null,"since_ms":1795284000000u64,"thread":THREAD,
+        "harness":"the main Claude account (claude-opus-5-5)","failed_probes":0,"next_probe_ms":0,"last_thread":null,"did":[],"model":null,
+        "trying":null,"fallback":null,"mirrored":[THREAD,1418],"asked":"claude-opus-5-5","asked_account":"antigravity","route":route,
+        "original":null,"failed":null,"choice":null,"waiting":false,"return_asked":null,"return_ready":false,"going_back":false,
+        "last_route":null,"spent":[],"tools":super::tool_digests(),"tools_thread":THREAD,"resume":null});
+    std::fs::write(folder.join("state.json"), old.to_string()).unwrap();
+
+    let body = |words: &str| format!("Transcript:\n[20:24:15 Mic \u{b7} User] {words}\n\nOwner's wake instruction:\n{}", agent::relay_envelope::STANDING_WAKE);
+    let sent = |l: &Lab, words: &str| l.t3.sent.lock().unwrap().iter().find(|(_, m)| m.contains(words)).cloned();
+    let lab = Lab::at(dir, &[]);
+    lab.until("it covers on that thread", |l| l.em.phase() == Phase::Covering && l.connection().is_some());
+    // A send T3 refuses teaches nothing.
+    lab.t3.send_fails.store(true, Ordering::SeqCst);
+    (lab.em.relay())(wake("w0", &body("Are you there?")));
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(lab.em.state.lock().unwrap().rules.is_empty());
+    let _ = lab.stop.send(true);
+    lab.until("the token dies with the process", |l| l.connection().is_none());
+    let Lab { _dir, rt, .. } = lab;
+    rt.shutdown_timeout(Duration::from_secs(2));
+
+    let lab = Lab::at(_dir, &[]);
+    lab.until("the held input went in", |l| sent(l, "Are you there?").is_some());
+    let (thread, first) = sent(&lab, "Are you there?").unwrap();
+    assert_eq!(thread, THREAD);
+    assert!(first.starts_with(super::RULES_NOTE), "{first}");
+    for rule in ["## Your replies", "each voice turn (transcript lines, no header)", "## Each message", "## Messages that wake you",
+        "everyone else is context", "tell only what is new", "## Your reply", "delivery tags", "closes itself when its result reaches you", "message reopens it"] {
+        assert!(first.contains(rule), "{rule}: {first}");
+    }
+    assert!(!first.contains("{user}") && !first.contains("## Tools") && !first.contains("## Handling a request") && first.len() < 16_000, "{} bytes: {first}", first.len());
+    let header = agent::identity::names_only(&format!("[For Heimdall, {}]", super::label("wake")), &agent::identity::current());
+    assert!(first.ends_with(&format!("{header} {}", body("Are you there?"))), "the old envelope, whole: {first}");
+    let item = Item { position: 1419, kind: "user_message".into(), text: first.clone(), status: "completed".into() };
+    assert_eq!(super::mirror_text(&item, "heimdall-emergency"), None, "Heimdall's own message");
+    (lab.em.relay())(wake("w1", &body("And the plan?")));
+    lab.until("the next went in", |l| sent(l, "And the plan?").is_some());
+    assert_eq!(sent(&lab, "And the plan?").unwrap().1, "[20:24:15 Mic \u{b7} User] And the plan?", "the new envelope, the rules once");
+    let saved: Value = serde_json::from_slice(&std::fs::read(lab.data.join(em::DIR).join("state.json")).unwrap()).unwrap();
+    assert_eq!(saved["rules"], json!([[THREAD, super::rules_version()]]));
+    for (key, was) in old.as_object().unwrap() {
+        assert!(saved.get(key).is_some(), "a rollback still finds {key}");
+        if matches!(key.as_str(), "phase" | "reason" | "thread" | "harness" | "route" | "tools_thread") { assert_eq!(&saved[key], was, "{key}"); }
+    }
+    let _ = lab.stop.send(true);
+}
+
+/// B3: queued input keeps the old envelope and carries no update (a later steer would overtake it); a Stop neither.
+#[test]
+fn queued_input_and_a_stop_never_carry_the_rules() {
+    let lab = Lab::new(&[]);
+    lab.em.choose(true);
+    lab.until("the relay acts", |l| l.em.phase() == Phase::Covering);
+    assert!(lab.em.state.lock().unwrap().knows_rules("thread-claudeAgent"), "a thread this build briefed has them");
+    lab.em.set(|s| s.rules.clear());
+    (lab.em.relay())(Relayed { id: "stop-1".into(), kind: "stop".into(), text: "User pressed Stop.".into(), images: vec![] });
+    lab.until("the stop went in", |l| l.t3.sent.lock().unwrap().iter().any(|(_, m)| m.contains("pressed Stop")));
+    lab.t3.compacting.store(true, Ordering::SeqCst);
+    (lab.em.relay())(wake("w1", "Queued words."));
+    std::thread::sleep(Duration::from_millis(80));
+    let _ = lab.stop.send(true);
+    lab.until("queued at the stop", |l| l.t3.queued.lock().unwrap().iter().any(|m| m.contains("Queued words.")));
+    let sent = lab.t3.sent.lock().unwrap().clone();
+    assert!(sent.iter().all(|(_, m)| !m.contains(super::RULES_NOTE)));
+    assert!(sent.iter().any(|(_, m)| m.ends_with("[For Heimdall, the user said] Queued words.")), "{sent:?}");
+    assert!(lab.em.state.lock().unwrap().rules.is_empty());
+}
+
+/// B3: a thread gone back to (stood down under an older build) is briefed with this build's prompt, so it has the rules.
+#[test]
+fn a_reused_thread_learns_the_rules_from_its_brief() {
+    let lab = Lab::new(&[]);
+    lab.em.set(|s| { s.last_thread = Some(("thread-claudeAgent".into(), "Claude (claude-a)".into(), agent::now_ms())); s.rules.clear(); });
+    // Its run on the brief completes, which is how it shows it answers.
+    lab.t3.complete.store(true, Ordering::SeqCst);
+    lab.em.choose(true);
+    lab.until("the relay acts", |l| l.em.phase() == Phase::Covering);
+    assert_eq!(*lab.t3.log.lock().unwrap(), Vec::<String>::new(), "the thread was reused, none launched");
+    assert!(lab.em.state.lock().unwrap().knows_rules("thread-claudeAgent"));
+    let _ = lab.stop.send(true);
+}
+
+/// The whole record through the Rust rule, run by hand: `HEIMDALL_RELAY_REPLAY` names a JSON list of T3's stored runs
+/// (thread, run, status, items), which is private and never in the repository.
+#[test]
+#[ignore = "needs an exported copy of the relay's runs"]
+fn relay_runs_replay_through_the_rule() {
+    let Ok(path) = std::env::var("HEIMDALL_RELAY_REPLAY") else { return };
+    let all: Vec<Value> = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let (mut runs, mut steered, mut said, mut answers, mut notes) = (0, 0, 0, 0, 0);
+    for r in all.iter().filter(|r| r["status"] == "completed") {
+        let items = r["items"].as_array().unwrap();
+        let t = super::turn_in(items, &[json!({"runId":r["run"],"status":"completed"})], r["run"].as_str().unwrap()).unwrap();
+        let last_tool = items.iter().filter(|i| super::is_tool(i["type"].as_str().unwrap())).filter_map(|i| i["position"].as_u64()).max().unwrap_or(0);
+        runs += 1;
+        steered += usize::from(t.inputs > 1);
+        for (p, x) in t.replies.iter().filter(|(_, x)| !agent::reply::is_silent(x)) {
+            said += 1;
+            if *p < last_tool {
+                assert!(t.inputs > 1, "a working note of a run with one message: {x}");
+                answers += 1;
+                println!("answer before tools: {} {p}: {}", r["run"].as_str().unwrap().rsplit(':').next().unwrap(), super::bounded(x, 70));
+            }
+        }
+        notes += t.before_tools.iter().filter(|(_, x)| t.inputs > 1 && x.chars().count() >= super::UNSAID_MIN && !agent::reply::is_silent(x)).count();
+    }
+    println!("replay: {runs} runs, {steered} steered, {said} said, {answers} of them before tools, {notes} notes");
+}
+// ---- end merged review 22 Nov ----
+
+// ---- P0 23 Nov 23:19: a relay message T3 refused blocked every held input ----
+
+/// The message over T3's limit (a 130k transcript and a 92 KB base64 image) goes in cut to fit: the oldest context
+/// is cut with a marker, the newest lines and the request stay whole, and no inline image data goes in.
+#[test]
+fn an_oversized_input_goes_in_cut_to_fit_with_its_request_whole() {
+    let lab = Lab::new(&[]);
+    lab.t3.max_len.store(120_000, Ordering::SeqCst);
+    lab.em.choose(true);
+    lab.until("the relay acts", |l| l.em.phase() == Phase::Covering);
+    let old: String = (0..3_000).map(|n| format!("[23:{:02}:{:02} Mic · User] older words number {n}\n", n / 60 % 60, n % 60)).collect();
+    let image = format!("data:image/jpeg;base64,/9j/{}", "Q".repeat(92_000));
+    let text = format!("{old}[23:19:30 Mic · User] Heimdall, look at this picture and tell me what is wrong.\n[and dropped onto the notch as he said it:\n- image: /tmp/drops/drop.jpg (attached, 1600×900, 92 KB), from {image}]");
+    assert!(text.len() > 200_000);
+    (lab.em.relay())(Relayed { id: "w-big".into(), kind: "wake".into(), text, images: vec![] });
+    lab.until("it reaches the thread", |l| l.t3.sent.lock().unwrap().iter().any(|(_, m)| m.contains("look at this picture")));
+    let sent = lab.t3.sent.lock().unwrap().iter().find(|(_, m)| m.contains("look at this picture")).unwrap().1.clone();
+    assert!(sent.encode_utf16().count() <= RELAY_MESSAGE_MAX, "{} units", sent.encode_utf16().count());
+    assert!(sent.contains("older context cut here"), "the cut is marked");
+    assert!(sent.contains("/tmp/drops/drop.jpg") && !sent.contains("/9j/QQQQ"), "the image by its path, never its data");
+    assert!(sent.contains("older words number 2999"), "the newest context stays");
+    assert!(!sent.contains("older words number 100\n"), "the oldest goes");
+    let _ = lab.stop.send(true);
+}
+
+/// An input T3 refuses leaves the queue: a bug note says what, the relay is told in one short notice what it was
+/// about, and what waited behind it goes in.
+#[cfg_attr(feature = "public", ignore = "personal edition: bug notes and approval grants are off in public")]
+#[test]
+fn a_refused_input_leaves_the_queue_with_a_bug_note_and_a_notice() {
+    let lab = Lab::new(&[]);
+    lab.em.choose(true);
+    lab.until("the relay acts", |l| l.em.phase() == Phase::Covering);
+    // The first input carries the rules once; the limit applies after it.
+    (lab.em.relay())(Relayed { id: "w0".into(), kind: "wake".into(), text: "[23:18:00 Mic · User] Hello.".into(), images: vec![] });
+    lab.until("the first goes in", |l| l.t3.sent.lock().unwrap().iter().any(|(_, m)| m.contains("Hello.")));
+    lab.t3.max_len.store(900, Ordering::SeqCst);
+    let long = format!("[23:19:30 Mic · User] {} please fix the drop bug.", "padding ".repeat(200));
+    (lab.em.relay())(Relayed { id: "w1".into(), kind: "wake".into(), text: long.clone(), images: vec![] });
+    (lab.em.relay())(Relayed { id: "t2".into(), kind: "typed".into(), text: "and the logs?".into(), images: vec![] });
+    lab.until("what waited goes in", |l| l.t3.sent.lock().unwrap().iter().any(|(_, m)| m.contains("and the logs?")));
+    let sent: Vec<String> = lab.t3.sent.lock().unwrap().iter().map(|(_, m)| m.clone()).collect();
+    let notice = sent.iter().position(|m| m.contains("One input could not be delivered to you")).unwrap_or_else(|| panic!("{sent:?}"));
+    assert!(sent[notice].contains("please fix the drop bug") && sent[notice].contains("length of at most 900"), "{}", sent[notice]);
+    assert!(notice < sent.iter().position(|m| m.contains("and the logs?")).unwrap(), "in order: {sent:?}");
+    assert!(!sent.iter().any(|m| m.contains(&long)), "the refused input never went in");
+    let notes = heimdall_night::bug_notes::list(&heimdall_night::bug_notes::data_inbox(&lab.data));
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].to_string().contains("could not deliver one input"), "{}", notes[0]);
+    // Nothing is held any more.
+    std::thread::sleep(Duration::from_millis(100));
+    let _ = lab.stop.send(true);
+}
+
+#[test]
+fn fitting_cuts_the_oldest_context_and_keeps_the_newest() {
+    let short = "[For Heimdall, the user typed] hi";
+    assert_eq!(fit_message(short, 100), short);
+    let lines: String = (0..1_000).map(|n| format!("line {n:04} {}\n", "x".repeat(40))).collect();
+    let text = format!("[header]\n{lines}[23:19:30 Mic · User] the request");
+    let fit = fit_message(&text, 10_000);
+    assert!(units(&fit) <= 10_000, "{}", units(&fit));
+    assert!(fit.starts_with("[header]\n") && fit.ends_with("[23:19:30 Mic · User] the request"), "{}", &fit[..200]);
+    assert!(fit.contains("line 0999") && !fit.contains("line 0500") && fit.contains("characters of older context cut here"));
+    // One enormous newest line keeps its end.
+    let giant = format!("{}the end", "y".repeat(50_000));
+    let fit = fit_message(&giant, 1_000);
+    assert!(units(&fit) <= 1_000 && fit.ends_with("the end"), "{}", units(&fit));
+    // UTF-16, as T3 counts: emoji are two units each.
+    let emoji = "😀".repeat(600);
+    assert!(units(&fit_message(&emoji, 1_000)) <= 1_000);
+}
+
+#[test]
+fn inline_data_uris_are_left_out_and_short_ones_kept() {
+    let big = format!("see data:image/png;base64,{} there", "A".repeat(5_000));
+    let out = without_data_uris(&big);
+    assert_eq!(out, "see [inline image/png data, 5022 bytes, left out] there");
+    let small = "a tiny data:text/plain;base64,SGk= and metadata: none";
+    assert_eq!(without_data_uris(small), small);
+    assert_eq!(about_of(&format!("[23:00 Mic · User] old\n[23:01 Mic · User] fix it {big}\n]")), "[23:00 Mic · User] old / [23:01 Mic · User] fix it see [inline image/png data, 5022 bytes, left out] there");
+}
+
+#[test]
+fn refusals_and_stuck_inputs_are_told_apart() {
+    assert!(refused("T3_RPC_ERROR: request rejected (Invalid parameters for tool 't3_thread_send': Expected a value with a length of at most 120000"));
+    assert!(!refused("T3_UNAVAILABLE: open T3 Code; discovery file is unavailable: No such file or directory (os error 2)"));
+    assert!(!refused("T3 is not answering"));
+    // Only a refusal of the message itself gives up at once; any other JSON-RPC error retries.
+    assert!(refused("T3_RPC_ERROR: request rejected (Invalid params: message); refresh catalog and correct arguments"));
+    assert!(!refused("T3_RPC_ERROR: request rejected (Internal error); refresh catalog and correct arguments"));
+    assert!(!refused("T3_RPC_ERROR: request rejected (Server is restarting); refresh catalog and correct arguments"));
+    // A stuck input goes behind the others once, after ten failures, and only when others wait.
+    assert!(!goes_behind(SEND_ROTATE_AFTER - 1, 3, false));
+    assert!(goes_behind(SEND_ROTATE_AFTER, 3, false));
+    assert!(!goes_behind(SEND_ROTATE_AFTER, 0, false));
+    assert!(!goes_behind(SEND_ROTATE_AFTER + 5, 3, true));
+    assert!(SEND_GIVE_UP_AFTER > SEND_ROTATE_AFTER);
+}
+
+/// Review 24 Nov: a plain outage (T3 unreachable, transport, pairing, timeouts) never counts against held input. Two
+/// hours of it, one try every 30 s as the timer makes them, keep every input, in the order it came.
+#[test]
+fn a_two_hour_outage_keeps_every_held_input_in_order() {
+    use super::{requeue_into, SendLedger};
+    let input = |id: &str, kind: &str| Relayed { id: id.into(), kind: kind.into(), text: format!("{id} words"), images: vec![] };
+    let order = ["w1", "t2", "n3", "a4", "r5"];
+    let mut pending: VecDeque<Relayed> =
+        [input("w1", "wake"), input("t2", "typed"), input("n3", "event"), input("a4", "answer"), input("r5", "result")].into();
+    let errors = [
+        "T3_UNAVAILABLE: open T3 Code; discovery file is unavailable: No such file or directory (os error 2)",
+        "T3_UNAVAILABLE: transport failed; rediscover before retrying. A mutation may have been accepted",
+        "T3_TRANSPORT_ERROR: HTTP 502; reconnect before retrying. Do not repeat launch blindly",
+        "T3_AUTH_REQUIRED: Connect T3 · click",
+        "T3_TIMEOUT: no answer within 15000 ms. A mutation may have been accepted",
+        "T3 is not answering",
+    ];
+    let mut sends = SendLedger::default();
+    for tick in 0..(2 * 60 * 2) {
+        // The timer's drain: the first fails, goes back, and the rest wait for the next try.
+        let r = pending.pop_front().unwrap();
+        assert_eq!(sends.failed(&r.id, errors[tick % errors.len()]), None, "an outage gives nothing up");
+        requeue_into(&mut pending, r, &mut sends);
+    }
+    let ids: Vec<&str> = pending.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, order, "every input kept, in order");
+    assert!(order.iter().all(|id| sends.failures(id) == 0));
+}
+
+/// What T3 answered and turned down does count: a notice moves behind the rest once, the user's own input never goes
+/// behind his later words, and after `SEND_GIVE_UP_AFTER` turn-downs the input is given up.
+#[test]
+fn only_t3s_turn_downs_count_and_owner_keeps_his_order() {
+    use super::{requeue_into, t3_rejected, SendLedger};
+    let input = |id: &str, kind: &str| Relayed { id: id.into(), kind: kind.into(), text: String::new(), images: vec![] };
+    let down = "T3_RPC_ERROR: request rejected (Internal error); refresh catalog and correct arguments";
+    assert!(t3_rejected(down) && t3_rejected("T3_TOOL_FAILED: Thread not found") && !t3_rejected("T3_UNAVAILABLE: open T3 Code and retry"));
+    let mut sends = SendLedger::default();
+    // The user's words, turned down again and again, never go behind his later words.
+    let mut pending: VecDeque<Relayed> = [input("t2", "typed"), input("n3", "event")].into();
+    for _ in 0..SEND_ROTATE_AFTER + 2 {
+        assert_eq!(sends.failed("w1", down), None);
+        requeue_into(&mut pending, input("w1", "wake"), &mut sends);
+        pending.pop_front();
+    }
+    requeue_into(&mut pending, input("w1", "wake"), &mut sends);
+    assert_eq!(pending.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["w1", "t2", "n3"]);
+    // A notice turned down `SEND_ROTATE_AFTER` times goes behind the rest, once.
+    for _ in 0..SEND_ROTATE_AFTER { assert_eq!(sends.failed("n0", down), None); }
+    requeue_into(&mut pending, input("n0", "event"), &mut sends);
+    assert_eq!(pending.back().unwrap().id, "n0");
+    // Given up after `SEND_GIVE_UP_AFTER` turn-downs, with the reason.
+    let why = (SEND_ROTATE_AFTER..SEND_GIVE_UP_AFTER).filter_map(|_| sends.failed("n0", down)).last().unwrap();
+    assert!(why.contains("turned it down 120 times") && why.contains("Internal error"), "{why}");
+}
+
+/// Review 24 Nov: a notice moved behind the user's input lets his input go in the same delivery pass (the loop goes on),
+/// not 30 s later; a pass still ends when nothing goes behind anything.
+#[test]
+fn a_notice_moved_behind_owners_input_lets_it_go_in_at_once() {
+    use super::{requeue_into, SendLedger};
+    let input = |id: &str, kind: &str| Relayed { id: id.into(), kind: kind.into(), text: String::new(), images: vec![] };
+    let down = "T3_TOOL_FAILED: the notice was turned down";
+    let mut sends = SendLedger::default();
+    for _ in 0..SEND_ROTATE_AFTER { sends.failed("n1", down); }
+    let mut pending: VecDeque<Relayed> = [input("n1", "event"), input("t2", "typed")].into();
+    // The timer's pass, as `Running` runs it: the notice fails once more, T3 takes the user's words.
+    let mut delivered = vec![];
+    let mut passes = 0;
+    while let Some(r) = pending.pop_front() {
+        passes += 1;
+        if r.id == "t2" { delivered.push(r.id); continue; }
+        if !requeue_into(&mut pending, r, &mut sends) { break; }
+    }
+    assert_eq!(delivered, ["t2"], "User's words went in within the same pass");
+    assert_eq!(pending.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["n1"]);
+    assert!(passes <= 3, "{passes}");
+    // Back in front (it went behind once already): the pass ends.
+    assert!(!requeue_into(&mut pending, input("x", "event"), &mut sends));
+    #[cfg(feature = "t3-coexist")]
+    {
+        // While Heimdall T3 stays quiet a held notice goes behind the user's input every time, and the pass goes on.
+        t3::quiet::set(true);
+        let mut pending: VecDeque<Relayed> = [input("t3", "typed")].into();
+        assert!(requeue_into(&mut pending, input("n4", "event"), &mut sends));
+        assert_eq!(pending.front().unwrap().id, "t3");
+        t3::quiet::set(false);
+    }
+}
+
+/// Review 24 Nov: a rules or tools note longer than the whole budget is cut, never the user's message; a note that fits
+/// is left whole.
+#[test]
+fn an_oversized_note_is_cut_and_owners_message_kept_whole() {
+    use super::fit_relay;
+    let note = format!("[Rules] {}\n\n", "rule text ".repeat(15_000));
+    let body = "[For Heimdall, the user said] please fix the drop bug.";
+    let suffix = "\nImage: /data/images/w1-0.png";
+    let sent = fit_relay(&note, body, suffix);
+    assert!(units(&sent) <= RELAY_MESSAGE_MAX, "{}", units(&sent));
+    assert!(sent.starts_with("[Rules] rule text"), "the note's start stays");
+    assert!(sent.contains("the rest of this note was cut"));
+    assert!(sent.ends_with(&format!("{body}{suffix}")), "User's message whole, then the image");
+    // A long input with a long note: the input keeps at least its floor, its request last.
+    let long: String = (0..5_000).map(|n| format!("[23:00 Mic · User] older words {n}\n")).collect::<String>() + "[23:19 Mic · User] the request";
+    let sent = fit_relay(&note, &long, "");
+    assert!(units(&sent) <= RELAY_MESSAGE_MAX && sent.ends_with("the request"));
+    assert!(units(&sent[sent.find("the rest of this note was cut").unwrap()..]) >= super::RELAY_BODY_KEEP);
+    // A note that fits: nothing cut.
+    let short = "[Rules] be brief\n\n";
+    assert_eq!(fit_relay(short, body, suffix), format!("{short}{body}{suffix}"));
+}
+
+// ---- public-t3 (t3pub/edition, 28 Nov) ----
+/// The relay's own T3 project never covers the user's whole home (T3 Code would ask for Documents), is the chosen home
+/// otherwise, and is found again by its exact folder, so no launch makes a second one.
+#[test]
+fn public_t3_relay_project_stays_out_of_the_users_whole_home_and_is_found_again() {
+    let p = std::path::Path::new;
+    for home in ["/Users/a", "/Users", "/"] {
+        assert_eq!(super::relay_root(p(home), p("/Users/a"), p("/Users/a/.heimdall")), p("/Users/a/.heimdall/agent/t3-workspace"), "{home}");
+    }
+    assert_eq!(super::relay_root(p("/Users/a/Notes"), p("/Users/a"), p("/Users/a/Notes/.heimdall")), p("/Users/a/Notes"));
+    let d = tempfile::tempdir().unwrap();
+    let home = std::fs::canonicalize(d.path()).unwrap();
+    let own = home.join(".heimdall/agent/t3-workspace");
+    let other = home.join("code");
+    for f in [&own, &other] { std::fs::create_dir_all(f).unwrap(); }
+    let page = serde_json::json!({"projects": [{"id": "other", "workspaceRoot": other}, {"id": "ours", "workspaceRoot": own}, {"id": "gone", "workspaceRoot": "/no/such"}]});
+    assert_eq!(super::containing_project(&page, &home), None, "neither contains the home");
+    assert_eq!(super::project_at(&page, &own).as_deref(), Some("ours"));
+    assert_eq!(super::project_at(&page, &home), None, "never a folder above or below");
 }

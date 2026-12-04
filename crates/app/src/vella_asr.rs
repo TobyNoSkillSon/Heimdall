@@ -34,7 +34,8 @@ pub const PERSONAL_ID: &str = "dev.heimdall.app";
 pub const PUBLIC_ID: &str = "com.tobynoskillson.heimdall";
 /// This build's app ID, announced so Vella can match the socket's owner to its edition.
 pub fn bundle_id(public: bool) -> &'static str {
-    if public { PUBLIC_ID } else { PERSONAL_ID }
+    // ---- t3native ---- Heimdall T3 announces its own ID.
+    if cfg!(feature = "t3-identity") { heimdall_home::T3_ID } else if public { PUBLIC_ID } else { PERSONAL_ID }
 }
 /// Where the socket lives: a fixed folder per edition, never the (movable) data folder and never shared between
 /// editions (docs/vella.md). Personal: `~/Library/Application Support/Heimdall`, the profile's original place, which
@@ -43,6 +44,8 @@ pub fn bundle_id(public: bool) -> &'static str {
 /// keeps the socket in that folder, so it never takes an installed app's socket.
 pub fn socket_dir(data: &Path, default_data: Option<&Path>, user_home: Option<&Path>, public: bool) -> PathBuf {
     match (default_data, user_home) {
+        // ---- t3native ---- Heimdall T3: its own pointer folder, never the personal app's socket.
+        (Some(default), Some(home)) if data == default && cfg!(feature = "t3-identity") => home.join("Library/Application Support").join(heimdall_home::T3_ID),
         (Some(default), Some(home)) if data == default => {
             home.join("Library/Application Support").join(if public { PUBLIC_ID } else { "Heimdall" })
         }
@@ -556,6 +559,7 @@ mod tests {
     use std::sync::mpsc;
 
     #[test]
+    #[cfg(not(feature = "t3-identity"))]
     fn each_edition_has_its_own_fixed_socket_folder_and_a_lab_folder_keeps_its_own() {
         let home = Path::new("/Users/someone");
         let moved = Path::new("/Volumes/Elsewhere/.heimdall");
@@ -575,6 +579,17 @@ mod tests {
             assert_eq!(socket_dir(Path::new("/tmp/lab"), None, Some(home), public), PathBuf::from("/tmp/lab"));
         }
         assert_eq!((bundle_id(false), bundle_id(true)), (PERSONAL_ID, PUBLIC_ID));
+    }
+
+    // ---- t3native ----
+    #[test]
+    #[cfg(feature = "t3-identity")]
+    fn heimdall_t3_never_takes_the_personal_apps_vella_socket() {
+        let home = Path::new("/Users/someone");
+        let moved = Path::new("/Volumes/Elsewhere/.heimdall");
+        assert_eq!(socket_dir(moved, Some(moved), Some(home), false), home.join("Library/Application Support/dev.heimdall.t3app"));
+        assert_eq!(socket_dir(Path::new("/tmp/lab"), Some(moved), Some(home), false), PathBuf::from("/tmp/lab"));
+        assert_eq!(bundle_id(false), "dev.heimdall.t3app");
     }
 
     fn request(path: &Path, header: &str, audio: &[f32]) -> serde_json::Value {

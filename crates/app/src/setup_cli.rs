@@ -224,6 +224,7 @@ pub fn actions_for(c: &Command, ctx: &Context) -> Vec<ui::UiAction> {
         Command::T3 { connect: false } => vec![],
         Command::Harnesses { set } => vec![A::SetHarnessAutonomy(*set)],
         Command::Vella => vec![A::InstallVella],
+        Command::Arsenal if T3_ONLY => vec![], // public-t3: nothing would use it (no step in the window either)
         Command::Arsenal => if ctx.arsenal_found { vec![A::SetArsenal(true)] } else { vec![A::InstallArsenal] },
         Command::OpenPermissions => vec![A::SetupAllowed, A::RequestSystemAudio],
         Command::Wizard => vec![],
@@ -277,6 +278,34 @@ pub enum Mode {
     Wizard,
 }
 
+// ---- public-t3 (t3pub/edition, 28 Nov) ----
+/// The relay-only public edition's command: the agent runs in T3 Code, so there is no provider to choose. `t3` is its
+/// only `--provider` (`claude-code`, alpha.2's word for the T3 relay, means the same); nothing is asked.
+pub const T3_ONLY: bool = crate::edition::PUBLIC && crate::edition::RELAY_ONLY;
+/// `--provider`'s value as the command uses it: checked against the edition's list, `claude-code` read as `t3` there.
+pub fn provider_value(p: String, t3_only: bool) -> Result<String> {
+    if t3_only {
+        if matches!(p.as_str(), "t3" | "claude-code") { return Ok("t3".into()) }
+        bail!("--provider is t3: Heimdall's agent runs in T3 Code, with an agent account signed in there")
+    }
+    if !PROVIDERS.contains(&p.as_str()) { bail!("--provider is one of {}", PROVIDERS.join(", ")) }
+    Ok(p)
+}
+/// `setup --help` as this edition answers it (`HELP`, less the providers the relay-only public edition has not).
+pub fn help(t3_only: bool) -> String {
+    if !t3_only { return HELP.into() }
+    let mut h = HELP.to_owned();
+    for (old, new) in HELP_T3_ONLY { h = h.replacen(old, new, 1); }
+    h
+}
+const HELP_T3_ONLY: [(&str, &str); 5] = [
+    ("  --vella add|skip  --arsenal add|skip", "  --vella add|skip"),
+    ("--provider claude-code|codex|opencode-go|local|custom  --custom-url URL  --custom-kind openai|anthropic\n  --custom-key-env VAR (the variable's NAME; never a key)  --decider-precision", "--provider t3 (the agent runs in T3 Code)  --decider-precision"),
+    ("ask the user one question only if --defaults can't pick the provider (exit 2 says so). Run --plan", "Heimdall's agent runs in T3 Code, with an agent account the user signs in to there (Claude Code, Codex, Grok or\nAntigravity); without one, Heimdall listens and nobody answers. Run --plan"),
+    ("Privacy &\nSecurity; a browser sign-in). Then", "Privacy &\nSecurity; a sign-in in T3 Code). Then"),
+    ("(exit 0 all green, 2 needs the user, 4 agent failed)", "(exit 0 all green, 2 needs the user, 4 agent failed; the agent row is optional without an account)"),
+];
+// ---- end public-t3 ----
 pub const PROVIDERS: [&str; 5] = ["claude-code", "codex", "opencode-go", "local", "custom"];
 pub const MARKS: [&str; 12] = ["helmet", "sparkle", "leaf", "moon.stars", "bird", "cat", "hare", "flame", "bolt", "crown", "eye", "atom"];
 
@@ -294,9 +323,7 @@ pub fn parse(args: &[String]) -> Result<Args> {
             "--json" => a.json = true,
             "--defaults" => a.defaults = true,
             "--provider" => {
-                let p = value(&mut it, flag)?;
-                if !PROVIDERS.contains(&p.as_str()) { bail!("--provider is one of {}", PROVIDERS.join(", ")) }
-                a.provider = Some(p);
+                a.provider = Some(provider_value(value(&mut it, flag)?, T3_ONLY)?);
             }
             "--custom-url" => a.custom_url = Some(value(&mut it, flag)?),
             "--custom-kind" => {
@@ -346,7 +373,8 @@ pub const QUESTION: &str = "Which should run Heimdall's agent: your Claude Code,
 pub fn commands(a: &Args, provider: Option<&str>) -> Vec<Command> {
     let mut c = vec![];
     if let Some(n) = &a.user_name { c.push(Command::UserName { name: n.clone() }) }
-    if let Some(p) = provider.filter(|p| *p != "custom") { c.push(Command::Provider { provider: p.into() }) }
+    // `t3` (public-t3) is no provider: it is the T3 connection below.
+    if let Some(p) = provider.filter(|p| *p != "custom" && *p != "t3") { c.push(Command::Provider { provider: p.into() }) }
     let precision = a.precision.clone().or_else(|| a.defaults.then(|| "4bit".to_string()));
     if let Some(p) = precision { c.push(Command::DeciderPrecision { precision: p }) }
     // A mark brings its persona (name and voice); the name and voice given come after it and win.
@@ -354,7 +382,7 @@ pub fn commands(a: &Args, provider: Option<&str>) -> Vec<Command> {
     if let Some(v) = &a.voice { c.push(Command::Voice { name: v.clone() }) }
     if let Some(n) = &a.name { c.push(Command::Name { name: n.clone() }) }
     if a.open_permissions { c.push(Command::OpenPermissions) }
-    let t3 = a.t3.or_else(|| (provider == Some("claude-code")).then_some(true));
+    let t3 = a.t3.or_else(|| matches!(provider, Some("claude-code" | "t3")).then_some(true));
     if let Some(connect) = t3 { c.push(Command::T3 { connect }) }
     if let Some(set) = a.harnesses { c.push(Command::Harnesses { set }) }
     if a.vella { c.push(Command::Vella) }
@@ -378,6 +406,8 @@ pub fn plan(a: &Args, provider: Option<&str>) -> Vec<(String, String)> {
         }
     }
     match provider {
+        // ---- public-t3 ----
+        Some("t3") => lines.push(("agent".into(), "T3 Code (installed if missing, connected); needs an agent account signed in there (Claude Code, Codex, Grok or Antigravity)".into())),
         Some("claude-code") => lines.push(("agent".into(), "Claude Code through T3 Code (installed if missing, connected); needs Claude Code signed in".into())),
         Some("codex") => lines.push(("agent".into(), "Codex: the user approves the ChatGPT sign-in in the browser".into())),
         Some("opencode-go") => lines.push(("agent".into(), "OpenCode Go: the user approves the device sign-in in the browser".into())),
@@ -438,8 +468,10 @@ pub fn run(args: &[String], data: &Path, env: impl Fn(&str) -> Option<String>) -
         Ok(a) => a,
         Err(e) => { eprintln!("{e:#}"); return 1; }
     };
-    if a.mode == Mode::Help { println!("{HELP}"); return 0; }
-    let provider = a.provider.as_deref().or_else(|| if a.defaults { default_provider(&env) } else { None });
+    if a.mode == Mode::Help { println!("{}", help(T3_ONLY)); return 0; }
+    // ---- public-t3 ---- nothing to choose there: --defaults and --plan say T3 Code.
+    let default = || if T3_ONLY { Some("t3") } else { default_provider(&env) };
+    let provider = a.provider.as_deref().or_else(|| if a.defaults || (T3_ONLY && a.mode == Mode::Plan) { default() } else { None });
     if a.mode == Mode::Plan {
         for (step, detail) in plan(&a, provider) { out(a.json, &step, if step == "agent" && provider.is_none() { "needs_user" } else { "planned" }, &detail); }
         return if provider.is_none() && (a.defaults || a.provider.is_some()) { 2 } else { 0 };

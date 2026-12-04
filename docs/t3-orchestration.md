@@ -118,7 +118,7 @@ send into, stop or archive it (`CREW_THREAD`), and its results go through the cr
 ### Tasks close themselves
 
 A task's run that completed with nothing of it open (no sub-agent or background work, no question or approval) gets
-one more line after its reply (`workers::CLOSED`): no `task_cancel` is needed and a message reopens it. Once that
+no line about it in the notice (Heimdall's prompt states the rule; a task left open says why): no `task_cancel` is needed and a message reopens it. Once that
 notice is delivered the task is archived (`archive_if_finished`: no active or newer run, no listed question, none of
 its background work still running), at once or on a later pass. A failed delivery, a failed run or an interrupted run
 leaves it open. `Workers::set_self_close(false)` turns this off (tests).
@@ -128,17 +128,22 @@ said only the first time in a Heimdall process (`Workers::once`).
 
 ### Confirmation
 
-These return `CONFIRM_REQUIRED` with an exact question (`orchestrator::named_guard`, `DESTRUCTIVE`):
+Confirmation is only for destructive or outward-facing calls (the list with reasons:
+`lab/gates-1123.md`). These return `CONFIRM_REQUIRED` with an exact question (`orchestrator::named_guard`,
+`DESTRUCTIVE`):
 
-- always: deleting a project or a scheduled task, changing environment settings;
+- always: deleting a project or a scheduled task;
 - on a thread Heimdall did not start: interrupting, stopping a workflow, restarting (`t3_thread_send` mode `restart`),
-  archiving, editing, reordering, promoting or cancelling its queue, answering its question, merging it back, handing
-  off its worktree, changing its model settings, or any other call T3 marks destructive.
+  editing, promoting or cancelling its queue, answering its question, merging it back, handing off its worktree, or
+  any other call T3 marks destructive.
 
 Only the user's click on Yes approves one call; a spoken yes does not. The agent repeats the call with `confirm` set to
-the `ask` card's `request_id`. To archive several threads, `t3_call` takes `args {action: "archive"}` and `threads`:
-Heimdall's own archive at once, the user's get one question for the whole set (`orchestrator::archive_batch`, at most
-`BATCH_MAX`).
+the `ask` card's `request_id`.
+
+Never asked (`orchestrator::FREE`, `ADDITIVE`), whoever started the thread: archiving (unarchive undoes it), a
+thread's model settings, the queue's order and T3's environment settings. The user's request, relayed by the agent, is
+enough. To archive several threads, `t3_call` takes `args {action: "archive"}` and `threads`; they archive at once
+(`orchestrator::archive_batch`, at most `BATCH_MAX`).
 
 Sends, pins, forks and launches stay free. T3's action tools (`t3_queue`, `t3_pending_request`,
 `t3_thread_transfer`) are judged per `action` under their operation names (`orchestrator::operation`): their reads
@@ -239,6 +244,10 @@ so Heimdall treats it as stale:
   `updatedAt` or pending count changes.
 - Once the run has ended, no approval counts (`threads::live_requests`): `task_status`, thread labels, the observer,
   the islands and archiving ignore it. Open questions are still reported and keep a task open.
+- No waiting approval card in the thread's last activity items is no wait, whatever T3 counts or shows (bug notes
+  2026-11-17T10-49-51 and 18-55-03: three phantom approval notices). `pendingRequestCount` is every pending runtime
+  request (dynamic tool calls, input and sign-in requests as well as approvals), and T3 marks a finished turn's run
+  "waiting" while it finalises it, before "completed"; a real approval always has its `approval_request` card.
 - Reading a thread's requests never stands between a finished run and its notice.
 - `t3_call` of `t3_pending_request` `list` adds the thread's live approval wait, which T3's list leaves out.
 
@@ -268,15 +277,19 @@ so Heimdall treats it as stale:
   `clientRequestId`, reused for the same operation only.
 - Item text can change while streaming, and `textTruncated` continues by `itemId` and `textOffset` (UTF-16 code
   units), so a final reply is collected whole by id before it is delivered.
-- Questions and approvals have no event over MCP: `pendingRequestCount` counts both, `t3_pending_request` `list`
-  lists questions only, and no tool reads an approval's details. A positive count with no question ids is reported
-  as "waits for an approval".
+- Questions and approvals have no event over MCP: `pendingRequestCount` counts both (and other runtime requests),
+  `t3_pending_request` `list` lists questions only, and an approval's details are read from its card in the thread's
+  activity. A positive count with no question ids is reported as "waits for an approval" only when such a card waits.
 - `t3_thread_wait` returns at a terminal status; idle threads and terminal runs return at once, so waits are armed
   only for a new run or a timed-out active one. T3's WebSocket feed rejects MCP-client credentials, and `GET /mcp` is
   no event feed, hence the 30 s pass.
 - `t3_thread_configure` changes model, options or provider instance. Same-instance changes apply on the next turn; a
   different instance switches provider with T3's own handoff. Heimdall's policy is one model family per thread, and
   configuring a thread it did not start needs the user's click.
+- `t3_thread_configure` does not move T3's composer: a model picked in T3's window on another provider instance is
+  held there (client localStorage) until the next message typed in it, outlasts any configure, and no T3 API reads or
+  clears it. After an in-place relay move the island says the window's picker may still show the old model (bug note
+  2026-11-28T05-33-41; the T3 side and a draft report: `lab/2026-11-28-t3-composer-pick/`).
 
 ## Checks
 

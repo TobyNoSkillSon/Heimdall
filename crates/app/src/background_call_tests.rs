@@ -659,6 +659,7 @@ fn fingerprints(c: &Call) -> [u64; 5] {
 /// The fingerprints were taken from the code before rolling sessions existed (31 Oct): a job without history or session
 /// sends the very same bytes on every format. (The day timeline's own prompt changing moves its row: re-take it then;
 /// re-taken 4 Nov for the public edition's rewritten prompt, and 14 Nov for its owner-name wording.)
+#[cfg_attr(feature = "public", ignore = "personal edition: the owner's wording and labels (public says the user)")]
 #[test]
 fn a_job_without_history_sends_the_same_bytes_as_before_rolling_sessions() {
     let dt = day_timeline_call();

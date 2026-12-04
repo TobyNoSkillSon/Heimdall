@@ -46,6 +46,11 @@ pub(crate) struct Hooks {
     pub(crate) voice_fn: Option<Box<dyn FnMut(&[f32]) -> Option<f32> + Send>>,
     /// Whole microphone utterances' (user, Heimdall) cosines for the next verdicts (mic_voice.rs); empty: unverified.
     pub(crate) mic_voice: VecDeque<(Option<f32>, Option<f32>)>,
+    /// Room voices (night 1128): the embedding each next whole utterance's check returns with its scores (mic_voice.rs);
+    /// empty: none, as before.
+    pub(crate) mic_embedding: VecDeque<speakers::embedding::Embedding>,
+    /// Room voices (night 1128): the closest listened person's cosine for the next barge-in windows; empty: none.
+    pub(crate) room_voice: VecDeque<Option<(String, f32)>>,
     /// The microphone name each barge-in check was asked with (`request_voice_check`), in order.
     pub(crate) voice_devices: Vec<String>,
     /// The next this many checks are asked but never answered (the encoder's thread gone).
@@ -60,8 +65,30 @@ pub(crate) struct Hooks {
     pub(crate) suggest_allowed: bool,
     /// The profile's real user voice decides whether d1 may wake (`Pipeline::user_voice_known`); false: assumed known.
     pub(crate) no_user_voice: bool,
+    /// ---- night1130 voice-identity: the user's rule of 29 Nov 08:17 (only a voice identified as his, or a listened
+    /// speaker's, has authority) is on (`Pipeline::voice_identity_on`). Off in the older rigs, which hand their lines
+    /// no voice verdict and so keep the rule from before (no verdict: his microphone is his). ----
+    pub(crate) voice_identity: bool,
+    /// Pub1204: the voice rule reads the real user print (`UserVoice::identified`) instead of `voice_identity`, and an
+    /// unidentified print calls no one Unknown (`Pipeline::print_identified`).
+    pub(crate) use_print: bool,
+    /// Pub1204: the embedding each next whole utterance's check returns, scored against the real print (mic_voice.rs);
+    /// taken before `mic_voice`.
+    pub(crate) mic_heard: VecDeque<speakers::embedding::Embedding>,
     /// Setup waits for its last step's phrase (`Pipeline::waits_for_phrase`).
     pub(crate) phrase_waits: bool,
+    /// What the "write …" fast path put at the caret, with its Return (pipeline/write_command.rs); never real events.
+    pub(crate) caret_writes: Vec<(String, bool)>,
+    /// Late screenshots' captions handed to Heimdall's agent (`late_images_with_permit`), in order.
+    pub(crate) late_images: Vec<String>,
+    /// Drops (typed or alone) handed to Heimdall's agent (`send_typed_drop`, `send_drop_alone`), their text.
+    pub(crate) heimdall_drops: Vec<String>,
+    /// Persona mode's conductor for this pipeline only (`Pipeline::persona`); None: no persona mode.
+    #[cfg(not(feature = "public"))]
+    pub(crate) persona: Option<std::sync::Arc<crate::persona::Conductor>>,
+    /// Loki for this pipeline only (`Pipeline::loki`); None: no private mode.
+    #[cfg(not(feature = "public"))]
+    pub(crate) loki: Option<std::sync::Arc<crate::loki::Loki>>,
 }
 const S: u64 = 1_000_000_000;
 use decide::{CommandIntent as I, CommandSelection as C};
@@ -351,6 +378,7 @@ fn every_screen_path_attaches_the_frame_at_the_phrase_first_word() {
 
 /// d1 answers other than "yes" + a listed command: no action, no note, nothing written, holds released.
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
 fn every_escape_answer_leaves_no_action_for_every_command() {
     let escapes = [(I::FalseAlarm, C::Unsure), (I::Unsure, C::Unsure)];
     for case in CASES {
@@ -378,6 +406,7 @@ fn every_escape_answer_leaves_no_action_for_every_command() {
 /// The wake path, Agent on (fake Pi harness) and Agent off (local dry log): the turns arrive labelled in
 /// spoken order, the screenshot rides on the wake after it as images, once, and is never sent again.
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
 fn wake_carries_turns_in_order_and_the_screenshot_once() {
     for agent_on in [true, false] {
         let label = if agent_on { "Agent on" } else { "Agent off" };
@@ -552,6 +581,7 @@ fn relay_speech_is_cut_by_barge_in_and_stop_like_pi_s() {
 /// 20:55): ordinary speech that reaches the agent with everything said since the last wake, exactly once, and nothing
 /// cancels its run.
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
 fn barge_in_by_voice_and_no_cancel_command_with_the_agent_on() {
     let (_t, mut a, mic) = rig(true);
     let speech = Speech::install(&a);
@@ -602,6 +632,7 @@ fn stop_cancels_the_speed_sample_too() {
 /// "Heimdall, stop everything" is no longer a harness stop (the cancel family left the command list, 29 Oct): the user's
 /// name wakes Heimdall with it, as any request; the agent decides what stopping means.
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
 fn addressed_stop_phrase_is_an_ordinary_wake_now() {
     let (_t, mut a, mic) = rig(true);
     turn(&mut a, &mic, 2 * S, "hello there", Detect::Final, 0, Some(1.), S / 2, |_| {});
@@ -636,6 +667,7 @@ async fn rpc_as(server: &agent::mcp::McpServer, mut call: serde_json::Value, op:
 
 /// Taste ledger (24 Oct): `taste_note` writes one entry into this profile's ledger, timed from the archived line he
 /// said it in; a replayed call (same operation id) answers the same line and adds nothing; `taste_search` finds it.
+#[cfg_attr(feature = "public", ignore = "personal edition: the taste ledger and approval grants are not in public")]
 #[test]
 fn taste_note_records_once_per_call_and_taste_search_finds_it() {
     let (_t, mut a, mic) = rig(true);
@@ -664,6 +696,7 @@ fn taste_note_records_once_per_call_and_taste_search_finds_it() {
 
 /// MCP v2 on the real host: literal timeline attribution, recorded screen evidence,
 /// durable speech receipts, barge-in interruption and Speaking-off refusal.
+#[cfg_attr(feature = "public", ignore = "personal edition: the owner's wording and labels (public says the user)")]
 #[test]
 fn mcp_tools_search_the_archive_take_screenshots_and_speak() {
     let (_t, mut a, mic) = rig(true);
@@ -852,6 +885,7 @@ fn heimdall_starting_over_ongoing_speech_is_judged() {
 
 /// "Stop speaking" is no longer a command: no candidate, no decision, the words reach the agent.
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
 fn removed_commands_are_not_recognised() {
     for text in ["stop speaking right now", "stop talking please", "open that in the browser", "open discord now"] {
         for detect in [Detect::Final, Detect::Window] {
@@ -1272,6 +1306,7 @@ fn explicit_name_sends_from_text_when_the_waveform_is_unavailable() {
 /// only then the images are actually attached"): the marked screenshot joins the pending utterance without a wake
 /// and without entering the decider's conversation; the wake the decider sends carries it as an image, once.
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
 fn marked_screenshot_waits_for_the_decider_send_and_rides_once() {
     for agent_on in [true, false] {
         let label = if agent_on { "Agent on" } else { "Agent off" };
@@ -1311,8 +1346,10 @@ fn marked_screenshot_waits_for_the_decider_send_and_rides_once() {
 /// commands exactly as the UI parses them.
 #[test]
 fn drawing_windows_are_excluded_and_the_point_guide_matches() {
-    assert_eq!(screen::EXCLUDED_WINDOW_TITLES, &[ui::ISLAND_WINDOW_TITLE, ui::drawing::OVERLAY_WINDOW_TITLE, ui::drawing::POINTER_WINDOW_TITLE, ui::drop::WINDOW_TITLE]);
+    assert_eq!(screen::EXCLUDED_WINDOW_TITLES, &[ui::ISLAND_WINDOW_TITLE, ui::drawing::OVERLAY_WINDOW_TITLE, ui::drawing::POINTER_WINDOW_TITLE, ui::drop::WINDOW_TITLE, ui::GAZE_WINDOW_TITLE, ui::GAZE_CALIBRATION_WINDOW_TITLE, ui::HAND_TARGET_WINDOW_TITLE]);
     assert_eq!(agent::mcp_contract::POINT_GUIDE, ui::drawing::AGENT_GUIDE);
+    // Review 1203 #4: the title the recorder checks before it lets the marker be shared.
+    assert_eq!(screen::GAZE_WINDOW_TITLE, ui::GAZE_WINDOW_TITLE);
 }
 
 /// Show Islands on Streams: off by default and out of the file; the menu's switch is saved and shown, and

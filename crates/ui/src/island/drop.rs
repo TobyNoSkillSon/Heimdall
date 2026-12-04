@@ -171,6 +171,37 @@ pub fn is_temporary(path: &Path) -> bool {
     s.starts_with("/var/folders/") || s.starts_with("/private/var/folders/") || s.contains("/TemporaryItems/") || s.starts_with("/tmp/") || s.starts_with("/private/tmp/")
 }
 
+/// A file in a screen capture's own temporary folder (the floating thumbnail of a screenshot or a recording,
+/// `…/TemporaryItems/NSIRD_screencaptureui_…/`): macOS lets only the drop target read it, and only during the drop,
+/// so whatever its kind it is copied into the drops folder then (bug note 2026-11-18T23-51-26).
+pub fn is_capture_temp(path: &Path) -> bool {
+    path.to_string_lossy().contains("/TemporaryItems/NSIRD_")
+}
+
+/// The most a dropped temporary file is copied (bytes); a larger one keeps its path.
+pub const COPY_MAX: u64 = 256 * 1024 * 1024;
+
+/// A dropped file that never became readable: no path, its name and why in `text` (`classify`). The agent is told
+/// plainly that it did not arrive, instead of being handed a path it cannot open.
+pub fn unreadable(item: &DropItem) -> bool {
+    item.path.is_none() && item.url.is_none() && item.text.is_some() && !matches!(item.kind, DropKind::Text | DropKind::Link)
+}
+
+/// Why a dropped file is missing, in the agent's words.
+fn unreadable_note(name: &str) -> String {
+    format!("{name}: macOS did not let Heimdall read it during the drop, so the file did not arrive")
+}
+
+/// A file's bytes when it can be read and is at most `COPY_MAX`: `Err(true)` too large, `Err(false)` unreadable.
+fn read_capped(path: &Path) -> Result<Vec<u8>, bool> {
+    match std::fs::metadata(path) {
+        Ok(m) if m.len() > COPY_MAX => return Err(true),
+        Ok(_) => {}
+        Err(_) => return Err(false),
+    }
+    std::fs::read(path).map_err(|_| false)
+}
+
 /// Whether text is one link and nothing else (a dragged address bar, a link copied as text).
 pub fn as_link(text: &str) -> Option<String> {
     let t = text.trim();
@@ -181,26 +212,61 @@ pub fn as_link(text: &str) -> Option<String> {
     ["https://", "http://", "mailto:", "ftp://"].iter().any(|p| lower.starts_with(p)).then(|| t.to_string())
 }
 
+/// A drag's links, in its order, each once: its URLs, or its text's lines when every line is a link and they hold
+/// every URL (several tabs or bookmarks come as one URL and the whole list as text).
+pub fn links(s: &Snapshot) -> Vec<String> {
+    let mut out: Vec<String> = s.urls.iter().map(|u| u.trim()).filter(|u| !u.is_empty()).map(str::to_owned).collect();
+    let lines: Vec<&str> = s.text.as_deref().unwrap_or_default().lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if let Some(listed) = lines.iter().map(|l| as_link(l)).collect::<Option<Vec<_>>>() {
+        if !listed.is_empty() && out.iter().all(|u| listed.contains(u)) {
+            out = listed;
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|u| seen.insert(u.clone()));
+    out
+}
+
 /// The items a snapshot holds. Files win over everything (Finder also puts their names as text); otherwise links,
 /// then image data (with its web source), then text. `save` keeps bytes as a file in the drops folder and returns
 /// its path (`name` is the file name it should get); `is_dir` says whether a path is a folder.
 pub fn classify(s: Snapshot, is_dir: &dyn Fn(&Path) -> bool, save: &mut dyn FnMut(&str, &[u8]) -> Option<PathBuf>, stamp: &str) -> Vec<DropItem> {
     let mut items = Vec::new();
     if !s.files.is_empty() {
+        let single = s.files.len() == 1;
+        let mut image = s.image;
         for (n, path) in s.files.into_iter().enumerate() {
             let dir = is_dir(&path);
             let kind = kind_of(&path, dir);
-            let path = if kind == DropKind::Image && is_temporary(&path) {
-                let name = format!("{stamp}-{}", path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| format!("{n}.png")));
-                std::fs::read(&path).ok().and_then(|bytes| save(&name, &bytes)).unwrap_or(path)
-            } else {
-                path
+            let copy = !dir && is_temporary(&path) && (kind == DropKind::Image || is_capture_temp(&path));
+            if !copy {
+                items.push(DropItem::file(kind, path));
+                continue;
+            }
+            let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| format!("{n}.png"));
+            let name = format!("{stamp}-{file_name}");
+            let kept = match read_capped(&path) {
+                Ok(bytes) => Some(save(&name, &bytes).unwrap_or(path)),
+                // Too large to copy: its path, as before.
+                Err(true) => Some(path),
+                // Unreadable (a screenshot thumbnail whose access was not granted): the picture the drag carried as
+                // data instead, when it is this one file's.
+                Err(false) => match image.take().filter(|_| single && kind == DropKind::Image) {
+                    Some(data) => {
+                        let stem = Path::new(&file_name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                        save(&format!("{stamp}-{stem}.{}", data.ext), &data.bytes)
+                    }
+                    None => None,
+                },
             };
-            items.push(DropItem::file(kind, path));
+            items.push(match kept {
+                Some(p) => DropItem::file(kind, p),
+                None => DropItem { kind, path: None, url: None, text: Some(unreadable_note(&file_name)) },
+            });
         }
         return items;
     }
-    let links: Vec<String> = s.urls.iter().filter(|u| !u.trim().is_empty()).cloned().collect();
+    let links = links(&s);
     if let Some(image) = s.image {
         if let Some(path) = save(&format!("{stamp}.{}", image.ext), &image.bytes) {
             // A picture out of a browser comes with its address: one image, its source beside it.
@@ -213,9 +279,7 @@ pub fn classify(s: Snapshot, is_dir: &dyn Fn(&Path) -> bool, save: &mut dyn FnMu
         return items;
     }
     if let Some(text) = s.text.filter(|t| !t.trim().is_empty()) {
-        if let Some(url) = as_link(&text) {
-            items.push(DropItem { kind: DropKind::Link, path: None, url: Some(url), text: None });
-        } else if text.len() > TEXT_INLINE_MAX {
+        if text.len() > TEXT_INLINE_MAX {
             match save(&format!("{stamp}.txt"), text.as_bytes()) {
                 Some(path) => items.push(DropItem::file(DropKind::Document, path)),
                 None => items.push(DropItem { kind: DropKind::Text, path: None, url: None, text: Some(text) }),
@@ -230,6 +294,9 @@ pub fn classify(s: Snapshot, is_dir: &dyn Fn(&Path) -> bool, save: &mut dyn FnMu
 /// The island's word for a drop and its icon: "1 image", "3 images", "Link", "Folder", "4 items".
 pub fn summary(items: &[DropItem]) -> (DropKind, String) {
     let Some(first) = items.first() else { return (DropKind::Mixed, "Nothing".into()) };
+    if items.iter().all(unreadable) {
+        return (first.kind, "Could not read it".into());
+    }
     let kind = if items.iter().all(|i| i.kind == first.kind) { first.kind } else { DropKind::Mixed };
     let (one, many) = kind.words();
     let label = match (kind, items.len()) {
@@ -553,6 +620,19 @@ impl Motion {
 
 #[cfg(test)]
 mod tests {
+    /// Bug note 2026-11-22T02-15-35: several links dragged at once.
+    #[test]
+    fn several_links_are_every_one_once_in_order() {
+        use super::{links, Snapshot};
+        let snap = |urls: &[&str], text: &str| Snapshot { urls: urls.iter().map(|u| u.to_string()).collect(), text: Some(text.into()), ..Default::default() };
+        let (a, b) = ("https://a.example/1", "https://b.example/2");
+        assert_eq!(links(&snap(&[], &format!("{a}\n{b}\n"))), [a, b]);
+        assert_eq!(links(&snap(&[a], &format!("{a}\n{b}"))), [a, b], "one URL and the whole list as text");
+        assert_eq!(links(&snap(&[a, b, a], "titles")), [a, b]);
+        assert_eq!(links(&snap(&[a], "https://shown.example")), [a], "a link whose words are another address is the link");
+        assert!(links(&snap(&[], &format!("see\n{a}"))).is_empty(), "words with a link among them are text");
+    }
+
     use super::*;
 
     fn no_dir(_: &Path) -> bool {
@@ -606,6 +686,59 @@ mod tests {
         assert_eq!((items[0].kind, saved.len()), (DropKind::Video, 0));
         std::fs::remove_dir_all(&tmp).ok();
         assert!(!is_temporary(Path::new("/Users/owner/Desktop/a.png")));
+    }
+
+    /// Bug note 2026-11-18T23-51-26: a screenshot dragged off its floating thumbnail arrived as a path in
+    /// `TemporaryItems/NSIRD_screencaptureui_…` that nobody could read, and no copy was made.
+    #[test]
+    fn a_capture_thumbnail_is_copied_and_an_unreadable_one_is_said_plainly() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = std::env::temp_dir().join(format!("heimdall-drop-capture-{}", std::process::id())).join("TemporaryItems/NSIRD_screencaptureui_test");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let shot = tmp.join("Screenshot 2026-11-18 at 23.50.33.png");
+        let rec = tmp.join("Screen Recording 2026-11-18 at 23.51.00.mov");
+        std::fs::write(&shot, b"png bytes").unwrap();
+        std::fs::write(&rec, b"mov bytes!").unwrap();
+        assert!(is_capture_temp(&shot) && is_temporary(&shot));
+        // Readable while the drop grants access: both copied, a recording too (it is gone once the thumbnail is).
+        let (items, saved) = classify_simple(Snapshot { files: vec![shot.clone(), rec.clone()], ..Default::default() });
+        assert_eq!(items[0].path.as_deref(), Some(Path::new("/drops/2026-10-24-014501-000-Screenshot 2026-11-18 at 23.50.33.png")));
+        assert_eq!(items[1].path.as_deref(), Some(Path::new("/drops/2026-10-24-014501-000-Screen Recording 2026-11-18 at 23.51.00.mov")));
+        assert_eq!((items[0].kind, items[1].kind), (DropKind::Image, DropKind::Video));
+        assert_eq!(saved.iter().map(|s| s.1).collect::<Vec<_>>(), vec![9, 10]);
+
+        // Unreadable (EPERM, as on 18 Nov): the image data the drag carried is saved in its place.
+        std::fs::set_permissions(&shot, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let denied = std::fs::read(&shot).is_err();
+        let data = Some(ImageData { bytes: vec![7; 5], ext: "tiff" });
+        let (items, saved) = classify_simple(Snapshot { files: vec![shot.clone()], image: data.clone(), ..Default::default() });
+        if denied {
+            assert_eq!(items[0].path.as_deref(), Some(Path::new("/drops/2026-10-24-014501-000-Screenshot 2026-11-18 at 23.50.33.tiff")));
+            assert_eq!(saved, vec![("2026-10-24-014501-000-Screenshot 2026-11-18 at 23.50.33.tiff".to_string(), 5)]);
+        }
+
+        // Unreadable with nothing else: no path handed on, the agent told plainly; the island says so too.
+        let (items, saved) = classify_simple(Snapshot { files: vec![shot.clone()], ..Default::default() });
+        if denied {
+            assert!(saved.is_empty());
+            assert_eq!(items.len(), 1);
+            assert!(unreadable(&items[0]), "{:?}", items[0]);
+            assert_eq!(items[0].kind, DropKind::Image);
+            assert!(items[0].text.as_deref().unwrap().starts_with("Screenshot 2026-11-18 at 23.50.33.png: macOS did not let Heimdall read it"));
+            assert_eq!(summary(&items).1, "Could not read it");
+        }
+        // A missing file (the thumbnail already gone) is the same.
+        let (items, _) = classify_simple(Snapshot { files: vec![tmp.join("gone.png")], ..Default::default() });
+        assert!(unreadable(&items[0]));
+        // Two files, one unreadable: image data is not guessed onto either.
+        let (items, _) = classify_simple(Snapshot { files: vec![tmp.join("gone.png"), rec.clone()], image: data, ..Default::default() });
+        assert!(unreadable(&items[0]) && items[1].path.is_some());
+
+        std::fs::set_permissions(&shot, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::remove_dir_all(tmp.parent().unwrap().parent().unwrap()).ok();
+        // Ordinary items are never "unreadable".
+        assert!(!unreadable(&DropItem { kind: DropKind::Text, path: None, url: None, text: Some("hi".into()) }));
+        assert!(!unreadable(&DropItem::file(DropKind::Image, PathBuf::from("/a.png"))));
     }
 
     #[test]

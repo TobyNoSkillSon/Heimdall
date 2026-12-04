@@ -32,8 +32,11 @@ flowchart TD
 2. Lines dictated to Vella never wake anything ([vella.md](vella.md)).
 3. Each finished utterance on the primary microphone is judged by voice (`pipeline/mic_voice.rs`): only the user's
    voice reaches the decider as the user; Heimdall's own voice is archived only; another voice is "Unknown" and is
-   context, never a wake. With no verdict (no profile yet, encoder down or late) the line stays the user's. The
-   thresholds are in [speakers.md](speakers.md).
+   context, never a wake. With no verdict (encoder down, a short line, a microphone never judged) the line is not the
+   user's once their print has identified them (night 1130: context only, no wake, card answer or barge-in); before
+   that it stays the user's. A print identifies the user with its first verified line; until then it calls no line
+   Unknown, so any voice may wake by name (pub1204; "yes until your voice is identified"). The phone's live microphone is judged on its own audio and by the Mac's copy. The thresholds are
+   in [speakers.md](speakers.md).
 4. Host wakes that skip the decider's argmax (`decide::send::explicit_trigger`): the assistant's name (below) and
    "send it" when it opens its clause, follows a request frame ("can you send it") or joins another command ("write
    the reply and send it"); never inside talk about sending.
@@ -51,8 +54,9 @@ There is no follow-up window: a reply right after Heimdall spoke goes to the dec
 `decide::send::FOLLOW_UP_NS` (30 s) survives only to restore Heimdall's finish time across a restart
 (`bridge/tools.rs`). There is no silence wake, score-threshold setting or decider switch.
 
-Which decider runs: `decider_model` (`v6` or `v5`) at `decider_precision` (`16bit`, `8bit`, `4bit`), default V6
-4-bit (`decide::precision::Pick::DEFAULT`). Keys, hot swap and missing-folder fallback are in
+Which decider runs: `decider_model` (`v8`, `v7`, `v6` or `v5`) at `decider_precision` (`16bit`, `8bit`, `4bit`), default
+V8 4-bit in every edition since 4 Dec 2026 (`decide::precision::Pick::DEFAULT`; the user, 10:53: "we will start using V8";
+09:48: "for use we will only use 4 bit versions because they are way faster"). V8 ships in 4-bit only; V7 is the rollback. Keys, hot swap and missing-folder fallback are in
 [settings.md](settings.md); files and sizes in [models.md](models.md).
 
 Other triggers (`decide::send::Trigger`):
@@ -85,9 +89,12 @@ sentence start within an edit budget by length (7 or more letters: 2 edits, 5 or
 - One call timer: a call is a live conversation (`speech_policy::in_conversation`), a line by a person the user named,
   or a call line within 2 min of the user talking to someone else (the decider: `not_for_heimdall`), lasting
   `CONVERSATION_NS` (45 s) after the last such line. Unnamed app audio in a call app (a stream, a video) is not a call.
-- On a call, Heimdall's answer to the user waits for a pause in the others' talk (`hold::PATIENCE`, then plays over
-  them); `speak` with `now` plays as soon as the user pauses. Runs the user did not start stay held for the call, with
-  one soft cue (`speech_policy::held_cue`).
+- Night 1127 (bug notes 2026-11-27T13-08-25, 13-10-31, 13-10-42, 13-11-43): a call holds no speech. Every line,
+  from any run, is said at once on a call exactly as off it: nothing waits for a pause in the others' talk, nothing is
+  held for after the call, and nothing is replayed when it ends. Other voices on the call never hold a line; they
+  stop it again since night 1128 (step 6). Only the user's own talking turns a line into text (the reply hold below). The call timer above still sets
+  the voice level (`CALL_VOICE_GAIN`) and the decider's context. The island's Stop cuts what plays and drops what is
+  queued, a line held for the user's silence and a skipped reply's retry, so nothing replays later.
 - A goodbye ends the call window early:
   - a farewell by either side (`decide::send::farewell`, English and Polish), ending the line with at most one word
     after it, or an unambiguous goodbye ("bye", "take care", "gotta go") ending any sentence of the line;
@@ -154,6 +161,26 @@ as soon as it is detected, by a text question to the decider. No transcript rule
 Stopping the agent is the Agent window's or island's Stop, or a request to the agent; there is no spoken stop or cancel
 command. The main transcript is never split at a command.
 
+### "write …" at the caret
+
+A line of the user's own that opens with "write" (Polish "napisz"), or with the assistant's name and then the word
+("Heimdall, write …", "Hey Heimdall, napisz …"), puts the rest of the line at the caret of whatever has focus, at once,
+by the app itself: no decider question, no agent turn, nothing targeted or read. "write" later in a sentence is talk,
+and so is an ask for the agent to compose ("write me an email…", "write a reply…", "write to him…", "napisz mi…").
+The text keeps the transcript's punctuation and casing. A last "send" ("wyślij") presses Return after it only when
+set off by punctuation ("…, send", "…. Send.") or as "and send" ("i wyślij"), never after a modal ("I'll, send",
+"can you check it and send", "mogę", "żeby"); otherwise only the agent's `write_at_caret` or `computer` `type` with
+`send` presses Return, on the user's words asking to send ([mcp.md](mcp.md#text-at-the-caret)). The paste puts the text on the
+pasteboard, sends Command-V to the frontmost app and puts the old pasteboard back 600 ms later (1.5 s when it held a
+concealed or transient item) unless something new was copied meanwhile; writes take turns (`heimdall_computer::caret`).
+
+Only the user's line on the primary microphone with their voice print verified writes: never another microphone,
+Heimdall's own voice, playback, an unknown voice or a line with no verdict, a call's audio, the phone's microphone or
+Vella dictation; with Listening off there is no line. Such a line is never sent early; it is
+archived as said (status `written_at_caret`) and reaches the agent's context marked `[written at the caret]`, never as
+a wake. Parsing: `crates/decide/src/write.rs`; the pipeline: `crates/app/src/pipeline/write_command.rs`; tests:
+`pipeline/tests/write_command_tests.rs`. The agent's own way is the `write_at_caret` tool ([mcp.md](mcp.md#text-at-the-caret)).
+
 ## Barge-in
 
 While Heimdall's voice plays, speech that speaker ID confidently matches to the user stops it at once. Heimdall's own
@@ -178,9 +205,12 @@ echo never does. There is no transcript and no decider question in this path
    (`REST_NS`).
 5. Before the profile has `USER_MIN_SAMPLES` (3) samples, a window confidently not Heimdall's voice stops it, so the
    user can always interrupt. How the profile is learned: [speakers.md](speakers.md).
-6. Call voices are a separate path: during a conversation a call voice still open after `GUEST_CUT_AFTER` (400 ms)
-   while Heimdall is audible stops it (`Tools::guest_talked_over`); while a guest is listened to, only that guest and
-   unlabelled voices do (`bridge/call_interrupt.rs`). The rules are in [speakers.md](speakers.md).
+6. Call voices are a separate path (removed night 1127, restored night 1128, bug note 2026-11-28T05-39-06: "the guests
+   should absolutely be able to interrupt you"): during a conversation a call voice still open after `GUEST_CUT_AFTER`
+   (400 ms) while Heimdall is audible stops it (`Tools::guest_talked_over`); while a guest is listened to, only that
+   guest and unlabelled voices do (`bridge/call_interrupt.rs`). A cut stops what plays and what is queued; nothing is
+   held or replayed. A person the user listens to in the room stops it on the microphone as the user does. The rules
+   are in [speakers.md](speakers.md).
 
 Speaking off stops Heimdall at once; Listening off does not. Each checked window is a `barge_in` evidence record
 (schema 2: the window, both scores, the verdict and the outcome).

@@ -7,7 +7,7 @@ fn args(s: &[&str]) -> Args {
 #[test]
 fn flags_parse_and_refuse_what_the_reference_does_not_list() {
     let a = args(&["--defaults", "--provider", "claude-code", "--decider-precision", "8", "--mark", "sparkle", "--name", "Juno", "--json"]);
-    assert_eq!((a.defaults, a.provider.as_deref(), a.precision.as_deref(), a.mark.as_deref(), a.name.as_deref(), a.json), (true, Some("claude-code"), Some("8bit"), Some("sparkle"), Some("Juno"), true));
+    assert_eq!((a.defaults, a.provider.as_deref(), a.precision.as_deref(), a.mark.as_deref(), a.name.as_deref(), a.json), (true, Some(if T3_ONLY { "t3" } else { "claude-code" }), Some("8bit"), Some("sparkle"), Some("Juno"), true));
     assert_eq!(args(&["--check"]).mode, Mode::Check);
     assert_eq!(args(&["--wait", "--timeout", "60"]).timeout, Some(60));
     let bad = |s: &[&str]| parse(&s.iter().map(|a| a.to_string()).collect::<Vec<_>>()).is_err();
@@ -50,7 +50,7 @@ fn each_choice_is_the_windows_own_actions() {
     let h = commands(&args(&["--home", "/Users/a/Work", "--t3", "connect", "--arsenal", "add", "--name", "Juno"]), None);
     assert!(matches!(h.last(), Some(Command::Home { .. })), "{h:?}");
     assert_eq!(actions_for(&Command::Finish, &none), [A::SetupDone]);
-    assert_eq!(actions_for(&Command::Arsenal, &Context { arsenal_found: true, ..none.clone() }), [A::SetArsenal(true)]);
+    assert_eq!(actions_for(&Command::Arsenal, &Context { arsenal_found: true, ..none.clone() }), if T3_ONLY { vec![] } else { vec![A::SetArsenal(true)] }, "nothing uses it in the relay-only public edition");
     // --defaults with claude-code connects T3 Code (the user's yes, given to their agent).
     let d = commands(&args(&["--defaults"]), Some("claude-code"));
     assert!(d.contains(&Command::T3 { connect: true }) && d.contains(&Command::DeciderPrecision { precision: "4bit".into() }));
@@ -126,9 +126,33 @@ fn without_a_running_heimdall_the_command_says_so() {
     assert_eq!(run(&["--check".into()], dir.path(), |_| None), 1);
     assert_eq!(run(&["--help".into()], dir.path(), |_| None), 0);
     // The plan needs no running app; without a provider it asks the one question (2).
-    assert_eq!(run(&["--plan".into(), "--defaults".into()], dir.path(), |_| None), 2);
-    assert_eq!(run(&["--plan".into(), "--provider".into(), "local".into()], dir.path(), |_| None), 0);
+    // The relay-only public edition has nothing to ask and refuses a provider it has not.
+    assert_eq!(run(&["--plan".into(), "--defaults".into()], dir.path(), |_| None), if T3_ONLY { 0 } else { 2 });
+    assert_eq!(run(&["--plan".into(), "--provider".into(), "local".into()], dir.path(), |_| None), if T3_ONLY { 1 } else { 0 });
+    if T3_ONLY { return; }
     let p = plan(&args(&["--provider", "local"]), Some("local"));
     assert!(p.iter().any(|(s, d)| s == "download:engine" && d.contains("17.4 GB")));
     assert!(p.iter().any(|(s, d)| s == "download:total" && d == "22.4 GB"), "{p:?}");
+}
+
+// ---- public-t3 (t3pub/edition, 28 Nov) ----
+/// The relay-only public edition's command offers T3 Code only: every other provider is refused with what to do, `t3`
+/// connects T3 Code and sends no provider, and its help names no provider the app lost.
+#[test]
+fn public_t3_setup_command_offers_only_t3_code() {
+    assert_eq!(provider_value("t3".into(), true).unwrap(), "t3");
+    assert_eq!(provider_value("claude-code".into(), true).unwrap(), "t3");
+    for p in ["codex", "opencode-go", "local", "custom"] {
+        let e = provider_value(p.into(), true).unwrap_err().to_string();
+        assert!(e.contains("runs in T3 Code"), "{e}");
+        assert_eq!(provider_value(p.into(), false).unwrap(), p, "the other editions are unchanged");
+    }
+    assert!(provider_value("t3".into(), false).is_err());
+    let c = commands(&Args::default(), Some("t3"));
+    assert_eq!(c, vec![Command::T3 { connect: true }]);
+    assert!(plan(&Args::default(), Some("t3")).iter().any(|(s, d)| s == "agent" && d.contains("T3 Code") && d.contains("agent account")));
+    let h = help(true);
+    for (old, new) in HELP_T3_ONLY { assert!(HELP.contains(old) && h.contains(new) && !h.contains(old), "{old}"); }
+    for word in ["opencode-go", "local|custom", "--custom-url", "browser sign-in"] { assert!(!h.contains(word), "{word}"); }
+    assert_eq!(help(false), HELP);
 }

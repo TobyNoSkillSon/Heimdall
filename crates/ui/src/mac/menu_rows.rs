@@ -42,7 +42,8 @@ pub(crate) fn render(dir: &Path) -> Vec<String> {
     };
     drag_out(dir, mtm, &mut check);
     prominent(dir, mtm, &mut check);
-    cloud(dir, mtm, &mut check);
+    // ---- t3native ---- Heimdall T3 has no API model rows: its Agent and Model gains a T3 model instead.
+    if crate::RELAY_ONLY { t3_models(dir, mtm, &mut check); } else { cloud(dir, mtm, &mut check); }
     bug_notes_row(mtm, &mut check);
     friends_and_phone_rows_absent(mtm, &mut check);
     failures
@@ -302,6 +303,54 @@ fn cloud(dir: &Path, mtm: MainThreadMarker, check: &mut Check) {
     }
     let view = stacked(&shown, MENU_WIDTH, (5.0, 5.0), true, mtm);
     shot(dir, "menu-cloud-new-row", &view, check);
+}
+
+// ---- t3native ----
+/// Heimdall T3: a model T3 lists while the menu is open shows at once in Agent and Model (the same submenu, laid
+/// again in place; since 4 Dec the agent's picker is Background Tasks ▸ Model's, `Scope::Agent`), and an instance T3
+/// lists shows in Background Tasks ▸ Model; removed, they go.
+fn t3_models(dir: &Path, mtm: MainThreadMarker, check: &mut Check) {
+    const NAME: &str = "agent_and_model_gains_a_t3_model_added_while_open";
+    const NEW: &str = "Claude Fable 5.2";
+    let mut state = demo_state(mtm);
+    let claude = |models: &[(&str, &str)]| T3Instance { instance: "claudeAgent".into(), name: "Claude".into(), driver: "claudeAgent".into(),
+        models: models.iter().map(|(id, name)| T3Model { id: (*id).into(), name: (*name).into(), efforts: vec![], default_effort: None }).collect() };
+    let one = [("claude-opus-5-5", "Claude Opus 5.5")];
+    let two = [("claude-opus-5-5", "Claude Opus 5.5"), ("claude-fable-5-2", NEW)];
+    let codex = T3Instance { instance: "codex".into(), name: "Codex".into(), driver: "codex".into(),
+        models: vec![T3Model { id: "gpt-6.2-sol".into(), name: "GPT-6.2 Sol".into(), efforts: vec![], default_effort: None }] };
+    state.apply(UiUpdate::RelayAccounts(vec![RelayAccount { id: "claudeAgent".into(), name: "Claude".into() }]));
+    state.apply(UiUpdate::T3Instances(vec![claude(&one[..])]));
+    state.settings_value.agent_relay_account = Some("claudeAgent".into());
+    state.settings_value.agent_relay_model = Some("claude-opus-5-5".into());
+    state.rebuild_menu();
+    let Some(sub) = state.api_item.as_ref().and_then(|i| i.submenu()) else { check(NAME, false, "no Agent and Model".into()); return };
+    let Some(background) = state.background_menu.clone() else { check(NAME, false, "no Background Tasks ▸ Model".into()); return };
+    check(&format!("{NAME}: the row is Agent and Model"), state.api_item.as_ref().is_some_and(|i| super::menu::row_title(i) == super::menu::AGENT_AND_MODEL_TITLE), String::new());
+    state.menu_open = true;
+    let shown = |m: &NSMenu| model_titles(m).into_iter().map(|t| t.trim_start_matches('\u{fffc}').trim().to_string()).filter(|t| !t.is_empty()).collect::<Vec<_>>();
+    let before = shown(&*sub);
+    check(&format!("{NAME}: before, no {NEW}"), !before.iter().any(|t| t.contains(NEW)) && before.iter().any(|t| t.contains("Claude Opus 5.5")), format!("{before:?}"));
+    state.apply(UiUpdate::T3Instances(vec![claude(&two[..])]));
+    let after = shown(&*sub);
+    check(&format!("{NAME}: the open list holds the new row"), after.iter().any(|t| t.contains(NEW)), format!("{after:?}"));
+    check(&format!("{NAME}: Automatic, then the chosen account's models under it"), after == ["Automatic", "Claude Opus 5.5", NEW], format!("{after:?}"));
+    let tags_ok = state.agent_rows.models.iter().enumerate().all(|(i, (b, _, _))| b.tag() == i as isize) && state.agent_rows.models.len() == 3;
+    check(&format!("{NAME}: its click reaches its own model (tags index the live rows)"), tags_ok, format!("{} rows", state.agent_rows.models.len()));
+    let all: Vec<String> = sub.itemArray().iter().map(|i| i.title().to_string()).collect();
+    check(&format!("{NAME}: no provider, engine or Add Provider rows"), !all.iter().any(|t| t.contains("Provider") || t.contains("Engine") || t.contains("Add Model")), format!("{all:?}"));
+    state.apply(UiUpdate::T3Instances(vec![claude(&two[..]), codex]));
+    let ids: Vec<String> = state.background_rows.shape.iter().map(|p| p.id.clone()).collect();
+    check(&format!("{NAME}: Background Tasks ▸ Model holds T3's instance, and only T3's"), ids.iter().all(|i| i.starts_with(T3_PROVIDER_PREFIX)) && ids.contains(&"t3:codex".to_string()), format!("{ids:?}"));
+    let agent_ids: Vec<String> = state.agent_rows.shape.iter().map(|p| p.id.clone()).collect();
+    check(&format!("{NAME}: the agent lists only the accounts the relay can run"), agent_ids == ["t3:claudeAgent"], format!("{agent_ids:?}"));
+    let bg_tags = state.background_rows.models.iter().enumerate().all(|(i, (b, _, _))| b.tag() == i as isize);
+    check(&format!("{NAME}: Background's tags index its live rows"), bg_tags && !model_titles(&background).is_empty(), String::new());
+    state.apply(UiUpdate::T3Instances(vec![claude(&one[..])]));
+    let gone = shown(&*sub);
+    check(&format!("{NAME}: removed while open, the row goes"), !gone.iter().any(|t| t.contains(NEW)) && gone.len() == before.len(), format!("{gone:?}"));
+    let view = stacked(&sub, MENU_WIDTH, (5.0, 5.0), true, mtm);
+    shot(dir, "menu-agent-and-model-live", &view, check);
 }
 
 /// `--menu-bench`: 1000 syncs of the open menu with 30 apps in App Audio, titles made each time (before the cache)

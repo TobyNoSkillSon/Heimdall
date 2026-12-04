@@ -303,6 +303,8 @@ impl super::Pipeline {
         if !text.trim().is_empty() {
             self.tools.speech_policy.owner_woke(text.trim(), capture::host_now_ns());
         }
+        #[cfg(test)]
+        self.hooks.heimdall_drops.push(m.with_typed(text));
         agent.send(crate::bridge::Command::Dropped { text: m.with_typed(text), images: m.images })
     }
 
@@ -311,6 +313,8 @@ impl super::Pipeline {
         self.index.evidence.event("notch_drop_delivery", "notch", &[], capture::host_now_ns(), serde_json::json!({"label":m.label,"lines":m.lines,"images":m.images.len(),"joined":false}))?;
         self.ensure_agent()?;
         let Some(agent) = self.agent.as_ref() else { return Ok(()) };
+        #[cfg(test)]
+        self.hooks.heimdall_drops.push(m.alone());
         agent.send(crate::bridge::Command::Dropped { text: m.alone(), images: m.images })
     }
 }

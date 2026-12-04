@@ -1,7 +1,8 @@
 //! `speak_line`: which voice says each sentence of a line. "sometimes there is the desired Jarvis voice
 //! and sometimes it's just some like random voice … the dynamic island actually showed it … make sure that the Jarvis
 //! voice is a little bit more stable". A fake worker says every sentence except those containing "Garble" (it gives up
-//! after its retries) and stops dead at "Crash"; it logs each request so the tests see what reached Jarvis.
+//! after its retries), stops dead at "Crash" and stalls 30 s before "Slow" (until it is killed); it logs each request
+//! so the tests see what reached Jarvis.
 use super::*;
 use std::sync::atomic::AtomicUsize;
 
@@ -18,6 +19,7 @@ for line in sys.stdin:
  parts=[p.strip() for p in re.findall(r'(?:[0-9]\.(?=[0-9])|[^.?!])+[.?!]*|[.?!]+',r['text']) if p.strip()]
  for k,p in enumerate(parts):
   if 'Crash' in p: os._exit(19)
+  if 'Slow' in p: time.sleep(30)
   out(event='pcm',id=i,rate=44100,pcm=data,sentence=k)
   if 'Garble' in p:
    if k==0 and not r.get('buffered'): out(event='restart_first',id=i,sentence=0)
@@ -233,29 +235,54 @@ fn an_earlier_better_take_is_said_when_the_last_one_is_cut() {
     assert!(!service.events().iter().any(|e| e["event"] == "voice_switch"));
     service.stop();
 }
+/// Bug note 2026-11-27T13-08-22 ("the drama voice is still switching to the lighter voice"):
+/// Drama 3 speaks every sentence and the voice never changes mid-reply. A sentence no take of which is `keepable` is
+/// still said in Jarvis's voice, by his closest take (`coverage::last_resort_score`), and the line goes on in his voice;
+/// the take is logged with its faults. Before: "This one is truly broken." went to the lighter voice.
 #[test]
-fn a_sentence_cut_on_every_take_goes_to_the_lighter_voice_with_its_reason() {
-    let (_dir, service) = retrying(|text, _| text.replace(" truly broken.", "."));
+fn a_sentence_cut_on_every_take_is_said_by_jarviss_closest_take_not_the_lighter_voice() {
+    let (dir, service) = retrying(|text, attempt| match attempt {
+        // The first take lost two words, the later two all but one: the first is the closest.
+        0 => text.replace(" truly broken.", "."),
+        _ => text.replace(" one is truly broken.", "."),
+    });
     let mut voices = Voices2::default();
-    assert_eq!(heard(&service, &mut voices, "Fine. This one is truly broken. After it.").unwrap(), [
-        ("Fine.".to_string(), "jarvis"), ("This one is truly broken.".into(), "lighter"), ("After it.".into(), "jarvis")]);
-    assert_eq!(voices.lighter, ["This one is truly broken."]);
-    let switch = service.events().into_iter().find(|e| e["event"] == "voice_switch").unwrap();
-    assert_eq!(switch["reason"], format!("word coverage after {ATTEMPTS} takes"));
-    assert_eq!(switch["text"], "This one is truly broken.");
+    let line = "Fine. This one is truly broken. After it.";
+    assert_eq!(heard(&service, &mut voices, line).unwrap(), [
+        ("Fine.".to_string(), "jarvis"), ("This one is truly broken.".into(), "jarvis"), ("After it.".into(), "jarvis")]);
+    assert!(voices.lighter.is_empty());
+    assert_eq!(requests(&dir), [line, "After it."]);
+    let events = service.events();
+    assert!(!events.iter().any(|e| e["event"] == "voice_switch"), "{events:?}");
+    let kept = events.iter().find(|e| e["event"] == "take_kept").expect("logged");
+    assert_eq!((kept["sentence"].as_u64(), kept["attempt"].as_u64(), kept["last_resort"].as_bool()), (Some(1), Some(0), Some(true)), "{kept}");
+    service.stop();
+}
+/// A number-heavy reply (bug note 2026-11-27T13-08-22, 27 Nov 13:06): Jarvis carries the "%" of "84%" to "75" on every
+/// take. The word check passes it now (`coverage` N1), and the line is his from start to end.
+#[test]
+fn a_number_heavy_line_with_a_carried_percent_stays_in_jarviss_voice() {
+    let (dir, service) = retrying(|text, _| text.replace("around 75.", "around 75%."));
+    let mut voices = Voices2::default();
+    let line = "EU4 had a strong morning. Month starts went from about 72 to 84% and diplomacy jumped from 18 to around 75. The full model needs 168 GB.";
+    let said = heard(&service, &mut voices, line).unwrap();
+    assert!(said.iter().all(|(_, voice)| *voice == "jarvis"), "{said:?}");
+    assert!(voices.lighter.is_empty());
+    assert_eq!(requests(&dir).len(), 1, "one request: no take was kept from a failure");
+    assert!(!service.events().iter().any(|e| e["event"] == "voice_switch" || e["event"] == "take_kept"));
     service.stop();
 }
 #[test]
-fn a_kept_take_then_a_real_failure_in_one_line_switches_once_for_one_sentence() {
+fn a_kept_take_then_a_flawed_one_in_one_line_never_switches_voices() {
     let (dir, service) = retrying(|text, _| text.replace("Jarovit", "Yarovit").replace(" truly broken.", "."));
     let mut voices = Voices2::default();
     let line = "Fine. He was called Jarovit. This one is truly broken. After it.";
     assert_eq!(heard(&service, &mut voices, line).unwrap(), [
         ("Fine.".to_string(), "jarvis"), ("He was called Jarovit.".into(), "jarvis"),
-        ("This one is truly broken.".into(), "lighter"), ("After it.".into(), "jarvis")]);
-    assert_eq!(voices.lighter, ["This one is truly broken."]);
+        ("This one is truly broken.".into(), "jarvis"), ("After it.".into(), "jarvis")]);
+    assert!(voices.lighter.is_empty());
     assert_eq!(requests(&dir), [line, "After it."]);
-    assert_eq!(switches(&service), [("This one is truly broken.".to_string(), NOTICE_MISSED.to_string())]);
+    assert!(switches(&service).is_empty());
     service.stop();
 }
 #[test]
@@ -287,11 +314,14 @@ fn a_voice_chosen_mid_line_is_a_switch_not_a_crash() {
             self.0.lighter(sentence, cancel)
         }
     }
+    // The worker stalls before "Two" until the switch kills it, so the switch always lands after "Fine." alone: with
+    // "Two is fine." Jarvis sometimes had it accepted before his first audio reached playback, and the chosen voice
+    // said only "Three is fine." (a flake about half the runs).
     let (_dir, service) = jarvis();
     let mut voices = Switching(Voices2::default(), service.clone());
-    speak_line(&service, &mut voices, "Fine. Two is fine. Three is fine.", &|| false, &mut |_| Ok(())).unwrap();
+    speak_line(&service, &mut voices, "Fine. Two is Slow. Three is fine.", &|| false, &mut |_| Ok(())).unwrap();
     assert!(!service.ready());
-    assert_eq!(voices.0.lighter, ["Two is fine.", "Three is fine."], "the chosen voice says the rest");
+    assert_eq!(voices.0.lighter, ["Two is Slow.", "Three is fine."], "the chosen voice says the rest");
     let events = service.events();
     assert!(events.iter().all(|e| e["event"] != "voice_switch"), "no fallback, no notice: {events:?}");
     assert!(events.iter().any(|e| e["event"] == "unloaded"), "{events:?}");
@@ -300,7 +330,7 @@ fn a_voice_chosen_mid_line_is_a_switch_not_a_crash() {
     heard(&service, &mut Voices2::default(), "Fine. Crash here.").unwrap();
     let events = service.events();
     let crash = events.iter().find(|e| e["event"] == "voice_switch").expect("a crash still switches");
-    assert_eq!((crash["cause"].as_str(), crash["notice"].as_str()), (Some("sidecar_crash"), Some(NOTICE_STOPPED)));
+    assert_eq!((crash["cause"].as_str(), crash["notice"].as_str()), (Some("sidecar_crash"), Some(NOTICE_STOPPED)), "{crash}");
 }
 #[test]
 fn a_line_while_jarvis_is_not_loaded_is_shown_and_logged_with_the_reason() {

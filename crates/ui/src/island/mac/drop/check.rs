@@ -70,6 +70,17 @@ impl FakeDrag {
     }
 }
 
+/// Whether a window puts nothing on a screen or in a recording, whatever its alpha.
+fn draws_nothing(window: &objc2_app_kit::NSPanel, view: &super::DropView) -> bool {
+    let clear = !window.isOpaque() && !window.hasShadow() && window.backgroundColor().alphaComponent() == 0.0;
+    let size = view.bounds().size;
+    let (Some(layer), Some(canvas)) = (view.layer(), Canvas::new(size.width, size.height, 1.0)) else { return false };
+    canvas.clear();
+    view.displayIfNeeded();
+    layer.renderInContext(&canvas.ctx);
+    clear && canvas.pixels().iter().all(|byte| *byte == 0)
+}
+
 /// An island point as the catcher's own point (what `draggingLocation` reports).
 fn window_point(p: Point) -> NSPoint {
     with_target(|t| {
@@ -350,6 +361,7 @@ pub(crate) fn run(dir: &Path) -> Vec<String> {
 
     // Over the notch, then released just outside the zone with no exit callback: never left swollen or taking clicks.
     with_target(|t| t.arm());
+    let (catcher, view) = with_target(|t| t.catcher()).unwrap();
     c.check(!catcher.ignoresMouseEvents() && catcher.isVisible(), "armed for a drag: the catcher is up and takes it");
     c.check(panel.ignoresMouseEvents(), "armed for a drag: the drawn window still never takes the mouse");
     let pb = pasteboard(&[&[(str_t, PbValue::Str("almost".into()))]]);
@@ -589,6 +601,119 @@ pub(crate) fn run_pulldown(dir: &Path) -> Vec<String> {
 
 fn view_of() -> Retained<super::DropView> {
     with_target(|t| t.catcher().1).expect("the drop target")
+}
+
+/// `heimdall-ui-demo --drop-links <dir>` (bug note 2026-11-22T02-15-35, the user: "I'm just trying to drop you a link"),
+/// offscreen, on private pasteboards only (never the general or the drag pasteboard): each drag gets a catcher of its
+/// own, registered and on every Space; several links arrive whole in each shape browsers write; a link is taken late
+/// only from the pasteboard of the drag offered over the notch, and never twice. Returns the failed checks.
+pub(crate) fn run_links(dir: &Path) -> Vec<String> {
+    let mtm = MainThreadMarker::new().expect("run_links runs on the main thread");
+    objc2_app_kit::NSApplication::sharedApplication(mtm).setActivationPolicy(objc2_app_kit::NSApplicationActivationPolicy::Prohibited);
+    std::fs::create_dir_all(dir).ok();
+    std::env::set_var("HEIMDALL_DROPS_DIR", dir.join("drops"));
+    let mut c = Checks::new();
+    let actions: std::rc::Rc<RefCell<Vec<UiAction>>> = Default::default();
+    let sink = actions.clone();
+    super::super::island::set_sink(Box::new(move |a| sink.borrow_mut().push(a)));
+    super::super::island::install_offscreen(mtm);
+    super::install(mtm, false);
+
+    let (first, _) = with_target(|t| t.catcher()).unwrap();
+    let first = first.windowNumber();
+    let mut numbers = vec![first];
+    for _ in 0..2 {
+        with_target(|t| t.arm());
+        let (catcher, view) = with_target(|t| t.catcher()).unwrap();
+        numbers.push(catcher.windowNumber());
+        let types: Retained<NSArray<NSString>> = unsafe { msg_send![&*view, registeredDraggedTypes] };
+        c.check(types.count() > 0 && catcher.isVisible() && !catcher.ignoresMouseEvents(), "the drag's own catcher is up, registered, and takes the drag");
+        c.check(catcher.collectionBehavior() == super::super::util::overlay_behavior(), "on every Space, full-screen apps' too");
+        // A running recording's filter was built before this window existed, so it must have nothing to record; a
+        // screenshot and the input journal look it up by its title, as before.
+        c.check(catcher.title().to_string() == WINDOW_TITLE && catcher.sharingType() == NSWindowSharingType::None, "titled for the capture filters, never shared");
+        c.check(draws_nothing(&catcher, &view), "nothing in it to record: clear, no shadow, not one pixel drawn");
+        with_target(|t| t.disarm());
+        c.check(!catcher.isVisible() && catcher.ignoresMouseEvents(), "and gone when the drag ends");
+    }
+    numbers.dedup();
+    c.check(numbers.len() == 3, "each drag gets a window made afresh, so none keeps the Spaces an earlier drag's was left in");
+
+    let urls = ["https://example.com/jobs/1/", "https://example.com/jobs/2/", "https://example.com/jobs/3/"];
+    let (url_t, str_t) = unsafe { (NSPasteboardTypeURL, NSPasteboardTypeString) };
+    let items = pasteboard(&[&[(url_t, PbValue::Str(urls[0].into()))], &[(url_t, PbValue::Str(urls[1].into()))], &[(url_t, PbValue::Str(urls[2].into()))]]);
+    let texts = pasteboard(&[&[(str_t, PbValue::Str(urls[0].into()))], &[(str_t, PbValue::Str(urls[1].into()))], &[(str_t, PbValue::Str(urls[2].into()))]]);
+    let lines = pasteboard(&[&[(url_t, PbValue::Str(urls[0].into())), (str_t, PbValue::Str(urls.join("\n")))]]);
+    let listed = pasteboard(&[&[(url_t, PbValue::Str(urls[0].into())), (str_t, PbValue::Str("Jobs".into()))]]);
+    let list_t = NSString::from_str(super::pasteboard::URL_LIST);
+    let column = |of: &[&str]| NSArray::from_retained_slice(&of.iter().map(|u| NSString::from_str(u)).collect::<Vec<_>>());
+    let list = NSArray::from_retained_slice(&[column(&urls), column(&["One", "Two", "Three"])]);
+    unsafe {
+        listed.addTypes_owner(&NSArray::from_retained_slice(&[list_t.clone()]), None);
+        listed.setPropertyList_forType(&list, &list_t);
+    }
+    let got = |actions: &RefCell<Vec<UiAction>>| -> Vec<String> {
+        sent(actions)
+            .into_iter()
+            .filter_map(|a| if let UiAction::Dropped(d) = a { Some(d.items) } else { None })
+            .flatten()
+            .filter_map(|i| i.url)
+            .collect()
+    };
+    let over = Point::new(40.0, 60.0);
+    for (what, pb) in [("one item a link", &items), ("one text a link", &texts), ("the list as text", &lines), ("a browser's URL list", &listed)] {
+        with_target(|t| t.arm());
+        let view = with_target(|t| t.catcher().1).unwrap();
+        c.check(drop_at(&view, pb.clone(), over), &format!("{what}: several links are taken"));
+        let g = got(&actions);
+        c.check(g == urls, &format!("{what}: every link, once, in order (got {g:?})"));
+    }
+
+    // Never offered over the notch: what lies on a drag's pasteboard is no drop of his.
+    with_target(|t| t.arm());
+    c.check(with_target(|t| t.take_late(&items, over).is_err()) == Some(true) && got(&actions).is_empty(), "a link never offered over the notch is never taken late");
+    with_target(|t| t.disarm());
+
+    let offer = |pb: &Retained<NSPasteboard>, at: Point| {
+        with_target(|t| t.arm());
+        let view = with_target(|t| t.catcher().1).unwrap();
+        let fake = FakeDrag::new(pb.clone());
+        fake.ivars().at.set(window_point(at));
+        let _: NSDragOperation = unsafe { msg_send![&*view, draggingEntered: &*fake] };
+        (view, fake)
+    };
+
+    // Offered over the notch, then macOS never dropped it (Mission Control): taken late, once.
+    let (view, fake) = offer(&items, over);
+    c.check(with_target(|t| t.take_late(&items, over)) == Some(Ok(3)), "links offered over the notch and never dropped are taken late");
+    let g = got(&actions);
+    c.check(g == urls, &format!("late: every link (got {g:?})"));
+    let _: bool = unsafe { msg_send![&*view, performDragOperation: &*fake] };
+    c.check(got(&actions).is_empty(), "a drop macOS still delivers afterwards adds nothing");
+    with_target(|t| t.disarm());
+
+    let (_, _) = offer(&items, Point::new(0.0, 160.0));
+    c.check(with_target(|t| t.take_late(&items, over).is_err()) == Some(true) && got(&actions).is_empty(), "offered only outside the zone: not taken");
+    with_target(|t| t.disarm());
+
+    let words = pasteboard(&[&[(str_t, PbValue::Str("a selection near the menu bar".into()))]]);
+    let _ = offer(&words, over);
+    c.check(with_target(|t| t.take_late(&words, over).is_err()) == Some(true) && got(&actions).is_empty(), "text is never taken late");
+    with_target(|t| t.disarm());
+
+    // The pasteboard rewritten since the notch saw the drag: another drag's link, stale for this one.
+    let _ = offer(&lines, over);
+    lines.clearContents();
+    lines.setString_forType(&NSString::from_str("https://stale.example/"), url_t);
+    c.check(with_target(|t| t.take_late(&lines, over).is_err()) == Some(true) && got(&actions).is_empty(), "a pasteboard written after the notch saw the drag is never read for links");
+    with_target(|t| t.disarm());
+
+    for pb in [&items, &texts, &lines, &listed, &words] {
+        // This process's unique-name pasteboards go from the pasteboard server.
+        let _: () = unsafe { msg_send![&***pb, releaseGlobally] };
+    }
+    std::fs::write(dir.join("drop-links-checks.txt"), &c.report).ok();
+    c.failed
 }
 
 /// `heimdall-ui-demo --drop-live <seconds>`: the real drop target and island in this process, watching real drags for

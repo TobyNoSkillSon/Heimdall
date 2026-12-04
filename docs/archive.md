@@ -2,13 +2,13 @@
 
 The archive is one store, an SQLite index plus content packs, that keeps every captured audio source, model output,
 transcript line, screenshot and screen frame. It holds content hot for a day, then compacts it to a cold tier, and it
-never deletes content for age.
+never deletes content for age: content goes only when its owner asks ([Forget a range](#forget-a-range)).
 
 Read this when: you add a writer or reader of archived data, you change the schema or a pack, you debug a slow or
 stuck archive writer or a growing WAL, you change cold codecs or compaction, you migrate old per-launch folders, you
-export a dataset.
+export a dataset, you forget a window on the owner's request.
 Code: `crates/archive/src/` (`store.rs`, `live.rs`, `compact.rs`, `chunks.rs`, `records.rs`, `audio.rs`,
-`snapshot.rs`, `export.rs`, `migrate.rs`), `crates/app/src/archive.rs`. Code map:
+`snapshot.rs`, `export.rs`, `migrate.rs`, `forget.rs`), `crates/app/src/archive.rs`, `crates/app/src/forget.rs`. Code map:
 [crates/archive/README.md](../crates/archive/README.md).
 
 Every source is kept, including sources nobody listens to and Heimdall's own voice. No speech detector removes audio,
@@ -66,7 +66,9 @@ The index and packs run in WAL mode, so a live `.sqlite` file alone is not a con
 | `cold_chunks`, `cold_sources` | HAC3 chunks of packed rows, and the source time spans each chunk covers. |
 | `logs`, `clips` | Archived log files (zstd 9); synthesized voice clips with text, voice, generator and settings, never deleted. |
 | `gc_blobs`, `migrations`, `store_meta`, `video_tier_failures` | Blob deletion queue; migration receipts; store counters (`collections`, `sweep_wall`); video epochs that failed tiering. |
+| `forgotten_ranges`, `forgotten_images` | One row per forget: range, kinds, who asked (a role), done time and rows and bytes per table, never content; the image ids a forget removed, so a payload naming one reads "forgotten" ([Forget a range](#forget-a-range)). |
 | `video_segments`, `video_samples`, `video_gaps` | Screen recording; see [screen.md](screen.md). |
+| `input_events` | Seeing's input journal: pointer, click, scroll and active-window records with `host_ns`, `wall_ns` and session, never keystrokes; written by the personal edition only. |
 | `timeline_chunks`, `chunk_*`, `timeline_*`, `cold_capture_*` | The search projection; see [chunk-index.md](chunk-index.md). It is separate from `cold_chunks`. |
 
 - Clocks: `host_ns` is capture's monotonic host clock, not Unix time. Blocks and evidence also carry Unix `wall_ns`.
@@ -284,6 +286,69 @@ session gets `heimdall_off` (payload `reason`: `setting` or `launched off`), lat
   `pi-session-<sha256>.jsonl` and agent payloads as `agent-payload-<sha256>.json`, all through `store::archive_log`
   (zstd 9, decode-checked before publication). A clean finish drains workers and evidence before
   `store::mark_complete`.
+
+## Forget a range
+
+The owner can have a window of the archive forgotten for good, without anyone looking at it (17 Nov: "delete the last
+five minutes of seeing footage without looking at it"). It is the one removal of content by request. Code:
+`crates/archive/src/forget.rs` (`dry_run`, `run`, `collect`), `crates/app/src/forget.rs`.
+
+What `screen` (the default, and the only kind today) removes, for a wall-clock range `[start, end)` of at most two
+hours (`forget::MAX_RANGE_NS`), an end after now read as now:
+
+| What | How |
+|---|---|
+| Recorded frames | Every `video_samples` row whose coverage overlaps the range, and the frames of the same epoch after it that cannot decode without them (an HEVC epoch decodes from its keyframe, about one a minute, so usually the rest of that epoch). Blobs, hot or already tiered into a month pack, are queued in `gc_blobs`. |
+| Epochs | Frames before the range stay and the epoch ends where they end; a keyframe after the range (any frame, in an epoch whose frames decode alone) starts a new closed epoch with those frames and their events (the backfill indexes it again); an epoch with nothing left is removed. The same holds for the open epoch being recorded: it is closed, and its recorder begins a new one with a keyframe at its next frame (`video::forget_generation`, `screen::ScreenBuffer::push`). |
+| `video_screen_events`, `timeline_screen_detector` | Events from the first removed frame on; detector states analysed through it. |
+| Screen chunks | Every screen state overlapping the range is removed, except one that began before it, which ends where the range begins (its representative and title are from before). A screen state whose representative frame is gone goes too. |
+| Moments | Rebuilt from their other members: a moment is a projection of its member chunks (`timeline::refresh_moment`), so removing the screen members drops their window titles, apps and frames from it, and a moment of screen states only is removed. Editing a moment by hand would be overwritten by its next refresh. |
+| Embeddings | Those of every removed or changed chunk; the vectors no embedding references any more; the 8-bit vector copies in `vector-cache/` and in memory (`vector_index::drop_copies`). A copy read from SQLite across a forget is never written to disk. |
+| `images` | The screen's images in the range: those a screenshot, a marked screenshot or the agent's look names there (evidence kinds `screenshot`, `marked_screenshot`, `agent_look`) or a screen state there links, whose catalogue row was last stored in the range. Never one in use outside the range: linked from a timeline row outside it, first stored before it (`image_first_stored`, recorded from 18 Nov), or, for an image catalogued before that, named by any evidence of the image-carrying kinds outside the range (their payloads are decoded for the id only, before the catalogue step and outside the writer). Images handed to the agent otherwise stay. Payloads keep their image ids, which are content hashes; `forgotten_images` keeps each id, so `records::image_bytes` answers `IMAGE_FORGOTTEN`, never a missing row. Rewriting payloads was not chosen: they are content-addressed, shared across evidence rows, and packed into checksummed cold chunks. |
+| `input_events` | Seeing's pointer, click, scroll and active-window records whose wall time is in the range, and any that reach the store after the forget (`input::insert`). |
+
+Audio, the transcript, evidence and its payloads stay as they are. Clips already written outside the archive
+(`heimdall-clip`, `archive_clip`) are files of their own and are not touched.
+
+The t3 edition only: its journal (`<data>/journal`, every heard line, message, tool call and result) follows the same
+kinds. A `screen` forget removes the journal's screen-derived records whose time is in the range, after the archive's
+step: the calls and results of `look`, `screen_frames`, `computer`, `point` and `gaze` (as MCP tools under any
+harness's name, or `heimdall-emergency call …` in a shell; a call goes with its result), and the images in the
+journal's own `images/` folder that only those records named (`heimdall_journal::screen`, `JournalWriter::forget`: each
+day file in the range rewritten through a temporary file under the writer's lock; a dry run counts them). His heard
+words, his messages, what Heimdall spoke or showed, the agents' replies and tools that mix the transcript in
+(`timeline_search`, `archive_clip`) stay, as the archive keeps audio and the transcript. The forget's line ends with
+"· N journal records" (and ", M journal images" when any went).
+
+Order and locks, as the [durability rules](#durability-rules) require:
+
+1. The catalogue step is one background job on the store's writer, so it runs between live groups and the recorder's
+   writes keep their order. Every row of the range goes in that one transaction, its blobs are only queued, and the
+   journal row is written. SQLite's `secure_delete` is on for it, so freed index pages are zeroed.
+2. Collection takes the exclusive lifetime lock and the index write lock (`store::collect_secure`, zeroing the freed
+   pack pages), waits up to `forget::COLLECT_WAIT` (60 s) while readers hold the archive, then gives the packs' free
+   pages back and checkpoints their WAL with TRUNCATE (it may hold frames of the forgotten blobs as written). Blobs still queued then go with the compactor's next pass.
+3. A crash between the two leaves queued blobs no row references; nothing references a removed blob.
+
+Running it again finds nothing and records a row with zero counts. A tiering or backfill step that read an epoch before
+a forget cut it finds the epoch's span changed and writes nothing.
+
+How to run it:
+
+- The agent: `forget_range` ([mcp.md](mcp.md#archive-tools)), only with the owner's own words asking for it; `dry_run`
+  counts.
+- A lab store: `Heimdall --forget-range START END [--kinds screen] [--dry-run] --data-dir LAB_DIR` forgets in its own
+  process; `Heimdall --forget-range --collect --data-dir LAB_DIR` collects. It refuses the real profile.
+- The real profile: add `--via-app` instead of `--data-dir` (and `--owner-asked "WORDS"` for a forget). The command
+  writes a request into `<data>/forget/requests/`, the running app runs it on its own thread and writes the counts to
+  `<data>/forget/results/`, which the command prints. Without a running app it gives up after 30 s and changes nothing.
+- A dry run is the forget's own catalogue step run in the store's writer and rolled back (a savepoint): its counts are
+  exactly what a forget run then would remove, and it keeps nothing (no row, no journal entry, no queued blob, no new
+  epoch for the recorder).
+- Check: a dry run of the same range after the forget prints `"tables": {}` and `blobs_waiting` 0.
+
+Both print the counts as JSON (`forget::Report`: rows and bytes per table, epochs cut, removed, split and closed,
+blobs queued, collected and waiting), then one line.
 
 ## Read archived data
 

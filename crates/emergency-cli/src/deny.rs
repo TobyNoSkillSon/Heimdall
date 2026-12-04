@@ -104,7 +104,9 @@ final reply.";
 const KEYCHAIN: &str = "Heimdall's deny list: the Keychain is the user's. Reading or changing it needs their yes (each read \
 can put a password prompt on their screen). Ask in your final reply.";
 const SYSTEM: &str = "Heimdall's deny list: this changes macOS system settings, launch agents or login items, which \
-needs the user's yes. Ask in your final reply. Reading the login items needs none.";
+needs the user's yes. Ask in your final reply. Reading the login items needs none. (Heimdall's relay can ask on a card \
+instead: removing one of the user's own launch agents is an option with grant.launchAgent {label, plist}; after their \
+click, run exactly launchctl bootout gui/<uid>/<label> and one plain rm of the plist's absolute path.)";
 const PRESS: &str = "Heimdall's deny list: keystrokes, clicks at a point and presses on Heimdall act on the user's screen and \
 their cards, and only they answer those. Drive an app through its own test hooks or accessibility on a lab build.";
 const QUIT: &str = "Heimdall's deny list: Heimdall is untouchable. Only its own Quit menu item drains it safely, and only \
@@ -458,6 +460,15 @@ impl Ctx<'_> {
         let Some(program) = simple.words.first() else { return None };
         let name = program.rsplit('/').next().unwrap_or(program).to_owned();
         let args = &simple.words[1..];
+        // ---- review 1201 #4 ---- `launchctl asuser <uid> …` and `launchctl bsexec <pid> …` run another command: only
+        // the word launchctl was judged, so `launchctl asuser 501 rm -rf …` passed with no grant at all. The command
+        // they wrap is judged as itself first (its own refusal is the one said), and they are refused outright anyway.
+        if name == "launchctl" && matches!(args.first().map(String::as_str), Some("asuser" | "bsexec")) {
+            if let Some(inner) = launchctl_wrapped(simple) {
+                if let Some(r) = self.one(&inner, prev, cwd, depth + 1, command) { return Some(r); }
+            }
+            return Some(SYSTEM.into());
+        }
         // A program named by an expansion (`$(which rm)`, `$RM`, `$SHELL`): unknown until it runs (re-reviews 8 Nov).
         // Its `-c` script (`-c`, `-lc`, `-ec`) is judged as a shell's, and when what it is written as names a remover
         // (`rm`, `rmdir`, `unlink`, `srm`, `trash`: `$RM`, `$(which rm)`, `${RM_CMD}`) its paths are delete targets, as
@@ -500,8 +511,9 @@ impl Ctx<'_> {
         if name == "osascript" {
             let script = osascript_script(args, &simple.stdin);
             if presses(&script) {
-                if !quit_click(&script) { return Some(PRESS.into()); }
-                if !self.installing() { return Some(INSTALL_ONLY.into()); }
+                // ---- t3native ---- either Heimdall's own Quit (parity gap 4, 21 Nov), each only with its own stage.
+                let Some(app) = quit_click(&script) else { return Some(PRESS.into()) };
+                if !self.installing(app) { return Some(INSTALL_ONLY.into()); }
                 // Review 1110 item 3: and only with Heimdall's own go-ahead, a grant it wrote when it sent GO INSTALL
                 // (`grants::write_quit`, 15 minutes, once). A stage alone is something any agent can make.
                 if !(self.granted)(&Scope::QuitInstall) { return Some(NO_GO.into()); }
@@ -523,6 +535,10 @@ impl Ctx<'_> {
             if self.keychain_grant(&simple) { self.keychain_used.set(true); return None; }
             self.other_security.set(true);
         }
+        // ---- night1201 system ---- the user's click on a card naming one launch agent (bug note 2026-11-30T15-01-46):
+        // exactly `launchctl bootout gui/<uid>/<label>`, written out, once (`grants::Scope::Bootout`).
+        if name == "launchctl" && self.bootout_grant(simple) { return None; }
+        // ---- end night1201 system ----
         if let Some(r) = self.disk(&name, args).or_else(|| self.security(&name, args)).or_else(|| self.system(&name, args)) {
             return Some(r);
         }
@@ -640,6 +656,19 @@ impl Ctx<'_> {
         (self.granted)(&Scope::Keychain(path))
     }
 
+    // ---- night1201 system ----
+    /// Whether this `launchctl` call is exactly a granted bootout: the words `launchctl bootout <target>` and nothing
+    /// else (no option, no second word, no expansion such as `gui/$(id -u)/x`), the target `gui/<digits>/<label>` as the grant names it.
+    fn bootout_grant(&self, s: &Simple) -> bool {
+        let [_, verb, target] = &s.words[..] else { return false };
+        // A redirect (`2>/dev/null`) was judged above as any command's.
+        if verb != "bootout" || s.expands.iter().any(|e| *e) { return false; }
+        let Some((uid, label)) = target.strip_prefix("gui/").and_then(|r| r.split_once('/')) else { return false };
+        if uid.is_empty() || !uid.chars().all(|c| c.is_ascii_digit()) || crate::grants::grant_label(label).ok().as_deref() != Some(label) { return false; }
+        (self.granted)(&Scope::Bootout(target.clone()))
+    }
+    // ---- end night1201 system ----
+
     fn system(&self, name: &str, args: &[String]) -> Option<String> {
         let first = args.first().map(String::as_str).unwrap_or("");
         let refused = match name {
@@ -658,7 +687,10 @@ impl Ctx<'_> {
                 let domain = args.iter().skip(1).find(|a| !a.starts_with('-') || matches!(a.as_str(), "-g" | "-globalDomain")).map(String::as_str).unwrap_or("");
                 writes && (host || matches!(domain, "-g" | "-globalDomain" | "NSGlobalDomain") || (domain.starts_with("com.apple.") && !domain.starts_with("com.apple.dt.")) || domain.starts_with("/Library/") || domain.contains("Library/Preferences/com.apple."))
             }
-            "launchctl" => matches!(first, "bootstrap" | "bootout" | "load" | "unload" | "enable" | "disable" | "kickstart" | "kill" | "setenv" | "unsetenv" | "remove" | "submit" | "config" | "start" | "stop"),
+            // Review 1201 #4: `asuser` and `bsexec` run another command as another context, `reboot` restarts the
+            // Mac or its userspace, and `limit` sets the system's resource limits.
+            "launchctl" => matches!(first, "bootstrap" | "bootout" | "load" | "unload" | "enable" | "disable" | "kickstart" | "kill" | "setenv" | "unsetenv" | "remove" | "submit" | "config" | "start" | "stop"
+                | "asuser" | "bsexec" | "reboot" | "limit"),
             "dscl" => args.iter().any(|a| matches!(a.as_str(), "-create" | "-delete" | "-append" | "-merge" | "-passwd" | "-change")),
             _ => false,
         };
@@ -833,7 +865,9 @@ impl Ctx<'_> {
             // The user's click covers exactly the path he was shown, and only for a plain delete (review 4 Nov: `find -L` and
             // `rsync` reach past it): one absolute literal target, never a glob, a variable, a path from the working
             // folder, a trailing slash (through a symlink it deletes the target) or a symlinked folder on the way.
-            if *may_grant && grantable_target(name, words, raw, &path) && prefix == *raw && (self.granted)(&Scope::Delete(path)) { continue; }
+            if *may_grant && grantable_target(name, words, raw, &path) && prefix == *raw && (self.granted)(&Scope::Delete(path.clone())) { continue; }
+            // ---- night1201 system ---- a granted launch agent's plist, by the same plain rm (bug note 2026-11-30T15-01-46).
+            if *may_grant && grantable_target(name, words, raw, &path) && prefix == *raw && (self.granted)(&Scope::LaunchAgentPlist(path)) { continue; }
             return Some(refusal.into());
         }
         None
@@ -1393,6 +1427,27 @@ fn grantable_target(name: &str, words: &[String], raw: &str, path: &Path) -> boo
         && resolved(path) == path
 }
 
+// ---- review 1201 #4 ----
+/// The command `launchctl asuser <uid> …` or `launchctl bsexec <pid> …` runs, its own wrappers stripped.
+fn launchctl_wrapped(s: &Simple) -> Option<Simple> {
+    if s.words.len() <= 3 { return None; }
+    let mut inner = s.clone();
+    inner.words.drain(..3);
+    inner.expands.drain(..3);
+    Some(strip_wrappers(inner))
+}
+/// Whether every `launchctl` in a command line is exactly `launchctl bootout gui/<digits>/<label>`, written out with no
+/// expansion: the only launchctl that may stand beside a granted delete, and only with a launch agent's grant
+/// (`approvals::granted_for`). A line with no launchctl is true.
+pub fn launchctl_only_bootouts(command: &str) -> bool {
+    split(command).into_iter().map(strip_wrappers).filter(|s| s.words.first().is_some_and(|p| p.rsplit('/').next() == Some("launchctl"))).all(|s| {
+        let gui = s.words.get(2).and_then(|t| t.strip_prefix("gui/")).and_then(|r| r.split_once('/'));
+        s.words.len() == 3 && s.words[1] == "bootout" && !s.expands.iter().any(|e| *e)
+            && gui.is_some_and(|(uid, label)| !uid.is_empty() && uid.chars().all(|c| c.is_ascii_digit()) && !label.is_empty())
+    })
+}
+// ---- end review 1201 #4 ----
+
 /// The programs a command line runs, wrappers stripped (`nice -n 19 rm` is `rm`). Granted commands may hold only
 /// a short read-only list beside the delete (`approvals::granted`).
 pub fn programs(command: &str) -> Vec<String> {
@@ -1428,8 +1483,10 @@ fn presses(script: &str) -> bool {
 impl Ctx<'_> {
     /// An install is under way: its new build is staged beside the installed one (docs/personal/nightly-build.md section 4
     /// stages it before quitting; a hand rollback stages the previous build the same way).
-    fn installing(&self) -> bool {
-        self.user.join("Applications/.Heimdall.app.stage/Contents/Info.plist").is_file()
+    /// ---- t3native ---- per app (parity gap 4, 21 Nov): Heimdall's stage is `.Heimdall.app.stage`, Heimdall T3's
+    /// `.Heimdall T3.app.stage`; a quit of one is allowed only while its own build is staged.
+    fn installing(&self, app: &str) -> bool {
+        self.user.join(format!("Applications/.{app}.app.stage/Contents/Info.plist")).is_file()
     }
 }
 /// Whether a script quits Heimdall outside its menu: a `quit` (outside strings) in a script that names it
@@ -1439,23 +1496,31 @@ fn quits(script: &str) -> bool {
     let lower = script.to_lowercase();
     (lower.contains("\"heimdall") || lower.contains("'heimdall")) && script_words(script).iter().any(|w| w == "quit")
 }
-/// `killall Heimdall`, `pkill -x Heimdall`, `pkill -f …/Heimdall.app/…`: a signal to the running app.
+/// `killall Heimdall`, `pkill -x Heimdall`, `pkill -f …/Heimdall.app/…`: a signal to the running app. ---- t3native ----
+/// Heimdall T3 the same (parity gap 4, 21 Nov): `killall "Heimdall T3"`, `pkill -f "…/Heimdall T3.app/…"`.
 fn kills_heimdall(args: &[String]) -> bool {
-    args.iter().filter(|a| !a.starts_with('-')).any(|a| { let l = a.to_lowercase(); l == "heimdall" || l.contains("heimdall.app") })
+    args.iter().filter(|a| !a.starts_with('-')).any(|a| {
+        let l = a.to_lowercase();
+        l == "heimdall" || l == "heimdall t3" || l.contains("heimdall.app") || l.contains("heimdall t3.app")
+    })
 }
 /// Whether the script is exactly a click on Heimdall's own Quit menu item ("Quit Heimdall", "Quit <name>" after a
 /// rename), told to its process through System Events, optionally after the click that opens its menu and short
-/// delays, and nothing else. ~13:05: "Allow it", for an approved install only.
-fn quit_click(script: &str) -> bool {
+/// delays, and nothing else. ~13:05: "Allow it", for an approved install only. Returns the app whose Quit
+/// it is ("Heimdall", or ---- t3native ---- "Heimdall T3", whose process System Events names so; parity gap 4).
+fn quit_click(script: &str) -> Option<&'static str> {
+    ["Heimdall", "Heimdall T3"].into_iter().find(|app| quit_click_of(script, &app.to_lowercase()))
+}
+fn quit_click_of(script: &str, process: &str) -> bool {
     let lines: Vec<String> = script.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()).filter(|l| !l.is_empty()).collect();
     const SYS: &str = "tell application \"system events\"";
-    const PROC: &str = "tell process \"heimdall\"";
-    let one_line = format!("{SYS} to {PROC} to ");
-    let opened = format!("{SYS} to {PROC}");
+    let proc_line = format!("tell process \"{process}\"");
+    let one_line = format!("{SYS} to {proc_line} to ");
+    let opened = format!("{SYS} to {proc_line}");
     let body: Vec<&str> = match lines.as_slice() {
         [only] => match only.strip_prefix(one_line.as_str()) { Some(s) => vec![s], None => return false },
         [first, rest @ .., last] if *first == opened && last == "end tell" => rest.iter().map(String::as_str).collect(),
-        [first, second, rest @ .., a, b] if first == SYS && second == PROC && a == "end tell" && b == "end tell" => rest.iter().map(String::as_str).collect(),
+        [first, second, rest @ .., a, b] if first == SYS && *second == proc_line && a == "end tell" && b == "end tell" => rest.iter().map(String::as_str).collect(),
         _ => return false,
     };
     let mut steps = body.iter().filter(|l| !is_delay(l));
@@ -3222,6 +3287,41 @@ mod tests {
         for c in ["osascript -e 'tell application \"System Events\" to get name of every process'", "pkill -f heimdall-lab-drama", "killall Arsenal",
             "osascript <<'EOF'\ntell application \"System Events\" to get name of every process\nEOF"] {
             assert_eq!(run(c), None, "{c}");
+        }
+    }
+
+    /// ---- t3native ---- parity gap 4 (21 Nov): the gate knows Heimdall T3 as well. Its Quit click passes only with its
+    /// own stage (`.Heimdall T3.app.stage`) and the GO INSTALL grant; Heimdall's stage does not open Heimdall T3's Quit
+    /// nor the other way; every kill or quit event aimed at Heimdall T3 is refused like one aimed at Heimdall.
+    #[test]
+    fn the_install_gate_knows_heimdall_t3_by_its_own_name_and_stage() {
+        let t = tempfile::Builder::new().prefix(".quit-install-t3-test-").tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let user = t.path().join("home");
+        let vault = user.join("Vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let go = |s: &Scope| *s == Scope::QuitInstall;
+        let run = |c: &str| refuse_with("Bash", &json!({"command": c}), &vault, &user, Some(&vault), &go);
+        let t3 = "osascript <<'EOF'\ntell application \"System Events\" to tell process \"Heimdall T3\"\n  click menu bar item 1 of menu bar 1\n  delay 0.4\n  click (first menu item of menu 1 of menu bar item 1 of menu bar 1 whose name begins with \"Quit \")\nend tell\nEOF";
+        let personal = "osascript -e 'tell application \"System Events\" to tell process \"Heimdall\" to click menu item \"Quit Heimdall\" of menu 1 of menu bar item 1 of menu bar 1'";
+        let stage = |name: &str| { let d = user.join(format!("Applications/.{name}.app.stage/Contents")); std::fs::create_dir_all(&d).unwrap(); d.join("Info.plist") };
+        assert!(run(t3).is_some_and(|m| m.contains("new build staged")), "no stage");
+        let personal_stage = stage("Heimdall");
+        std::fs::write(&personal_stage, "x").unwrap();
+        assert!(run(t3).is_some_and(|m| m.contains("new build staged")), "Heimdall's stage does not open Heimdall T3's Quit");
+        assert_eq!(run(personal), None, "Heimdall's own, as before");
+        std::fs::remove_file(&personal_stage).unwrap();
+        let t3_stage = stage("Heimdall T3");
+        std::fs::write(&t3_stage, "x").unwrap();
+        assert_eq!(run(t3), None, "Heimdall T3's Quit with its own stage and the grant");
+        assert!(run(personal).is_some_and(|m| m.contains("new build staged")), "Heimdall T3's stage does not open Heimdall's Quit");
+        let no_go = |c: &str| refuse("Bash", &json!({"command": c}), &vault, &user, Some(&vault));
+        assert!(no_go(t3).is_some_and(|m| m.contains("GO INSTALL")), "a stage alone is not enough");
+        for c in [
+            "killall 'Heimdall T3'", "pkill -x 'Heimdall T3'", "pkill -f '/Users/t/Applications/Heimdall T3.app/Contents/MacOS/Heimdall'",
+            "pkill -TERM -f \"Heimdall T3.app/Contents/MacOS\"", "osascript -e 'quit app \"Heimdall T3\"'", "osascript -e 'tell application \"Heimdall T3\" to quit'",
+            "osascript -e 'tell application \"System Events\" to tell process \"Heimdall T3\" to click menu item \"Settings…\" of menu 1 of menu bar item 1 of menu bar 1'",
+        ] {
+            assert!(run(c).is_some_and(|m| m.contains("deny list")), "{c}");
         }
     }
 

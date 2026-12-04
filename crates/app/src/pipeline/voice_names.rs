@@ -360,7 +360,7 @@ pub(crate) fn voice_card(id: &str, text: &str, options: &[String], field: ui::ag
                 text: text.into(),
                 multi_select: false,
                 allow_other: true,
-                field: Some(field),
+                context: None, field: Some(field),
                 options: options.iter().map(|l| ui::agent_notice::AskOption { label: l.clone(), description: None, grant: vec![] }).collect(),
             }],
             expires_ms,

@@ -55,3 +55,29 @@ fn every_index_write_goes_through_the_writer() {
     assert!(packed > 0, "the compaction pass did its work");
     assert_eq!(after - before, 0, "{} index commits were made outside the writer", after - before);
 }
+
+/// Bug note 2026-12-03T18-42-26 (3 Dec 17:59:51, a restart): "Archive index written outside its writer by
+/// heimdall-app", eight times in a second. A store that already exists, opened in a new process the way Heimdall's
+/// start opens it (its writer, then a journal and the index on the app's thread), writes nothing off the writer.
+#[test]
+fn reopening_an_existing_store_writes_nothing_off_the_writer() {
+    let t = tempfile::tempdir().unwrap();
+    let first = t.path().join("first");
+    let session = store::session_path(&first, "session-before");
+    Journal::open(&session).unwrap();
+    assert!(live::settle(&first, Duration::from_secs(10)));
+    // A copy under another path is a store this process has not opened yet: a restart's first open.
+    let again = t.path().join("again");
+    std::fs::create_dir_all(&again).unwrap();
+    for e in std::fs::read_dir(&first).unwrap().flatten() {
+        if e.file_type().unwrap().is_file() { std::fs::copy(e.path(), again.join(e.file_name())).unwrap(); }
+    }
+    let before = store::ungated_writes();
+    let _queue = live::Queue::shared(&again).unwrap();
+    let journal = Journal::open(&store::session_path(&again, "session-after")).unwrap();
+    let _db = store::open(&again).unwrap();
+    journal.event("timeline_settings", "heimdall", &[], 1, json!({"settings": {}})).unwrap();
+    assert!(live::settle(&again, Duration::from_secs(10)));
+    let after = store::ungated_writes();
+    assert_eq!(after - before, 0, "{} index commits were made outside the writer", after - before);
+}

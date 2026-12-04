@@ -26,7 +26,11 @@ pub mod chat;
 pub mod click_source;
 pub mod drawing;
 pub mod drop;
+// ---- hands (n1122/gestures) ----
+pub mod hand_bar;
+// ---- end hands ----
 pub mod object;
+pub mod persona;
 pub mod reader;
 
 /// The island window's title. ScreenCaptureKit filters exclude this process's window with this title
@@ -328,6 +332,10 @@ const RESULT_RUN_GAP: f64 = 1.0;
 pub const RECOVERED_SECONDS: f64 = 1.7;
 pub const DROP_SECONDS: f64 = 2.6;
 pub const NOTICE_SECONDS: f64 = 3.2;
+/// ---- fix1203 ux ---- (bug note 2026-12-03T18-42-23) `HealthCue::Clear` with this key withdraws the agent's brief
+/// notices, the one on screen and those still waiting: after the user picks Wait on the relay's outage card, its "switching
+/// in a minute" notice queued behind another opened 3.1 s later.
+pub const AGENT_NOTICES: &str = "agent-notices";
 pub const ARRIVAL_SECONDS: f64 = 0.8;
 /// A health moment is on screen at least this long before another one (about something else) replaces it; the newer
 /// one waits its turn. One about the same condition replaces it at once.
@@ -874,6 +882,7 @@ impl Cues {
                     moment(self, status(BUSY_SYMBOL, &label, None, HealthTone::Busy, true), Some(key), ARRIVAL_SECONDS);
                 }
             }
+            HealthCue::Clear { key } if key == AGENT_NOTICES => self.end_notices(Part::Agent.symbol(), now),
             HealthCue::Clear { key } => {
                 if self.remove(&key) {
                     self.end_health_moment(&key, now);
@@ -1086,6 +1095,25 @@ impl Cues {
             }
             if now - since < MIN_READ_SECONDS {
                 let report = Track::health(look, *since).cut(now - since, MIN_READ_SECONDS, "condition ended");
+                self.report(report);
+            }
+            self.shown = Shown::Nothing;
+            self.next_queued(now);
+        }
+    }
+
+    /// ---- fix1203 ux ---- Brief notices with `symbol` (a part's) leave: those waiting, and the one on screen.
+    fn end_notices(&mut self, symbol: &str, now: f64) {
+        let ours = |look: &Look| matches!(look, Look::Status { tone: HealthTone::Notice, symbol: s, .. } if *s == symbol);
+        let (gone, kept) = std::mem::take(&mut self.queued).into_iter().partition(|q| ours(&q.look));
+        self.queued = kept;
+        self.cut_queued(gone, "withdrawn before its turn");
+        if let Shown::Health { look, since, .. } = &self.shown {
+            if !ours(look) {
+                return;
+            }
+            if now - since < MIN_READ_SECONDS {
+                let report = Track::health(look, *since).cut(now - since, MIN_READ_SECONDS, "withdrawn");
                 self.report(report);
             }
             self.shown = Shown::Nothing;

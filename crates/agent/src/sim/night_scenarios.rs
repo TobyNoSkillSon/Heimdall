@@ -627,6 +627,7 @@ fn r9d_someone_elses_line_does_not_end_the_wait_for_owner_after_a_start() {
 
 /// R9e: the user's click on Heimdall's question card during an idle compaction waits for it and goes out as it ends; a
 /// repeated wake (same key) during a compaction is no new input.
+#[cfg_attr(feature = "public", ignore = "personal edition: the owner's wording and labels (public says the user)")]
 #[test]
 fn r9e_a_click_during_an_idle_compaction_goes_out_as_it_ends() {
     let mut sim = Sim::new(EVENING_MS);

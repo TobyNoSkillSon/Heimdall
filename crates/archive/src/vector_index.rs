@@ -243,9 +243,11 @@ impl Index {
             + self.delta.iter().map(|r| r.id.len() * 2 + r.vector.len() + 64).sum::<usize>();
         (mapped, heap)
     }
-    fn from_rows(key: &Key, db_path: &Path, file: Option<PathBuf>, seq: i64, rows: Vec<Row>) -> Result<Self> {
+    /// `write` false keeps the new copy in RAM only (a forget dropped the copies while it was read; `FORGETS`), while
+    /// the copy keeps its file name for the next rebuild.
+    fn from_rows(key: &Key, db_path: &Path, file: Option<PathBuf>, seq: i64, rows: Vec<Row>, write: bool) -> Result<Self> {
         let bytes = encode(key, seq, crate::wall_ns(), rows);
-        let base = match &file {
+        let base = match file.as_ref().filter(|_| write) {
             Some(path) => match write_file(path, &bytes).and_then(|_| map(path)).and_then(|m| Base::parse(Bytes::Map(m), key)) {
                 Ok(base) => base,
                 Err(e) => {
@@ -414,9 +416,14 @@ pub fn with<T>(db: &Connection, key: &Key, body: impl FnOnce(&Index, &Prepared) 
                 Index::with_base(key, &path, file, base)
             }
             None => {
+                let forgets = FORGETS.load(std::sync::atomic::Ordering::Acquire);
                 let (seq, rows) = read_all(db, key)?;
                 prepared.event = Some(format!("built {} vectors from the index", rows.len()));
-                Index::from_rows(key, &path, file, seq, rows)?
+                let write = FORGETS.load(std::sync::atomic::Ordering::Acquire) == forgets;
+                let written = file.clone();
+                let index = Index::from_rows(key, &path, file, seq, rows, write)?;
+                discard_if_forgotten(written.as_deref(), forgets);
+                index
             }
         });
     }
@@ -439,10 +446,17 @@ pub fn with<T>(db: &Connection, key: &Key, body: impl FnOnce(&Index, &Prepared) 
 fn spawn_rebuild(shared: Shared, db_path: PathBuf, key: Key, file: Option<PathBuf>) {
     let _ = std::thread::Builder::new().name("vector-copy-rebuild".into()).spawn(move || {
         let result = (|| -> Result<Index> {
+            let forgets = FORGETS.load(std::sync::atomic::Ordering::Acquire);
             let db = Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
             db.busy_timeout(Duration::from_secs(5))?;
             let (seq, rows) = read_all(&db, &key)?;
-            Index::from_rows(&key, &db_path, file, seq, rows)
+            // A forget during the read: this copy may hold forgotten rows (marked superseded by the change log, but
+            // still bytes in a file), so it stays in RAM and the side file is not written.
+            let write = FORGETS.load(std::sync::atomic::Ordering::Acquire) == forgets;
+            let written = file.clone();
+            let index = Index::from_rows(&key, &db_path, file, seq, rows, write);
+            discard_if_forgotten(written.as_deref(), forgets);
+            index
         })();
         let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
         match result {
@@ -471,6 +485,38 @@ pub fn warm(index_path: &Path, key: &Key) -> Result<String> {
 
 /// Forget every loaded copy (tests, and a lab run that swaps archives).
 pub fn reset() { registry().lock().unwrap().clear(); }
+
+/// After a copy read when the forget count was `forgets` wrote its side file: a forget that landed between the check
+/// before the write and the write itself may have dropped the copies already, and this file may hold rows it removed,
+/// so it is deleted (the copy in memory keeps its mapping; the next load builds afresh). True when it was deleted.
+fn discard_if_forgotten(file: Option<&Path>, forgets: u64) -> bool {
+    FORGETS.load(std::sync::atomic::Ordering::Acquire) != forgets && file.is_some_and(|f| std::fs::remove_file(f).is_ok())
+}
+/// Forgets counted since the process started: a copy read from SQLite across one is never written to a side file.
+static FORGETS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// After a forget (`forget.rs`): drops this process's copies of the index at `index_path` and deletes their side files
+/// for `keys` (every model with embeddings there) and for any copy loaded here, so no 8-bit vector of a forgotten
+/// chunk stays in memory or on disk. The next search loads or builds afresh from SQLite. A search holding a copy now
+/// finishes with it; its rows were already superseded through the change log. Returns the side files deleted.
+pub fn drop_copies(index_path: &Path, keys: &[Key]) -> usize {
+    FORGETS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    let canonical = index_path.canonicalize().unwrap_or_else(|_| index_path.to_owned());
+    let same = |p: &Path| p == index_path || p.canonicalize().is_ok_and(|c| c == canonical);
+    let mut keys: Vec<Key> = keys.to_vec();
+    {
+        let mut r = registry().lock().unwrap();
+        for (p, k, _) in r.iter() {
+            if same(p) && !keys.contains(k) {
+                keys.push(k.clone());
+            }
+        }
+        r.retain(|(p, _, _)| !same(p));
+    }
+    keys.iter()
+        .filter_map(|k| cache_file(index_path, k))
+        .filter(|f| std::fs::remove_file(f).is_ok())
+        .count()
+}
 /// Forget the copies of one database (after a failed search: the next one loads or builds afresh).
 pub fn reset_one(db: &Connection) {
     if let Some(path) = db_path(db) { registry().lock().unwrap().retain(|(p, _, _)| *p != path); }
@@ -478,6 +524,19 @@ pub fn reset_one(db: &Connection) {
 
 #[cfg(test)]
 mod tests {
+    /// A forget that lands while a copy writes its side file (after the check before the write): the file is deleted
+    /// once written; with no forget since, it stays.
+    #[test]
+    fn a_side_file_written_across_a_forget_is_deleted() {
+        let t = tempfile::tempdir().unwrap();
+        let file = t.path().join("copy.hvx");
+        std::fs::write(&file, b"side file").unwrap();
+        let before = FORGETS.load(std::sync::atomic::Ordering::Acquire);
+        assert!(!discard_if_forgotten(Some(&file), before) && file.is_file(), "no forget since: kept");
+        drop_copies(&t.path().join("index.sqlite"), &[]);
+        assert!(discard_if_forgotten(Some(&file), before) && !file.exists(), "a forget since: deleted");
+        assert!(!discard_if_forgotten(None, before));
+    }
     use super::*;
     #[test]
     fn quantized_dot_tracks_cosine() {

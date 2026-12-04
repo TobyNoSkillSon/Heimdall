@@ -46,6 +46,8 @@ fn with_compressor<T>(f: impl FnOnce(&mut zstd::bulk::Compressor<'static>) -> Re
 /// Inserts one record inside the caller's transaction (a live job's), and reports it to the diagnostics hooks
 /// the way `Journal::event` does: on the thread that applies the job, once the job holds the lock.
 pub fn insert_event(db: &Connection, root: &Path, session: i64, record: &Record) -> Result<()> {
+    // Loki's seal (seal.rs): a word-bearing record goes to the private store instead, before the log hook sees it.
+    if crate::seal::diverted(root, record) { return Ok(()) }
     crate::diagnostics::enqueued(record);
     with_compressor(|c| insert_record(db, root, session, record, c))
 }
@@ -151,6 +153,7 @@ impl Journal {
     }
     fn append_with(&self, record: &Record, full_sync: bool) -> Result<()> {
         let queue = self.queue()?;
+        if crate::seal::diverted(&self.root, record) { return Ok(()) }
         let (root, session, record) = (self.root.clone(), self.session, record.clone());
         let job = move |db: &Connection| append_on(db, &root, session, &record, full_sync);
         // A note is never waited for: the caller does not read index pages or wait for the writer.
@@ -270,6 +273,7 @@ impl Journal {
             wall_ns: wall_ns(),
             payload,
         };
+        if crate::seal::diverted(&self.root, &record) { return Ok(()) }
         crate::diagnostics::enqueued(&record);
         self.append(&record)
     }
@@ -280,6 +284,7 @@ impl Journal {
     /// `event`.
     pub fn note(&self, kind: &str, source: &str, ids: &[String], host_ns: u64, payload: Value) -> Result<()> {
         let record = Record { kind: kind.into(), source: source.into(), utterance_ids: ids.to_vec(), host_ns, wall_ns: wall_ns(), payload };
+        if crate::seal::diverted(&self.root, &record) { return Ok(()) }
         crate::diagnostics::enqueued(&record);
         self.append_with(&record, false)
     }
@@ -349,6 +354,25 @@ impl Journal {
     pub fn image_bytes(&self, id: &str) -> Result<(String, Vec<u8>)> {
         image_bytes(&self.db, &self.root, id)
     }
+    /// `image` for an image handed in from outside (a thread's attachment, drop, phone upload or pasted image): it
+    /// also gets its `image_text` row in the same write, so OCR and the caption batch find it (`image_text.rs`).
+    pub fn incoming_image(&self, bytes: &[u8], mime: &str, origin: &str) -> Result<String> {
+        let queue = self.queue()?;
+        let id = hash(bytes);
+        store::image_key(&id, mime)?;
+        let bytes = std::sync::Arc::new(bytes.to_vec());
+        let (root, mime, origin) = (self.root.clone(), mime.to_owned(), origin.to_owned());
+        let (r, b, m) = (root.clone(), bytes.clone(), mime.clone());
+        let prepare: crate::live::Prepare = Box::new(move |db| {
+            let _ = prepare_image(db, &r, &b, &m);
+        });
+        let image = id.clone();
+        queue.write_prepared(Some(prepare), move |db| {
+            store_image(db, &root, &bytes, &mime)?;
+            crate::image_text::arrived_on(db, &image, &origin)
+        })?;
+        Ok(id)
+    }
 }
 /// Before the writer's transaction: an image that is new, or held in another encoding (cold WebP), puts its original
 /// bytes into the hot pack.
@@ -382,6 +406,11 @@ fn store_image(db: &Connection, root: &Path, bytes: &[u8], mime: &str) -> Result
             "INSERT INTO main.images(id,mime,pack,stored_sha256,wall_ns,cold_checked) VALUES(?1,?2,'hot',?1,?3,0) ON CONFLICT(id) DO UPDATE SET mime=excluded.mime,pack='hot',stored_sha256=excluded.stored_sha256,wall_ns=excluded.wall_ns,cold_checked=0",
             params![id, mime, wall_ns() as i64],
         )?;
+        // An image's first store, kept apart from `wall_ns` (its last): a forget (`forget.rs`) never takes an image
+        // first stored before its range. Only a new row is recorded; an image catalogued before this has none.
+        if stored.is_none() {
+            db.execute("INSERT OR IGNORE INTO main.image_first_stored VALUES(?1,?2)", params![id, wall_ns() as i64])?;
+        }
         Ok(())
     })
 }
@@ -401,9 +430,17 @@ pub fn vector_values(db: &Connection, id: &str) -> Result<Vec<f32>> {
 pub fn image_bytes(db: &Connection, root: &Path, id: &str) -> Result<(String, Vec<u8>)> {
     let mut attempt = 0;
     loop {
-        let (mime, pack, digest): (String, String, String) = db
+        let row: Option<(String, String, String)> = db
             .query_row("SELECT mime,pack,stored_sha256 FROM main.images WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()
             .with_context(|| format!("image {id} is not catalogued"))?;
+        let Some((mime, pack, digest)) = row else {
+            // A reference to an image its owner had forgotten (`forget.rs`) resolves to that, never to a missing row.
+            if crate::forget::image_forgotten(db, id) {
+                anyhow::bail!("{}: image {id} was forgotten at its owner's request", crate::forget::IMAGE_FORGOTTEN);
+            }
+            anyhow::bail!("image {id} is not catalogued");
+        };
         match store::get(root, &pack, &store::image_key(id, &mime)?)? {
             Some(bytes) => {
                 ensure!(hash(&bytes) == digest, "image checksum mismatch");
@@ -440,14 +477,20 @@ impl Writer {
     }
     pub fn event(&self, kind: &str, source: &str, ids: &[String], host_ns: u64, payload: Value) -> Result<()> {
         let record = Record { kind: kind.into(), source: source.into(), utterance_ids: ids.to_vec(), host_ns, wall_ns: wall_ns(), payload };
+        if crate::seal::diverted(&self.root, &record) { return Ok(()) }
         // Before the queue: the app log keeps the line even when the archive is stuck or full.
         crate::diagnostics::enqueued(&record);
         self.push(record);
         Ok(())
     }
+    /// Loki's private store (seal.rs): a diverted record, kept with its own times, with no log line.
+    pub fn event_quiet(&self, record: Record) {
+        self.push(record);
+    }
     /// Sparse diagnostics; dropped and counted like events past the backlog.
     pub fn diagnostic(&self, kind: &str, source: &str, host_ns: u64, payload: Value) {
         let record = Record { kind: kind.into(), source: source.into(), utterance_ids: vec![], host_ns, wall_ns: wall_ns(), payload };
+        if crate::seal::diverted(&self.root, &record) { return }
         crate::diagnostics::enqueued(&record);
         self.push(record);
     }

@@ -13,7 +13,7 @@ fn island() -> Island {
 
 /// A one-question card `id` expiring at wall-clock `expires_ms` (the island's wall origin is 0: t seconds is t·1000 ms).
 fn card(id: &str, expires_ms: u64, countdown: bool) -> Event {
-    let q = AskQuestion { id: "q1".into(), header: None, text: "Claude is out of quota. Continue with".into(), multi_select: false, allow_other: false, field: None, options: OPTIONS.iter().map(|l| AskOption::label(l)).collect() };
+    let q = AskQuestion { id: "q1".into(), header: None, text: "Claude is out of quota. Continue with".into(), multi_select: false, allow_other: false, context: None, field: None, options: OPTIONS.iter().map(|l| AskOption::label(l)).collect() };
     let mut n = AgentNotice::line(id, "Claude is out of quota", NoticeKind::Warning);
     n.action = Some(NoticeAction::Ask { request_id: id.into(), questions: vec![q], expires_ms, countdown });
     Event::Notice { notice: n, body: None }

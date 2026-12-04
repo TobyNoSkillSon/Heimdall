@@ -39,6 +39,7 @@ use super::viewer_audio::{self, AudioPlayerView};
 use super::viewer_text;
 use crate::model::geometry::{Point, Rect, Size};
 use crate::model::page_pinch;
+use crate::model::viewer_loaded::{Outcome, HANDLER, LOAD_SCRIPT};
 use crate::model::zoom::{self, Range};
 use crate::model::{ViewerAction, ViewerKind};
 
@@ -117,6 +118,38 @@ fn class(name: &std::ffi::CStr) -> Option<&'static AnyClass> {
     AnyClass::get(name)
 }
 
+/// A pinch over a PDF ("as much as I want"): every event scales it by `1 + delta` within its
+/// scale range (`apply_pdf_zoom` sets it to half to 8× its fit), and the page point under the event stays under it.
+/// PDFView's own pinch (its inner scroll view's) anchored at the pointer it tracks, not the event's point; the panel
+/// hands the event here first (`pinch`).
+fn pdf_magnify(view: &NSView, e: &NSEvent) {
+    unsafe {
+        let s: f64 = msg_send![view, scaleFactor];
+        let (lo, hi): (f64, f64) = (msg_send![view, minScaleFactor], msg_send![view, maxScaleFactor]);
+        let to = zoom::pinch_step(s, e.magnification(), Range { min: lo.min(hi), max: hi.max(lo) });
+        if (to - s).abs() < 1e-9 || s <= 0.0 {
+            return;
+        }
+        let at = view.convertPoint_fromView(e.locationInWindow(), None);
+        let page: Option<Retained<AnyObject>> = msg_send![view, pageForPoint: at, nearest: true];
+        let on_page: Option<CGPoint> = page.as_ref().map(|pg| msg_send![view, convertPoint: at, toPage: &**pg]);
+        let _: () = msg_send![view, setAutoScales: false];
+        let _: () = msg_send![view, setScaleFactor: to];
+        let (Some(pg), Some(pp)) = (page, on_page) else { return };
+        let doc: Option<Retained<NSView>> = msg_send![view, documentView];
+        let Some(doc) = doc else { return };
+        let Some(sv) = doc.enclosingScrollView() else { return };
+        // Where that page point is now and where the fingers are, in the document: scroll by the difference.
+        let now: CGPoint = msg_send![view, convertPoint: pp, fromPage: &*pg];
+        let (a, b) = (doc.convertPoint_fromView(now, Some(view)), doc.convertPoint_fromView(at, Some(view)));
+        let clip = sv.contentView();
+        let o = clip.bounds().origin;
+        let to_origin = clip.constrainBoundsRect(CGRect::new(CGPoint::new(o.x + a.x - b.x, o.y + a.y - b.y), clip.bounds().size)).origin;
+        clip.scrollToPoint(to_origin);
+        sv.reflectScrolledClipView(&clip);
+    }
+}
+
 fn file_url(p: &Path) -> Retained<NSURL> {
     NSURL::fileURLWithPath(&ns(&p.to_string_lossy()))
 }
@@ -156,6 +189,8 @@ pub struct RootIvars {
     on_key: RefCell<Option<Rc<dyn Fn(&NSEvent) -> bool>>>,
     /// ⌘-scroll over the viewer (`command_scroll`), with the point in window coordinates: true when taken.
     on_zoom_scroll: RefCell<Option<Rc<dyn Fn(&NSEvent, CGPoint) -> bool>>>,
+    /// A trackpad pinch over the viewer (`pinch`), before the view under it: true when taken.
+    on_pinch: RefCell<Option<Rc<dyn Fn(&NSEvent) -> bool>>>,
 }
 
 define_class!(
@@ -287,6 +322,83 @@ impl CenteringClip {
     }
 }
 
+pub struct PinchIvars {
+    /// The fingers lifted (a pinch's end): the viewer reads the zoom back.
+    on_end: RefCell<Option<Rc<dyn Fn()>>>,
+}
+
+define_class!(
+    /// A text's or picture's scroll view whose pinch follows the fingers ("zoom in and zoom out by
+    /// moving my fingers on the trackpad ... as much as I want"): every magnify event scales it by `1 + delta` about
+    /// the event's own point, within its range, as it comes. AppKit's live magnify anchored at the pointer it tracks
+    /// rather than the event's point and stretched past the range only to spring back.
+    #[unsafe(super(NSScrollView, NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "FIViewerPinchScroll"]
+    #[ivars = PinchIvars]
+    pub struct PinchScroll;
+
+    impl PinchScroll {
+        #[unsafe(method(magnifyWithEvent:))]
+        fn magnify_with_event(&self, e: &NSEvent) {
+            if !self.allowsMagnification() {
+                return unsafe { msg_send![super(self), magnifyWithEvent: e] };
+            }
+            let m = self.magnification();
+            let r = Range { min: self.minMagnification(), max: self.maxMagnification() };
+            let to = zoom::pinch_step(m, e.magnification(), r);
+            if (to - m).abs() > 1e-9 {
+                let at = self.contentView().convertPoint_fromView(e.locationInWindow(), None);
+                self.setMagnification_centeredAtPoint(to, at);
+            }
+            let phase = e.phase();
+            if phase.contains(objc2_app_kit::NSEventPhase::Ended) || phase.contains(objc2_app_kit::NSEventPhase::Cancelled) {
+                let f = self.ivars().on_end.borrow().clone();
+                if let Some(f) = f {
+                    f();
+                }
+            }
+        }
+    }
+);
+
+impl PinchScroll {
+    pub fn new(on_end: Rc<dyn Fn()>) -> Retained<NSScrollView> {
+        let this = Self::alloc(mtm()).set_ivars(PinchIvars { on_end: RefCell::new(Some(on_end)) });
+        let sv: Retained<PinchScroll> = unsafe { msg_send![super(this), init] };
+        Retained::into_super(sv)
+    }
+}
+
+/// The open viewer under a window point (`p` in window coordinates), if any.
+fn viewer_root_at(window: &objc2_app_kit::NSWindow, p: CGPoint) -> Option<Retained<ViewerRootView>> {
+    let content = window.contentView()?;
+    let q = match unsafe { content.superview() } {
+        Some(s) => s.convertPoint_fromView(p, None),
+        None => p,
+    };
+    let mut v: Option<Retained<NSView>> = content.hitTest(q);
+    while let Some(view) = v {
+        if view.downcast_ref::<ViewerRootView>().is_some() {
+            // SAFETY: just checked its class.
+            return Some(unsafe { Retained::cast_unchecked(view) });
+        }
+        v = unsafe { view.superview() };
+    }
+    None
+}
+
+/// A trackpad pinch in an island's window: over an open viewer whose content would anchor it at the tracked pointer
+/// (a PDF), the viewer takes it first. True when taken. Called from the panel's `sendEvent:`.
+pub fn pinch(window: &objc2_app_kit::NSWindow, e: &NSEvent) -> bool {
+    if e.r#type() != objc2_app_kit::NSEventType::Magnify {
+        return false;
+    }
+    let Some(root) = viewer_root_at(window, e.locationInWindow()) else { return false };
+    let hook = root.ivars().on_pinch.borrow().clone();
+    hook.is_some_and(|h| h(e))
+}
+
 /// ⌘-scroll in an island's window (bug note 2026-11-10T10-52-07): over an open viewer it zooms, before any view
 /// under it (a scroll view, PDFView, WebKit) takes it as a scroll. True when a viewer took it. Called from the
 /// panel's `sendEvent:`, so the island's own scrolling never sees it.
@@ -330,7 +442,7 @@ fn edit_key(e: &NSEvent) -> Option<&'static str> {
 
 impl ViewerRootView {
     pub fn new(frame: CGRect) -> Retained<ViewerRootView> {
-        let this = Self::alloc(mtm()).set_ivars(RootIvars { on_key: RefCell::new(None), on_zoom_scroll: RefCell::new(None) });
+        let this = Self::alloc(mtm()).set_ivars(RootIvars { on_key: RefCell::new(None), on_zoom_scroll: RefCell::new(None), on_pinch: RefCell::new(None) });
         unsafe { msg_send![super(this), initWithFrame: frame] }
     }
 }
@@ -437,6 +549,74 @@ pub fn top_url_patterns(root: &Path) -> Vec<String> {
     out
 }
 
+/// Heimdall's home folder (the Vault), whose local pages may read files anywhere inside it (`read_scope`); Heimdall
+/// passes it (`supervisor.rs`). Unset: every page reads only its own folder.
+pub const READ_ROOT_ENV: &str = "FLOATING_ISLANDS_READ_ROOT";
+
+/// The folder a local page may read (bug note 2026-11-19T13-05-15: a listening page's players stayed empty because its
+/// clips sit in sibling folders of the Vault). A page under `read_root` reads the whole of it, never the disk; a page
+/// anywhere else, or in a scratch or download folder even inside it (`trusted_root` on its folder), reads only its own
+/// folder, as before. A symlinked root or page is matched both ways.
+pub fn read_scope(page: &Path, read_root: Option<&Path>, home: &Path) -> PathBuf {
+    let own = page.parent().unwrap_or(Path::new("/")).to_path_buf();
+    let Some(root) = read_root.filter(|r| trusted_root(r, home)) else { return own };
+    if !trusted_root(&own, home) {
+        return own;
+    }
+    let roots = [Some(root.to_path_buf()), root.canonicalize().ok()];
+    let pages = [Some(page.to_path_buf()), page.canonicalize().ok()];
+    for r in roots.iter().flatten() {
+        if pages.iter().flatten().any(|p| p.starts_with(r)) {
+            // The form that holds the page as loaded, so WebKit sees the page inside its read scope.
+            return if page.starts_with(r) { r.clone() } else { root.canonicalize().unwrap_or_else(|_| root.to_path_buf()) };
+        }
+    }
+    own
+}
+
+// ---- review 20 Nov (S4): a page that reads the Vault sends nothing to the web ----
+/// What a local page may reach: the folder it may read, and the content rules it loads under.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Access {
+    pub scope: PathBuf,
+    /// The page reads more than its own folder (the Vault): it then loads wholly offline (`OFFLINE_RULES`).
+    pub wide: bool,
+    pub rules: String,
+}
+
+/// A page's reach (review 20 Nov S4). A page under a report folder trusted with HTTPS pictures and video (`web`) reads
+/// only its own folder, as before; any other Vault page may read the whole Vault (`read_scope`) and then loads
+/// nothing from the web at all, so whatever its scripts read or probe (a Vault `.js` file, a clip's size) has no way
+/// out. A page that reads only its own folder keeps `web_rules`.
+pub fn page_access(page: &Path, read_root: Option<&Path>, home: &Path, web: &[PathBuf]) -> Access {
+    let own = page.parent().unwrap_or(Path::new("/")).to_path_buf();
+    let pages = [Some(page.to_path_buf()), page.canonicalize().ok()];
+    let under_web = web.iter().flat_map(|r| [Some(r.clone()), r.canonicalize().ok()]).flatten().any(|r| pages.iter().flatten().any(|p| p.starts_with(&r)));
+    let scope = if under_web { own.clone() } else { read_scope(page, read_root, home) };
+    let wide = scope != own;
+    let rules = if wide { OFFLINE_RULES.to_owned() } else { web_rules(web) };
+    Access { scope, wide, rules }
+}
+
+/// `page_access` for the running viewer: the root from `READ_ROOT_ENV`, the report folders from `web_roots`.
+pub fn viewer_access(page: &Path) -> Access {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let root = std::env::var_os(READ_ROOT_ENV).map(PathBuf::from).filter(|r| !r.as_os_str().is_empty());
+    page_access(page, root.as_deref(), &home, &web_roots())
+}
+
+/// The folder the running viewer lets `page` read (`viewer_access`).
+pub fn viewer_read_scope(page: &Path) -> PathBuf {
+    viewer_access(page).scope
+}
+
+/// A web link in a page that reads the Vault opens in the user's browser only on his own click (a mouse event being
+/// handled now), never on the page's scripted `click()`, which could carry what it read in the link (review 20 Nov S4).
+pub fn web_link_opens(wide: bool, clicked: bool, mouse_event_now: bool) -> bool {
+    clicked && (!wide || mouse_event_now)
+}
+// ---- end review 20 Nov (S4) ----
+
 /// A navigation the viewer's page may make: a local file or the blank page, nothing else.
 pub fn web_navigation_allowed(url: &str) -> bool {
     url.starts_with("file://") || url == "about:blank" || url.starts_with("about:srcdoc")
@@ -444,6 +624,14 @@ pub fn web_navigation_allowed(url: &str) -> bool {
 
 pub struct WebIvars {
     loaded: RefCell<Option<Box<dyn Fn()>>>,
+    /// The page's first load finished: from now on it may not reload itself (`model::viewer_refresh`).
+    finished: Cell<bool>,
+    /// The app itself reloads the page once (a lab probe, `FileViewer::allow_one_reload`).
+    allow_next: Cell<bool>,
+    /// The page (or a frame of it) failed to load: the failing URL (load report, night 1120).
+    failed: RefCell<Option<Box<dyn Fn(String)>>>,
+    /// The page reads the whole Vault (`Access::wide`, review 20 Nov S4).
+    wide: Cell<bool>,
 }
 
 define_class!(
@@ -457,24 +645,49 @@ define_class!(
     impl WebLoadWatcher {
         #[unsafe(method(webView:didFinishNavigation:))]
         fn did_finish(&self, _web: &AnyObject, _nav: Option<&AnyObject>) {
+            self.ivars().finished.set(true);
             if let Some(f) = self.ivars().loaded.borrow().as_ref() {
                 f();
             }
         }
 
+        // ---- load report (night 1120): a page that did not load says so ----
+        #[unsafe(method(webView:didFailNavigation:withError:))]
+        fn did_fail(&self, _web: &AnyObject, _nav: Option<&AnyObject>, err: &AnyObject) {
+            self.load_failed(err);
+        }
+
+        #[unsafe(method(webView:didFailProvisionalNavigation:withError:))]
+        fn did_fail_provisional(&self, _web: &AnyObject, _nav: Option<&AnyObject>, err: &AnyObject) {
+            self.load_failed(err);
+        }
+        // ---- end load report ----
+
         /// The page stays a local file (review, 30 Oct: a downloaded page could read its folder and send it out): a
         /// navigation to anything but a file is cancelled; a web link the user clicks opens in his browser instead.
         #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
-        fn decide(&self, _web: &AnyObject, action: &AnyObject, decision: &block2::DynBlock<dyn Fn(isize)>) {
-            let (url, clicked) = unsafe {
+        fn decide(&self, web: &AnyObject, action: &AnyObject, decision: &block2::DynBlock<dyn Fn(isize)>) {
+            let (url, kind, page) = unsafe {
                 let req: Option<Retained<AnyObject>> = msg_send![action, request];
                 let url: Option<Retained<objc2_foundation::NSURL>> = req.and_then(|r| msg_send![&*r, URL]);
                 let kind: isize = msg_send![action, navigationType];
-                (url, kind == 0)
+                let page: Option<Retained<objc2_foundation::NSURL>> = msg_send![web, URL];
+                (url, kind, page)
             };
+            let clicked = kind == crate::model::viewer_refresh::NAV_LINK;
             let abs = url.as_ref().and_then(|u| u.absoluteString()).map(|s| s.to_string()).unwrap_or_default();
-            let allow = web_navigation_allowed(&abs);
-            if !allow && clicked && (abs.starts_with("https://") || abs.starts_with("http://")) {
+            let page = page.as_ref().and_then(|u| u.absoluteString()).map(|s| s.to_string()).unwrap_or_default();
+            // Night 1116: a loaded page does not reload itself under the user (a timer's `location.reload()`, a meta
+            // refresh); the viewer's "updated" mark is the way to a new version.
+            let own = crate::model::viewer_refresh::self_navigation_allowed(kind, &abs, &page, self.ivars().finished.get()) || self.ivars().allow_next.replace(false);
+            if !own {
+                super::island::debug(&format!("viewer: the page's own reload of {abs} refused"));
+            }
+            let allow = own && web_navigation_allowed(&abs);
+            let mouse_now = objc2_app_kit::NSApplication::sharedApplication(mtm()).currentEvent().is_some_and(|e| {
+                matches!(e.r#type(), objc2_app_kit::NSEventType::LeftMouseUp | objc2_app_kit::NSEventType::LeftMouseDown | objc2_app_kit::NSEventType::OtherMouseUp | objc2_app_kit::NSEventType::OtherMouseDown)
+            });
+            if !allow && web_link_opens(self.ivars().wide.get(), clicked, mouse_now) && (abs.starts_with("https://") || abs.starts_with("http://")) {
                 if let Some(u) = &url { objc2_app_kit::NSWorkspace::sharedWorkspace().openURL(u); }
             }
             decision.call((if allow { 1 } else { 0 },));
@@ -484,7 +697,7 @@ define_class!(
 
 impl WebLoadWatcher {
     fn new(f: Box<dyn Fn()>) -> Retained<WebLoadWatcher> {
-        let this = Self::alloc(mtm()).set_ivars(WebIvars { loaded: RefCell::new(Some(f)) });
+        let this = Self::alloc(mtm()).set_ivars(WebIvars { loaded: RefCell::new(Some(f)), finished: Cell::new(false), allow_next: Cell::new(false), failed: RefCell::new(None), wide: Cell::new(false) });
         let w: Retained<WebLoadWatcher> = unsafe { msg_send![super(this), init] };
         // WebKit asks `conformsToProtocol:` of some delegates: declare it.
         unsafe {
@@ -495,6 +708,31 @@ impl WebLoadWatcher {
         }
         w
     }
+
+    // ---- load report (night 1120) ----
+    fn set_on_failed(&self, f: Box<dyn Fn(String)>) {
+        *self.ivars().failed.borrow_mut() = Some(f);
+    }
+
+    /// A refused or interrupted navigation (the page's own reload, a link) is not a failed load.
+    fn load_failed(&self, err: &AnyObject) {
+        let (code, url) = unsafe {
+            let code: isize = msg_send![err, code];
+            let info: Option<Retained<NSDictionary<NSString, AnyObject>>> = msg_send![err, userInfo];
+            let url = info.and_then(|d| d.objectForKey(&ns("NSErrorFailingURLStringKey"))).map(|u| {
+                let s: Retained<NSString> = msg_send![&*u, description];
+                s.to_string()
+            });
+            (code, url)
+        };
+        if crate::model::viewer_loaded::navigation_error_ignored(code) {
+            return;
+        }
+        if let Some(f) = self.ivars().failed.borrow().as_ref() {
+            f(url.unwrap_or_default());
+        }
+    }
+    // ---- end load report ----
 }
 
 // MARK: The report bridge: a page in the viewer talks back to Heimdall (`docs/one-system.md`, Responses).
@@ -871,10 +1109,15 @@ pub struct FileViewer {
     /// The size an HTML page asks for (`<meta name="heimdall-viewer">`, `model::viewer_size::page_ask`), read at `new`.
     page_ask: Option<crate::model::viewer_size::PageAsk>,
     web_watcher: RefCell<Option<Retained<WebLoadWatcher>>>,
+    /// What the viewer showed, for `islands_view`'s answer (`model::viewer_loaded`, night 1120).
+    load: RefCell<LoadReport>,
     /// A page that takes its own pinch (`model::page_pinch`, read when the page is built): the gesture's route and
     /// the magnify events held until the page answers a gesture's begin.
     pinch: RefCell<page_pinch::Router>,
     pinch_held: RefCell<Vec<Retained<NSEvent>>>,
+    /// A page pinch's scroll error from WebKit rounding the centre to whole points (`zoom::webkit_center`), carried
+    /// into the next step so the point under the fingers does not creep.
+    web_pinch_err: Cell<(f64, f64)>,
 
     root: RefCell<Option<Retained<ViewerRootView>>>,
     content: RefCell<Option<Retained<NSView>>>,
@@ -913,6 +1156,10 @@ pub struct FileViewer {
     zoom_applying: Cell<bool>,
     /// The lowest a picture zooms now: the zoom that shows it whole (`zoom::picture_range`; 1 when it fits whole).
     picture_min: Cell<f64>,
+    /// The most a picture zooms now (`zoom::picture_range_native`: 4× its own pixels, at least 4× its fit) and its
+    /// 100 %: the zoom at which one picture pixel is one screen pixel (`zoom::picture_native`).
+    picture_max: Cell<f64>,
+    picture_native: Cell<f64>,
 }
 
 impl FileViewer {
@@ -921,7 +1168,7 @@ impl FileViewer {
         let st = stamp(&p);
         let kind = ViewerKind::detect(&p);
         // A picture may come back zoomed out (a tall one); its layout clamps it to the whole picture.
-        let first = |r: Range| if matches!(kind, ViewerKind::Image) { Range { min: zoom::PICTURE_FLOOR, ..r } } else { r };
+        let first = |r: Range| if matches!(kind, ViewerKind::Image) { Range { min: zoom::PICTURE_FLOOR, max: zoom::PICTURE_CEIL } } else { r };
         let ask = if matches!(kind, ViewerKind::Html) { crate::model::viewer_size::page_ask_of(&p) } else { None };
         let z = zoom_range(&kind).map(|r| first(r).clamp(zoom::remembered(&zoom::Memory::default_path(), &p))).unwrap_or(1.0);
         let v = Rc::new_cyclic(|me| FileViewer {
@@ -936,8 +1183,10 @@ impl FileViewer {
             web_height: Cell::new(None),
             page_ask: ask,
             web_watcher: RefCell::new(None),
+            load: RefCell::new(LoadReport::default()),
             pinch: RefCell::new(page_pinch::Router::new(false)),
             pinch_held: RefCell::new(vec![]),
+            web_pinch_err: Cell::new((0.0, 0.0)),
             root: RefCell::new(None),
             content: RefCell::new(None),
             action_row: RefCell::new(None),
@@ -965,6 +1214,8 @@ impl FileViewer {
             image_scroll: RefCell::new(None),
             zoom_applying: Cell::new(false),
             picture_min: Cell::new(1.0),
+            picture_max: Cell::new(zoom::MAX),
+            picture_native: Cell::new(1.0),
         });
         v.read_now();
         v
@@ -1188,6 +1439,18 @@ impl FileViewer {
         *r.ivars().on_key.borrow_mut() = Some(Rc::new(move |e: &NSEvent| me.upgrade().is_some_and(|m| m.handle_key(e))));
         let me = self.me.clone();
         *r.ivars().on_zoom_scroll.borrow_mut() = Some(Rc::new(move |e: &NSEvent, p: CGPoint| me.upgrade().is_some_and(|m| m.zoom_scroll(e, p))));
+        let me = self.me.clone();
+        *r.ivars().on_pinch.borrow_mut() = Some(Rc::new(move |e: &NSEvent| {
+            let Some(m) = me.upgrade() else { return false };
+            let pdf = m.pdf.borrow().clone();
+            match pdf {
+                Some(v) if !v.isHidden() => {
+                    pdf_magnify(&v, e);
+                    true
+                }
+                _ => false,
+            }
+        }));
         *self.root.borrow_mut() = Some(r.clone());
         if !self.actions.is_empty() {
             let row = ActionRow::new(self.actions.clone());
@@ -1201,6 +1464,7 @@ impl FileViewer {
         r.addSubview(&c);
         *self.content.borrow_mut() = Some(c);
         self.layout(size);
+        self.report_drawn();
         Retained::into_super(r)
     }
 
@@ -1245,7 +1509,7 @@ impl FileViewer {
                 self.set_image(&v);
                 // In a magnifying scroll view: pinch, ⌘-scroll, ⌘+ and a double-click zoom, two fingers pan; at 1 the
                 // picture fits the width and a tall one scrolls (bug note 2026-11-10T10-52-07).
-                let sv = zoom_scroll_view(mtm);
+                let sv = zoom_scroll_view(self.pinch_ended());
                 let doc = PictureDoc::new(CGRect::ZERO);
                 let me = self.me.clone();
                 *doc.ivars().on_double.borrow_mut() = Some(Rc::new(move |p: CGPoint| {
@@ -1261,6 +1525,7 @@ impl FileViewer {
                     look::continuous(&l);
                     l.setMasksToBounds(true);
                 }
+                // A two-finger double-tap is still AppKit's smart magnify: read its zoom back when it settles.
                 self.observe_zoom(&sv, unsafe { objc2_app_kit::NSScrollViewDidEndLiveMagnifyNotification });
                 *self.image_view.borrow_mut() = Some(v);
                 *self.image_scroll.borrow_mut() = Some(sv.clone());
@@ -1377,6 +1642,7 @@ impl FileViewer {
                 if me.generation.get() != gen {
                     return;
                 }
+                let drawn = doc.is_some();
                 unsafe {
                     let _: () = msg_send![&*v, setDocument: doc.as_deref()];
                     let _: () = msg_send![&*v, setAutoScales: true];
@@ -1384,6 +1650,7 @@ impl FileViewer {
                 me.apply_zoom(false);
                 to_top(&v);
                 me.apply_restore();
+                me.load_done(Outcome::new(drawn, &ViewerKind::Pdf));
             });
         });
     }
@@ -1408,15 +1675,19 @@ impl FileViewer {
             let _: () = msg_send![&*w, setAllowsMagnification: true];
             let _: () = msg_send![&*w, setPageZoom: self.zoom.get()];
         }
-        // A page that says `pinch=page` gets the pinch first (`model::page_pinch`); any other magnifies as before.
+        // A page that says `pinch=page` gets the pinch first (`model::page_pinch`); any other magnifies with the
+        // viewer's own pinch (`web_pinch`: WebKit's stopped at 3× and never went below 1×).
         let takes = page_pinch::page_pinch_of(&self.path);
         let renewed = self.pinch.borrow().renewed(takes);
         *self.pinch.borrow_mut() = renewed;
         self.pinch_held.borrow_mut().clear();
-        if takes {
-            let me = self.me.clone();
-            super::viewer_edit::set_pinch_hook(&w, Some(Rc::new(move |v: &NSView, e: &NSEvent, smart: bool| me.upgrade().is_some_and(|m| m.page_pinch(v, e, smart)))));
-        }
+        let me = self.me.clone();
+        super::viewer_edit::set_pinch_hook(
+            &w,
+            Some(Rc::new(move |v: &NSView, e: &NSEvent, smart: bool| {
+                me.upgrade().is_some_and(|m| if takes { m.page_pinch(v, e, smart) } else { !smart && m.web_pinch(v, e) })
+            })),
+        );
         let me = self.me.clone();
         let web = objc2::rc::Weak::from_retained(&w);
         let watcher = WebLoadWatcher::new(Box::new(move || {
@@ -1428,12 +1699,21 @@ impl FileViewer {
         unsafe {
             let _: () = msg_send![&*w, setNavigationDelegate: &*watcher];
         }
+        self.add_load_report(&cfg, &watcher);
         // Offline (review, 30 Oct): every web load (pages, scripts, images, fetch, sockets) is blocked by a content rule
         // list before the page loads, so a page that reads its folder can send nothing out; local files still load.
         // A page under a trusted folder may show HTTPS pictures and video (`web_rules`, bug note 2026-11-04T00-46-09).
         // The page loads only once the rules are in place; rules that fail to compile leave it unloaded.
         let url = file_url(&self.path);
-        let dir = file_url(self.path.parent().unwrap_or(Path::new("/")));
+        // Read access: the page's folder, or the whole Vault for a page inside it (`read_scope`, bug note
+        // 2026-11-19T13-05-15), never the disk.
+        // Review 20 Nov (S4): a page that reads the Vault loads nothing from the web (`page_access`).
+        let access = viewer_access(&self.path);
+        if access.wide {
+            eprintln!("viewer: {} may read files under {} and loads nothing from the web", self.path.display(), access.scope.display());
+        }
+        watcher.ivars().wide.set(access.wide);
+        let dir = file_url(&access.scope);
         let (wv, ucc): (Retained<NSView>, Retained<AnyObject>) = (w.clone(), unsafe { msg_send![&*cfg, userContentController] });
         // The report bridge: `window.heimdall` before the page's scripts, its messages to the island's responses.
         unsafe {
@@ -1446,6 +1726,11 @@ impl FileViewer {
             let _: () = msg_send![&*ucc, addScriptMessageHandler: &*bridge, name: &*ns("heimdall")];
             if let Some(us_cls) = class(c"WKUserScript") {
                 let us: Retained<AnyObject> = msg_send![msg_send![us_cls, alloc], initWithSource: &*ns(BRIDGE_SCRIPT), injectionTime: 0isize, forMainFrameOnly: true];
+                let _: () = msg_send![&*ucc, addUserScript: &*us];
+                // Pages render as in a browser (bug note 2026-11-30T09-58-03): the defaults WebKit lacks, ahead of the
+                // page's own styles (`model::viewer_kind::BROWSER_DEFAULTS_CSS`), in every frame.
+                let css = crate::model::viewer_kind::browser_defaults_script();
+                let us: Retained<AnyObject> = msg_send![msg_send![us_cls, alloc], initWithSource: &*ns(&css), injectionTime: 0isize, forMainFrameOnly: false];
                 let _: () = msg_send![&*ucc, addUserScript: &*us];
             }
             *self.bridge.borrow_mut() = Some(bridge);
@@ -1465,14 +1750,64 @@ impl FileViewer {
             let store: Option<Retained<AnyObject>> = class(c"WKContentRuleListStore").and_then(|c| msg_send![c, defaultStore]);
             match store {
                 Some(store) => {
-                    let rules = web_rules(&web_roots());
-                    let _: () = msg_send![&*store, compileContentRuleListForIdentifier: &*ns("fi-viewer-web"), encodedContentRuleList: &*ns(&rules), completionHandler: &*done];
+                    // One identifier per rule set: two viewers compiling different lists never overwrite each other.
+                    let id = if access.wide { "fi-viewer-offline" } else { "fi-viewer-web" };
+                    let _: () = msg_send![&*store, compileContentRuleListForIdentifier: &*ns(id), encodedContentRuleList: &*ns(&access.rules), completionHandler: &*done];
                 }
                 None => eprintln!("viewer: no content rule store; the page is not loaded"),
             }
         }
         *self.web_watcher.borrow_mut() = Some(watcher);
         w
+    }
+
+    /// A pinch over a page that does not take its own: the page zooms continuously, every event as it comes, from half
+    /// to 8× (`Range::CONTENT`) ("zoom in and zoom out by moving my fingers on the trackpad ... as
+    /// much as I want"). WebKit's own pinch held a page between 1× and 3×. Above the page zoom it magnifies about the
+    /// fingers; below it the page zoom itself goes down (it reflows, as ⌘− does), since a magnification under 1 leaves
+    /// the rest of the view blank. The page zoom is what the viewer remembers; the magnification folds into it on the
+    /// next key.
+    fn web_pinch(&self, view: &NSView, e: &NSEvent) -> bool {
+        let phase = e.phase();
+        if phase.contains(objc2_app_kit::NSEventPhase::Began) {
+            self.web_pinch_err.set((0.0, 0.0));
+        }
+        let d = e.magnification();
+        let (pz, m): (f64, f64) = unsafe { (msg_send![view, pageZoom], msg_send![view, magnification]) };
+        let pz = if pz > 0.0 { pz } else { 1.0 };
+        let m = if m > 0.0 { m } else { 1.0 };
+        let t = zoom::pinch_step(pz * m, if d.is_finite() { d } else { 0.0 }, Range::CONTENT);
+        if (t - pz * m).abs() > 1e-6 {
+            if t >= pz {
+                let to = t / pz;
+                let at = view.convertPoint_fromView(e.locationInWindow(), None);
+                let ratio = to / m;
+                let (cx, cy) = zoom::webkit_center(at.x, at.y, ratio);
+                let (ex, ey) = self.web_pinch_err.get();
+                let (wx, wy) = (cx + ex, cy + ey);
+                // WebKit rounds the point to whole points; what that rounding moves the page goes into the next step.
+                let (rx, ry) = (wx.round(), wy.round());
+                self.web_pinch_err.set(((wx - rx) * ratio, (wy - ry) * ratio));
+                let _: () = unsafe { msg_send![view, setMagnification: to, centeredAtPoint: CGPoint::new(rx, ry)] };
+            } else {
+                unsafe {
+                    if !zoom::same(m, 1.0) {
+                        let _: () = msg_send![view, setMagnification: 1.0f64, centeredAtPoint: CGPoint::new(0.0, 0.0)];
+                    }
+                    let _: () = msg_send![view, setPageZoom: t];
+                }
+                self.zoom.set(t);
+            }
+        }
+        if phase.contains(objc2_app_kit::NSEventPhase::Ended) || phase.contains(objc2_app_kit::NSEventPhase::Cancelled) {
+            let pz: f64 = unsafe { msg_send![view, pageZoom] };
+            if !zoom::same(pz, self.saved_zoom.get()) {
+                self.zoom.set(pz);
+                self.remember_zoom();
+                self.measure_web(view);
+            }
+        }
+        true
     }
 
     /// A magnify (or, `smart`, a two-finger double-tap) over a page that takes its own pinch: routed by the page's
@@ -1578,7 +1913,7 @@ impl FileViewer {
 
     fn build_text(&self) -> Retained<NSView> {
         let mtm = mtm();
-        let sv = NSScrollView::new(mtm);
+        let sv = PinchScroll::new(self.pinch_ended());
         sv.setDrawsBackground(false);
         sv.setHasVerticalScroller(true);
         sv.setScrollerStyle(objc2_app_kit::NSScrollerStyle::Overlay);
@@ -1612,6 +1947,7 @@ impl FileViewer {
             tv.setSelectedTextAttributes(&sel);
         }
         sv.setDocumentView(Some(&tv));
+        // A two-finger double-tap is still AppKit's smart magnify: read its zoom back when it settles.
         self.observe_zoom(&sv, unsafe { objc2_app_kit::NSScrollViewDidEndLiveMagnifyNotification });
         *self.text_view.borrow_mut() = Some(tv.clone());
         let loaded = self.loaded_text.borrow().clone();
@@ -1645,6 +1981,7 @@ impl FileViewer {
                 }
                 me.resized();
                 me.apply_restore();
+                me.report_drawn();
             });
         });
     }
@@ -1910,9 +2247,25 @@ impl FileViewer {
         r.subviews().iter().any(|v| unsafe { msg_send![&*v, isKindOfClass: cls] })
     }
     #[cfg(feature = "lab")]
+    /// The next reload of this page is the app's own (a lab probe), not the page's: let it through once.
+    pub fn allow_one_reload(&self) {
+        if let Some(w) = self.web_watcher.borrow().as_ref() {
+            w.ivars().allow_next.set(true);
+        }
+    }
     pub fn web_view(&self) -> Option<Retained<NSView>> {
         self.web.borrow().clone()
     }
+    /// A picture's 100 % (one picture pixel on one screen pixel, `zoom::picture_native`) and the most it zooms.
+    pub fn picture_native(&self) -> (f64, f64) {
+        (self.picture_native.get(), self.picture_max.get())
+    }
+
+    /// A picture's scroll view (lab checks of the zoom's anchor).
+    pub fn picture_scroll(&self) -> Option<Retained<NSScrollView>> {
+        self.image_scroll.borrow().clone()
+    }
+
     /// A picture's width in its document at zoom 1 and the zoom that shows it whole (`zoom::picture_fit`).
     pub fn picture_fit(&self) -> Option<zoom::PictureFit> {
         let sv = self.image_scroll.borrow().clone()?;
@@ -1949,8 +2302,8 @@ pub fn zoom_range(kind: &ViewerKind) -> Option<Range> {
 
 /// A picture's scroll view: it magnifies (pinch, ⌘-scroll, ⌘+) and pans; nothing shows at rest. Zoomed out below
 /// the width, the picture sits in the middle (`CenteringClip`).
-fn zoom_scroll_view(mtm: MainThreadMarker) -> Retained<NSScrollView> {
-    let sv = NSScrollView::new(mtm);
+fn zoom_scroll_view(on_end: Rc<dyn Fn()>) -> Retained<NSScrollView> {
+    let sv = PinchScroll::new(on_end);
     let clip = CenteringClip::new(CGRect::ZERO);
     clip.setDrawsBackground(false);
     sv.setContentView(&clip);
@@ -1962,7 +2315,7 @@ fn zoom_scroll_view(mtm: MainThreadMarker) -> Retained<NSScrollView> {
     sv.setAutohidesScrollers(true);
     sv.setAllowsMagnification(true);
     sv.setMinMagnification(Range::PICTURE.min);
-    sv.setMaxMagnification(Range::PICTURE.max);
+    sv.setMaxMagnification(zoom::PICTURE_CEIL);
     sv
 }
 
@@ -2044,7 +2397,12 @@ impl FileViewer {
     pub fn zoom_key(&self, k: zoom::Key) -> bool {
         let Some(r) = self.range() else { return false };
         self.zoom_from_view(false);
-        self.set_zoom(zoom::apply(self.zoom.get(), k, r))
+        let z = if matches!(self.kind(), ViewerKind::Image) {
+            zoom::apply_on(&zoom::picture_steps(self.picture_native.get()), self.zoom.get(), k, r)
+        } else {
+            zoom::apply(self.zoom.get(), k, r)
+        };
+        self.set_zoom(z)
     }
 
     /// Zoom to `z` (within the kind's range), remember it for the file, and let the island follow the height.
@@ -2129,8 +2487,12 @@ impl FileViewer {
         if iv.frame().size != want {
             iv.setFrame(CGRect::new(CGPoint::new(0.0, 0.0), want));
         }
-        let r = zoom::picture_range(fit.whole);
+        let backing = iv.window().map(|w| w.backingScaleFactor()).filter(|b| *b > 0.0).unwrap_or(2.0);
+        let native = px.map(|px| zoom::picture_native(px.width, backing, fit.shown_w)).unwrap_or(1.0);
+        let r = zoom::picture_range_native(fit.whole, native);
         self.picture_min.set(r.min);
+        self.picture_max.set(r.max);
+        self.picture_native.set(native);
         sv.setMinMagnification(r.min);
         sv.setMaxMagnification(r.max);
         self.zoom.set(r.clamp(self.zoom.get()));
@@ -2141,15 +2503,16 @@ impl FileViewer {
     fn range(&self) -> Option<Range> {
         let kind = self.kind();
         let r = zoom_range(&kind)?;
-        Some(if matches!(kind, ViewerKind::Image) { Range { min: self.picture_min.get(), ..r } } else { r })
+        Some(if matches!(kind, ViewerKind::Image) { Range { min: self.picture_min.get(), max: self.picture_max.get() } } else { r })
     }
 
-    /// A picture's double-click at `p` (document points): at its fit, in to 2× there; zoomed, back to the fit.
+    /// A picture's double-click at `p` (document points): at its fit, in to its 100 % there (2× for a small one);
+    /// zoomed, back to the fit.
     pub fn double_click(&self, p: CGPoint) {
         let Some(sv) = self.image_scroll.borrow().clone() else { return };
         let Some(r) = self.range() else { return };
         self.zoom_from_view(false);
-        self.zoom.set(r.clamp(zoom::double_click_zoom(self.zoom.get())));
+        self.zoom.set(r.clamp(zoom::picture_double_click(self.zoom.get(), self.picture_native.get())));
         self.zoom_applying.set(true);
         if zoom::same(self.zoom.get(), 1.0) {
             set_magnification(&sv, 1.0, true, false);
@@ -2225,6 +2588,13 @@ impl FileViewer {
         }
         let z = self.zoom.get();
         unsafe {
+            let fit: f64 = msg_send![&*v, scaleFactorForSizeToFit];
+            // PDFView's own pinch stops at the viewer's range, so what the fingers leave is what a layout keeps
+            // (it went to PDFView's 8.5× and sprang back to 4× on the next layout).
+            if fit > 0.0 {
+                let _: () = msg_send![&*v, setMinScaleFactor: fit * Range::CONTENT.min];
+                let _: () = msg_send![&*v, setMaxScaleFactor: fit * Range::CONTENT.max];
+            }
             if zoom::same(z, 1.0) {
                 let auto: bool = msg_send![&*v, autoScales];
                 if !auto {
@@ -2232,13 +2602,10 @@ impl FileViewer {
                 }
                 return;
             }
-            let fit: f64 = msg_send![&*v, scaleFactorForSizeToFit];
             if fit <= 0.0 {
                 return;
             }
             let _: () = msg_send![&*v, setAutoScales: false];
-            let _: () = msg_send![&*v, setMinScaleFactor: fit * Range::CONTENT.min];
-            let _: () = msg_send![&*v, setMaxScaleFactor: fit * Range::CONTENT.max];
             let cur: f64 = msg_send![&*v, scaleFactor];
             if (cur - fit * z).abs() > 1e-4 {
                 let _: () = msg_send![&*v, setScaleFactor: fit * z];
@@ -2299,6 +2666,16 @@ impl FileViewer {
             let t: Retained<AnyObject> = msg_send![&*center, addObserverForName: name, object: view, queue: std::ptr::null::<AnyObject>(), usingBlock: &*block];
             *self.zoom_observer.borrow_mut() = Some(t);
         }
+    }
+
+    /// What a text's or picture's scroll view calls when the fingers lift (`PinchScroll`).
+    fn pinch_ended(&self) -> Rc<dyn Fn()> {
+        let me = self.me.clone();
+        Rc::new(move || {
+            if let Some(me) = me.upgrade() {
+                me.zoom_noticed();
+            }
+        })
     }
 
     fn zoom_noticed(&self) {
@@ -2426,6 +2803,92 @@ pub fn video_poster(path: &Path) -> Option<Image> {
     })
 }
 
+// ---- load report (night 1120, `model::viewer_loaded`): what the viewer actually showed, told to the island ----
+
+#[derive(Default)]
+struct LoadReport {
+    outcome: Option<Outcome>,
+    on_loaded: Option<Rc<dyn Fn()>>,
+    bridge: Option<Retained<ReportBridge>>,
+}
+
+impl FileViewer {
+    /// Called each time what the viewer shows is known (or changes: a page resource that fails later).
+    pub fn set_on_loaded(&self, f: Rc<dyn Fn()>) {
+        self.load.borrow_mut().on_loaded = Some(f);
+    }
+
+    pub fn load_outcome(&self) -> Option<Outcome> {
+        self.load.borrow().outcome.clone()
+    }
+
+    fn load_done(&self, o: Outcome) {
+        let f = {
+            let mut l = self.load.borrow_mut();
+            l.outcome = Some(o);
+            l.on_loaded.clone()
+        };
+        if let Some(f) = f {
+            f();
+        }
+    }
+
+    /// Content drawn at once (text read, a picture, a player, QuickLook) is reported here; a PDF reports when its
+    /// document opens, text read later when it arrives, a page from its load script or a failed navigation.
+    fn report_drawn(&self) {
+        let kind = self.kind();
+        let ok = match kind {
+            ViewerKind::Markdown | ViewerKind::Text(_) => {
+                if self.loaded_text.borrow().is_none() {
+                    return;
+                }
+                true
+            }
+            ViewerKind::Image => self.image_view.borrow().as_ref().is_some_and(|v| v.image().is_some()),
+            ViewerKind::Audio | ViewerKind::Video | ViewerKind::Other => true,
+            ViewerKind::Missing => false,
+            ViewerKind::Pdf | ViewerKind::Html => return,
+        };
+        if self.load.borrow().outcome.as_ref().is_some_and(|o| o.ok == ok) {
+            return;
+        }
+        self.load_done(Outcome::new(ok, &kind));
+    }
+
+    /// The load script (`viewer_loaded::LOAD_SCRIPT`) and its handler; failed navigations from `watcher`.
+    fn add_load_report(&self, cfg: &AnyObject, watcher: &WebLoadWatcher) {
+        let me = self.me.clone();
+        watcher.set_on_failed(Box::new(move |url| {
+            if let Some(m) = me.upgrade() {
+                let mut o = m.load_outcome().filter(|o| o.kind == "html").unwrap_or_else(|| Outcome::new(false, &ViewerKind::Html));
+                o.add_failed(if url.is_empty() { m.path.to_str().unwrap_or("the page") } else { url.as_str() });
+                m.load_done(o);
+            }
+        }));
+        let me = self.me.clone();
+        let bridge = ReportBridge::new(Rc::new(move |v| {
+            if let Some(m) = me.upgrade() {
+                let mut o = m.load_outcome().filter(|o| o.kind == "html").unwrap_or_else(|| Outcome::new(true, &ViewerKind::Html));
+                o.ok = true;
+                o.add_script_report(&v);
+                if m.load_outcome().as_ref() != Some(&o) {
+                    m.load_done(o);
+                }
+            }
+        }));
+        unsafe {
+            let ucc: Retained<AnyObject> = msg_send![cfg, userContentController];
+            let _: () = msg_send![&*ucc, addScriptMessageHandler: &*bridge, name: &*ns(HANDLER)];
+            if let Some(us_cls) = class(c"WKUserScript") {
+                let us: Retained<AnyObject> = msg_send![msg_send![us_cls, alloc], initWithSource: &*ns(LOAD_SCRIPT), injectionTime: 0isize, forMainFrameOnly: true];
+                let _: () = msg_send![&*ucc, addUserScript: &*us];
+            }
+        }
+        self.load.borrow_mut().bridge = Some(bridge);
+    }
+}
+// ---- end load report ----
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2472,6 +2935,73 @@ mod tests {
         }
         for no in ["/", "/Users", "/Users/x", "/Users/x/", "/Users/x/Downloads", "/Users/x/Downloads/r", "/Users/x/Work/Assistant/Temp/a", "/tmp/r", "/private/var/folders/r", "relative/r"] {
             assert!(!trusted_root(Path::new(no), home), "{no}");
+        }
+    }
+
+    /// Bug note 2026-11-19T13-05-15: a listening page in one Vault folder plays clips from sibling folders, so a page
+    /// inside the Vault reads the whole Vault; never the disk, and a page outside it or in scratch reads only its folder.
+    #[test]
+    fn a_vault_page_reads_the_vault_and_nothing_wider() {
+        let home = Path::new("/Users/x");
+        let vault = Path::new("/Users/x/Work");
+        let page = Path::new("/Users/x/Work/Projects/ModelLab/lab/tiny-voca-jarvis/listen/blind.html");
+        assert_eq!(read_scope(page, Some(vault), home), vault);
+        // Its clips: a sibling folder and another project, both inside the scope.
+        for clip in ["/Users/x/Work/Projects/ModelLab/lab/tiny-voca-jarvis/eval/ft1/clips/listen00.wav", "/Users/x/Work/Projects/Heimdall/lab/tiny-jarvis/clips/a.wav"] {
+            assert!(Path::new(clip).starts_with(read_scope(page, Some(vault), home)), "{clip}");
+        }
+        // Outside the Vault, in scratch inside it, or with no root given: the page's own folder, as before.
+        assert_eq!(read_scope(Path::new("/Users/x/Desktop/p.html"), Some(vault), home), Path::new("/Users/x/Desktop"));
+        assert_eq!(read_scope(Path::new("/Users/x/Work/Assistant/Temp/p.html"), Some(vault), home), Path::new("/Users/x/Work/Assistant/Temp"));
+        assert_eq!(read_scope(Path::new("/Users/x/Work/Downloads/p.html"), Some(vault), home), Path::new("/Users/x/Work/Downloads"));
+        assert_eq!(read_scope(page, None, home), page.parent().unwrap());
+        // A root that would open too much (the home folder, `/`, relative) is refused.
+        for wide in ["/Users/x", "/", "/Users", "Work"] {
+            assert_eq!(read_scope(page, Some(Path::new(wide)), home), page.parent().unwrap(), "{wide}");
+        }
+        // A sibling with a longer name is not inside.
+        assert_eq!(read_scope(Path::new("/Users/x/WorkOther/p.html"), Some(vault), home), Path::new("/Users/x/WorkOther"));
+    }
+
+    /// Review 20 Nov (S4): a Vault page plays a clip from a sibling folder, and while it reads the Vault it loads
+    /// nothing remote; a report under a trusted report folder keeps its HTTPS pictures and reads only its own folder.
+    #[test]
+    fn a_page_that_reads_the_vault_loads_nothing_remote() {
+        let home = Path::new("/Users/x");
+        let vault = Path::new("/Users/x/Work");
+        let web = [PathBuf::from("/Users/x/Work/Reports"), PathBuf::from("/Users/x/Work/Assistant/Research")];
+        let page = Path::new("/Users/x/Work/Projects/ModelLab/lab/listen/blind.html");
+        let a = page_access(page, Some(vault), home, &web);
+        assert!(a.wide && a.scope == vault, "{a:?}");
+        assert!(Path::new("/Users/x/Work/Projects/ModelLab/lab/eval/clips/listen00.wav").starts_with(&a.scope), "the sibling clip plays");
+        let rules: serde_json::Value = serde_json::from_str(&a.rules).unwrap();
+        assert_eq!(rules, serde_json::from_str::<serde_json::Value>(OFFLINE_RULES).unwrap(), "wholly offline");
+        assert!(!a.rules.contains("ignore-previous-rules"), "no remote exemption");
+        let blocked = |url: &str| rules.as_array().unwrap().iter().any(|r| r["action"]["type"] == "block" && regex_lite_prefix(r["trigger"]["url-filter"].as_str().unwrap(), url));
+        for url in ["https://example.com/p.png?d=secret", "http://example.com/x", "wss://example.com/s"] {
+            assert!(blocked(url), "{url}");
+        }
+        // A report under a trusted report folder: its own folder only, with HTTPS pictures and video as before.
+        let report = Path::new("/Users/x/Work/Assistant/Research/night/report.html");
+        let r = page_access(report, Some(vault), home, &web);
+        assert!(!r.wide && r.scope == report.parent().unwrap(), "{r:?}");
+        assert!(r.rules.contains("ignore-previous-rules"));
+        // No read root: own folder, the usual rules.
+        let own = page_access(page, None, home, &web);
+        assert!(!own.wide && own.scope == page.parent().unwrap());
+        // His click opens a web link from a wide page; the page's scripted click does not.
+        assert!(web_link_opens(true, true, true));
+        assert!(!web_link_opens(true, true, false));
+        assert!(web_link_opens(false, true, false), "an own-folder page keeps today's link behaviour");
+        assert!(!web_link_opens(false, false, true));
+    }
+
+    /// The offline rules' url-filters are `^scheme` prefixes with an optional `s?`.
+    fn regex_lite_prefix(filter: &str, url: &str) -> bool {
+        let f = filter.trim_start_matches('^');
+        match f.split_once("s?") {
+            Some((a, b)) => url.starts_with(&format!("{a}{b}")) || url.starts_with(&format!("{a}s{b}")),
+            None => url.starts_with(f),
         }
     }
 

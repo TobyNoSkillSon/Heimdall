@@ -10,6 +10,13 @@ license.workspace = true
 name = "heimdall_home"
 path = "src/lib.rs"
 
+# ---- t3native ---- Heimdall T3 (app's `t3native` feature): a binary outside any bundle resolves as Heimdall T3, never
+# as the personal app, so a bare cargo run can never open the installed Heimdall's profile.
+[features]
+# (b) Heimdall T3's side-by-side identity (docs/editions.md, "The parts of t3native").
+t3-identity = []
+t3native = ["t3-identity"]
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

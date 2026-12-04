@@ -35,7 +35,13 @@ flowchart LR
    signature the compiled-in key does not accept. It uploads nothing.
 3. Publish by hand: a GitHub release tagged `v<version>` with the three files, marked prerelease while the version has
    a prerelease part (`-alpha.N`). Then put the new version and `sha256` into the cask,
-   `packaging/homebrew/heimdall-alpha.rb`, and push it to the tap.
+   `packaging/homebrew/heimdall.rb`, and push it to the tap's `Casks/` folder, with
+   `packaging/homebrew/cask_renames.json` at the tap's root (it moves installs under the old name; keep it there).
+
+The cask is `heimdall`, without "alpha"; the app (`Heimdall Alpha.app`), the zip and the GitHub
+releases keep the Alpha name. The tap carries `cask_renames.json` (`packaging/homebrew/cask_renames.json`) with `{"heimdall-alpha": "heimdall"}`, so an install
+under the old name `heimdall-alpha` moves to `heimdall` at the next `brew update`; after that, `brew upgrade --cask
+heimdall` upgrades it.
 
 Check: the release page lists exactly the three files, and a build of the previous version offers the update.
 

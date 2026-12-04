@@ -109,6 +109,8 @@ pub(super) fn typed_echo(id: &str, text: &str, state: Echo) -> ui::UiUpdate {
 pub(super) async fn typed_delivery<T>(tools:&Arc<Tools>,text:&str,his_words:bool,delivery:impl std::future::Future<Output=Result<T>>) -> Result<T> {
     let through=tools.send_context.lock().unwrap().snapshot().through;
     let at=capture::host_now_ns();
+    #[cfg(feature = "t3native")]
+    if !his_words { tools.hand_line_elsewhere(); } // hands (re-review R1): a drop asks for nothing, and is his newest
     // His message arrived: speech stops, the ring, a short ack (bridge/typed_arrival.rs).
     tools.typed_arrived(text);
     // His typed words may change who Heimdall listens to (pipeline/listen_to.rs): known before the run can act.

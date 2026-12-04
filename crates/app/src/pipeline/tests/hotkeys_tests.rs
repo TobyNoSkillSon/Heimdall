@@ -85,6 +85,66 @@ fn the_wake_key_sends_unsent_lines_and_labels_them() {
     assert_eq!(labels(&a).len(), 1);
 }
 
+/// Bug note 2026-11-21T20-13-04: ⌃⌘\ with Wake Sound on, a decider that picks acks and the user still talking as he presses
+/// it: the wake sound plays at once. Before, the key's wake took `ack_plan(None)`, `AckPlan::Later`, which held the sound
+/// for `defer_ack`'s timer, and that skipped it because he was talking: no sound and no log line.
+#[test]
+fn the_wake_key_plays_the_wake_sound_at_once_while_owner_talks() {
+    let (_t, mut a, mic) = rig(true);
+    a.settings.speak_replies = true;
+    a.hooks.decider_v3 = Some(true);
+    assert!(a.settings.wake_sound && a.decider_picks_acks());
+    let played = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = played.clone();
+    a.tools.speech_policy.set_player(Arc::new(move || { count.fetch_add(1, Ordering::SeqCst); }));
+    a.hooks.send_probs.push_back((0.2, 0.05, 0.75));
+    let text = "And by the way, the force send of the transcript to you, I don't think it made a sound.";
+    turn(&mut a, &mic, 10 * S, text, Detect::Final, 0, None, 3 * S, |_| {});
+    assert_eq!(decisions(&a).last().unwrap()["outcome"], "not_for_heimdall");
+    assert_eq!((a.dispatched_through, played.load(Ordering::SeqCst)), (0, 0), "d1 kept it, so nothing sounded yet");
+    // He is still talking when he presses the key, with his last voice known: the state in which `defer_ack` held the
+    // sound and its timer then dropped it.
+    a.quiet_since.insert(mic.clone(), capture::host_now_ns());
+    a.tools.voice(&mic, true);
+    assert!(a.tools.is_speaking());
+    a.action(ui::UiAction::ForceWake).unwrap();
+    assert!(a.dispatched_through > 0, "the key woke the agent");
+    assert_eq!(played.load(Ordering::SeqCst), 1, "the wake sound is requested at once");
+    assert!(a.late_ack.is_none(), "nothing held for the decider's line");
+    a.tools.speech_gate.journal.settle();
+    let acks: Vec<_> = a.index.evidence.records().unwrap().into_iter().filter(|r| r.kind == crate::bridge::speech_gate::KIND && r.payload["line"] == "ack").map(|r| r.payload).collect();
+    assert_eq!(acks.last().map(|r| r["reason"].clone()), Some(serde_json::json!("forced_wake")), "{acks:#?}");
+    // The old timer's moment (at least 0.5 s) passes: no second, deferred sound.
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    assert_eq!(played.load(Ordering::SeqCst), 1, "one sound per press");
+    a.tools.voice(&mic, false);
+    if let Some(agent) = a.agent.as_ref() { agent.barrier().unwrap(); }
+}
+
+/// Bug note 2026-11-21T20-13-04 (the key as logged on 22 Nov 00:58:37.981, 243 ms after the decider sent his words): a
+/// press that finds them already sent confirms with the wake sound; a press with nothing sent just before stays quiet.
+#[test]
+fn the_wake_key_just_after_his_words_went_out_still_sounds() {
+    let (_t, mut a, mic) = rig(true);
+    a.settings.speak_replies = true;
+    let played = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = played.clone();
+    a.tools.speech_policy.set_player(Arc::new(move || { count.fetch_add(1, Ordering::SeqCst); }));
+    a.action(ui::UiAction::ForceWake).unwrap();
+    assert_eq!(played.load(Ordering::SeqCst), 0, "nothing was ever sent: nothing to confirm");
+    a.hooks.send_probs.push_back((0.2, 0.05, 0.75));
+    turn(&mut a, &mic, 10 * S, "And track this one too.", Detect::Final, 0, None, 3 * S, |_| {});
+    a.action(ui::UiAction::ForceWake).unwrap();
+    assert!(a.dispatched_through > 0, "his words went");
+    let sent = played.load(Ordering::SeqCst);
+    a.action(ui::UiAction::ForceWake).unwrap();
+    assert_eq!(played.load(Ordering::SeqCst), sent + 1, "the words just went: the key confirms");
+    a.hotkeys.sent(1);
+    a.action(ui::UiAction::ForceWake).unwrap();
+    assert_eq!(played.load(Ordering::SeqCst), sent + 1, "long after, with nothing new: quiet");
+    if let Some(agent) = a.agent.as_ref() { agent.barrier().unwrap(); }
+}
+
 /// ⌃⌘' labels the current line `suggest` with V5's suggest input and answer (asked on the snapshot V5 saw), and asks
 /// for a pass now.
 #[test]
@@ -176,6 +236,7 @@ fn stop_records(a: &Pipeline) -> Vec<serde_json::Value> {
 /// Review 5 Nov: only while speech plays (a press with nothing playing labels nothing), and once per line: a second
 /// press on the same run, even with its speech playing again after the user's typed words, adds no label.
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
 fn the_stop_button_labels_the_line_that_woke_the_agent_not_for_heimdall() {
     let text = "I think that makes quite a lot of sense.";
     let (_t, mut a, playing, hold) = speaking_rig(text, (0.95, 0.0, 0.05));
@@ -212,6 +273,7 @@ fn the_stop_button_labels_the_line_that_woke_the_agent_not_for_heimdall() {
 /// The full run failed here: the turn went on and its final reply was said right after the Stop. Now the rest of
 /// the run is shown on the island, unsaid.
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
 fn the_stop_button_cuts_the_voice_once_with_one_label_and_one_signal() {
     let (_t, mut a, playing, hold) = speaking_rig("I think that makes quite a lot of sense.", (0.95, 0.0, 0.05));
     say(&a, "Here is the long answer.", "stop-1");
@@ -260,5 +322,24 @@ fn a_stop_with_no_decider_wake_gives_no_send_label_but_one_speak_row() {
     assert_eq!((stop["speaking"].as_bool(), stop["labelled"].as_bool(), stop["label_task"].as_str()), (Some(true), Some(false), Some("speak")));
     a.action(ui::UiAction::StopSpeaking).unwrap();
     assert_eq!(labels(&a).len(), 1, "nothing playing: no row");
+    release(&a, &hold);
+}
+
+/// Review 23 Nov: Stop on a persona's line (persona mode) leaves no decider label of any kind: the moment says nothing
+/// about Heimdall. The press is journalled as a persona stop.
+#[test]
+fn a_stop_on_a_persona_line_leaves_no_label() {
+    let (_t, mut a, playing, hold) = speaking_rig("Just talking to myself here.", (0.05, 0.0, 0.95));
+    say(&a, "[calm] Well, that is the question.", "persona:marlowe:1");
+    playing.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    a.action(ui::UiAction::StopSpeaking).unwrap();
+    a.tools.test_finish_speech().unwrap();
+    assert!(labels(&a).is_empty(), "{:#?}", labels(&a));
+    let stop = stop_records(&a).last().cloned().unwrap();
+    assert_eq!((stop["persona"].as_bool(), stop["labelled"].as_bool()), (Some(true), Some(false)));
+    assert!(say(&a, "Let me put it another way.", "persona:marlowe:2").starts_with("Speech queued"), "his next line is said");
+    playing.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    a.action(ui::UiAction::StopSpeaking).unwrap();
+    a.tools.test_finish_speech().unwrap();
     release(&a, &hold);
 }

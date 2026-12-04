@@ -50,6 +50,11 @@ pub mod remote {
     pub fn lend_asr(_worker: Option<std::sync::Arc<listen::ListenWorker>>) {}
     pub fn asr_ready() -> bool { false }
     pub fn expire_asks() {}
+    /// The lock tests that touch the speech route take (the phone's route is never set here).
+    #[cfg(test)]
+    pub mod tests {
+        pub static ROUTE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    }
 }
 
 pub mod remote_jobs {
@@ -94,6 +99,10 @@ pub mod phone_mic {
     pub fn is_phone_source(_id: &str) -> bool { false }
     pub fn set_input(_input: Option<capture::PushInput>) {}
     pub fn take_press_line() -> bool { false }
+    /// No phone stream, so no line ever waits for the phone's copy (night 1128 phone mic wins).
+    pub fn hears_him() -> bool { false }
+    /// No phone stream joins the capture.
+    pub fn listening_stream() -> Option<(String, String, String, String)> { None }
 }
 
 pub mod phone_listen {

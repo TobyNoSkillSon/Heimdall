@@ -10,8 +10,13 @@ fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../models/speakers")
 }
 fn pcm(path: PathBuf) -> Vec<f32> {
-    hound::WavReader::open(path)
-        .unwrap()
+    hound::WavReader::open(&path)
+        .unwrap_or_else(|e| {
+            panic!(
+                "{}: {e}; fetch the speaker test data with `python3 crates/speakers/scripts/fetch_models.py --test-data`",
+                path.display()
+            )
+        })
         .samples::<i16>()
         .map(|s| s.unwrap() as f32 / 32768.)
         .collect()

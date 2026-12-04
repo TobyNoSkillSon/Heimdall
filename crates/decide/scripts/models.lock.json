@@ -209,6 +209,146 @@
       "sha256": "bcd2a560883b91e15adc96e19c5e92b74c675749fc3673ccb0ec1e697e483300",
       "provenance": "MLX affine group-64 quantization (4-bit) of runs/v6/final's text-trunk linear layers, embedding and head kept BF16 (4 Nov 2026), training-material/d1/runs/v6/quant/v6/int4; same tokenizer and calibration as d1/d1-2B-heimdall-v6",
       "bundle": true
+    },
+    {
+      "path": "d1/d1-2B-heimdall-v7/config.json",
+      "bytes": 2903,
+      "sha256": "ffdc4c996152d23dbe8a2659a8c6aabe2992aa3fa3a41601dd0fca8771d6f332",
+      "provenance": "Decider V7 (15 Nov 2026): Decider V6 fine-tuned on the user's real-use moments and Haiku-written hard cases, training-material/d1/runs/v7/final; same tokenizer and config as d1/d1-2B-heimdall-v6",
+      "bundle": true
+    },
+    {
+      "path": "d1/d1-2B-heimdall-v7/tokenizer.json",
+      "bytes": 17908258,
+      "sha256": "a39eed58008cbcbc09e5b629b81338a654269c64cd13348aaa6090f4db75c7e7",
+      "provenance": "Decider V7 (15 Nov 2026): Decider V6 fine-tuned on the user's real-use moments and Haiku-written hard cases, training-material/d1/runs/v7/final; same tokenizer and config as d1/d1-2B-heimdall-v6",
+      "bundle": true
+    },
+    {
+      "path": "d1/d1-2B-heimdall-v7/tokenizer_config.json",
+      "bytes": 623,
+      "sha256": "594a96e4caedd07536a595b48f5dc84655bd672b715b6ac891ca3d503d439f76",
+      "provenance": "Decider V7 (15 Nov 2026): Decider V6 fine-tuned on the user's real-use moments and Haiku-written hard cases, training-material/d1/runs/v7/final; same tokenizer and config as d1/d1-2B-heimdall-v6",
+      "bundle": true
+    },
+    {
+      "path": "d1/d1-2B-heimdall-v7/calibration.json",
+      "bytes": 5255,
+      "sha256": "ed2bd9a8c97e0a13926f991aac40eac404ab1f7a02d66496392b0fd6c2054559",
+      "provenance": "Decider V7 (15 Nov 2026): Decider V6 fine-tuned on the user's real-use moments and Haiku-written hard cases, training-material/d1/runs/v7/final; same tokenizer and config as d1/d1-2B-heimdall-v6",
+      "bundle": true
+    },
+    {
+      "path": "d1/d1-2B-heimdall-v7/model.safetensors",
+      "bytes": 3836417787,
+      "sha256": "e809149294c34139df3c229c7f2ab5a4dcb6f6ef3d1e12bff8248da00cbab102",
+      "provenance": "Decider V7 (15 Nov 2026): Decider V6 fine-tuned on the user's real-use moments and Haiku-written hard cases, training-material/d1/runs/v7/final; same tokenizer and config as d1/d1-2B-heimdall-v6",
+      "bundle": true
+    },
+    {
+      "path": "d1/d1-2B-heimdall-v7-8bit/config.json",
+      "bytes": 2771,
+      "sha256": "55249be827573c9d6af1878414ada0f9472472443889a3a25bcc6b505f36b3ef",
+      "provenance": "Decider V7 (15 Nov 2026): Decider V6 fine-tuned on the user's real-use moments and Haiku-written hard cases, training-material/d1/runs/v7/final; MLX affine group-64 quantization (8-bit) of its text-trunk linear layers, embedding and head kept BF16, runs/v7/quant; same tokenizer and config as d1/d1-2B-heimdall-v6",
+      "bundle": true
+    },
+    {
+      "path": "d1/d1-2B-heimdall-v7-8bit/tokenizer.json",
+      "bytes": 17908258,
+      "sha256": "a39eed58008cbcbc09e5b629b81338a654269c64cd13348aaa6090f4db75c7e7",
+      "provenance": "Decider V7 (15 Nov 2026): Decider V6 fine-tuned on the user's real-use moments and Haiku-written hard cases, training-material/d1/runs/v7/final; MLX affine group-64 quantization (8-bit) of its text-trunk linear layers, embedding and head kept BF16, runs/v7/quant; same tokenizer and config as d1/d1-2B-heimdall-v6",
+      "bundle": true
+    },
+    {
+      "path": "d1/d1-2B-heimdall-v7-8bit/tokenizer_config.json",
+      "bytes": 623,
+      "sha256": "594a96e4caedd07536a595b48f5dc84655bd672b715b6ac891ca3d503d439f76",
+      "provenance": "Decider V7 (15 Nov 2026): Decider V6 fine-tuned on the user's real-use moments and Haiku-written hard cases, training-material/d1/runs/v7/final; MLX affine group-64 quantization (8-bit) of its text-trunk linear layers, embedding and head kept BF16, runs/v7/quant; same tokenizer and config as d1/d1-2B-heimdall-v6",
+      "bundle": true
+    },
+    {
+      "path": "d1/d1-2B-heimdall-v7-8bit/calibration.json",
+      "bytes": 5255,
+      "sha256": "ed2bd9a8c97e0a13926f991aac40eac404ab1f7a02d66496392b0fd6c2054559",
+      "provenance": "Decider V7 (15 Nov 2026): Decider V6 fine-tuned on the user's real-use moments and Haiku-written hard cases, training-material/d1/runs/v7/final; MLX affine group-64 quantization (8-bit) of its text-trunk linear layers, embedding and head kept BF16, runs/v7/quant; same tokenizer and config as d1/d1-2B-heimdall-v6",
+      "bundle": true
+    },
+    {
+      "path": "d1/d1-2B-heimdall-v7-8bit/model.safetensors",
+      "bytes": 2083038047,
+      "sha256": "9e19ce4b5c0c409a075b6f46b7b32d6a117dba8e7b5bb497804f495097da5315",
+      "provenance": "Decider V7 (15 Nov 2026): Decider V6 fine-tuned on the user's real-use moments and Haiku-written hard cases, training-material/d1/runs/v7/final; MLX affine group-64 quantization (8-bit) of its text-trunk linear layers, embedding and head kept BF16, runs/v7/quant; same tokenizer and config as d1/d1-2B-heimdall-v6",
+      "bundle": true
+    },
+    {
+      "path": "d1/d1-2B-heimdall-v7-4bit/config.json",
+      "bytes": 2771,
+      "sha256": "2eea29d145448764e5f84661430d06988d6833728aeb5151ffd50773ad0406b5",
+      "provenance": "Decider V7 (15 Nov 2026): Decider V6 fine-tuned on the user's real-use moments and Haiku-written hard cases, training-material/d1/runs/v7/final; MLX affine group-64 quantization (4-bit) of its text-trunk linear layers, embedding and head kept BF16, runs/v7/quant; same tokenizer and config as d1/d1-2B-heimdall-v6",
+      "bundle": true
+    },
+    {
+      "path": "d1/d1-2B-heimdall-v7-4bit/tokenizer.json",
+      "bytes": 17908258,
+      "sha256": "a39eed58008cbcbc09e5b629b81338a654269c64cd13348aaa6090f4db75c7e7",
+      "provenance": "Decider V7 (15 Nov 2026): Decider V6 fine-tuned on the user's real-use moments and Haiku-written hard cases, training-material/d1/runs/v7/final; MLX affine group-64 quantization (4-bit) of its text-trunk linear layers, embedding and head kept BF16, runs/v7/quant; same tokenizer and config as d1/d1-2B-heimdall-v6",
+      "bundle": true
+    },
+    {
+      "path": "d1/d1-2B-heimdall-v7-4bit/tokenizer_config.json",
+      "bytes": 623,
+      "sha256": "594a96e4caedd07536a595b48f5dc84655bd672b715b6ac891ca3d503d439f76",
+      "provenance": "Decider V7 (15 Nov 2026): Decider V6 fine-tuned on the user's real-use moments and Haiku-written hard cases, training-material/d1/runs/v7/final; MLX affine group-64 quantization (4-bit) of its text-trunk linear layers, embedding and head kept BF16, runs/v7/quant; same tokenizer and config as d1/d1-2B-heimdall-v6",
+      "bundle": true
+    },
+    {
+      "path": "d1/d1-2B-heimdall-v7-4bit/calibration.json",
+      "bytes": 5255,
+      "sha256": "ed2bd9a8c97e0a13926f991aac40eac404ab1f7a02d66496392b0fd6c2054559",
+      "provenance": "Decider V7 (15 Nov 2026): Decider V6 fine-tuned on the user's real-use moments and Haiku-written hard cases, training-material/d1/runs/v7/final; MLX affine group-64 quantization (4-bit) of its text-trunk linear layers, embedding and head kept BF16, runs/v7/quant; same tokenizer and config as d1/d1-2B-heimdall-v6",
+      "bundle": true
+    },
+    {
+      "path": "d1/d1-2B-heimdall-v7-4bit/model.safetensors",
+      "bytes": 1349902795,
+      "sha256": "f6cf9ad29392ca93bfb4888113f44dbfb4c091af6411e4e97e72a2a71f39a5c3",
+      "provenance": "Decider V7 (15 Nov 2026): Decider V6 fine-tuned on the user's real-use moments and Haiku-written hard cases, training-material/d1/runs/v7/final; MLX affine group-64 quantization (4-bit) of its text-trunk linear layers, embedding and head kept BF16, runs/v7/quant; same tokenizer and config as d1/d1-2B-heimdall-v6",
+      "bundle": true
+    },
+    {
+      "path": "d1/d1-2B-heimdall-v8-4bit/config.json",
+      "bytes": 2771,
+      "sha256": "2eea29d145448764e5f84661430d06988d6833728aeb5151ffd50773ad0406b5",
+      "provenance": "Decider V8 (4 Dec 2026): Decider V7 fine-tuned on 68,247 rows of the V8 dataset (training-material/d1/datasets/v8), training-material/d1/runs/v8/final (step 2,133); MLX affine group-64 quantization (4-bit) of its text-trunk linear layers, embedding and head kept BF16, lab/decider-v8/export/export_4bit.py (reproduces d1/d1-2B-heimdall-v7-4bit byte for byte from V7); same tokenizer and config as d1/d1-2B-heimdall-v7-4bit; published 4-bit only at huggingface.co/Toby-NoSkillSon/heimdall-d1-v8",
+      "bundle": true
+    },
+    {
+      "path": "d1/d1-2B-heimdall-v8-4bit/tokenizer.json",
+      "bytes": 17908258,
+      "sha256": "a39eed58008cbcbc09e5b629b81338a654269c64cd13348aaa6090f4db75c7e7",
+      "provenance": "Decider V8 (4 Dec 2026): Decider V7 fine-tuned on 68,247 rows of the V8 dataset (training-material/d1/datasets/v8), training-material/d1/runs/v8/final (step 2,133); MLX affine group-64 quantization (4-bit) of its text-trunk linear layers, embedding and head kept BF16, lab/decider-v8/export/export_4bit.py (reproduces d1/d1-2B-heimdall-v7-4bit byte for byte from V7); same tokenizer and config as d1/d1-2B-heimdall-v7-4bit; published 4-bit only at huggingface.co/Toby-NoSkillSon/heimdall-d1-v8",
+      "bundle": true
+    },
+    {
+      "path": "d1/d1-2B-heimdall-v8-4bit/tokenizer_config.json",
+      "bytes": 623,
+      "sha256": "594a96e4caedd07536a595b48f5dc84655bd672b715b6ac891ca3d503d439f76",
+      "provenance": "Decider V8 (4 Dec 2026): Decider V7 fine-tuned on 68,247 rows of the V8 dataset (training-material/d1/datasets/v8), training-material/d1/runs/v8/final (step 2,133); MLX affine group-64 quantization (4-bit) of its text-trunk linear layers, embedding and head kept BF16, lab/decider-v8/export/export_4bit.py (reproduces d1/d1-2B-heimdall-v7-4bit byte for byte from V7); same tokenizer and config as d1/d1-2B-heimdall-v7-4bit; published 4-bit only at huggingface.co/Toby-NoSkillSon/heimdall-d1-v8",
+      "bundle": true
+    },
+    {
+      "path": "d1/d1-2B-heimdall-v8-4bit/calibration.json",
+      "bytes": 5364,
+      "sha256": "d640a36a259af38e8089fc14934f40ec2797710aab8193b177ccbe56a8f7e591",
+      "provenance": "Decider V8 (4 Dec 2026): Decider V7 fine-tuned on 68,247 rows of the V8 dataset (training-material/d1/datasets/v8), training-material/d1/runs/v8/final (step 2,133); MLX affine group-64 quantization (4-bit) of its text-trunk linear layers, embedding and head kept BF16, lab/decider-v8/export/export_4bit.py (reproduces d1/d1-2B-heimdall-v7-4bit byte for byte from V7); same tokenizer and config as d1/d1-2B-heimdall-v7-4bit; published 4-bit only at huggingface.co/Toby-NoSkillSon/heimdall-d1-v8",
+      "bundle": true
+    },
+    {
+      "path": "d1/d1-2B-heimdall-v8-4bit/model.safetensors",
+      "bytes": 1349902795,
+      "sha256": "745bef936b66a9e56903acb7815a135291f59c6bbd3e2f9915efb606c9e7d40a",
+      "provenance": "Decider V8 (4 Dec 2026): Decider V7 fine-tuned on 68,247 rows of the V8 dataset (training-material/d1/datasets/v8), training-material/d1/runs/v8/final (step 2,133); MLX affine group-64 quantization (4-bit) of its text-trunk linear layers, embedding and head kept BF16, lab/decider-v8/export/export_4bit.py (reproduces d1/d1-2B-heimdall-v7-4bit byte for byte from V7); same tokenizer and config as d1/d1-2B-heimdall-v7-4bit; published 4-bit only at huggingface.co/Toby-NoSkillSon/heimdall-d1-v8",
+      "bundle": true
     }
   ],
   "download_bytes": 0

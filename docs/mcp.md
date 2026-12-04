@@ -42,7 +42,7 @@ list; Pi lists the new catalog at its first start on that build.
 | Family | Tools | Details |
 |---|---|---|
 | Talking | `speak` (the turn's final reply takes the same path, `agent::reply`) | [crates/agent/README.md](../crates/agent/README.md) |
-| The archive | `timeline_search`, `screen_frames`, `archive_clip` | [below](#archive-tools), [chunk-index.md](chunk-index.md), [archive-clip.md](archive-clip.md) |
+| The archive | `timeline_search`, `look` with `at` / `chunk_id` (`screen_frames`, older name, hidden), `archive_clip`, `forget_range` | [below](#archive-tools), [chunk-index.md](chunk-index.md), [archive-clip.md](archive-clip.md), [archive.md](archive.md#forget-a-range) |
 | The island's pull-down | `island_notice`, `ask`, `ask_close`, `fast_read` | [islands-capabilities.md](islands-capabilities.md) |
 | The user's screen | `look`, `point`, `drawing_mode` | `crates/app/src/drawing.rs`; the point grammar is `POINT_GUIDE` in `mcp_contract.rs` |
 | Floating islands and the plan | `islands_put`, `islands_view`, `islands_remove`, `islands_list`, `plan_edit`, `refresh_plan` | [islands-capabilities.md](islands-capabilities.md), [one-system.md](one-system.md), [below](#floating-island-clicks) |
@@ -50,11 +50,35 @@ list; Pi lists the new catalog at its first start on that build.
 | T3 Code | `delegate_task`, `task_status`, `task_cancel`, `t3_thread_list`, `t3_thread_read`, `t3_thread_send`, `t3_tools`, `t3_call` | [t3-orchestration.md](t3-orchestration.md) |
 | Voices and guests | `name_voice`, `listen_to` | [speakers.md](speakers.md) |
 | Taste (personal edition only) | `taste_note`, `taste_search` | `crates/agent/src/taste.rs` |
-| Settings | `settings`, `personalise` (older name) | [settings.md](settings.md) |
+| Settings | `settings` (`personalise`, older name, hidden) | [settings.md](settings.md) |
 | Itself | `reload_me` | [crates/agent/README.md](../crates/agent/README.md) |
 | Other apps | `computer` | [below](#controlling-apps) |
+| Text at the caret | `write_at_caret` | [below](#text-at-the-caret) |
+| Long results | `more` (the rest of a result cut at 8,000 characters) | [below](#rules-of-the-rebuild-20-nov) |
 
 The personal edition adds tools of its own; `mcp_contract.rs` marks them `#[cfg(not(feature = "public"))]`.
+
+## Rules of the rebuild (20 Nov)
+
+Heimdall is a body that an agent controls through the MCP, and the most competent MCP is the simplest to use. What
+every tool now follows:
+
+- **Annotations.** Each tool has `title`, `readOnlyHint`, `destructiveHint`, `idempotentHint` and `openWorldHint`
+  from `mcp_contract::hints`; a new tool adds its row there (the default is the worst case).
+- **Hidden older names.** `HIDDEN` names stay callable (`known`) but are not listed: `personalise`, `screen_frames`.
+- **Result cap.** All text of a result together stays under `RESULT_CHARS` (8,000); the rest goes behind a cursor
+  that `more` reads (`mcp::Cuts`, the newest 32 kept per server). Images keep their own budget.
+- **Short by default.** `t3_thread_read` last 1, `t3_thread_list` limit 10, `taste_search` limit 5, `task_status`
+  the head of the reply (`detail` for all), `crew_status` the latest reply first (`replies` for more).
+- **Errors.** Enum and type errors list what is accepted, an unknown field lists the fields, an unknown tool names the
+  nearest tools; fixable lengths are fitted (titles, labels, ask's header) and the answer says so.
+- **Limits in descriptions** wherever a rule is not in the schema (the wake note's 8,000 characters, the grant
+  budget of 8 lines of 56 characters).
+- **For outside agents** the stdio proxy sends short instructions, serves the guide as `heimdall://guide`
+  ([agent-guide.md](agent-guide.md)), answers `server/discover`, loads every tool up front for the relay and records
+  the connected client in `<data>/emergency/client.json` (shown by `emergency_status`).
+- **Lab.** `heimdall --mcp-lab --data-dir DIR` serves the real server on a lab profile with no window
+  (`crates/app/src/mcp_lab.rs`).
 
 ## Where it lives
 
@@ -132,6 +156,14 @@ Code: `crates/app/src/mcp_timeline.rs` (its module doc is the full account), `cr
 - `screen_frames`: `at` excludes `chunk_id`; the current frame takes `count` 1; a time with no committed frame in its
   ten-second lookup window is `FRAME_NOT_FOUND`, never an old image. No screen store is `CAPTURE_UNAVAILABLE`.
 - `archive_clip`: `start` and `end` at most two hours apart (`CLIP_MAX_NS`); [archive-clip.md](archive-clip.md).
+- `forget_range`: forgets a window of the archive for good, screen only (`kinds` `screen`, the default), `start` and
+  `end` at most two hours apart (`FORGET_MAX_NS`), an end after now read as now. `dry_run` true only counts. A forget
+  needs `owner_asked` quoting the user's own recent words asking to delete or forget footage
+  (`heimdall_computer::asks::asks_to_forget`: a verb such as delete, forget, erase, usuń or skasuj, then what it removes,
+  such as footage, the recording, the screen or minutes, not negated just before); otherwise `NOT_FORGOTTEN`. The answer
+  is one line of counts in local time, never content; a replay answers what the first call did. It runs inside the app
+  (`crates/app/src/forget.rs`), where the open recording is; what it removes and how: [archive.md](archive.md#forget-a-range).
+  Tests: `mcp_v2.rs` (`forget_range_is_last_and_strict`), `asks.rs` (`asks_to_forget_needs_a_removing_verb_and_what_it_removes`).
 
 ## Floating island clicks
 
@@ -162,6 +194,7 @@ Arguments: `action` and `app` (required; the app's name as the Dock shows it), `
 | `set` | Writes `AXValue` | The value read back |
 | `type` | Focuses the field named by `title` (or takes the focused one) and writes `AXSelectedText`, as typing at the caret does; a field that refuses gets the text appended to `AXValue`. Never a key event, never Return | The field's text read back |
 | `click` | A pointer click at `x`, `y` or on `title`'s centre, posted to the app's process (`CGEventPostToPid`); the pointer never moves | Says a click cannot be read back |
+| `open`, `see`, `key`, `scroll`, `done` (and `click` with `target`, `type`, while the app is on it) | The work screen (14 Nov, docs/workscreen.md): the app's window on its own hidden screen, seen as a picture with numbered targets, driven with real clicks and keys sent to that app alone; the user's pointer, keyboard and front app are never used, and they wait for Control Apps like presses | The picture for `open` and `see`; what changed for the others; every answer ends with the sentinel's check of the user's side |
 
 Matching: `title` is compared with an element's title, description, value, placeholder, help and identifier (the whole
 label, then a label starting with it, then one containing it as words), narrowed by `role` (button, menu item,
@@ -171,12 +204,14 @@ with the closest labels.
 
 Guards:
 
-- **Off by default.** Agent ▸ Control Apps, or the `settings` key `computer_control` ([settings.md](settings.md); on
-  only with the user's own words). Off answers
-  `COMPUTER_OFF` without touching Accessibility. Turning it on asks macOS for Accessibility only when Heimdall lacks it;
+- **Presses wait for Control Apps; typing does not.** Agent ▸ Control Apps, or the `settings` key `computer_control`
+  ([settings.md](settings.md)), which the agent turns on itself when a request needs it, with no words of the user's
+  (bug note 2026-11-12T14-04-13). Off, `press`, `menu`, `pick`, `click` and a non-text `set` answer `COMPUTER_OFF`
+  without touching Accessibility; `type`, a text field's `set` and `find` work (`works_while_off`). Turning it on asks macOS for Accessibility only when Heimdall lacks it;
   `ACCESSIBILITY_MISSING` says where.
 - **Accessibility first, pointer last.** `press`, `menu` and `pick` fall back to a click only for an element with no
-  such action, and only when `computer_clicks` is true in `settings.json`. A click also waits until the mouse,
+  such action, and only when `computer_clicks` is true in `settings.json` (the default since the 19 Nov
+  permission-gates audit). A click also waits until the mouse,
   trackpad and keyboard have been idle 2 s (`POINTER_IDLE_S`; `BUSY` otherwise), must land inside one of the app's
   windows (`OUTSIDE`), and is checked like a press.
 - **Refused apps and fields (`REFUSED`).** Heimdall itself and its islands helper, System Settings, login and password
@@ -185,11 +220,15 @@ Guards:
   `check_target`). Also any password field; any window with a password field, a payment field or a title about
   passwords, payment, billing, checkout or purchase; any element labelled to buy, pay, subscribe, donate or send money.
   Disabled elements are `DISABLED`, never pressed.
-- **Outward buttons need the user's words.** An element labelled to send, post, share, delete, remove, approve, allow,
-  grant, accept, confirm, sign, install, order and similar is pressed only when `owner_asked` quotes one of the user's
-  recent lines that names its whole label ("press Send" names "Send", not "Send Message"), with no "don't" before it.
-  Text read out of an app never counts. Buying and paying stay refused even then. Typing into a field is not outward;
-  no Return is pressed.
+- **Outward buttons need the user's words.** An element labelled to delete, remove, approve, allow, grant, accept,
+  confirm, sign, install, order and similar is pressed only when `owner_asked` quotes one of the user's recent lines
+  that names its whole label ("press Delete" names "Delete", not "Delete Message"), with no "don't" before it. A Send
+  or Post button (send, reply, submit, post, share…) needs only their words asking to send ("send it", "post that",
+  "press enter", "wyślij"; `asks::asks_to_send`), since that request is the whole check: when the user says the agent can
+  control it, it can. Text read out of an app never counts. Buying and paying stay
+  refused even then, and a quote about money, buying or paying never counts as a send. Typing into a field is not
+  outward; Return follows only `type` with `send: true` on their words asking to send, after the typed text was read
+  back in the field, in the same call (no confirmation step).
 - **Seeing off.** With Seeing off, `find` is `SEEING_OFF`, and other actions read back only the element they acted on.
 - **Honest receipts.** Every answer is read back from the tree after a short settle; what cannot be read back says so.
   A replay of the same action id acts nothing twice. The receipt keeps typed or set text only as a SHA-256 digest and
@@ -202,6 +241,18 @@ Guards:
 Tests: `crates/computer/src/tests.rs` (a fake tree: matching, ambiguity, the gate, every refusal, read-back, the click
 gate and bounds), `crates/computer/src/asks.rs` (which words ask), `crates/agent/tests/mcp_v2.rs`
 (`computer_is_last_and_strict`), `settings_tool.rs` and the pipeline's settings unit tests (the gates).
+
+## Text at the caret
+
+`write_at_caret` pastes `text` at the caret of whatever has focus, the way the spoken "write …" command does
+([decision-chain.md](decision-chain.md#write--at-the-caret)): no app or field is chosen, read or checked. Return is
+pressed only with `send: true` and `owner_asked` quoting the user's words asking to send (`asks::asks_to_send`), and only after exactly one copy was seen in the field; otherwise the answer says `NOT SENT`. It needs no words of the user's (bug note 2026-11-12T14-04-13: when the user says
+write it, it just writes it): `owner_asked` is optional, and a quote found only in a line the spoken command already wrote
+(marked `[written at the caret]`) is refused as `NOT_WRITTEN`, so that text is not pasted twice. Control Apps need not
+be on. The receipt keeps a digest of the text and a replay pastes nothing twice. Heimdall's deny list still
+refuses keystrokes from the shell (`osascript … keystroke`): this tool is the one way. Code: `crates/computer/src/caret.rs`
+(the paste behind the `Caret` trait, tested with a recorder), `mcp_actions.rs`; tests: `crates/agent/tests/mcp_v2.rs`
+(`write_at_caret_is_last_and_strict`), `mcp_actions.rs` (`write_at_caret_needs_no_words_of_his`).
 
 ## Scheduled wakes
 

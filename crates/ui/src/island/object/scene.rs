@@ -124,6 +124,10 @@ pub const SWITCH_TURN: f64 = 0.45;
 /// which one is off.
 pub const SWITCH_TOKEN_ALPHA: f64 = 0.5;
 
+// ---- hands (n1122/gestures) ----
+/// How long a hand gesture's result shows.
+pub const HAND_MOMENT: f64 = 0.9;
+// ---- end hands ----
 /// Dictating to Vella (docs/vella.md): Vella's mark over these words for `VELLA_SECONDS` as it starts, then the mark
 /// at rest in the left ear beside Vella's shortcut, drawn once (no effect, no timer), until it stops.
 pub const VELLA_SECONDS: f64 = 1.6;
@@ -169,6 +173,8 @@ struct Voice {
     /// The reply's sentences as they were spoken, oldest first: each new sentence is added, none is replaced
     /// ("we don't disappear them until the speech is done … we just add them").
     sentences: Vec<String>,
+    /// The sentence playing now is the live persona's own line (`Event::SpokenByPersona`).
+    persona: bool,
     /// When a sentence came while no voice played (its audio may start a moment later).
     early: Option<f64>,
     level: f32,
@@ -331,6 +337,12 @@ pub(super) struct Model {
     tucked: Vec<String>,
     /// The pointer is on the question card's lip band.
     ask_hot: bool,
+    /// The option under the pointer (`Target::AskPick`): the wheel scrolls its grant list, if it has one that scrolls.
+    over_pick: Option<Target>,
+    /// How far the user scrolled each grant list (bug note 2026-11-17T12-10-53): card id, question, option, points.
+    well_scroll: Vec<(String, usize, usize, f64)>,
+    /// The grant lists that scroll as last laid out, with how far each can (`Layout::wells`).
+    well_max: Vec<(Target, f64)>,
     reader: Option<Reader>,
     draw: Option<Draw>,
     light: LightState,
@@ -362,6 +374,12 @@ pub(super) struct Model {
     history: Vec<crate::island::chat::ChatEntry>,
     /// The user dictating to Vella (`Event::Vella`).
     vella: Option<VellaLook>,
+    /// Persona mode (`Event::Persona`, `island::persona`): the island is that persona's while it lasts.
+    persona: Option<crate::island::persona::PersonaView>,
+    // ---- hands (n1122/gestures) ----
+    hand: Option<crate::island::hand_bar::HandBar>,
+    hand_moment: Option<(crate::island::hand_bar::HandAction, f64)>,
+    // ---- end hands ----
 }
 
 /// A reply as the pull-down keeps it: line breaks and list markers stay; trailing spaces and runs of blank lines go.
@@ -403,6 +421,9 @@ impl Model {
             peek: false,
             tucked: vec![],
             ask_hot: false,
+            over_pick: None,
+            well_scroll: vec![],
+            well_max: vec![],
             reader: None,
             draw: None,
             light: LightState::default(),
@@ -422,6 +443,9 @@ impl Model {
             switches: Switches::default(),
             history: vec![],
             vella: None,
+            persona: None,
+            hand: None,
+            hand_moment: None,
         }
     }
 
@@ -489,6 +513,7 @@ impl Model {
                 self.voice.last_report = t;
             }
             Event::Speaking(false) => self.voice_ended(t),
+            Event::SpokenByPersona(on) => self.voice.persona = on,
             Event::SpokenText(text) => {
                 if let Some(text) = text.map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|s| !s.is_empty()) {
                     let speaking = self.voice.on || self.voice.ended_at.is_some();
@@ -674,7 +699,8 @@ impl Model {
                 // With something dropped into it, Return sends even with no words: the drop goes as his message.
                 if !text.is_empty() || !self.composer_attached.is_empty() {
                     let items = std::mem::take(&mut self.composer_attached);
-                    self.outputs.push(if items.is_empty() { Output::Typed(text.to_string()) } else { Output::TypedDrop { text: text.to_string(), items } });
+                    // Persona mode: his typed words go to the persona (a drop still goes to Heimdall, with them).
+                    self.outputs.push(if items.is_empty() && self.persona.is_some() { Output::PersonaTyped(text.to_string()) } else if items.is_empty() { Output::Typed(text.to_string()) } else { Output::TypedDrop { text: text.to_string(), items } });
                     if let Some(v) = self.reply_open.as_mut().filter(|v| v.user) {
                         v.scrolled = false;
                         v.tail = true;
@@ -776,6 +802,7 @@ impl Model {
                 if !over {
                     self.peek = false;
                     self.ask_hot = false;
+                    self.over_pick = None;
                 }
                 if let Some(v) = &mut self.reply_open {
                     // Leaving starts the unattended time over (`scene` marks it from now).
@@ -784,6 +811,16 @@ impl Model {
             }
             Event::Hover(target) => self.hover(target, false),
             Event::Press(target) => self.hover(target, true),
+            // Over an option whose grant list scrolls, the wheel scrolls that list (bug note 2026-11-17T12-10-53).
+            Event::Scroll(dy) if dy.is_finite() && self.over_pick.as_ref().is_some_and(|p| self.well_max.iter().any(|(t, m)| t == p && *m > 0.0)) => {
+                if let Some(Target::AskPick { id, question, option }) = self.over_pick.clone() {
+                    let max = self.well_max.iter().find(|(t, _)| *t == Target::AskPick { id: id.clone(), question, option }).map_or(0.0, |w| w.1);
+                    match self.well_scroll.iter_mut().find(|w| w.0 == id && w.1 == question && w.2 == option) {
+                        Some(w) => w.3 = (w.3 + dy).clamp(0.0, max),
+                        None => self.well_scroll.push((id, question, option, dy.clamp(0.0, max))),
+                    }
+                }
+            }
             Event::Scroll(dy) => {
                 let shows = self.reply_shows();
                 if let Some(v) = self.reply_open.as_mut().filter(|_| shows && dy.is_finite()) {
@@ -837,6 +874,19 @@ impl Model {
                 None => self.vella = Some(VellaLook { since: t, keys, moment: true }),
             },
             Event::Vella { on: false, .. } => self.vella = None,
+            Event::Persona(view) => {
+                // A new line in his conversation while the user follows it: the pull-down follows it to the end.
+                if view.as_ref().map(|v| v.lines.len()) > self.persona.as_ref().map(|v| v.lines.len()) {
+                    self.follow_new_message();
+                }
+                self.persona = view;
+            }
+            // ---- hands (n1122/gestures) ----
+            Event::HandBar(bar) => {
+                self.hand = (bar != crate::island::hand_bar::HandBar::Off).then_some(bar);
+            }
+            Event::HandAction(action) => self.hand_moment = Some((action, t)),
+            // ---- end hands ----
         }
         self.expire(t);
         self.reports();
@@ -1054,6 +1104,7 @@ impl Model {
             v.hot = target == Some(Target::ReplyBand);
         }
         self.ask_hot = matches!(target, Some(Target::AskTuck(_)));
+        self.over_pick = target.clone().filter(|t| matches!(t, Target::AskPick { .. }));
         // The pointer over the notch (or the peek lip under it): the lip shows while it stays.
         self.peek = target == Some(Target::Token(Token::Reply));
     }
@@ -1178,6 +1229,16 @@ impl Model {
                 }
             }
             Target::ReplyPin => self.pull_out(),
+            // Persona mode's Back: Heimdall's own conversation shows at once; the app ends the mode.
+            Target::PersonaBack => {
+                if self.persona.take().is_some() {
+                    self.outputs.push(Output::PersonaBack);
+                    if let Some(v) = self.reply_open.as_mut() {
+                        v.scrolled = false;
+                        v.tail = false;
+                    }
+                }
+            }
             // One note alone (its pin, or an earlier notice's row in the conversation) leaves as a floating island.
             Target::NotePin(id) | Target::ChatNote(id) => {
                 if self.reply_shows() {
@@ -1274,6 +1335,11 @@ impl Model {
         if self.switches.moment.is_some_and(|(_, _, at)| t >= at + SWITCH_SECONDS) {
             self.switches.moment = None;
         }
+        // ---- hands (n1122/gestures) ----
+        if self.hand_moment.is_some_and(|(_, at)| t >= at + HAND_MOMENT) {
+            self.hand_moment = None;
+        }
+        // ---- end hands ----
         if let Some(v) = self.vella.as_mut().filter(|v| v.moment && t >= v.since + VELLA_SECONDS) {
             v.moment = false;
         }
@@ -1444,6 +1510,11 @@ impl Model {
         if let Some(v) = self.vella.as_ref().filter(|v| v.moment) {
             d.push(v.since + VELLA_SECONDS);
         }
+        // ---- hands (n1122/gestures) ----
+        if let Some((_, at)) = self.hand_moment {
+            d.push(at + HAND_MOMENT);
+        }
+        // ---- end hands ----
         if let Some(p) = &self.pointing {
             match p.fade_from {
                 Some(f) => d.push(f + POINT_FADE),
@@ -1655,7 +1726,9 @@ impl Model {
         }
         // Bodies: the reader, a question, the last turn pulled down; a moment rides on top as a status row.
         if self.reader.as_ref().is_some_and(|r| r.pulled.is_none()) {
-            let status = self.moment_row(t, true);
+            let moment = self.moment_row(t, true);
+            // ---- hands (n1122/gestures, review N9): a body keeps its controls, the hand bar rides on it ----
+            let status = self.hand_row().or(moment);
             let r = self.reader.as_ref().expect("checked");
             return Scene::Reader { speed: r.wpm(), left: r.left(), face: r.face(), playing: r.playing(), started: r.started(), hot: false, status };
         }
@@ -1664,7 +1737,8 @@ impl Model {
         // answer).
         let docked = self.reply_shows() && self.reply_open.is_some_and(|v| v.user) && matches!(question, Some(Scene::Question { .. }) | None);
         if let (Some(q), false) = (question, docked) {
-            let status = self.moment_row(t, true);
+            let moment = self.moment_row(t, true);
+            let status = self.hand_row().or(moment); // hands (n1122/gestures, review N9)
             return match q {
                 // While Heimdall speaks, his words stay on top and the card docks below them: the card never
                 // replaces the speech ("the decision goes down, so … I can always see you talk").
@@ -1684,18 +1758,35 @@ impl Model {
             Some(Scene::Question { id, card, .. }) => Some(super::layout::Ask { id, card }),
             _ => None,
         };
+        // ---- hands (g1122/hand-motions): a motion's result for a moment, also over Heimdall's voice ----
+        // A question docked in the pull-down keeps it.
+        if !(ask.is_some() && self.reply_shows()) {
+            if let Some((action, _)) = self.hand_moment {
+                let (icon, words) = action.look();
+                let tint = if action.trouble() { Rgba::ORANGE } else { Rgba::WHITE };
+                return Scene::Stack { icon: Glyph::new(icon).colors(&[tint]), words: words.into(), button: None };
+            }
+        }
+        // ---- end hands ----
         // The last turn, pulled down: the voice's ears (live while it speaks), the whole reply, its notes, its lip band.
         if self.reply_shows() {
-            let status = self.moment_row(t, true);
+            let moment = self.moment_row(t, true);
+            let status = self.hand_row().or(moment); // hands (n1122/gestures, review N9)
             let speaking = self.voice_look(t) == Some(false);
             let level = if speaking { (self.voice.level.clamp(0.0, 1.0) * 1000.0).round() as u16 } else { 0 };
             let v = self.reply_open.expect("checked");
+            // Persona mode, pulled down by the user: the persona's panel, his conversation alone (`island::persona`).
+            if let Some(p) = self.persona.as_ref().filter(|_| v.user) {
+                let chat = crate::island::chat::Around { before: p.chat(), after: vec![] };
+                let persona = Some(super::layout::PersonaHead { name: p.name.clone(), accent: p.accent });
+                return Scene::Reply { paragraphs: vec![], notes: vec![], chat, follow: !v.scrolled, tail: v.tail, ask, status, level, flat: !speaking, scroll: v.scroll, hot: v.hot, composer_empty: self.composer_empty, secret: self.composer_secret, secret_empty_said: self.secret_empty_said, attached: self.composer_attached.clone(), working: p.thinking && !speaking, copied: false, persona };
+            }
             let notes = self.notes.iter().map(|n| NoteView { id: n.id.clone(), rev: n.rev, icon: n.icon.clone(), title: n.title.clone(), body: n.body }).collect();
             let paragraphs = self.turn_paragraphs();
             // The conversation around the turn only when the user pulled it down: a pull-down a note opened stays the
             // note's (it pulls itself up again).
             let chat = if v.user { crate::island::chat::split(&self.history, &paragraphs.join("\n"), &self.note_ids()) } else { Default::default() };
-            return Scene::Reply { paragraphs, notes, chat, follow: !v.scrolled, tail: v.tail, ask, status, level, flat: !speaking, scroll: v.scroll, hot: v.hot, composer_empty: self.composer_empty, secret: self.composer_secret, secret_empty_said: self.secret_empty_said, attached: self.composer_attached.clone(), working: v.user && self.turn.activity == Some(Activity::Thinking), copied: v.copied };
+            return Scene::Reply { paragraphs, notes, chat, follow: !v.scrolled, tail: v.tail, ask, status, level, flat: !speaking, scroll: v.scroll, hot: v.hot, composer_empty: self.composer_empty, secret: self.composer_secret, secret_empty_said: self.secret_empty_said, attached: self.composer_attached.clone(), working: v.user && self.turn.activity == Some(Activity::Thinking), copied: v.copied, persona: None };
         }
         // The voice: its sentences accumulate below the ears; a moment rides above them as a status row (the
         // words never leave for it).
@@ -1706,8 +1797,11 @@ impl Model {
                     line.inline = true;
                 }
             }
+            // Persona mode: Heimdall's speaking row, its Stop in his accent over his own words only, never over
+            // Heimdall's lines (bug 2026-11-25T07-38-18: no disc, no extra header row).
+            let accent = self.persona.as_ref().filter(|_| self.voice.persona).map(|p| p.accent);
             let level = (self.voice.level.clamp(0.0, 1.0) * 1000.0).round() as u16;
-            return Scene::Speaking { sentences: self.voice.sentences.clone(), status, stopped, level: if stopped { 0 } else { level } };
+            return Scene::Speaking { sentences: self.voice.sentences.clone(), status, stopped, level: if stopped { 0 } else { level }, accent };
         }
         // The voice ended while a line showed inside its row: if the line is nearly read, it ends with the voice
         // (never a grow into a stack and a retraction 0.3 s later); otherwise it moves once to the stack and holds.
@@ -1832,6 +1926,21 @@ impl Model {
                 target: None,
             };
         }
+        // Persona mode: Heimdall's helmet and waveform rest in the ears in his accent (the pull-down's own quiet ears,
+        // so they glide), the thinking dots while he prepares an answer; the notch opens his conversation.
+        if let Some(p) = &self.persona {
+            let right = if p.thinking { Ear::Dots } else { Ear::Glyph(Glyph::new("waveform").colors(&[p.accent])) };
+            return Scene::Ears { left: Ear::Glyph(p.helmet()), right, target: token(Token::Reply) };
+        }
+        // ---- hands (g1122/hand-motions): his left hand up rests in the ears; the notch still opens the last turn ----
+        if let Some((left, right)) = self.hand.and_then(|h| h.ears()).filter(|_| !(self.peek && self.notch_opens())) {
+            return Scene::Ears {
+                left: Ear::Glyph(Glyph::new(left)),
+                right: Ear::Glyph(Glyph::new(right).alpha(0.6)),
+                target: if self.notch_opens() { token(Token::Reply) } else { None },
+            };
+        }
+        // ---- end hands ----
         // Emergency mode: the agent's glyph and the warning triangle, for as long as it lasts. The notch still opens
         // the last turn; the peek lip shows while the pointer is there.
         if self.emergency && !(self.peek && self.notch_opens()) {
@@ -1859,6 +1968,15 @@ impl Model {
         }
         Scene::Rest
     }
+
+    // ---- hands (g1122/hand-motions) ----
+    /// A motion's moment as a status row, while a body keeps the island (the armed hand alone adds no row).
+    fn hand_row(&self) -> Option<(Glyph, String)> {
+        let (action, _) = self.hand_moment?;
+        let (icon, words) = action.look();
+        Some((Glyph::new(icon), words.to_string()))
+    }
+    // ---- end hands ----
 
     /// A switch's ear: slashed while off, whole while on (beside one that is off); dim at rest, full in a moment.
     fn switch_ear(&self, switch: super::Switch, alpha: f64) -> Ear {
@@ -2013,7 +2131,9 @@ impl Model {
         };
         // A countdown runs only while the card is open; an answered card's controls are off and its time no longer counts.
         let countdown = item.countdown(self.wall_ms(self.last_t)).filter(|_| look == QLook::Open);
-        let card = super::layout::Card { questions: item.questions().to_vec(), tab, picks: item.picks.clone(), look, countdown };
+        let id = &item.notice.id;
+        let well_scroll = self.well_scroll.iter().filter(|w| w.0 == *id).map(|w| (w.1, w.2, w.3)).collect();
+        let card = super::layout::Card { questions: item.questions().to_vec(), tab, picks: item.picks.clone(), look, countdown, well_scroll };
         Some(Scene::Question { id: item.notice.id.clone(), status: None, card, speech: None, thinking: false, hot: false })
     }
 
@@ -2038,7 +2158,7 @@ impl Model {
     }
     /// Whether the notch can be pulled down: the last turn has a reply or a note, or there is a conversation to show.
     pub fn reply_available(&self) -> bool {
-        self.turn_available() || !self.history.is_empty()
+        self.turn_available() || !self.history.is_empty() || self.persona.is_some()
     }
     /// Whether the last turn has anything to show: its reply or a note.
     fn turn_available(&self) -> bool {
@@ -2077,10 +2197,24 @@ impl Model {
     }
     /// Whether the pulled-down reply shows (open, with a reply to show).
     fn reply_shows(&self) -> bool {
-        self.reply_open.is_some_and(|v| self.turn_available() || (v.user && (v.keys || !self.history.is_empty())))
+        self.reply_open.is_some_and(|v| self.turn_available() || (v.user && (v.keys || !self.history.is_empty() || self.persona.is_some())))
     }
     /// The pulled-down reply's scroll, kept within its body (the engine knows the body's length once laid out); while
     /// it follows the latest exchange, where that put it (`at`), so the user's first scroll starts from what he sees.
+    /// The grant lists that scroll now, with how far each can (`Layout::wells`): a wheel over one stays within it, and
+    /// a list that no longer shows forgets its scroll.
+    pub fn clamp_well_scroll(&mut self, wells: &[(Target, super::Rect, f64)]) {
+        self.well_max = wells.iter().map(|(t, _, m)| (t.clone(), *m)).collect();
+        let max = |id: &str, q: usize, o: usize| wells.iter().find(|(t, _, _)| *t == Target::AskPick { id: id.into(), question: q, option: o }).map(|w| w.2);
+        let known: Vec<String> = self.questions.items.iter().map(|i| i.notice.id.clone()).collect();
+        self.well_scroll.retain(|w| known.contains(&w.0));
+        for w in &mut self.well_scroll {
+            if let Some(m) = max(&w.0, w.1, w.2) {
+                w.3 = w.3.clamp(0.0, m.max(0.0));
+            }
+        }
+    }
+
     pub fn clamp_reply_scroll(&mut self, max: f64, at: f64) {
         if let Some(v) = &mut self.reply_open {
             v.scroll = if v.scrolled { v.scroll } else { at }.clamp(0.0, max.max(0.0));

@@ -34,7 +34,8 @@ pub struct Roots {
     /// Heimdall's assemblies and selection links: `<data>/splash/models` (the server's default beside its cache,
     /// crates/splash/src/server/cli.rs `models_dir`).
     pub models: PathBuf,
-    /// The Hugging Face hub cache the weights live in (the installer runs with `HF_HUB_CACHE` set to it).
+    /// The hub (Hugging Face layout) the weights live in: Heimdall's own `<data>/splash/hub` (`engine_hub`), never
+    /// the shared ~/.cache/huggingface. The installer and the server run with `HF_HUB_CACHE` set to it.
     pub hf: PathBuf,
     /// Other Splash models roots whose installations may link the same cache files (Homebrew Splash's). Read only.
     pub others: Vec<PathBuf>,
@@ -43,33 +44,23 @@ pub struct Roots {
     pub manifests: PathBuf,
 }
 impl Roots {
-    /// The app's roots. Test builds never see the real caches: everything is under `data`.
+    /// The app's roots: everything Heimdall writes is under `data`. Test builds never see Homebrew Splash's root.
     pub fn for_data(data: &Path) -> Self {
-        if cfg!(test) {
-            return Self { models: data.join("splash/models"), hf: data.join("hf-cache/hub"), others: vec![], manifests: data.join("splash/downloads") };
-        }
         let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
         Self {
             models: data.join("splash/models"),
-            hf: hf_cache(),
-            others: vec![home.join("Library/Application Support/Splash/models")],
+            hf: engine_hub(data),
+            others: if cfg!(test) { vec![] } else { vec![home.join("Library/Application Support/Splash/models")] },
             manifests: data.join("splash/downloads"),
         }
     }
 }
 
-/// HF_HUB_CACHE, else HUGGINGFACE_HUB_CACHE, else HF_HOME/hub, else $XDG_CACHE_HOME/huggingface/hub, else
-/// ~/.cache/huggingface/hub: where Splash's hub looks (crates/splash/src/hub/cache.rs `default_cache`).
-pub fn hf_cache() -> PathBuf {
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-    let expand = |v: String| v.strip_prefix("~/").map_or_else(|| PathBuf::from(&v), |rest| home.join(rest));
-    if let Ok(v) = std::env::var("HF_HUB_CACHE").or_else(|_| std::env::var("HUGGINGFACE_HUB_CACHE")) {
-        return expand(v);
-    }
-    if let Ok(v) = std::env::var("HF_HOME") {
-        return expand(v).join("hub");
-    }
-    std::env::var("XDG_CACHE_HOME").map(expand).unwrap_or_else(|_| home.join(".cache")).join("huggingface/hub")
+/// The engine's weights: `<data>/splash/hub`, a Hugging Face hub layout of Heimdall's own beside its models root, so
+/// the shared ~/.cache/huggingface stays clear ("the cache, it should always be clear"). Pulls, the
+/// server and the emergency check all read and write here; HF_HUB_CACHE in Heimdall's own environment never moves it.
+pub fn engine_hub(data: &Path) -> PathBuf {
+    data.join("splash/hub")
 }
 
 fn read_record(assembly: &Path) -> Option<Value> {

@@ -22,8 +22,14 @@ fn default_foreign_penalty() -> f32 {
 }
 impl Default for Vocabulary {
     fn default() -> Self {
+        #[cfg_attr(feature = "public", allow(unused_mut))]
+        let mut words: Vec<String> = serde_json::from_str(DEFAULT_WORDS).expect("valid default vocabulary");
+        // Loki, the personal edition's private mode (the app's docs/personal/loki.md): his name in the personal
+        // edition only, kept apart from the shared list.
+        #[cfg(not(feature = "public"))]
+        words.extend(serde_json::from_str::<Vec<String>>(LOKI_WORDS).expect("valid Loki vocabulary"));
         Self {
-            words: serde_json::from_str(DEFAULT_WORDS).expect("valid default vocabulary"),
+            words,
             boost: 4.0,
             foreign_penalty: default_foreign_penalty(),
         }
@@ -34,6 +40,9 @@ impl Default for Vocabulary {
 const DEFAULT_WORDS: &str = include_str!("default-vocabulary.json");
 #[cfg(feature = "public")]
 const DEFAULT_WORDS: &str = include_str!("public-vocabulary.json");
+/// Loki's name, for the personal edition only.
+#[cfg(not(feature = "public"))]
+const LOKI_WORDS: &str = include_str!("loki-vocabulary.json");
 impl Vocabulary {
     pub fn validate(&self) -> Result<()> {
         ensure!(self.words.len() <= 128, "Vocabulary exceeds 128 words");
@@ -359,7 +368,10 @@ mod tests {
             assert!(owner.iter().any(|t| t == w) && !public.iter().any(|p| p == w), "{w}");
         }
         let v = Vocabulary::default();
-        assert_eq!(v.words, if cfg!(feature = "public") { public } else { owner });
+        // Loki's name only in the personal edition, from its own list (re-review 24 Nov).
+        assert!(!owner.iter().chain(&public).any(|w| w == "Loki"), "Loki is in neither shared list");
+        let personal: Vec<String> = owner.iter().cloned().chain(["Loki".to_string()]).collect();
+        assert_eq!(v.words, if cfg!(feature = "public") { public } else { personal });
         assert_eq!(v.foreign_penalty, if cfg!(feature = "public") { 0.0 } else { DEFAULT_FOREIGN_PENALTY });
     }
     fn tokens(pieces: &[&str]) -> Vec<String> {
@@ -502,6 +514,7 @@ mod tests {
         assert!(foreign_initial().len() > 400);
         assert!(foreign_initial().iter().all(|p| p.starts_with(' ') && p[1..].chars().all(|c| c.is_ascii_alphabetic() || c == '\'')));
     }
+    #[cfg_attr(feature = "public", ignore = "personal edition: its defaults (turn backend, voice, vocabulary, a second account)")]
     #[test]
     fn foreign_penalty_holds_in_every_row_but_never_on_blank_or_vocabulary_paths() {
         let vocab = tokens(&[" Hi", "dall", " п", " daar", " the", " J", "äg", "er", "3"]);
@@ -552,6 +565,7 @@ mod tests {
         // "Code" alone is not the phrase.
         assert_eq!(trie.advance(0, 7), 0);
     }
+    #[cfg_attr(feature = "public", ignore = "personal edition: its defaults (turn backend, voice, vocabulary, a second account)")]
     #[test]
     fn phrase_and_digit_entries_validate_and_defaults_carry_owner_names() {
         for words in [vec!["T3 Code"], vec!["oMLX"], vec!["Parakeet", "thread"]] {

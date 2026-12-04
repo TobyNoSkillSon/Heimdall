@@ -4,12 +4,19 @@ pub mod client;
 pub mod crew;
 /// Account failover for tasks that fail on a Claude usage limit (bug note 2026-11-06T12-26-36).
 pub mod failover;
+/// The relay-only agent: harness trouble on the relay and crew threads, moved through T3's own tools (harness lane, 20 Nov).
+pub mod harness;
 /// Finding T3 Code on this Mac and installing it (the setup wizard).
 pub mod install;
+// ---- t3native ---- the journal's capture triggers (no-ops in the other editions)
+pub mod journal_triggers;
+pub mod quiet;
 pub mod observer;
 pub mod orchestrator;
 pub mod text;
 pub mod threads;
+/// What the user was already told about each task (bug note 2026-11-14T09-16-42).
+pub mod told;
 pub mod workers;
 pub use client::{Client, CredentialStore, Keychain};
 pub use workers::{ApprovalWait, Workers};
@@ -25,6 +32,8 @@ pub struct Approval {
     pub text: Option<String>,
 }
 
+/// How many of a thread's last activity items are read for a waiting approval card (`waits_on_approval`).
+pub const APPROVAL_TAIL: u64 = 300;
 /// Whether a thread whose `pendingRequestCount` is above its open questions really waits on an approval, and which.
 /// Heimdall's Claude permission hook answers its own threads' prompts (`heimdall_emergency::approvals`); T3 still shows
 /// its card for the same prompt and never closes it, so the count stays up after the command ran (live check 28 Oct;
@@ -34,13 +43,20 @@ pub struct Approval {
 /// (`text::approval_wait`). `row` is the thread as T3 listed or read it: the answer is kept per thread until its
 /// `updatedAt` or `pendingRequestCount` changes, so a card left open costs one activity read, not one per pass.
 pub(crate) async fn waits_on_approval(client: &Client, thread: &str, row: &serde_json::Value, counted: u64) -> anyhow::Result<Option<Approval>> {
-    static KNOWN: std::sync::Mutex<Option<std::collections::HashMap<String, (String, Option<Approval>)>>> = std::sync::Mutex::new(None);
+    Ok(look_at_count(client, thread, row, counted).await?.0)
+}
+/// The same read: the approval waited on, and whether the whole count is leftovers (`text::count_stale`).
+pub(crate) async fn look_at_count(client: &Client, thread: &str, row: &serde_json::Value, counted: u64) -> anyhow::Result<(Option<Approval>, bool)> {
+    type Look = (Option<Approval>, bool);
+    static KNOWN: std::sync::Mutex<Option<std::collections::HashMap<String, (String, Look)>>> = std::sync::Mutex::new(None);
     let key = format!("{}|{}|{counted}", row["updatedAt"], row["pendingRequestCount"]);
-    if let Some((k, waits)) = KNOWN.lock().unwrap().get_or_insert_with(Default::default).get(thread) {
-        if *k == key { return Ok(waits.clone()); }
+    if let Some((k, look)) = KNOWN.lock().unwrap().get_or_insert_with(Default::default).get(thread) {
+        if *k == key { return Ok(look.clone()); }
     }
+    // The thread's last items (bug notes 2026-11-17T10-49-51, 18-55-03): a card that holds a live run is among them,
+    // and a long thread's first pages never reach it. `itemCount` is on the read shell and the list row alike.
     let mut items = Vec::new();
-    let mut after: Option<u64> = None;
+    let mut after: Option<u64> = row["itemCount"].as_u64().and_then(|n| n.checked_sub(APPROVAL_TAIL)).filter(|s| *s > 0);
     for _ in 0..20 {
         let mut args = serde_json::json!({"threadId":thread,"view":"activity","limit":100,"maxCharsPerItem":1,"runLimit":1});
         if let Some(a) = after { args["afterPosition"] = a.into(); }
@@ -68,8 +84,9 @@ pub(crate) async fn waits_on_approval(client: &Client, thread: &str, row: &serde
     let mut known = KNOWN.lock().unwrap();
     let known = known.get_or_insert_with(Default::default);
     if known.len() > 500 { known.clear(); }
-    known.insert(thread.to_owned(), (key, waits.clone()));
-    Ok(waits)
+    let look = (waits, text::count_stale(&items, counted));
+    known.insert(thread.to_owned(), (key, look.clone()));
+    Ok(look)
 }
 
 /// T3's one pending-request tool since 0.1.6 (bug note 2026-11-02T14-56-51-3): `t3_pending_request` with `action`

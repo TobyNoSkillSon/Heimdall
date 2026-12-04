@@ -159,3 +159,55 @@ fn an_empty_secret_says_nothing_was_sent() {
     i.apply(Event::Tick, 5.6);
     assert!(texts(&i, 5.6).iter().any(|t| t == SECRET_PLACEHOLDER), "typing clears the note: {:?}", texts(&i, 5.6));
 }
+
+// ---- G1122 [secret glow] ("the entire thing just starts glowing so that we know that it's special") ----
+
+/// The glow's opacity and rect, and the composer's fill rect, at `t`.
+fn glow(i: &Island, t: f64) -> Option<(f64, super::Rect, super::Rect)> {
+    let f = i.frame(t);
+    let fill = f.slots.iter().find(|s| &*s.id == "reply.composer.fill")?.rect;
+    f.slots.iter().find(|s| matches!(&*s.content, Content::Glow { .. })).map(|s| (s.opacity, s.rect, fill))
+}
+
+#[test]
+fn the_locked_composer_glows_round_its_whole_field_and_the_plain_one_draws_nothing() {
+    let mut i = island();
+    open(&mut i);
+    assert!(glow(&i, 1.0).is_none(), "unlocked: no glow");
+    i.apply(Event::Click(Target::ComposerLock), 1.1);
+    i.apply(Event::Tick, 2.0);
+    let (op, rect, fill) = glow(&i, 2.0).expect("locked: the glow");
+    assert!(op > 0.99, "settled, the glow is whole: {op}");
+    // Round the whole composer, its halo reaching past each edge by the spread.
+    let s = crate::island::object::SECRET_GLOW_SPREAD;
+    assert!((rect.x - (fill.x - s)).abs() < 0.01 && (rect.w - (fill.w + 2.0 * s)).abs() < 0.01, "{rect:?} round {fill:?}");
+    assert!((rect.y - (fill.y - s)).abs() < 0.01 && (rect.h - (fill.h + 2.0 * s)).abs() < 0.01, "{rect:?} round {fill:?}");
+    // Under the field's fill, so the field reads as before.
+    let f = i.frame(2.0);
+    let at = |id: &str| f.slots.iter().position(|s| &*s.id == id);
+    assert!(at("reply.composer.glow") < at("reply.composer.fill"), "the glow is drawn under the fill");
+    i.apply(Event::Click(Target::ComposerLock), 2.1);
+    i.apply(Event::Tick, 3.5);
+    assert!(glow(&i, 3.5).is_none(), "unlocked again: no glow");
+}
+
+#[test]
+fn the_glow_fades_in_and_out_with_the_lock_and_rests_still() {
+    let mut i = island();
+    open(&mut i);
+    i.apply(Event::Click(Target::ComposerLock), 1.1);
+    let early = glow(&i, 1.11).map_or(0.0, |g| g.0);
+    let mid = glow(&i, 1.2).map_or(0.0, |g| g.0);
+    i.apply(Event::Tick, 1.8);
+    let late = glow(&i, 1.8).map_or(0.0, |g| g.0);
+    assert!(early < 0.5 && early <= mid && mid <= late && late > 0.99, "a fade in: {early} {mid} {late}");
+    // A static glow: once the lock's motion settles nothing ticks for it.
+    i.apply(Event::Tick, 3.0);
+    assert_eq!(i.needs_frames(3.0), super::FrameNeed::None, "the glow at rest asks for no frames");
+    i.apply(Event::Click(Target::ComposerLock), 3.1);
+    let leaving = glow(&i, 3.11).map_or(0.0, |g| g.0);
+    assert!(leaving > 0.0, "it fades out rather than cutting: {leaving}");
+    i.apply(Event::Tick, 4.5);
+    assert!(glow(&i, 4.5).is_none(), "and is gone");
+    assert_eq!(i.needs_frames(4.5), super::FrameNeed::None);
+}

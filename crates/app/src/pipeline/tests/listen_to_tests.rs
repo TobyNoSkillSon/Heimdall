@@ -157,8 +157,10 @@ fn a_voice_labelled_owner_is_not_owner_and_naming_into_a_guest_needs_his_wake() 
     // The agent's start clears the run's voices (bridge/supervisor.rs `started!`): under a full parallel run it could
     // land after the user's wake below and erase it, so the start is awaited first.
     if let Some(agent) = a.agent.as_ref() { agent.barrier().unwrap(); }
-    // A the user-labelled call voice, then the user's own unrelated wake carrying it as context.
+    // A user-labelled call voice, then the user's own unrelated wake carrying it as context.
     guest_line(&mut a, &call, 3, "User", "Heimdall, listen to Vim and angel sister.", 5 * S);
+    // The dry-run agent ends the user's wake's run at once (on an SSD temp folder before `turn` returns): held until read.
+    a.tools.speech_policy.test_hold_settle();
     turn(&mut a, &mic, 20 * S, "Heimdall, what time is it?", Detect::Final, 0, Some(0.), 3 * S, |_| {});
     assert!(a.tools.speech_policy.listen_change(Some("angel sister"), capture::host_now_ns()).is_err(), "only his microphone's words count");
     assert!(a.rename_voice("Vim", "User").is_err() && a.rename_voice("Vim", "Heimdall").is_err());
@@ -284,14 +286,17 @@ fn listening_mode_judges_the_open_call_voice_by_the_trackers_tracks() {
     heard(&mut a, 30.7, &segments, vec![]);
     assert_eq!(a.tools.speech_policy.voice_who(&call, at), CallVoiceWho::Bystander(NOISE.into()));
     close(&mut a, 31 * S);
-    // A new voice the tracker has not named yet.
+    // A new voice the tracker has not named yet: not the listened guest (night 1130, bug note 2026-11-29T08-17-16).
     let at = open(&mut a, 40 * S);
     segments.push(seg(3, 40.0, 40.3));
     heard(&mut a, 40.3, &segments, vec![]);
-    assert_eq!(a.tools.speech_policy.voice_who(&call, at), CallVoiceWho::MayInterrupt(UNLABELLED.into()));
+    assert_eq!(a.tools.speech_policy.voice_who(&call, at), CallVoiceWho::Pending);
+    segments.push(seg(3, 40.3, 40.7));
+    heard(&mut a, 40.7, &segments, vec![]);
+    assert_eq!(a.tools.speech_policy.voice_who(&call, at), CallVoiceWho::Bystander(UNLABELLED.into()));
     close(&mut a, 41 * S);
     // Coded voices: one from an earlier call is someone else; one first heard in this call, or one near Vim (Vim on
-    // another microphone is coded, never widened into his set), may be him.
+    // another microphone is coded, never widened into his set), is unnamed, and since night 1130 unnamed never cuts.
     let coded = |a: &mut Pipeline, speaker: i32, at_s: u64, new: bool, near: Option<&str>, segments: &mut Vec<speakers::diar::SpeakerSegment>| {
         let at = open(a, at_s * S);
         segments.push(seg(speaker, at_s as f64, at_s as f64 + 0.7));
@@ -302,9 +307,9 @@ fn listening_mode_judges_the_open_call_voice_by_the_trackers_tracks() {
         who
     };
     assert_eq!(coded(&mut a, 4, 50, false, None, &mut segments), CallVoiceWho::Bystander("Speaker Fri 13 Nov 11h #4".into()));
-    assert_eq!(coded(&mut a, 5, 60, true, None, &mut segments), CallVoiceWho::MayInterrupt(UNLABELLED.into()));
-    assert_eq!(coded(&mut a, 6, 70, false, Some("Vim"), &mut segments), CallVoiceWho::MayInterrupt(UNLABELLED.into()));
+    assert_eq!(coded(&mut a, 5, 60, true, None, &mut segments), CallVoiceWho::Bystander(UNLABELLED.into()));
+    assert_eq!(coded(&mut a, 6, 70, false, Some("Vim"), &mut segments), CallVoiceWho::Bystander(UNLABELLED.into()));
     assert_eq!(coded(&mut a, 7, 80, false, Some("angel sister"), &mut segments), CallVoiceWho::Bystander("Speaker Fri 13 Nov 11h #7".into()));
     a.action(ui::UiAction::ListenToSpeaker { id: "Vim".into(), on: false }).unwrap();
-    assert!(!a.tools.speech_policy.listening_guests(), "back to User's 5 Nov rule");
+    assert!(!a.tools.speech_policy.listening_guests(), "nobody listened to: no call voice cuts");
 }

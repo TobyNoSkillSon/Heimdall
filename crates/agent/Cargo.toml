@@ -7,10 +7,22 @@ license.workspace = true
 # The public edition (app's `public` feature, docs/editions.md): personal-edition tools and features compiled out.
 # The prompt is the same general text in both editions; what one user has comes from their data folder at runtime.
 public = ["heimdall-emergency/public", "keychain/public"]
+# ---- t3native ----
+# Heimdall T3 (app's `t3native` feature): the `heimdall_t3` MCP name in the relay prompt, and the spool and notice
+# outbox write their events to the journal (crates/journal) as they see them. Off in the personal and public editions.
+t3native = ["relay-only", "t3-identity", "t3-coexist", "heimdall-emergency/t3native", "keychain/t3native"]
+# The parts of t3native (docs/editions.md): (a) relay-only: the spool and notice outbox write to the journal; (b)
+# t3-identity: the `heimdall_t3` MCP name and Keychain names; (c) t3-coexist: beside another Heimdall.
+relay-only = ["heimdall-emergency/relay-only", "dep:heimdall-journal"]
+t3-identity = ["heimdall-emergency/t3-identity", "keychain/t3-identity"]
+t3-coexist = ["heimdall-emergency/t3-coexist"]
+# ---- end t3native ----
 [dependencies]
 heimdall-home = { path = "../home" }
 # An ask option's grant is checked as the deny-list hook keeps it (`heimdall_emergency::grants`).
 heimdall-emergency = { path = "../emergency-cli" }
+# t3native only (see [features]).
+heimdall-journal = { path = "../journal", optional = true }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -33,3 +45,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 # Every secret through one door (crates/keychain): never a prompt, never a wait on the caller.
 keychain = { path = "../keychain" }
 url = "2"
+
+[dev-dependencies]
+# night1201 network: the reachability watcher is tested on tokio's paused clock (`agent::net`).
+tokio = { version = "1", features = ["test-util"] }

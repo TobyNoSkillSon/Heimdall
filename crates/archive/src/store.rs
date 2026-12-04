@@ -148,7 +148,10 @@ pub fn ungated_writes() -> u64 {
 /// write, WITHOUT ROWID tables and schema changes included.
 fn watch_commits(db: &Connection) -> Result<()> {
     db.commit_hook(Some(|| {
-        if !crate::live::on_writer() {
+        // The writer's own start opens its connections on the thread that starts it, under the registry lock
+        // (`live::starting`): the first open in a process tunes the file and lays the schema, which are the writer's
+        // writes (bug note 2026-12-03T18-42-26: 8 of them counted as "outside its writer by heimdall-app" at a restart).
+        if !crate::live::on_writer() && !crate::live::starting() {
             if UNGATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
                 let by = std::thread::current().name().unwrap_or("an unnamed thread").to_owned();
                 eprintln!("Archive index written outside its writer by {by}");
@@ -180,6 +183,10 @@ pub fn open(root: &Path) -> Result<Connection> {
         }
         db.execute_batch(crate::timeline::SCHEMA)?;
         db.execute_batch(crate::video::schema())?;
+        db.execute_batch(crate::forget::schema())?;
+        db.execute_batch(crate::input::schema())?;
+        db.execute_batch(crate::gaze::schema())?;
+        db.execute_batch(crate::image_text::SCHEMA)?;
         crate::timeline::recording::schema(&db)?;
         #[cfg(unix)]
         {
@@ -566,7 +573,7 @@ pub fn referenced(db: &Connection, pack: &str, key: &str) -> Result<bool> {
         true
     })
 }
-fn delete_unreferenced(db: &Connection, root: &Path, pack: &str, keys: &[String]) -> Result<usize> {
+fn delete_unreferenced(db: &Connection, root: &Path, pack: &str, keys: &[String], secure: bool) -> Result<usize> {
     let mut doomed = vec![];
     for key in keys {
         if !referenced(db, pack, key)? {
@@ -580,12 +587,23 @@ fn delete_unreferenced(db: &Connection, root: &Path, pack: &str, keys: &[String]
             [],
         )?;
         with_pack(root, pack, |p| {
-            let tx = p.unchecked_transaction()?;
-            for key in &doomed {
-                tx.prepare_cached("DELETE FROM blobs WHERE key=?1")?.execute([key])?;
+            // A forgotten range's blobs leave zeroed pages, not readable ones (`collect_secure`). The pooled
+            // connection goes back with the setting off.
+            if secure {
+                p.execute_batch("PRAGMA secure_delete=ON")?;
             }
-            tx.commit()?;
-            Ok(())
+            let deleted = (|| -> Result<()> {
+                let tx = p.unchecked_transaction()?;
+                for key in &doomed {
+                    tx.prepare_cached("DELETE FROM blobs WHERE key=?1")?.execute([key])?;
+                }
+                tx.commit()?;
+                Ok(())
+            })();
+            if secure {
+                p.execute_batch("PRAGMA secure_delete=OFF")?;
+            }
+            deleted
         })?;
     }
     Ok(doomed.len())
@@ -604,6 +622,14 @@ pub const COLLECT_KEYS: usize = 256;
 /// Removes up to `limit` queued blobs, inside the caller's write transaction (a background job), under the exclusive
 /// lifetime lock taken without waiting: while a reader holds the shared one, nothing is removed and 0 comes back.
 pub fn collect(db: &Connection, root: &Path, limit: usize) -> Result<usize> {
+    collect_with(db, root, limit, false)
+}
+/// `collect`, with the freed pack pages overwritten with zeros (SQLite `secure_delete`), for a forgotten range
+/// (`forget.rs`): its content must not stay readable in free pages until they are reused.
+pub fn collect_secure(db: &Connection, root: &Path, limit: usize) -> Result<usize> {
+    collect_with(db, root, limit, true)
+}
+fn collect_with(db: &Connection, root: &Path, limit: usize, secure: bool) -> Result<usize> {
     let Some(_lock) = crate::compact::exclusive_lock(root)? else { return Ok(0) };
     let queued: Vec<(String, String)> = db
         .prepare("SELECT pack,key FROM gc_blobs ORDER BY pack,key LIMIT ?1")?
@@ -621,7 +647,7 @@ pub fn collect(db: &Connection, root: &Path, limit: usize) -> Result<usize> {
     // either commits before (and the blob stays referenced) or after (and rewrites it).
     ensure!(!db.is_autocommit(), "collection runs inside a write transaction");
     for (pack, keys) in &by_pack {
-        removed += delete_unreferenced(db, root, pack, keys)?;
+        removed += delete_unreferenced(db, root, pack, keys, secure)?;
         for key in keys {
             db.prepare_cached("DELETE FROM gc_blobs WHERE pack=?1 AND key=?2")?.execute(params![pack, key])?;
         }
@@ -655,7 +681,7 @@ pub fn sweep(db: &Connection, root: &Path, now: u64, budget: usize) -> Result<us
             .filter(|(_, added)| (*added as u64).saturating_add(ORPHAN_GRACE_NS) <= now)
             .map(|(k, _)| k)
             .collect();
-        removed += delete_unreferenced(db, root, &pack, &old)?;
+        removed += delete_unreferenced(db, root, &pack, &old, false)?;
         db.execute(
             "INSERT INTO store_meta VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             params![cursor_key, next],

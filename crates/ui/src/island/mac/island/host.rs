@@ -1078,6 +1078,8 @@ pub(crate) fn dispatch(o: Output) {
         Output::Read(r) => emit(UiAction::FastRead(r)),
         Output::Report(r) => emit(UiAction::Island(r)),
         Output::PullOut { text, notes } => emit(UiAction::PullOut { text, notes }),
+        Output::PersonaBack => emit(UiAction::PersonaEnd),
+        Output::PersonaTyped(text) => emit(UiAction::PersonaTyped(text)),
         Output::StopSpeech => emit(UiAction::StopSpeaking),
         Output::Secret(secret) => emit(UiAction::Secret(secret)),
         Output::Copy(text) => {
@@ -1357,6 +1359,49 @@ mod display_tests {
         assert_eq!(choose_display(&both, Some(1), Some("MSI"), None), Some(1), "drawing mode's pin first");
         assert_eq!(choose_display(&both[..1], None, Some("MSI"), None), None, "unplugged: follow");
         assert_eq!(choose_display(&both, None, None, Some(1)), Some(1), "re-anchoring keeps its display");
+    }
+
+    /// Morgan item 3 (3 Dec): at every scaling System Settings offers (14" and 16", "Larger Text" to "More Space",
+    /// and external displays), the island reads the display as AppKit reports it at that scaling: its notch in that
+    /// scaling's points, its window hung from the top edge, centred on the notch and wholly inside the display, and the
+    /// deepest shape it lays out inside that window.
+    #[test]
+    fn the_island_reads_every_display_scaling_and_fits_inside_it() {
+        // (width, height, the panel's default size): the notch is a fixed piece of glass, 185 × 32 pt at the default.
+        let built_in = [
+            (1147.0, 745.0, (1512.0, 982.0)),
+            (1352.0, 878.0, (1512.0, 982.0)),
+            (1512.0, 982.0, (1512.0, 982.0)),
+            (1800.0, 1169.0, (1512.0, 982.0)),
+            (1312.0, 848.0, (1728.0, 1117.0)),
+            (1496.0, 967.0, (1728.0, 1117.0)),
+            (1728.0, 1117.0, (1728.0, 1117.0)),
+            (2056.0, 1329.0, (1728.0, 1117.0)),
+        ];
+        for (w, h, base) in built_in {
+            let (nw, nh): (f64, f64) = (185.0 * w / base.0, 32.0 * h / base.1);
+            let side = (w - nw) / 2.0;
+            let s = ScreenInfo { id: 1, name: "Built-in Retina Display".into(), frame: (0.0, 0.0, w, h), inset: nh, aux: (side, side), scale: 2.0 };
+            let p = Place::from_info(&s);
+            let (pw, ph) = p.display.notch.expect("a notch");
+            assert!((pw - nw).abs() < 1e-6 && (ph - nh).abs() < 1e-9, "{w} x {h}: the notch {pw} x {ph} in this scaling's points");
+            assert!((p.center_x - w / 2.0).abs() < 1e-9 && p.top == h, "{w} x {h}: hung from the top, centred on the notch");
+            assert!(inside(p.window_frame(), s.frame), "{w} x {h}: {:?} inside the display", p.window_frame());
+            // The window is half the display and 80 pt (never less than 260): read from this scaling's height, not a
+            // default's.
+            assert_eq!(p.window_h(), (h * 0.5 + 80.0).min(h).max(260.0), "{w} x {h}: the window from this display's height");
+            let (_, y, _, wh) = p.window_frame();
+            assert!(y >= 0.0 && y + wh == h, "{w} x {h}: the window ({y} + {wh}) hangs from the top and ends on the display");
+        }
+        for (w, h) in [(1280.0, 800.0), (1920.0, 1080.0), (2560.0, 1440.0)] {
+            let s = ScreenInfo { id: 2, name: "External".into(), frame: (1728.0, 0.0, w, h), inset: 0.0, aux: (0.0, 0.0), scale: 1.0 };
+            let p = Place::from_info(&s);
+            assert_eq!(p.display.notch, None, "{w} x {h}");
+            assert!(inside(p.window_frame(), s.frame), "{w} x {h}: {:?} inside the display", p.window_frame());
+        }
+        // The 16" default is the display the design and every other test is laid out on.
+        let d = Place::from_info(&mbp(0.0, 0.0)).display;
+        assert_eq!(d, crate::island::object::Display::MBP16);
     }
 }
 // ---- end islands display ----

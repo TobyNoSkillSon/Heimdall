@@ -11,9 +11,11 @@ drawing in `crates/islands/src/model/onesys.rs` and `crates/islands/src/mac/` (`
 
 ## Rules the code holds
 
-- Nothing enters Goals or Scheduled without the user's yes: by voice (`plan_edit accept`, or `plan_edit add` quoting
-  the user's own words) or one click (Yes on a proposal). Anything Heimdall, the Goals job or the plan refresher wants
-  there is a proposal.
+- A goal enters Goals only when the user points at one in their own words: `plan_edit add` (list goals) with their
+  quote adds it at once. Goals take no proposals and no steps; nothing else adds to them (15 Nov).
+- Nothing enters Scheduled without the user's yes: by voice (`plan_edit accept`, or `plan_edit add` quoting the user's
+  own words) or one click (Yes on a proposal). A promise with a time that Heimdall or the plan refresher wants there is
+  a proposal.
 - Nothing settles without proof: a commit, a test run, an output file, an install, or the user's own quote
   (`goals/proof.rs`). A finished piece with none is claimed: drawn dashed, never counted.
 - Running comes from open T3 turns: thread-bound job islands (`islands::binding`), their stage from tool calls
@@ -30,11 +32,14 @@ drawing in `crates/islands/src/model/onesys.rs` and `crates/islands/src/mac/` (`
 
 Each list is `islands/<list>.json` (`goals`, `scheduled`, `settled`) with the plan-island keys (`id`,
 `preset: "todo"`, `list`, `title`, `icon`, `side`, `order`, `hidden`, `expanded`; unknown keys survive), plus `slate`
-(epoch seconds of the clean slate), `proposals` (Goals and Scheduled) and `removed` (`[{title, quote, at}]`, written by
+(epoch seconds of the clean slate), `proposals` (Scheduled only; a Goals queue left from before is retired into the
+record by the sweep) and `removed` (`[{title, quote, at}]`, written by
 `plan_edit` remove). Accepted entries carry `yes: {by: "voice" | "click", at, quote?}`.
 
-- `goals.json`: `goals: [{id, title, icon, about, state: active|done|paused, now, moved, tasks: [{id, title,
-  state: done|now|next, at, ticked?, yes?}], ongoing?, finished?}]` and `items`, the asks (something only the user can
+- `goals.json`: `goals: [{id, title, icon, about, state: active|done|paused, now, moved, yes, tasks, ongoing?,
+  finished?}]` and `items`, the asks. `about` is one line of what the goal is, `now` at most one line of where it stands
+  (the agent's `plan_edit` move with status, or the Goals job). `tasks` is the step history from before 15 Nov: kept,
+  never drawn, never written again. The asks are (something only the user can
   do now; drawn on Scheduled's guarantee line, not in Goals). An `ongoing` goal has no end: it is never finished or asked
   "done?". Field meaning and caps: [goals.md](goals.md).
 - `scheduled.json`: `items`, promises, each with `due` (epoch seconds; an item without `due` is not drawn), optional
@@ -50,18 +55,17 @@ Writers: every writer starts from `goals::ops::current` under the folder lock (t
 refreshes the kept copy. Closing a list or `islands_remove` on one hides it (`hidden: true`), never deletes it;
 `refresh_plan`, each plan refresher pass and `plan_edit show` bring it back (`islands::plan::reopen_closed`).
 
-What each list draws (`crates/islands/src/mac/`): Goals, per active goal, a progress ring, a segmented bar (done green,
-running blue, queued dim, a dashed segment for its front step proposal), the `now` line, "N running on the right", at
-most 3 queued tasks (`QUEUED`) and the front step proposal as a ghost row with Yes; a front goal proposal is a ghost goal
-after the goals. Scheduled: the guarantee line, a 7-day strip (`onesys::WEEK_H`), the rows by time, the front proposal
+What each list draws (`crates/islands/src/mac/`): Goals, per active goal, its symbol on a dark disc (a loop when
+ongoing, a thin blue ring while a job island of it runs), its name (two lines at most), its `about` on one line and its
+`now` on one line after a small dot (green when it moved in the last day); no bar, steps or proposals. Scheduled: the guarantee line, a 7-day strip (`onesys::WEEK_H`), the rows by time, the front proposal
 as a ghost row. Settled: the proved count since the slate while it is under 7 days old, else this week's, "N claimed",
 7 day columns, today's newest 3 rows (`OPEN_CAP`) with proof chips, "› N earlier today".
 
 ## Proposals
 
-A proposal is `{id, title, why, by, proposed, front?, shown?}` in its list's `proposals` queue, oldest first
-(`islands::proposals`). Goals: `kind: "goal"` (with `icon`, `about`, `ongoing?`), `kind: "step"` (under `goal`) or
-`kind: "complete"` (a "done?" card for `goal`). Scheduled: `due` (required, in the future), optional `goal`, `icon`.
+A proposal is `{id, title, why, by, proposed, front?, shown?}` in Scheduled's `proposals` queue, oldest first
+(`islands::proposals`), with `due` (required, in the future), optional `goal`, `icon`. Goals take none: a draft for
+Goals is refused (`proposals::NO_GOALS`), whoever drafts it.
 `title` at most 64 characters (`TITLE_CHARS`), `why` (the words behind it, shown when its title is clicked) at most 300
 (`WHY_CHARS`). `by`: `heimdall`, `goals`, `refresher` or `slate`.
 
@@ -82,12 +86,9 @@ stateDiagram-v2
   (`proposals::notice`). `shown`: when the islands app first drew it with its list open and on screen. Only `shown`
   starts the 48 h, so a list left closed never loses a proposal the user did not see.
 - The front is the first entry not past 48 h; "+N" counts the live entries after it.
-- A yes keeps the proposal's `id`: a goal joins as active (refused at 6 active goals, `goals::ops::MAX_ACTIVE`), a step
-  joins its goal's tasks as `next`, a "done?" card finishes its goal, a promise joins Scheduled at its `due` (or the time
-  the user named).
+- A yes keeps the proposal's `id`: the promise joins Scheduled at its `due` (or the time the user named).
 - At most 12 queue per list (`QUEUE`); beyond that the oldest unseen go to the record as archived.
-- The sweep also takes out stale proposals: ones that would be refused if drafted now (goal finished or gone, the step
-  already there or removed, a past time).
+- The sweep also takes out stale proposals: ones that would be refused if drafted now (a past time, already there).
 - Refused when drafted: the same title already in the list, the queue or the record (equal once normalised, or both of
   at least 3 content words sharing 75 %: `goals::settled::same`); a title the user removed from that list (Goals and
   Settled: no expiry; Scheduled: 14 days, `goals::settled::REMOVED_DAYS`); a Settled proposal (Settled fills only from
@@ -97,9 +98,9 @@ stateDiagram-v2
 
 The islands app writes these; `islands::responses` acts on them.
 
-- `{island: "goals" | "scheduled", kind: "seen", value: <proposal id>}`: the app drew this proposal (open, on screen,
+- `{island: "scheduled", kind: "seen", value: <proposal id>}`: the app drew this proposal (open, on screen,
   islands not hidden), once per proposal per app run. Heimdall stamps `shown`; nobody is told.
-- `{island: "goals" | "scheduled", kind: "approval", action, value: <proposal id>}`: `yes` accepts, `no` declines into
+- `{island: "scheduled", kind: "approval", action, value: <proposal id>}`: `yes` accepts, `no` declines into
   the record; any other action changes nothing.
 - `{island: "scheduled", kind: "waiting", action, value: <waiting id>}`: a choice on the guarantee line, applied to its
   source (an ask's proposal action, or Done or Drop on a missed promise; Done on a promise with a `goal` settles it with
@@ -110,7 +111,8 @@ The islands app writes these; `islands::responses` acts on them.
 
 ## The sweep
 
-`islands::guarantee::run`, every 60 s (`PERIOD`) on its own thread: archives proposals past 48 h and stale ones, stamps
+`islands::guarantee::run`, every 60 s (`PERIOD`) on its own thread: retires a Goals proposal queue left from before
+15 Nov into the record (outcome `retired`, once), archives proposals past 48 h and stale ones, stamps
 the next front (Heimdall hears it), then writes `guarantee` into Scheduled when it changed or every 5 min (`REFRESH_S`).
 When the island agent has no usable account, its line is the first unsure entry ("Island updates").
 
@@ -119,12 +121,11 @@ When the island agent has no usable account, its line is the first unsure entry 
 Once, when `goals.json` has no `slate` (`islands::slate::ensure`, before anything else writes the lists): the three
 lists, their kept and closed copies, `todo.json` and `.todo-migrated.json` are copied into
 `<islands root>/record/clean-slate-<YYYYMMDD-HHMMSS>/`; Scheduled, Settled and Goals are written empty with `slate`,
-each keeping its `removed`. Old active goals come back as proposals (`by: "slate"`); old Scheduled and Settled items
-stay in the record only. A first run with no lists at all: the personal edition proposes its own seed goals; the
-public edition proposes none.
+each keeping its `removed`. Old active goals stay by name, `about` and icon (their steps only in the record); old
+Scheduled and Settled items stay in the record only. A first run with no lists at all starts empty in every edition.
 
 `<islands root>/record/proposals.jsonl`: one line per proposal that left without a yes, `{list, proposal, outcome:
-"archived" | "declined" | "stale", at}`. Titles there are never proposed again on that list.
+"archived" | "declined" | "stale" | "retired", at}`. Titles there are never proposed again on that list.
 
 ## How job islands stay current
 
@@ -136,10 +137,11 @@ public edition proposes none.
   `band` part. A weak stage (Reading, Editing) must hold 45 s before it replaces another (`stages::WEAK_HOLD_S`). A new
   run starts over.
 - The island agent (`crates/app/src/island_agent.rs`) gets every bound island's signals after each sync and makes one
-  stateless call per island for what code cannot choose: the now line, the graphic, the icon, the title, the helpers'
-  names and the open target. A call is due on a stage change, a run end, a new picture, a finished helper, a new eval,
-  a status file change, 5 new loss points (`LOSS_POINTS`, at most one such call per 10 min, `LOSS_EVERY`), or a 30 min
-  heartbeat when anything changed (`HEARTBEAT`). Per island: at least 120 s between calls (`MIN_GAP`) and 90 s after the
+  stateless call per island for the words code cannot choose: the now line, the graphic, the icon, the title, the
+  helpers' short names and the open target. It never sets a state (rules: [islands-capabilities.md](islands-capabilities.md#states-are-codes)).
+  A call is due on a stage change, a run end, a new picture, any helper's state changing, a new eval, a status file
+  change, something new the agent said, 5 new loss points (`LOSS_POINTS`, at most one such call per 10 min,
+  `LOSS_EVERY`), or a 10 min heartbeat while the job works (`HEARTBEAT`; none while it rests). Per island: at least 120 s between calls (`MIN_GAP`) and 90 s after the
   first reason (`COALESCE`); one call in flight across islands. Without a credential, or with Background Tasks ▸ Island
   Agent off, a due island is looked at again after 10 min (`DEFER`).
 - The plan refresher (`crates/app/src/plan_refresher.rs`) proposes Scheduled items that have a real future time and
@@ -156,10 +158,11 @@ Fields a job island carries (`sent`, `goal`, parts) and when it leaves: [islands
 - `cargo test -p app islands::` (proposals, the sweep, the guarantee, the slate, responses, binding, stages).
 - `cargo test -p app island_agent` and `cargo test -p app plan_refresher`.
 - `cargo test -p islands onesys` (what the lists draw from their files).
+- `cargo test -p app islands::helpers` and `cargo test -p app islands::journal` (helper states, the islands journal).
 
 ## See also
 
-- [goals.md](goals.md): the Goals job that moves goals, proposes and writes Settled.
+- [goals.md](goals.md): the Goals job that keeps each goal's status line and writes Settled.
 - [islands-capabilities.md](islands-capabilities.md): what an island shows, job island fields, leaving rules.
 - [mcp.md](mcp.md): the `plan_edit` tool.
 - [viewer.md](viewer.md): the viewer and the report bridge.

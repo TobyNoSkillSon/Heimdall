@@ -53,8 +53,9 @@ What the script does for you:
   `times`, `failed`, `result` (mode, commit, whether the tree was dirty) and a JUnit report per nextest run
   (`<step>.junit.xml`). The ten newest runs are kept.
 - `target/test` and `target/release-candidate` are the build cache. Keep them.
-- Every step runs at `nice 19` with two build jobs in all; on power with the Mac idle for 10 minutes, builds use
-  every core. `HEIMDALL_JOBS` overrides the job count.
+- Every step runs at normal priority with every core. `HEIMDALL_JOBS` overrides the job count.
+- `scripts/check.sh --models` runs only the model tests, as the full check does, under the shared GPU lock. A lock
+  whose holder pid is dead is removed at once.
 - Test temp files go to a private RAM disk the script creates and ejects on exit. Why: the archive journal commits
   with `F_FULLFSYNC`, which is slow on the SSD when many test processes flush at once. Code and SQLite durability
   settings are the same as in production.
@@ -71,6 +72,24 @@ What the script does for you:
   [capture.md](capture.md)).
 - UI is checked by offscreen renders at real size: `heimdall-ui-demo` ([crates/ui/README.md](../crates/ui/README.md))
   and the islands lab flags ([viewer.md](viewer.md#check-it), [islands/README.md](../islands/README.md)).
+
+## No ceremony gates
+
+No spoken unlocks or ceremony gates on features; an on switch means on. Confirmation only for destructive or outward-facing actions.
+
+"whenever you implement a feature like the gestures, oh you need to say that use gestures now …
+there is no purpose … you cannot archive my threads in T3 Code like I need to click on the screen so that you can
+archive them … you don't need this kind of like a check … It's ridiculous."
+
+- A new feature ships with a switch (a setting, a menu item). Turned on, it works: no phrase to say first, no quoted
+  words of the user's (`owner_asked`), no card to click, no live check before it acts.
+- A request the agent relays from the user (spoken or typed) is enough for anything reversible and local: archiving,
+  model settings, camera and device choices, switches.
+- A click (`CONFIRM_REQUIRED`) or the user's quoted words stay only for: deleting the user's data or model weights;
+  sending, posting or messaging as the user (pressing Send or Return, answering in their thread); paying or buying;
+  macOS system settings; installs and quits (`GO INSTALL`). Turning the agent itself off also keeps the user's words.
+- Adding a gate outside that list needs the user's yes first. `lab/gates-1123.md` lists every gate removed and kept on
+  23 Nov, with the reason for each.
 
 ## Where code goes
 

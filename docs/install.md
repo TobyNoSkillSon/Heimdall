@@ -34,9 +34,10 @@ Tools, once per Mac:
 
    Why Xcode and not the Command Line Tools: the speakers compiler lock names Xcode's clang, the memory-search helper
    builds with Xcode's Swift (`xcrun swift`), and the Metal compiler is Xcode's.
-3. [Homebrew](https://brew.sh), then the build tools: `brew install cmake python ffmpeg`. CMake builds MLX for the
-   decider engine; Python 3.11 or later runs the build scripts (macOS's own `python3` is older); ffmpeg cuts the
-   speaker tests' meeting clip in `crates/speakers/scripts/fetch_models.py`. Nothing Python ships in the app.
+3. [Homebrew](https://brew.sh), then the build tools: `brew install cmake python`. CMake builds MLX for the decider
+   engine; Python 3.11 or later runs the build scripts (macOS's own `python3` is older). Nothing Python ships in the
+   app. Only for the speaker tests: `brew install ffmpeg`, which cuts their meeting clip
+   (`crates/speakers/scripts/fetch_models.py --test-data`).
 4. Gotcha: installing Homebrew installs the Command Line Tools and selects them. Run the `xcode-select -s` line of step
    2 again afterwards.
 5. Rust from [rustup](https://rustup.rs), in `$HOME/.cargo/bin`.
@@ -59,7 +60,8 @@ lock, and stops on a missing or changed one. Fill `models/` in this order:
 
 1. `python3 crates/listen/scripts/fetch_models.py` (speech, voice activity, Smart Turn).
 2. `python3 crates/speak/scripts/fetch_phonon.py` (Phonon S).
-3. `python3 crates/speakers/scripts/fetch_models.py` (speaker naming; needs ffmpeg).
+3. `python3 crates/speakers/scripts/fetch_models.py` (speaker naming: the two models only; the speaker tests' meeting
+   audio comes with `--test-data`, see [crates/speakers/README.md](../crates/speakers/README.md#tests)).
 4. `scripts/build_decider_v5.sh --lock` (the decider's MLX engine and metallib). Its MLX sources come from
    `crates/decide/engine-v5/build/fetch-deps.sh`, which copies a local MLX build when one exists and otherwise clones
    the pinned tags and downloads metal-cpp; a first run also fetches the engine's Rust crates (`cargo fetch`).
@@ -86,6 +88,30 @@ The public edition downloads its large models on first run instead of bundling t
    without a certificate). `CARGO_TARGET_DIR` defaults to `target/release-candidate`.
 3. Check the line `Signed bundle (<edition>): <path>` at the end, then
    `/usr/bin/codesign --verify --deep --strict "dist/public/Heimdall Alpha.app"`.
+
+First launch of a public build from the build folder (Morgan item 9, 3 Dec): opened from `dist/public/`, Downloads, a
+disk image or anywhere else outside `/Applications` and `~/Applications`, Heimdall Alpha first shows one alert, "Move
+Heimdall Alpha to Applications?". Why: only the copy in Applications may use the login Keychain
+(`installed_at` in `crates/keychain/src/lib.rs`), so a copy run from the build folder can't save or read provider keys.
+
+- **Move to Applications** (the default) copies the app into `/Applications`, or into `~/Applications` when this user
+  can't write `/Applications`, checks the copy's signature, bundle ID and version, opens the copy and quits. The copy in
+  `dist/` stays where it is. An existing `Heimdall Alpha.app` in either folder decides where the copy goes; it is
+  replaced only when it is the same app (bundle ID) at an older or equal version, signed the same way (both ad hoc, or
+  the same designated requirement) and not running: an ad-hoc source build never replaces a signed release. Otherwise
+  the alert "Move to Applications failed: …" says why, and nothing changes.
+- **Not now** keeps this copy running with the Keychain off, as before; the island says once that keys can't be saved
+  until Heimdall Alpha runs from Applications. Not now is remembered for that copy's path
+  (`~/Library/Application Support/<bundle id>/move-offer.json`), so the alert doesn't come back for it; a copy at
+  another path is asked once.
+- No offer: the personal edition (installed by the steps below), the t3 edition, and any run with `--data-dir`,
+  `HEIMDALL_DATA`, `HEIMDALL_SECRET_STORE` or an offline mode (lab, replay, idle), and a relaunch another Heimdall
+  started (the watchdog, a home move, the updater). Code: `crates/app/src/relocate.rs`,
+  `crates/ui/src/move_offer.rs`.
+
+An `--adhoc` build still has a new signature at every rebuild: after Move, macOS may ask again for the microphone,
+screen and accessibility grants, and a key an earlier ad-hoc build saved is saved again under a new generation
+(`crates/keychain/src/lib.rs`, "Items another build saved").
 
 What the script guarantees:
 
@@ -134,8 +160,8 @@ Extensions, and unregister natively at the next launch the user allows. Do not l
 
 Install into `/Applications` or `$HOME/Applications` under the bundle's own name (`Heimdall Alpha.app` or
 `Heimdall.app`). Gotcha: the app keeps provider keys in the login Keychain only when it runs from one of those two
-paths (`installed_at` in `crates/agent/src/provider.rs`); a copy run from anywhere else keeps keys in memory until it
-quits.
+paths (`installed_at` in `crates/keychain/src/lib.rs`); a copy run from anywhere else can't save or read keys, and the
+public edition offers to move itself there at launch (above).
 
 1. Quit Heimdall as above.
 2. Compare designated requirements. Run both commands on the new build and, if one is installed, on the installed app:

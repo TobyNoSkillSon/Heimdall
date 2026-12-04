@@ -382,6 +382,7 @@
         Ok(())
     }
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
     fn file_off_cancels_a_busy_actor_send_before_its_restart() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir()?; let data = temp.path().join("data");

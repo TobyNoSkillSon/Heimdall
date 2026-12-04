@@ -40,11 +40,45 @@ pub fn check() -> anyhow::Result<()> {
     if let Some(reset_ms) = emergency_paused() { return Err(Paused { reset_ms }.into()) }
     Ok(())
 }
-
-/// A refusal that is not a failure (Agent off, emergency mode's pause): the job skips quietly, no log, no cue.
-pub fn quiet(e: &anyhow::Error) -> bool {
-    e.downcast_ref::<AgentOff>().is_some() || e.downcast_ref::<Paused>().is_some()
+/// ---- night1201 network ---- `target`'s provider host is down (a T3 instance, a provider id or the endpoint's URL;
+/// `agent::net::Provider::of`): its job waits for it, quietly, with no backend marked. Review 1201 #1: only its own
+/// provider's host counts (a job on Codex goes on while Anthropic's host is down), and a local engine never waits.
+pub fn network_check(target: &str) -> anyhow::Result<()> {
+    if agent::net::down_for(target) { return Err(Offline.into()) }
+    Ok(())
 }
+
+/// A refusal that is not a failure (Agent off, emergency mode's pause, the network down): the job skips quietly, no
+/// log, no cue.
+pub fn quiet(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<AgentOff>().is_some() || e.downcast_ref::<Paused>().is_some() || e.downcast_ref::<Offline>().is_some()
+}
+
+// ---- night1201 network (bug note 2026-11-30T16-06-00) ----
+/// Why a background request did not go out: the internet is down (`agent::net`).
+#[derive(Debug)]
+pub struct Offline;
+impl std::fmt::Display for Offline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("the network is down: background tasks wait for it") }
+}
+impl std::error::Error for Offline {}
+/// Whether a failed connection to `base` (a backend's URL) with error `text` is the network's: a host off this Mac and
+/// its own network, named unreachable (`agent::net::is_unreachable`; review 1201 #3: a refused or reset connection is
+/// the backend's, as before). A local engine that does not answer is down.
+pub fn offline(base: &str, text: &str) -> bool {
+    let host = base.split("://").nth(1).unwrap_or(base).split(['/', ':']).next().unwrap_or("");
+    let local = host.is_empty() || host == "localhost" || host.ends_with(".local") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.octets()[0] == 100,
+        std::net::IpAddr::V6(v6) => v6.is_loopback(),
+    });
+    !local && agent::net::is_unreachable(text)
+}
+/// The network's state changed (`agent::net`): when it answers again, the jobs' loops wake as after emergency mode's
+/// pause (`resumed`).
+pub fn network_changed(state: agent::net::State) {
+    if state.phase == agent::net::Phase::Up && state.drops > 0 { RESUMED.notify_waiters(); }
+}
+// ---- end night1201 network ----
 
 // ---------------------------------------------------------------------------------------------------------
 // Emergency mode's pause (docs/claude-relay.md; The day timeline still ran and logged "naming
@@ -192,6 +226,8 @@ pub fn quota_back(provider: &str) {
     let t3 = t3_instance(provider) && episodes(|q| q.remove(T3_ALL)).is_some();
     let own = episodes(|q| q.remove(provider.as_str())).is_some();
     if own { eprintln!("Background tasks: {provider} answers again; background requests resume"); }
+    // ---- night1130 accounts-routing ---- an account seen dead answers again: every choice may use it.
+    if let Some(instance) = ui::t3_instance(provider).filter(|_| t3_instance(provider)) { agent::accounts::back(instance); }
     // A task that fell back may go home now (`background_fallback::refresh_routes`).
     if own || t3 { crate::background_fallback::refresh_routes(); }
 }
@@ -213,7 +249,7 @@ pub fn episode(provider: &str, now_ms: u64) -> Option<(u64, &'static str)> {
 /// When `provider`'s plan or credit is back, while it is spent: the one episode that refuses calls (`quota_check`).
 pub fn spent_until(provider: &str, now_ms: u64) -> Option<u64> {
     let own = key(provider);
-    episodes(|q| q.get(own.as_str()).filter(|e| e.kind == SPENT).map(|e| e.until_ms.unwrap_or(e.at_ms + e.backoff_ms)).filter(|u| *u > now_ms))
+    episodes(|q| q.get(own.as_str()).filter(|e| e.kind == SPENT || e.kind == GONE).map(|e| e.until_ms.unwrap_or(e.at_ms + e.backoff_ms)).filter(|u| *u > now_ms))
 }
 /// Whether a call may go to `provider` now.
 pub fn usable(provider: &str, now_ms: u64) -> bool { blocked_until(provider, now_ms).is_none() }
@@ -241,8 +277,14 @@ pub fn quota_check(provider: &str, now_ms: u64) -> anyhow::Result<()> {
 pub enum Fault {
     /// A plan limit, a rate limit (429) or credit spent: skipped until its reset (`quota_spent`).
     Spent,
-    /// Overloaded or a 5xx, no connection, T3 not running, the sign-in lost (401, "please run /login"): `backend_down`.
+    /// Overloaded or a 5xx, no connection, T3 not running: `backend_down`.
     Down,
+    /// ---- night1201 network ---- The internet dropped (`agent::net::is_network_drop`): no backend's fault and no
+    /// account's; the watcher checks the network and every job waits for it.
+    Offline,
+    /// ---- night1130 accounts-routing ---- The account itself cannot answer: its payment lapsed or its sign-in is lost
+    /// (401, "please run /login"; until 30 Nov a sign-in counted as `Down`, retried every pass). `account_gone`.
+    Gone(agent::accounts::GoneReason),
 }
 
 /// The backend's fault in a failed call's HTTP status (if any) and text, or `None`: the job's own failure (a 400, a
@@ -250,8 +292,23 @@ pub enum Fault {
 pub fn fault(status: Option<u16>, text: &str) -> Option<Fault> {
     let lower = text.to_ascii_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| lower.contains(w));
+    // ---- night1201 network ---- a drop first: never a backend down or an account gone.
+    // A refused connection to this Mac (a local engine off) stays a backend down. Review 1201 #3: only a host named
+    // unreachable (DNS, no route, offline); a timeout, a reset or a dropped stream is judged as before.
+    let here = has(&["127.0.0.1", "localhost", "[::1]", "0.0.0.0"]);
+    if status.is_none() && !here && agent::net::is_unreachable(text) { return Some(Fault::Offline); }
+    // ---- fix1203 net ---- with the Mac itself offline, no failed call is a backend's or an account's.
+    if status.is_none() && !here && agent::net::mac_offline() { return Some(Fault::Offline); }
     if status == Some(429) || says_spent(text) || has(&["usage limit", "rate limit", "rate_limit", "you've hit your", "you have hit your", "credit balance", "api error: 429"]) {
         return Some(Fault::Spent);
+    }
+    // ---- night1130 accounts-routing ---- bug note 2026-11-30T07-13-55: "Claude Code can't use your Claude subscription,
+    // usually because a payment is past due" marked nothing, so Goals, Plan refresher and Day timeline retried it every
+    // pass. A lapsed payment or a lost sign-in now pauses the account's jobs.
+    match agent::accounts::gone_reason(text) {
+        Some(r @ (agent::accounts::GoneReason::Billing | agent::accounts::GoneReason::SignIn)) => return Some(Fault::Gone(r)),
+        _ if status == Some(401) => return Some(Fault::Gone(agent::accounts::GoneReason::SignIn)),
+        _ => {}
     }
     let server = status.is_some_and(|s| (500..600).contains(&s)) || has(&["overloaded", "api error: 5", "unexpected status 5", "status code 5"]);
     let auth = status == Some(401) || has(&["please run /login", "invalid api key", "invalid x-api-key", "authentication_error", "oauth token has expired"]);
@@ -263,10 +320,40 @@ pub fn fault(status: Option<u16>, text: &str) -> Option<Fault> {
 pub fn mark_fault(provider: &str, fault: Option<Fault>, reset_ms: Option<u64>, why: &str, now_ms: u64) {
     match fault {
         Some(Fault::Spent) => quota_spent(provider, reset_ms, now_ms),
-        Some(Fault::Down) => backend_down(provider, why, now_ms),
+        // ---- fix1203 net ---- a backend "down" while its provider's host is being checked or held (or the Mac is
+        // offline) is the network's: its jobs wait for the network, and nothing moves them to another backend.
+        Some(Fault::Down) => match agent::net::for_name(ui::t3_instance(provider).unwrap_or(provider)).filter(|n| agent::net::mac_offline() || n.state().phase != agent::net::Phase::Up) {
+            Some(net) => net.suspect(now_ms),
+            None => backend_down(provider, why, now_ms),
+        },
+        Some(Fault::Gone(reason)) => account_gone(provider, reason, why, now_ms),
+        // Review 1201 #1: the job's own provider's host is checked (a T3 instance by its name); one with no host of its
+        // own is a backend down as before.
+        Some(Fault::Offline) => match agent::net::for_name(ui::t3_instance(provider).unwrap_or(provider)) {
+            Some(net) => net.suspect(now_ms),
+            None => backend_down(provider, why, now_ms),
+        },
         None => {}
     }
 }
+
+// ---- night1130 accounts-routing ----
+/// The episode kind of an account that cannot answer (billing, sign-in): it refuses calls like a spent one.
+pub const GONE: &str = "gone";
+/// `provider`'s account cannot answer (bug note 2026-11-30T07-13-55): its jobs pause, with no call until a try is due
+/// (`agent::accounts::GONE_RECHECK_MS` later, then one call; a failure waits as long again), and a T3 instance is
+/// skipped by every account choice (`agent::accounts::mark_gone`, told to the agent once). A job with somewhere else to
+/// go moves there (`background_fallback`); one with nowhere pauses and the agent hears it once.
+pub fn account_gone(provider: &str, reason: agent::accounts::GoneReason, why: &str, now_ms: u64) {
+    let provider = &key(provider);
+    if let Some(instance) = ui::t3_instance(provider).filter(|_| t3_instance(provider)) {
+        agent::accounts::mark_gone(instance, reason, why, None, now_ms);
+    }
+    if mark(provider, Some(now_ms + agent::accounts::GONE_RECHECK_MS), now_ms, GONE) {
+        eprintln!("Background tasks: {provider} cannot answer ({}: {why}); its background calls pause until a try is due", reason.said());
+    }
+}
+// ---- end night1130 accounts-routing ----
 
 /// Whether a provider's answer says its plan limit or prepaid credit is spent.
 pub fn says_spent(text: &str) -> bool {
@@ -435,9 +522,18 @@ mod tests {
             (Some(400), "Your credit balance is too low", Some(Fault::Spent)),
             (None, "API Error: 529 {\"type\":\"overloaded_error\"}", Some(Fault::Down)),
             (Some(503), "upstream", Some(Fault::Down)),
-            (Some(401), "unauthorized", Some(Fault::Down)),
-            (None, "Invalid API key · Please run /login", Some(Fault::Down)),
+            // night1130 accounts-routing: a lost sign-in is the account gone, not a backend down (bug note 2026-11-30T07-13-55).
+            (Some(401), "unauthorized", Some(Fault::Gone(agent::accounts::GoneReason::SignIn))),
+            (None, "Invalid API key · Please run /login", Some(Fault::Gone(agent::accounts::GoneReason::SignIn))),
+            (None, "Claude Code can't use your Claude subscription, usually because a payment is past due", Some(Fault::Gone(agent::accounts::GoneReason::Billing))),
             (None, "Error: connect ECONNREFUSED 127.0.0.1:443", Some(Fault::Down)),
+            // night1201 network (bug note 2026-11-30T16-06-00): the internet dropped, no backend's or account's fault.
+            (None, "API Error: Can't reach the API server (ENOTFOUND)", Some(Fault::Offline)),
+            (None, "getaddrinfo ENOTFOUND api.anthropic.com", Some(Fault::Offline)),
+            // Review 1201 #3: a timeout or a reset is no proof the network is down: judged as before.
+            (None, "Request timed out.", None),
+            (None, "stream disconnected before completion", None),
+            (None, "Error: connect ECONNREFUSED 160.79.104.10:443", Some(Fault::Down)),
             (None, "API Error: 400 {\"error\":{\"message\":\"prompt is too long: 250000 tokens > 200000 maximum\"}}", None),
             (Some(400), "invalid_request_error: schema", None),
             (None, "Error: no JSON", None),
@@ -448,6 +544,52 @@ mod tests {
         let t = 1_000;
         mark_fault("anthropic", fault(Some(400), "prompt is too long"), None, "x", t);
         assert!(usable("anthropic", t + 1), "a job's failure marks nothing");
+    }
+
+    /// ---- night1201 network ---- bug note 2026-11-30T16-06-00: a background job's call that failed on a network drop
+    /// marks no backend and no account (`mark_fault` only asks the watcher to look), and a cloud host is the network's
+    /// while a local engine that does not answer stays a backend down.
+    #[test]
+    fn a_network_drop_marks_no_backend_and_no_account() {
+        let t = 2_000;
+        let drop = "API Error: Can't reach the API server (ENOTFOUND)";
+        mark_fault("claude_code", fault(None, drop), None, drop, t);
+        assert!(usable("claude_code", t + 1), "no backend episode");
+        assert!(!matches!(fault(None, drop), Some(Fault::Gone(_))), "no account gone");
+        assert!(offline("https://api.anthropic.com", "error trying to connect: dns error: failed to lookup address information"));
+        assert!(!offline("http://127.0.0.1:8080/v1", "error trying to connect: tcp connect error: Connection refused (os error 61)"));
+        assert!(!offline("http://192.168.1.20:11434", "Connection refused"), "an engine on the private network is down, not the internet");
+    }
+
+    /// Review 1201 #1: a job waits only while its own provider's host is down; a job on another provider goes on, and a
+    /// local engine's job never waits for the network. (Antigravity's host here, which no other test uses.)
+    #[test]
+    fn a_job_waits_only_for_its_own_providers_host() {
+        let google = agent::net::of(agent::net::Provider::Google);
+        google.suspect(1_000);
+        google.probed(false, 1_001);
+        let quiet_offline = |t: &str| network_check(t).err().is_some_and(|e| quiet(&e) && e.downcast_ref::<Offline>().is_some());
+        assert!(quiet_offline("antigravity") && quiet_offline("t3:antigravity"), "its own host is down: it waits, quietly");
+        for other in ["codex", "t3:codex", "claudeAgent", "https://api.anthropic.com", "https://api.openai.com/v1", ui::LOCAL_ENGINE, "http://127.0.0.1:8080/v1"] {
+            assert!(network_check(other).is_ok(), "{other} goes on");
+        }
+        assert!(check().is_ok(), "the gate itself pauses nothing for a provider's host");
+        google.probed(true, 1_002);
+        assert!(network_check("antigravity").is_ok());
+    }
+
+    /// ---- fix1203 net ---- A backend that does not answer while its provider's host is being checked (or held, or the
+    /// Mac offline) is the network's: nothing is marked down, so no job is moved to another backend by a drop. (xAI's
+    /// host here, which no other test uses.)
+    #[test]
+    fn a_backend_failing_while_its_host_is_checked_is_not_marked_down() {
+        let xai = agent::net::of(agent::net::Provider::Xai);
+        xai.suspect(3_000);
+        let t = 3_001;
+        mark_fault("t3:grok", Some(Fault::Down), None, "API Error: 503 upstream connect error", t);
+        assert!(usable("t3:grok", t + 1), "no backend episode while the host is being checked");
+        assert_eq!(xai.state().phase, agent::net::Phase::Checking);
+        xai.probed(true, 3_002);
     }
 
     /// Every background model request in the app goes through one of the gated paths above: no other file posts to a

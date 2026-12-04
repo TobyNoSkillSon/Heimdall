@@ -57,20 +57,26 @@ pub(crate) fn attach_speech_level(ui: Option<ui::Ui>, tools: std::sync::Weak<Too
     let echo = tools.clone();
     let echo_for_calls = tools.clone();
     speak::set_spoken_text_hook(Some(Arc::new(move |text: Option<&str>| {
+        let mut persona_line = false;
         with_tools(&echo, |t| {
+            if text.is_some() { persona_line = t.persona_line_playing(); }
             let now = capture::host_now_ns();
             // A sentence of the answer starting while the speaking flag is still up (an ack's linger): its first audio.
             if text.is_some() && !t.voice_bank.ack_playing() { crate::latency::audio(); }
             match text {
                 Some(s) => {
-                    // A line queued in a call that starts after it ends plays at full level, and the other way round.
+                    // A line that starts after a call ends plays at full level, and the other way round (volume only).
                     t.apply_call_level();
                     t.speech_policy.sentence_started(s, now, crate::pipeline::output_route::current() == crate::pipeline::output_route::Route::Speakers)
                 }
                 None => t.speech_policy.voice_stopped(now),
             }
         });
-        if let Some(u) = ui { u.send(ui::UiUpdate::SpokenText(text.map(str::to_owned))); }
+        if let Some(u) = ui {
+            // Whose sentence it is goes with it: only the persona's own lines wear his disc and name.
+            if text.is_some() { u.send(ui::UiUpdate::SpokenByPersona(persona_line)); }
+            u.send(ui::UiUpdate::SpokenText(text.map(str::to_owned)));
+        }
     }) as speak::SpokenTextHook));
     // One flag for agent speech and the Speed sample: `speak` raises it when the first sample reaches the speaker
     // and drops it when the last one has passed.
@@ -90,17 +96,18 @@ pub(crate) fn attach_speech_level(ui: Option<ui::Ui>, tools: std::sync::Weak<Too
     }) as speak::SpeakingHook));
     install_call_voice_hook(&echo_for_calls);
 }
-/// Bug note 2026-11-05T02-32-17: speak only in a quiet gap, and stop as soon as anyone talks, guests included. A voice
-/// opening on a call source holds a reply waiting to start until the gap (`hold::OwnerVoice::other_voice`), and one still open `GUEST_CUT_AFTER` later while Heimdall is audible stops him
-/// (`Tools::guest_talked_over`). Nothing runs while Heimdall is silent but the hold's bookkeeping.
-/// While the user listens to a guest (`listen_to`), the cut waits for the speaker tracker's verdict instead and comes only
-/// for the listened guest's or an unlabelled voice (`Tools::listened_guest_tick`, bridge/call_interrupt.rs).
+/// Bug note 2026-11-05T02-32-17, narrowed later: only a guest the user listens to (`listen_to`) can stop Heimdall. With
+/// nobody listened to, no call voice does. While the user listens to a guest, a voice still open `GUEST_CUT_AFTER` later
+/// while Heimdall is audible waits for the speaker tracker's verdict and cuts only when the tracker names the listened
+/// guest in it (`Tools::listened_guest_tick`, bridge/call_interrupt.rs); an unnamed voice or no verdict never does. A
+/// voice never holds a reply waiting to start, and a cut leaves nothing queued (calls hold nothing). Nothing runs while
+/// Heimdall is silent.
 pub(crate) fn install_call_voice_hook(tools: &std::sync::Weak<Tools>) {
     let Some(t) = tools.upgrade() else { return };
     let weak = tools.clone();
     t.speech_policy.set_call_voice_hook(Some(Arc::new(move |source: &str, at: Option<u64>| {
         let mut speaking = false;
-        with_tools(&weak, |t| { t.owner.other_voice(source, at.is_some()); speaking = t.heimdall_speaking(); });
+        with_tools(&weak, |t| speaking = t.heimdall_speaking());
         let Some(at) = at.filter(|_| speaking) else { return };
         let (weak, source) = (weak.clone(), source.to_owned());
         std::thread::spawn(move || {
@@ -108,10 +115,10 @@ pub(crate) fn install_call_voice_hook(tools: &std::sync::Weak<Tools>) {
             let mut listening = false;
             with_tools(&weak, |t| listening = t.speech_policy.listening_guests());
             if !listening {
-                with_tools(&weak, |t| t.guest_talked_over(&source, at));
+                // Nobody listened to: no call voice stops Heimdall (night 1130).
                 return;
             }
-            // Listening to a guest: only the listened guest's or an unlabelled voice cuts (bridge/call_interrupt.rs).
+            // Listening to a guest: only the listened guest's identified voice cuts (bridge/call_interrupt.rs).
             let mut kept_noted = false;
             loop {
                 let mut again = false;
@@ -148,9 +155,23 @@ pub(super) const JARVIS_CLAIM_WAIT: std::time::Duration = std::time::Duration::f
 impl speak::Synthesizer for LazySynth {
     /// Both voices are stretched to the user's speed after synthesis: playback's pre-buffer sizes itself by it.
     fn pace(&self) -> f32 { self.rate() }
+    /// Night 1127 review: Arsenal's red only while Drama 3 says the reply, not for the lighter voice or Loki's.
+    fn gpu_heavy(&self) -> bool { self.drama3.as_ref().is_some_and(|d| d.ready()) && self.route() == crate::speech_voice::Route::Jarvis }
     fn synthesize(&mut self, t: &str, l: &str, c: &dyn Fn() -> bool) -> Result<speak::Audio> {
         if c() {
             anyhow::bail!("speech interrupted");
+        }
+        // A line of Loki's (`speech_voice::with_route`): his stock voice, never Jarvis.
+        if let Some((route, rest)) = crate::speech_voice::take_route(t) {
+            let plain = speak::drama3::normalize(rest);
+            let voices = self.voices.clone().context("no voice choice")?;
+            return match voices.speak_sentence(&route, &plain, &plain, self.rate(), c, &mut |_| Ok(())) {
+                Err(e) if !c() => match loki_fallback(&route) {
+                    Some(stock) => voices.speak_sentence(&stock, &plain, &plain, self.rate(), c, &mut |_| Ok(())),
+                    None => Err(e),
+                },
+                said => said,
+            };
         }
         let plain=speak::drama3::normalize(t);let t=plain.as_str();
         anyhow::ensure!(!t.is_empty(),"no spoken text");
@@ -207,16 +228,25 @@ impl speak::Synthesizer for LazySynth {
         result.map(|mut audio| { audio.samples = speak::stretch::stretch(&audio.samples, self.rate()); audio })
     }
     fn stream_packets(&mut self, t:&str, l:&str, c:&dyn Fn()->bool, emit:&mut dyn FnMut(speak::SpeechPacket)->Result<()>) -> Result<speak::Audio> {
-        // `written` keeps the punctuation for the island's text; each voice says the plain form.
+        // A line of Loki's (`speech_voice::with_route`): his stock voice says all of it, never Jarvis.
+        if let Some((route, rest)) = crate::speech_voice::take_route(t) {
+            let written = speak::drama3::strip_tags(rest);
+            return self.streamed_line(&route, &written, l, c, emit, true);
+        }
+        // `written` keeps the punctuation for the island's text; each voice says the plain form. Jarvis alone is
+        // handed `source`, the line with Drama 3's delivery tags (`speak_line`): the island, the
+        // phone's parts and every other voice get it without them.
+        let source=t;
         let written=speak::drama3::strip_tags(t);
         let plain=speak::drama3::normalize(t);let t=plain.as_str();
         anyhow::ensure!(!t.is_empty(),"no spoken text");
         // Speaking ▸ the voice (night 1022 menu): Supertonic alone, or a streaming voice; Jarvis below as before.
-        let route=self.route();
+        // A persona's line (its voice span) goes to Drama 3 whatever voice is chosen while persona mode holds it.
+        let route=if drama_route(&self.route(), speak::drama3::without_voice_tags(source)!=source, crate::persona::live()) { crate::speech_voice::Route::Jarvis } else { self.route() };
         match &route {
             crate::speech_voice::Route::Jarvis => {},
             crate::speech_voice::Route::Supertonic => return self.lighter_line(&written,l,c,emit),
-            streamed => { let streamed=streamed.clone(); return self.streamed_line(&streamed,&written,l,c,emit); },
+            streamed => { let streamed=streamed.clone(); return self.streamed_line(&streamed,&written,l,c,emit,false); },
         }
         if let Some(sample)=self.sample.clone() {
             let mine=sample.generation.load(Ordering::Acquire);
@@ -246,7 +276,7 @@ impl speak::Synthesizer for LazySynth {
             let slot=self.drama3.take();
             // Held out for memory (bug note 2026-11-03T22-38-44): Phonon S says the lines, not Supertonic; asked per
             // sentence, so a give-way mid-line moves the rest of it to Phonon S too.
-            let result=speak::drama3::speak_line(&drama3,&mut LineVoices{synth:self,language:l,service:&drama3},&written,c,emit);
+            let result=speak::drama3::speak_line(&drama3,&mut LineVoices{synth:self,language:l,service:&drama3},source,c,emit);
             self.drama3=slot;
             return result;
         }
@@ -284,6 +314,23 @@ impl Tools {
         crate::remote_settings::route_title(&route, &self.speech_voices.ui_state())
     }
 }
+/// Where a sentence of Loki's goes when his chosen voice cannot say it: his stock voice (`loki::app::LOKI_VOICE`, a
+/// Phonon S preset), unless that is the voice that failed. Never the lighter voice, never Jarvis (Heimdall's).
+pub(crate) fn loki_fallback(route: &crate::speech_voice::Route) -> Option<crate::speech_voice::Route> {
+    #[cfg(feature = "public")]
+    { let _ = route; None }
+    #[cfg(not(feature = "public"))]
+    {
+        let stock = crate::speech_voice::Route::Phonon(crate::loki::app::LOKI_VOICE.into());
+        (*route != stock).then_some(stock)
+    }
+}
+// ---- night1126 persona-voice ----
+/// Whether a line goes to Drama 3: Jarvis is the chosen voice, or it is a persona's line (`has_voice` its voice span)
+/// while persona mode is live, which keeps Drama 3 resident (`pipeline::sources::persona_drama_wanted`).
+pub(crate) fn drama_route(route: &crate::speech_voice::Route, has_voice: bool, persona_live: bool) -> bool {
+    *route == crate::speech_voice::Route::Jarvis || (has_voice && persona_live && !crate::edition::PUBLIC)
+}
 /// The lighter voice Jarvis's lines go to now.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Lighter { Phonon, Supertonic }
@@ -308,9 +355,11 @@ impl LazySynth {
     }
     /// A line through Phonon S or ElevenLabs, sentence by sentence at the user's speed. A sentence the voice cannot say
     /// (model missing, network down, key refused) is said by the lighter voice instead, with one log line; one it
-    /// stops partway through is left there and the line goes on.
+    /// stops partway through is left there and the line goes on. `lokis`: a line of Loki's, whose failed sentence goes
+    /// to his stock voice (`loki_fallback`), never the lighter voice (Jarvis, Heimdall's); when that fails too the line
+    /// fails, and its words reach the island as any unsaid line's do.
     pub(super) fn streamed_line(&mut self, route:&crate::speech_voice::Route, written:&str, l:&str, c:&dyn Fn()->bool,
-        emit:&mut dyn FnMut(speak::SpeechPacket)->Result<()>) -> Result<speak::Audio> {
+        emit:&mut dyn FnMut(speak::SpeechPacket)->Result<()>, lokis:bool) -> Result<speak::Audio> {
         let voices=self.voices.clone().context("no voice choice")?;
         let label=match route { crate::speech_voice::Route::ElevenLabs(_)=>"ElevenLabs", crate::speech_voice::Route::Own(_)=>"Own Engine", _=>"Phonon S" };
         // The lighter voice never tries Jarvis meanwhile.
@@ -330,6 +379,12 @@ impl LazySynth {
                     Ok(audio)=>audio,
                     Err(_) if c()=>anyhow::bail!("speech interrupted"),
                     Err(e) if heard=>{eprintln!("voice: {label} stopped partway through \"{}\": {e:#}",sentence.chars().take(160).collect::<String>());continue;},
+                    Err(e) if lokis=>{
+                        let stock=loki_fallback(route).with_context(|| format!("Loki's voice could not say it: {e:#}"))?;
+                        eprintln!("voice: Loki's voice could not say \"{}\", his stock voice said it: {}",sentence.chars().take(160).collect::<String>(),
+                            format!("{e:#}").split_whitespace().collect::<Vec<_>>().join(" "));
+                        voices.speak_sentence(&stock,&sentence,&plain,self.rate(),c,emit).context("Loki's stock voice could not say it")?
+                    },
                     Err(e)=>{
                         eprintln!("voice: {label} could not say \"{}\", the lighter voice said it: {}",sentence.chars().take(160).collect::<String>(),
                             format!("{e:#}").split_whitespace().collect::<Vec<_>>().join(" "));
@@ -466,6 +521,7 @@ impl LazySynth {
 pub(super) struct GatedSynth<S> { pub(super) inner: S, pub(super) permit: agent::delivery::DeliveryPermit }
 impl<S: speak::Synthesizer> speak::Synthesizer for GatedSynth<S> {
     fn pace(&self) -> f32 { self.inner.pace() }
+    fn gpu_heavy(&self) -> bool { self.inner.gpu_heavy() }
     fn synthesize(&mut self, text: &str, lang: &str, cancel: &dyn Fn() -> bool) -> Result<speak::Audio> {
         self.permit.check()?;
         let permit = &self.permit;

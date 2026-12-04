@@ -145,7 +145,7 @@ impl LabAgentHealth {
     }
 }
 pub(super) fn unavailable(
-    _s: &Settings,
+    s: &Settings,
     data: &Path,
     session: &Path,
     error: String,
@@ -158,7 +158,7 @@ pub(super) fn unavailable(
             ids: Default::default(),
             queries: HashMap::new(),
         },
-        data.join("pi-spool.sqlite"),
+        super::startup::spool_path(s, data, session)?,
     )?;
     bridge.harness.journal.event("agent_start_failed","agent:pi",&[],capture::host_now_ns(),json!({"error":error}))?;
     if !matches!(bridge.status, agent::Status::NeedsReconciliation(_)) {
@@ -173,6 +173,22 @@ mod tests {
 
     fn live() -> Settings {
         Settings { dry_run: false, ..Settings::default() }
+    }
+
+    /// ---- t3native ---- parity gap 12 (21 Nov): a failed start's stand-in queues into the same store the start opens:
+    /// Heimdall T3's relay store, never a Pi spool; the personal edition's stays Pi's.
+    #[test]
+    fn a_failed_start_queues_into_the_editions_own_store() {
+        let t = tempfile::tempdir().unwrap();
+        let (data, session) = (t.path().join("data"), t.path().join("data/archive/session-x"));
+        std::fs::create_dir_all(&session).unwrap();
+        let want = if crate::edition::RELAY_ONLY { "relay-spool.sqlite" } else { "pi-spool.sqlite" };
+        assert_eq!(super::super::startup::spool_path(&live(), &data, &session).unwrap(), data.join(want));
+        let b = unavailable(&live(), &data, &session, "start failed".into()).unwrap();
+        drop(b);
+        assert!(data.join(want).exists(), "{want}");
+        let other = if crate::edition::RELAY_ONLY { "pi-spool.sqlite" } else { "relay-spool.sqlite" };
+        assert!(!data.join(other).exists(), "{other}");
     }
 
     /// Crash → restart → Idle: the held "Restarting the agent…" cue clears, and "Agent OK" waits for a turn that

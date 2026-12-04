@@ -67,8 +67,8 @@ mkdir -p "$LAB"
 LAB=$(cd "$LAB" && pwd)
 BANK=$LAB/bank
 
-echo "ack_clips: building heimdall-voicebank and the ASR probe (release, low priority)"
-(cd "$ROOT" && nice -n 19 cargo build --release -j2 -p voicebank --bin heimdall-voicebank \
+echo "ack_clips: building heimdall-voicebank and the ASR probe (release)"
+(cd "$ROOT" && cargo build --release -p voicebank --bin heimdall-voicebank \
   -p listen --bin heimdall-listen-opt-probe)
 BIN=$TARGET/release
 

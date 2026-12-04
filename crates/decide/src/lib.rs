@@ -7,6 +7,8 @@ pub mod send;
 // Personalise (26 Oct): the assistant's and the user's names in the decider's context and the wake spotter.
 pub mod names;
 pub mod send_v3;
+/// "write …": his line put at the caret.
+pub mod write;
 /// Decider V5's suggest yes/no on every line (29 Oct).
 pub mod suggest;
 /// Decider V5's precision (16-bit, 8-bit, 4-bit): the setting, folders, sizes and the missing-folder fallback.

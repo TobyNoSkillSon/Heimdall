@@ -1,6 +1,11 @@
-//! The Goals file and the shadow's ops (plan, 31 Oct). `islands/goals.json` (preset "todo", list "goals"): `goals`,
-//! each with its tasks (done | now | next) and a one-line `now`; `items`, the asks (what needs the user now: the To do item
-//! shape plus `goal`). The model answers with ops, not the whole list (output was the plan refresher's main cost), and
+//! The Goals file and the shadow's ops (plan, 31 Oct; reworked 15 Nov). `islands/goals.json` (preset "todo", list
+//! "goals"): `goals`, each a direction the user pointed at in his own words: its name, `about` (one line of what it is) and
+//! `now` (at most one line of where it stands); `items`, the asks (what needs the user now: the To do item shape plus
+//! `goal`). "I don't think goals should be growing all the time. I feel like I just point at the
+//! goal and we just try to do it. You shouldn't be adding stuff by yourself or proposing me something." So the shadow
+//! never adds, proposes or finishes a goal and never writes a step: it moves a goal's `now` line, records finished work
+//! and the user's decisions in Settled, and pauses a goal on his words. Old goals keep their `tasks` (the step history)
+//! in the file, never drawn and never deleted. The model answers with ops, not the whole list (output was the plan refresher's main cost), and
 //! every op quotes the words in the new lines that justify it: code drops an op whose quote is not there, so nothing
 //! is invented. Hard caps live here, not in the prompt: at most `MAX_ACTIVE` active goals, titles `TITLE_CHARS`, the
 //! now line `NOW_CHARS`. The user's ticks and unknown keys survive; an ask he answered by
@@ -36,11 +41,15 @@ pub const BY: &str = "goals";
 pub const KINDS: [&str; 9] = ["approve", "test", "pick", "send", "decide", "review", "write", "fix", "answer"];
 /// Every op code knows. `ask` is refused:, "clear these orange goals and remember I didn't want them":
 /// Goals hold the big goals only; what needs him comes as a card when it is needed, never raised by the shadow.
+/// `add_goal`, `finish_goal` and `drop_task` are refused since 15 Nov: goals come from his words only, and no step is
+/// written.
 #[cfg(test)]
 pub const OPS: [&str; 9] = ["add_goal", "progress", "decided", "finish_goal", "pause_goal", "ask", "answered", "drop_task", "drop_ask"];
 /// The ops the model may write (the schema's enum).
 /// Asks are answered or dropped through the answer's `checked` list, never by an op of the model's own.
-pub const MODEL_OPS: [&str; 6] = ["progress", "decided", "add_goal", "finish_goal", "pause_goal", "drop_task"];
+pub const MODEL_OPS: [&str; 3] = ["progress", "decided", "pause_goal"];
+/// Why the ops that grew Goals are refused.
+pub const NO_GROWTH: &str = "Goals grow only from the user's own words (plan_edit add): the job adds, proposes and finishes no goal and writes no step";
 pub const TASK_STATES: [&str; 3] = ["done", "now", "next"];
 
 /// A seed goal: id, title, SF Symbol, what work serves it.
@@ -49,7 +58,8 @@ pub type Seed = (&'static str, &'static str, &'static str, &'static str);
 /// personal goals as text (VM run 14 Nov found them compiled in): `the_public_edition_carries_no_seed_goals`.
 #[cfg(feature = "public")]
 pub const SEED: [Seed; 0] = [];
-/// The four seed goals (proposed; the user decides the final set): id, title, SF Symbol, what work serves it.
+/// The four seed goals of the goals lab's `--seed default` (a live first run starts empty since 15 Nov): id, title, SF
+/// Symbol, what work serves it.
 #[cfg(not(feature = "public"))]
 pub const SEED: [Seed; 4] = [
     ("g-job", "Get a job", "briefcase", "CV, job search, applications, interviews."),
@@ -185,7 +195,6 @@ pub fn symbol(s: &str) -> Option<String> {
     ok.then(|| t.to_owned())
 }
 
-fn short_id(prefix: &str) -> String { format!("{prefix}-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]) }
 
 /// A stable id from a title: `<prefix>-` and 8 hex of its FNV-1a hash.
 fn title_id(prefix: &str, title: &str) -> String {
@@ -214,10 +223,36 @@ pub fn ongoing(g: &Map<String, Value>) -> bool {
     g.get("ongoing").and_then(Value::as_bool) == Some(true) || s(g, "kind") == "ongoing"
 }
 
-/// The "done?" card for a goal (`kind: "complete"`, under the goal): the ask the user answers with Yes.
-pub fn complete_draft(g: &Map<String, Value>, why: &str, by: &str) -> crate::islands::proposals::Draft {
-    let title = format!("{} looks done: close it?", cap(s(g, "title"), crate::islands::proposals::TITLE_CHARS - 23));
-    crate::islands::proposals::Draft { list: ID.into(), kind: "complete".into(), title, goal: s(g, "id").into(), why: why.into(), by: by.into(), ..Default::default() }
+/// A new goal from the user's own words (`plan_edit` add with his quote; 15 Nov: "I just point at the goal"): active at
+/// once, its name, `about` and icon, `yes` his quote. Refused: no name, a goal of that name already active or paused,
+/// a 7th active goal. Returns its id.
+#[allow(clippy::too_many_arguments)]
+pub fn add_goal(file: &mut Map<String, Value>, title: &str, about: &str, icon: &str, ongoing: bool, quote: &str, now: i64) -> std::result::Result<String, String> {
+    let title = cap(title, TITLE_CHARS * 2);
+    if title.is_empty() { return Err("a goal needs a name".into()) }
+    if quote.trim().is_empty() { return Err("a goal is added from the user's own words: quote them".into()) }
+    let key = normalise(&title);
+    if arr(file, "goals").iter().filter_map(Value::as_object).any(|g| goal_state(g) != "done" && normalise(s(g, "title")) == key) {
+        return Err(format!("'{title}' is in Goals already"));
+    }
+    if active(file) >= MAX_ACTIVE { return Err(format!("{MAX_ACTIVE} active goals already: finish or pause one first")) }
+    let id = unique_goal_id(file, &title);
+    let mut g = json!({"id": id, "title": title, "icon": symbol(icon).unwrap_or_else(|| ICON.into()), "about": cap(about, ABOUT_CHARS),
+                       "state": "active", "now": "", "moved": now, "tasks": [], "expanded": false,
+                       "yes": {"by": "voice", "at": now, "quote": cap(quote, 200)}});
+    if ongoing { g["ongoing"] = json!(true) }
+    arr(file, "goals").push(g);
+    Ok(id)
+}
+
+/// `g-` and a slug of the title, made unique among the goals.
+fn unique_goal_id(o: &Map<String, Value>, title: &str) -> String {
+    let slug: String = title.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    let mut slug = slug.split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-");
+    slug.truncate(32);
+    let base = format!("g-{}", slug.trim_end_matches('-'));
+    let taken = |id: &str| o.get("goals").and_then(Value::as_array).into_iter().flatten().any(|g| g["id"] == id);
+    std::iter::once(base.clone()).chain((2..).map(|n| format!("{base}-{n}"))).find(|c| !taken(c)).unwrap()
 }
 
 /// A goal finished on the user's yes (`yes`: how he gave it): state done, `finished` and `moved` stamped. Returns its title.
@@ -239,7 +274,8 @@ pub fn fresh() -> Map<String, Value> {
         .as_object().unwrap().clone()
 }
 
-/// The seed goals, no tasks.
+/// The seed goals, no tasks (the goals lab and tests).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn seed_goals() -> Vec<Value> {
     SEED.iter().map(|(id, title, icon, about)| json!({"id": id, "title": title, "icon": icon, "about": about, "state": "active", "now": "", "tasks": [], "expanded": false})).collect()
 }
@@ -315,6 +351,12 @@ fn find_goal<'a>(file: &'a mut Map<String, Value>, id: &str) -> Option<&'a mut M
     arr(file, "goals").iter_mut().filter_map(Value::as_object_mut).find(|g| s(g, "id") == id)
 }
 
+/// An old step's title under a goal (its history), by id.
+pub fn task_title(g: &Map<String, Value>, task: &str) -> Option<String> {
+    if task.is_empty() { return None }
+    g.get("tasks").and_then(Value::as_array).into_iter().flatten().find(|t| t["id"] == task).and_then(|t| t["title"].as_str()).map(str::to_owned)
+}
+
 fn active(file: &mut Map<String, Value>) -> usize {
     arr(file, "goals").iter().filter_map(Value::as_object).filter(|g| goal_state(g) == "active").count()
 }
@@ -326,93 +368,28 @@ fn apply_one(file: &mut Map<String, Value>, op: &Op, lines: &Evidence, now: i64)
         Ok(())
     };
     match op.op.as_str() {
-        "add_goal" => {
-            // Nothing enters Goals without the user's yes (2 Nov, `docs/one-system.md`): a goal the job heard of is proposed.
-            let key = normalise(&cap(&op.title, TITLE_CHARS));
-            if arr(file, "goals").iter().filter_map(Value::as_object).any(|g| normalise(s(g, "title")) == key) {
-                return Err("a goal of that title exists".into());
-            }
-            // Goals waiting for his yes count against the six: never more proposed than could be taken.
-            let queued = crate::islands::proposals::queue(file).iter().filter(|p| s(p, "kind") == "goal").count();
-            if active(file) + queued >= MAX_ACTIVE { return Err(format!("{MAX_ACTIVE} active goals already")) }
-            let d = crate::islands::proposals::Draft { list: ID.into(), kind: "goal".into(), title: cap(&op.title, TITLE_CHARS), icon: op.icon.clone(),
-                about: op.about.clone(), why: op.quote.clone(), by: BY.into(), ..Default::default() };
-            let (id, _) = crate::islands::proposals::push_in(file, &d, &lines.recorded, now).map_err(|e| e.to_string())?;
-            Ok(format!("proposed {id}"))
-        }
+        "add_goal" | "finish_goal" | "drop_task" => Err(NO_GROWTH.into()),
         "progress" => {
+            // Where a goal stands, one line; finished work goes to Settled (`settled::entries`). No task is written
+            // (15 Nov: "a task finishing adds no step"), so nothing under the goal grows.
             goal_known(file)?;
             let state = op.state.as_str();
             if !TASK_STATES.contains(&state) { return Err(format!("task state {state:?} is not done, now or next")) }
-            // A task id that lives under another goal is not this goal's to move.
-            if !op.task.is_empty() {
-                let elsewhere = arr(file, "goals").iter().filter(|g| g["id"] != op.goal.as_str())
-                    .any(|g| g["tasks"].as_array().into_iter().flatten().any(|t| t["id"] == op.task.as_str()));
-                if elsewhere { return Err(format!("task {} is under another goal", op.task)) }
+            let g = find_goal(file, &op.goal).unwrap();
+            if goal_state(g) == "done" { return Err("goal finished".into()) }
+            let line = cap(&op.now, NOW_CHARS);
+            if state == "done" && op.title.trim().is_empty() && task_title(g, &op.task).is_none() { return Err("finished work needs a title".into()) }
+            if state != "done" && line.is_empty() { return Err("nothing to show: no now line".into()) }
+            if state != "done" && goal_state(g) == "paused" { return Err("goal paused".into()) }
+            if !line.is_empty() && goal_state(g) == "active" {
+                g.insert("now".into(), json!(line));
+                g.insert("moved".into(), json!(now));
             }
-            let resume = {
-                let g = find_goal(file, &op.goal).unwrap();
-                match goal_state(g) { "done" => return Err("goal finished".into()), "paused" => true, _ => false }
-            };
-            if resume && active(file) >= MAX_ACTIVE { return Err(format!("{MAX_ACTIVE} active goals already")) }
-            let g = find_goal(file, &op.goal).unwrap();
-            let tasks = arr(g, "tasks");
-            let at = if op.task.is_empty() {
-                let title = cap(&op.title, TITLE_CHARS);
-                if title.is_empty() { return Err("a new task needs a title".into()) }
-                let key = normalise(&title);
-                // The same title, else one naming the same thing (a notice and Heimdall's report word it differently:
-                // never two tasks for one piece of work); a done one first, so it is not done twice.
-                // Only for a done op (review 2 Nov: a new task starting must never move a done one back to now).
-                let fuzzy = || (state == "done").then(|| tasks.iter().position(|t| t["state"] == "done" && t["title"].as_str().is_some_and(|x| crate::goals::settled::same(x, &title)))
-                    .or_else(|| tasks.iter().position(|t| t["title"].as_str().is_some_and(|x| crate::goals::settled::same(x, &title))))).flatten();
-                match tasks.iter().position(|t| t["title"].as_str().is_some_and(|x| normalise(x) == key)).or_else(fuzzy) {
-                    Some(i) => i,
-                    // A new piece of work to do is proposed under its goal (the user's yes is the only door), unless the user
-                    // himself just asked for it to start (a `now` op quoting his own words: that is his yes, by voice).
-                    // One already finished is the goal's progress and settles on its proof.
-                    None if state == "next" || (state == "now" && !quoted(&op.quote, &lines.owner)) => {
-                        let d = crate::islands::proposals::Draft { list: ID.into(), kind: "step".into(), title, goal: op.goal.clone(), why: op.quote.clone(), by: BY.into(), ..Default::default() };
-                        let (id, _) = crate::islands::proposals::push_in(file, &d, &lines.recorded, now).map_err(|e| e.to_string())?;
-                        return Ok(format!("proposed {id}"));
-                    }
-                    None => {
-                        let mut t = json!({"id": short_id("t"), "title": title, "state": "next"});
-                        if state == "now" { t["yes"] = json!({"by": "voice", "at": now, "quote": cap(&op.quote, 200)}) }
-                        tasks.push(t);
-                        tasks.len() - 1
-                    }
-                }
-            } else {
-                tasks.iter().position(|t| t["id"] == op.task.as_str()).ok_or_else(|| format!("unknown task {}", op.task))?
-            };
-            let t = tasks[at].as_object_mut().unwrap();
-            // The user's tick stands: only he unticks.
-            if t.get("ticked").and_then(Value::as_bool) == Some(true) && state != "done" { return Err("User ticked it done".into()) }
-            let changed = s(t, "state") != state || !t.contains_key("at");
-            t.insert("state".into(), json!(state));
-            if changed { t.insert("at".into(), json!(now)); }
-            let id = s(t, "id").to_owned();
-            if resume { g.insert("state".into(), json!("active")); }
-            let line = cap(&op.now, NOW_CHARS);
-            if !line.is_empty() { g.insert("now".into(), json!(line)); }
-            g.insert("moved".into(), json!(now));
-            Ok(format!("{id} {state}"))
-        }
-        "finish_goal" => {
-            // A goal whose aim looks met is asked about, never closed by the job (bug note 2026-11-06T11-42-43: the user,
-            // "it should notice when a goal's aim is met and ask"): a "done?" card under it; his Yes finishes it.
-            goal_known(file)?;
-            let g = find_goal(file, &op.goal).unwrap();
-            if goal_state(g) == "done" { return Err("goal finished already".into()) }
-            if ongoing(g) { return Err("an ongoing goal has no end".into()) }
-            let d = complete_draft(g, &op.quote, BY);
-            let line = cap(&op.now, NOW_CHARS);
-            if !line.is_empty() { g.insert("now".into(), json!(line)); }
-            let (id, _) = crate::islands::proposals::push_in(file, &d, &lines.recorded, now).map_err(|e| e.to_string())?;
-            Ok(format!("asked {id}"))
+            Ok(if state == "done" { "done".into() } else { "now line".into() })
         }
         "pause_goal" => {
+            // His goal: paused on his words only.
+            if !quoted(&op.quote, &lines.owner) { return Err("a goal is paused on the user's words: quote them".into()) }
             goal_known(file)?;
             let g = find_goal(file, &op.goal).unwrap();
             if goal_state(g) != "active" { return Err(format!("goal is {}", goal_state(g))) }
@@ -432,16 +409,6 @@ fn apply_one(file: &mut Map<String, Value>, op: &Op, lines: &Evidence, now: i64)
             items.retain(|i| i["id"] != op.ask.as_str());
             if items.len() == before { return Err(format!("unknown ask {:?}", op.ask)) }
             Ok("removed".into())
-        }
-        "drop_task" => {
-            goal_known(file)?;
-            let g = find_goal(file, &op.goal).unwrap();
-            let tasks = arr(g, "tasks");
-            let Some(i) = tasks.iter().position(|t| t["id"] == op.task.as_str()) else { return Err(format!("unknown task {:?}", op.task)) };
-            if tasks[i]["state"] == "done" { return Err("finished tasks stay (they are the memory)".into()) }
-            if tasks[i]["ticked"] == true { return Err("User ticked it".into()) }
-            tasks.remove(i);
-            Ok("dropped".into())
         }
         other => Err(format!("unknown op {other:?}")),
     }
@@ -472,19 +439,13 @@ pub fn apply_file(root: &Root, ops: &[Op], lines: &Evidence, now: i64) -> Result
             if why.is_empty() { eprintln!("Goals: settled {:?} ({}, {})", e.title, e.kind, e.goal) } else { eprintln!("Goals: not settled {:?}: {why}", e.title) }
         }
         Ok((out, file))
-    }).inspect(|(_, file)| {
-        // A proposal of this turn on screen now: Heimdall says it in one short line when it fits (told after the lock).
-        let (front, _) = crate::islands::proposals::front(file, now);
-        if let (Some(p), Some(h)) = (front.filter(|p| p["by"] == BY && p["proposed"] == now), crate::islands::host()) {
-            h.deliver(crate::islands::Class::Context, &crate::islands::proposals::notice(ID, &p));
-        }
     })
 }
 
-/// The Goals as the model reads them each turn: goals with ids, state and the latest move; the task in hand and the
-/// next ones with ids; finished tasks only counted (with the newest one) unless `all` (a new segment's header: there
-/// the finished tasks are the memory); the open asks.
-pub fn compact(file: &Map<String, Value>, all: bool) -> String {
+/// The Goals as the model and `plan_edit` show read them: each goal with its id, name, state, `about` and `now` line,
+/// then the open asks. Step histories stay in the file and are not shown (15 Nov: goals are directions, not task
+/// lists); `all` is kept for callers and changes nothing.
+pub fn compact(file: &Map<String, Value>, _all: bool) -> String {
     let mut out = String::new();
     for g in file.get("goals").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_object) {
         let mut head = format!("- {} · {} · {}{}", s(g, "id"), s(g, "title"), goal_state(g), if ongoing(g) { " · ongoing (no end)" } else { "" });
@@ -492,36 +453,21 @@ pub fn compact(file: &Map<String, Value>, all: bool) -> String {
         if !s(g, "now").is_empty() { head.push_str(&format!(" · now: {}", s(g, "now"))) }
         out.push_str(&head);
         out.push('\n');
-        let tasks: Vec<&Map<String, Value>> = g.get("tasks").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_object).collect();
-        let done: Vec<&&Map<String, Value>> = tasks.iter().filter(|t| s(t, "state") == "done").collect();
-        if all {
-            for t in &done { out.push_str(&format!("  done {} {}\n", s(t, "id"), s(t, "title"))) }
-        } else if let Some(last) = done.iter().max_by_key(|t| t.get("at").and_then(Value::as_i64).unwrap_or(0)) {
-            out.push_str(&format!("  {} done, latest: {}\n", done.len(), s(last, "title")));
-        }
-        for st in ["now", "next"] {
-            for t in tasks.iter().filter(|t| s(t, "state") == st) { out.push_str(&format!("  {st} {} {}\n", s(t, "id"), s(t, "title"))) }
-        }
     }
+    if out.is_empty() { out.push_str("Goals: none\n") }
     let asks: Vec<String> = file.get("items").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_object)
         .map(|i| {
             let mut l = format!("- {} · {}", s(i, "id"), s(i, "title"));
             for k in ["kind", "goal", "detail"] { if !s(i, k).is_empty() { l.push_str(&format!(" · {k}: {}", s(i, k))) } }
             l
         }).collect();
-    // What waits for the user's yes (code proposes; the model never proposes the same again).
-    let props: Vec<String> = crate::islands::proposals::queue(file).iter().map(|p| {
-        let goal = p.get("goal").and_then(Value::as_str).filter(|g| !g.is_empty()).map(|g| format!(" under {g}")).unwrap_or_default();
-        format!("- {} {}{goal}", p.get("kind").and_then(Value::as_str).unwrap_or(""), s(p, "title"))
-    }).collect();
-    if !props.is_empty() { out.push_str("Proposed, waiting for User's yes:\n"); for p in props { out.push_str(&p); out.push('\n'); } }
     out.push_str(if asks.is_empty() { "Asks: none\n" } else { "Asks:\n" });
     for a in asks { out.push_str(&a); out.push('\n'); }
     out
 }
 
 /// First contact (every start, cheap). A truly first run (no Goals file, closed or kept copy, `seeded` mark or
-/// migrated To do anywhere) gets the seed goals (none in the public edition: a blank first run); a Goals file that lost
+/// migrated To do anywhere) starts an empty Goals list (15 Nov: nothing enters Goals but what the user points at); a Goals file that lost
 /// its goals while a copy has them gets them back (`current`; review 31 Oct: a reseed over them lost everything); seed
 /// goals without `about` get theirs, once. An old `todo.json` is migrated once, after a one-time backup of the
 /// islands folder: its open items with a time (`due`, `when`) go to Scheduled, its open waiting items become asks
@@ -544,9 +490,9 @@ pub fn ensure(root: &Root, now: i64, seed: bool) -> Result<Vec<String>> {
         let mut file = current(root, ID).unwrap_or_else(fresh);
         let before = root.read(ID).unwrap_or_default();
         if first_run {
-            file.insert("goals".into(), Value::Array(if seed { seed_goals() } else { vec![] }));
+            file.insert("goals".into(), json!([]));
             file.insert("seeded".into(), json!(true));
-            did.push(if seed { "seeded the four goals".to_owned() } else { "started an empty Goals list".to_owned() });
+            did.push("started an empty Goals list".to_owned());
         } else if root.read(ID).is_some_and(|d| d != file) {
             did.push("the Goals file had lost its goals; they are back from the kept copy".into());
         }

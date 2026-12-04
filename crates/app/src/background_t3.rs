@@ -40,13 +40,15 @@
 //! session → thread map is in memory only: a restart relaunches once, and each session launch first archives the job's
 //! session threads no session holds (`sweep`).
 //!
-//! Tool loops (deep search, the suggester's file search) are not offered on T3: their tools run in Heimdall's process
-//! and a T3 thread cannot call them, so `ask_tools_blocking` answers `NoToolsOnT3` instead of faking a loop in text.
+//! Tool loops (deep search) are not offered on T3: their tools run in Heimdall's process and a T3 thread cannot call
+//! them, so `ask_tools_blocking` answers `NoToolsOnT3` instead of faking a loop in text. The suggester on T3 is two
+//! plain calls with its searches run in Heimdall between them (`suggester::t3`).
 //!
 //! The personal edition offers only Claude-driver instances (the user: never start Codex agents for his work; the Codex
-//! subscription's background calls go through the ChatGPT sign-in provider). The public edition lists every usable one.
+//! subscription's background calls go through the ChatGPT sign-in provider). The public edition and Heimdall T3 list
+//! every usable one.
 
-use crate::background_call::{wire, Answer, Call, Run, Stopped, Usage, TIMEOUT};
+use crate::background_call::{wire, Answer, Call, Prompt, Run, Stopped, Usage, TIMEOUT};
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -62,8 +64,9 @@ pub const PROJECT_TITLE: &str = "Heimdall background";
 pub const PROJECT_DIR: &str = "background-t3";
 /// T3's most restrictive runtime mode (`approval-required`, `auto-accept-edits`, `auto`, `full-access`).
 pub const RUNTIME_MODE: &str = "approval-required";
-/// Timeline items that are not a tool: the messages, thinking, and T3's own bookkeeping.
-const BENIGN: [&str; 7] = ["user_message", "assistant_message", "reasoning", "checkpoint", "plan", "context_compaction", "notice"];
+/// Timeline items that are not a tool: the messages, thinking, and T3's own bookkeeping. T3 names a Claude thread's
+/// compaction `compaction` (lab/compaction-hold/FINDING.md); `context_compaction` is kept for any other harness.
+const BENIGN: [&str; 8] = ["user_message", "assistant_message", "reasoning", "checkpoint", "plan", "compaction", "context_compaction", "notice"];
 
 /// T3's tools as a background call uses them: the app's `t3::Client`, a scripted fake in tests.
 #[async_trait]
@@ -163,6 +166,10 @@ fn known() -> Option<Vec<Known>> { KNOWN.with(|k| k.borrow().clone()) }
 #[cfg(test)]
 fn set_known(k: Vec<Known>) { KNOWN.with(|c| *c.borrow_mut() = Some(k)) }
 
+/// Whether this edition offers every T3 instance: the public edition, and Heimdall T3 (review F28: Background Tasks
+/// lists all of T3's instances there, as Agent and Model does).
+fn every_instance() -> bool { crate::edition::PUBLIC || crate::edition::RELAY_ONLY }
+
 /// Whether an instance may be offered in this edition: the personal one never offers Codex.
 pub fn offered(driver: &str, public: bool) -> bool {
     let d = driver.to_ascii_lowercase();
@@ -201,7 +208,7 @@ fn parse(catalog: &Value, public: bool) -> (Vec<ui::T3Instance>, Vec<Known>) {
 /// run a thread in `RUNTIME_MODE` and lists models; the personal edition's Claude ones only), kept for the calls
 /// (each model's effort option) and the menu's choices.
 pub fn publish_catalog(catalog: &Value) -> Vec<ui::T3Instance> {
-    let (list, flat) = parse(catalog, crate::edition::PUBLIC);
+    let (list, flat) = parse(catalog, every_instance());
     set_known(flat);
     list
 }
@@ -230,8 +237,8 @@ pub fn choice_ok(instance: &str) -> bool {
     let plain = !instance.is_empty() && instance.len() <= 128 && instance.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.');
     if !plain { return false }
     match known() {
-        Some(k) if !k.is_empty() => k.iter().any(|m| m.instance == instance && offered(&m.driver, crate::edition::PUBLIC)),
-        _ => crate::edition::PUBLIC || !instance.to_ascii_lowercase().contains("codex"),
+        Some(k) if !k.is_empty() => k.iter().any(|m| m.instance == instance && offered(&m.driver, every_instance())),
+        _ => every_instance() || !instance.to_ascii_lowercase().contains("codex"),
     }
 }
 
@@ -464,10 +471,14 @@ pub async fn ask(e: &crate::plan_refresher::Endpoint, c: &Call<'_>) -> Result<An
     crate::background_gate::quota_check(e.provider, agent::now_ms())?;
     let r = registered().context("T3 is not connected: no T3 background call")?;
     let instance = ui::t3_instance(e.provider).unwrap_or(ui::T3_DEFAULT_INSTANCE).to_owned();
+    // Review 1201 #1: only while this instance's own provider's host is down.
+    if c.job != crate::pipeline::setup_ready::AGENT_CHECK_JOB { crate::background_gate::network_check(&instance)?; }
     anyhow::ensure!(choice_ok(&instance), "the T3 instance {instance} is not offered for background tasks");
-    let job = Job { job: c.job, provider: interned(e.provider), instance, model: c.model.clone(), effort: c.effort.to_owned(), message: message(c),
+    // Bug note 2026-11-21T19-15-58-2: a message over T3's cap is fitted under it, never refused whole.
+    let job = Job { job: c.job, provider: interned(e.provider), instance, model: c.model.clone(), effort: c.effort.to_owned(), message: fit(c, message),
         schema: c.schema.clone(), hash: crate::background_call::prompt_hash(c), session: c.session.clone().filter(|s| !s.is_empty()), turns: c.history.len(),
-        next: next_message(c) };
+        // A later turn carries the new input alone: no earlier turns to leave out.
+        next: fit(&Call { history: Vec::new(), ..c.clone() }, next_message) };
     if r.own_runtime { runtime().spawn(run(r, job)).await.context("the background T3 call stopped")? } else { run(r, job).await }
 }
 
@@ -544,6 +555,73 @@ pub const LAUNCH_MAX_CHARS: usize = 120_000;
 
 /// A message's length as T3 measures it.
 pub fn t3_len(s: &str) -> usize { s.encode_utf16().count() }
+
+// ---- n1122/misc: fitting a message under T3's cap (bug note 2026-11-21T19-15-58-2) ----
+
+/// What a fitted message stays under: T3's cap less room for the cut's own marker and rounding.
+pub const FIT_MAX_CHARS: usize = LAUNCH_MAX_CHARS - 2_000;
+
+/// `render(c)` (the launch's `message` or a later turn's `next_message`), fitted under T3's cap. The Plan refresher's
+/// 170,627-character message was refused whole on 21 Nov; now every background job's call is cut instead: a rolling
+/// session's oldest earlier turns go first, then the input loses its middle, the head (headers, the summary, the
+/// setting) and the tail (the newest lines, the live state, the instruction) kept. A job that knows its own input
+/// better trims it first (the refresher drops its oldest conversation lines); this is the guard under every job.
+/// The rules, schema and wrapper are never cut: a message still over the cap after this is refused by `too_long`.
+pub fn fit(c: &Call, render: fn(&Call) -> String) -> String {
+    let whole = render(c);
+    let n = t3_len(&whole);
+    if n <= LAUNCH_MAX_CHARS { return whole }
+    let mut c = c.clone();
+    let mut dropped = 0;
+    while !c.history.is_empty() && t3_len(&render(&c)) > FIT_MAX_CHARS {
+        c.history.remove(0);
+        dropped += 1;
+    }
+    let mut out = render(&c);
+    let over = t3_len(&out).saturating_sub(FIT_MAX_CHARS);
+    if over > 0 {
+        let text = c.prompt.text();
+        c.prompt = Prompt::from(cut_middle(&text, over).as_str());
+        out = render(&c);
+    }
+    eprintln!("Background tasks · {}: the message was {n} characters, over T3's {LAUNCH_MAX_CHARS}; cut to {}{}", c.job, t3_len(&out),
+        if dropped > 0 { format!(" ({dropped} earlier turns left out)") } else { String::new() });
+    out
+}
+
+/// `text` less at least `cut` UTF-16 units from its middle, at line ends where it can: a quarter of what stays is the
+/// head, the rest the tail, and a marker says how much went.
+pub fn cut_middle(text: &str, cut: usize) -> String {
+    let total = t3_len(text);
+    let marker = |n: usize| format!("\n[… {n} characters cut here: the input was over T3's {LAUNCH_MAX_CHARS}-character limit …]\n");
+    let room = marker(total).encode_utf16().count();
+    let keep = total.saturating_sub(cut + room);
+    let head_units = keep / 4;
+    let tail_units = keep - head_units;
+    // Byte offsets: the head ends at `h`, the tail starts at `t`.
+    let mut h = 0;
+    let mut used = 0;
+    for (i, ch) in text.char_indices() {
+        if used + ch.len_utf16() > head_units { break }
+        used += ch.len_utf16();
+        h = i + ch.len_utf8();
+    }
+    let mut t = text.len();
+    let mut used = 0;
+    for (i, ch) in text.char_indices().rev() {
+        if used + ch.len_utf16() > tail_units { break }
+        used += ch.len_utf16();
+        t = i;
+    }
+    if t < h { t = h }
+    // Whole lines: the head back to its last line end, the tail on from its first (when one is near).
+    if let Some(nl) = text[..h].rfind('\n').filter(|&nl| nl + 1 >= h / 2) { h = nl + 1 }
+    if let Some(nl) = text[t..].find('\n').filter(|&nl| nl <= (text.len() - t) / 2) { t += nl + 1 }
+    let gone = t3_len(&text[h..t]);
+    format!("{}{}{}", &text[..h], marker(gone), &text[t..])
+}
+
+// ---- end n1122/misc ----
 
 /// A message T3 would refuse for its length: the call is stopped, not retried (the same input is refused every time;
 /// 8 Nov, Goals retried one 18 times).
@@ -885,7 +963,8 @@ async fn read_activity(calls: &dyn Calls, thread: &str, after: &mut Option<u64>,
         if let Some(p) = after { args["afterPosition"] = json!(p); }
         let page = calls.call("t3_thread_read", args, Duration::from_secs(15)).await?;
         let t = &page["thread"];
-        waiting |= t["status"] == "waiting" || t["pendingRequestCount"].as_u64().unwrap_or(0) > 0;
+        // A thread waiting only on its own sub-agents or background work asks nothing (bug note 2026-11-21T20-08-01).
+        waiting |= (t["status"] == "waiting" && !t3::threads::waits_on_own_work(t)) || t["pendingRequestCount"].as_u64().unwrap_or(0) > 0;
         if let Some(r) = t["latestRunId"].as_str() { latest = Some(r.to_owned()); }
         for item in page["items"].as_array().into_iter().flatten() {
             let Some(at) = item["position"].as_u64() else { continue };
@@ -973,8 +1052,12 @@ async fn project(calls: &dyn Calls, folder: &Path) -> Result<String> {
 
 async fn create(calls: &dyn Calls, root: &Path) -> Result<String> {
     let r = calls.call("t3_project_create", json!({"title": PROJECT_TITLE, "workspaceRoot": root.display().to_string(), "createWorkspaceRootIfMissing": true}), Duration::from_secs(30)).await?;
-    let id = [&r["projectId"], &r["id"], &r["project"]["id"], &r["project"]["projectId"]].into_iter().find_map(|v| v.as_str()).map(str::to_owned);
-    id.context("T3 made the background project but named no id")
+    created_id(&r).context("T3 made the background project but named no id")
+}
+
+/// The id in `t3_project_create`'s answer (the relay's own project reads it too, public-t3).
+pub(crate) fn created_id(r: &Value) -> Option<String> {
+    [&r["projectId"], &r["id"], &r["project"]["id"], &r["project"]["projectId"]].into_iter().find_map(|v| v.as_str()).map(str::to_owned)
 }
 
 /// The deepest registered project containing Heimdall's home folder (`emergency::T3Cover`'s rule).

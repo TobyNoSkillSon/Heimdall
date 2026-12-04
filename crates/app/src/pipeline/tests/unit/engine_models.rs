@@ -43,6 +43,7 @@
     /// starts (Splash would download it), the tile says why; Add Provider and the menu opening download nothing; the
     /// rows list every precision with its disk state and the 48 GB ceiling.
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "the start's engine state; Heimdall T3 has no engine (pipeline/settings_apply.rs, t3_start_tests)")]
     fn nothing_downloads_at_startup_or_on_add_provider_and_rows_show_the_disk() {
         let t = tempfile::tempdir().unwrap();
         let settings = Settings { engine_on: true, engine_model: QWEN.into(), agent_model: agent::provider::AgentModel::Local, ..Default::default() };
@@ -160,7 +161,7 @@
         a.action(ui::UiAction::SetEngine(false)).unwrap();
         a.action(ui::UiAction::DeleteEngineModel { id: QWEN.into(), quant: "Q8_0".into() }).unwrap();
         assert!(!downloaded(&a, QWEN, "Q8_0"));
-        assert!(!a.data.join("hf-cache/hub/models--huihui-ai--Huihui-Qwen3.8-27B-abliterated-GGUF/blobs").read_dir().unwrap().any(|_| true), "its blobs went");
+        assert!(!a.data.join("splash/hub/models--huihui-ai--Huihui-Qwen3.8-27B-abliterated-GGUF/blobs").read_dir().unwrap().any(|_| true), "its blobs went");
     }
 
     /// Settings from before precisions read with none chosen (the default); an old choice the catalog no longer offers

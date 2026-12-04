@@ -128,17 +128,15 @@ struct Output;
 impl speak::AudioOutput for Output {
     fn output(&mut self, _: &speak::Audio, _: &dyn Fn() -> bool) -> Result<()> { Ok(()) }
 }
-fn notices(a: &Pipeline) -> Vec<String> {
-    super::plumbing_tests::island_notices(a)
-}
 fn heimdall_turns(a: &Pipeline) -> Vec<String> {
     a.tools.send_context.lock().unwrap().snapshot().turns.iter().filter(|t| t.speaker == "Heimdall").map(|t| t.text.clone()).collect()
 }
 
-/// "the text to speech by default reads those typed questions, which is kind of annoying" and "when I'm
-/// talking to someone I don't want you to talk when a worker updated or whatever, you just ask me a question."
+/// "the text to speech by default reads those typed questions, which is kind of annoying". Night 1127 (bug notes
+/// 2026-11-27T13-10-31, 13-11-43; the user, 13:10: "maybe you can just talk to me always, even when I'm on a call"): a
+/// call no longer holds speech; a `speak` line and a final reply in a call are spoken at once, cards stay silent.
 #[test]
-fn cards_are_silent_and_nothing_is_spoken_while_owner_is_in_a_conversation() {
+fn cards_are_silent_and_a_call_holds_no_speech() {
     let (_t, mut a, _mic) = rig(true);
     let spoken = Arc::new(AtomicUsize::new(0));
     a.tools.test_guarded_speech_queue(Synth(spoken.clone()), Output);
@@ -161,29 +159,17 @@ fn cards_are_silent_and_nothing_is_spoken_while_owner_is_in_a_conversation() {
     // Another participant talks on the Discord call: the user is in a conversation.
     let call = discord(&a);
     let at = capture::host_now_ns().saturating_sub(3 * S);
+    a.tools.speech_policy.owner_talked_to_others(at.saturating_sub(3 * S));
     turn(&mut a, &call, at, "did you see the new build", Detect::Final, 0, None, 0, |_| {});
     assert!(a.tools.speech_policy.in_conversation(capture::host_now_ns()));
-    let held = say(&a, "Mobius finished: results are in.", "speak-2");
-    assert_eq!(held, crate::bridge::speech_policy::held_in_conversation());
-    assert_eq!(held.lines().count(), 1, "one line for the agent");
-    // A final reply is held too, and a card stays silent.
+    // A worker's line, his name nowhere: spoken now, not held for after the call.
+    assert!(say(&a, "Mobius finished: results are in.", "speak-2").starts_with("Speech queued"), "held in the call");
+    assert_eq!(synthesized(&a), 2);
+    // A final reply too, and a card stays silent.
     a.tools.agent_final_answer("Tests passed.", "stop").unwrap();
     rt.block_on(a.tools.mcp_actions.action(&a.tools, "ask", serde_json::json!({"question":"See the results?","options":["Yes","Later"]}), "ask-2", &permit)).unwrap();
-    assert_eq!(synthesized(&a), 1, "Heimdall spoke during a conversation");
-    let n = notices(&a);
-    assert!(n.iter().any(|b| b.contains("Mobius finished: results are in.")) && n.iter().any(|b| b.contains("Tests passed.")), "shown silently on the island: {n:?}");
-    assert_eq!(heimdall_turns(&a), ["Install the new build?", "Build is green.", "Mobius finished: results are in.", "Tests passed.", "See the results?"]);
-    assert_eq!(a.tools.send_context.lock().unwrap().finished_ns, None, "held text opened the reply window");
-    // A replayed call reports what happened the first time, and nothing plays.
-    assert_eq!(say(&a, "Mobius finished: results are in.", "speak-2"), "Shown on the island.");
-
-    // The boundary: the last call line ended exactly the conversation window ago, then a moment longer.
-    let now = capture::host_now_ns();
-    a.tools.speech_policy.test_last_line(now - crate::bridge::speech_policy::CONVERSATION_NS + 5 * S);
-    assert_eq!(say(&a, "Still quiet.", "speak-3"), crate::bridge::speech_policy::held_in_conversation());
-    a.tools.speech_policy.test_last_line(now - crate::bridge::speech_policy::CONVERSATION_NS - S);
-    assert!(say(&a, "Back again.", "speak-4").starts_with("Speech queued"), "speech did not resume after the conversation");
-    assert_eq!(synthesized(&a), 2);
+    assert_eq!(synthesized(&a), 3, "the final reply was not spoken in the call");
+    assert!(a.tools.speech_policy.test_held().is_empty(), "something waits to be replayed after the call");
 }
 
 /// The exception is the user's own standing rule (prompt, 20 Oct): "Speak only when he clearly addresses you by name with
@@ -250,7 +236,8 @@ fn speaking_off_on_the_mac_still_speaks_on_the_phone() {
 }
 
 #[test]
-fn during_a_call_a_run_woken_by_name_speaks_and_a_notice_run_is_held() {
+#[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
+fn during_a_call_a_run_woken_by_name_and_a_notice_run_both_speak() {
     let (_t, mut a, mic) = rig(true);
     let now = capture::host_now_ns();
     // A line that wakes nothing starts the agent; the speech queue belongs to its delivery generation.
@@ -279,18 +266,16 @@ fn during_a_call_a_run_woken_by_name_speaks_and_a_notice_run_is_held() {
     a.agent.as_ref().unwrap().barrier().unwrap();
     wait("the addressed reply to be spoken", &|| spoken.load(Ordering::SeqCst) >= 1);
     assert_eq!(records(&a).iter().filter(|r| r.kind == "send_decision").last().unwrap().payload["trigger"], "name");
-    wait("the addressed run to settle", &|| tools.speech_policy.speech_held(capture::host_now_ns()));
-    let shown = notices(&a).len();
+    wait("the addressed run to settle", &|| !tools.speech_policy.addressed_now());
 
-    // A worker finishes: the run it wakes replies silently on the island.
+    // A worker finishes: the run it wakes speaks its reply too (night 1127: a call holds nothing).
     a.tools.notice("terminal:t:r:completed", "Worker t run r completed.", &a.tools.agent_enabled.permit().unwrap()).unwrap();
     // The supervisor retires a shown receipt to the archive on its next pass, leaving only a digest in the row (the
     // "archive ids" of the check of 21 Oct, and the timeouts of 24 Oct under load): `notices` reads retired bodies
     // back from the archive.
-    wait("the notice run's reply on the island", &|| notices(&a).get(shown..).is_some_and(|n| n.iter().any(|b| b.contains("fixture reply"))));
-    std::thread::sleep(std::time::Duration::from_millis(100));
-    assert_eq!(synthesized_now(&a, &spoken), 1, "the notice run spoke during a conversation");
-    assert!(a.tools.speech_policy.speech_held(capture::host_now_ns()));
+    wait("the notice run's reply to be spoken", &|| spoken.load(Ordering::SeqCst) >= 2);
+    assert!(a.tools.speech_policy.in_conversation(capture::host_now_ns()), "the call is still live");
+    assert!(a.tools.speech_policy.test_held().is_empty(), "held for after the call");
 }
 fn synthesized_now(a: &Pipeline, spoken: &AtomicUsize) -> usize {
     a.tools.speech_status();
@@ -300,6 +285,7 @@ fn synthesized_now(a: &Pipeline, spoken: &AtomicUsize) -> usize {
 /// Instant acknowledgement, end to end: d1 sends the user's line, a Jarvis ack plays instead of the wake
 /// sound, the agent's wake says which line was said and when, and the ack's own voice on the microphone is archived as
 /// Heimdall's, never a turn, a decision or a wake. Speech running past it is the user's.
+#[cfg_attr(feature = "public", ignore = "personal edition: acks are Jarvis's recorded lines; public speaks with Phonon only")]
 #[test]
 fn a_sent_turn_is_acknowledged_the_wake_says_so_and_the_acks_echo_is_heimdalls() {
     let (_t, mut a, mic) = rig(true);
@@ -319,9 +305,10 @@ fn a_sent_turn_is_acknowledged_the_wake_says_so_and_the_acks_echo_is_heimdalls()
     a.agent.as_ref().unwrap().barrier().unwrap();
     crate::voice_bank::tests::wait_idle(&a.tools);
     assert_eq!(count(&a, "agent_wake"), 1);
-    let ack: Vec<_> = records(&a).into_iter().filter(|r| r.kind == "voice_ack").map(|r| r.payload).collect();
+    a.tools.speech_gate.journal.settle();
+    let ack: Vec<_> = records(&a).into_iter().filter(|r| r.kind == crate::bridge::speech_gate::KIND && r.payload["line"] == "ack").map(|r| r.payload).collect();
     assert_eq!(ack.len(), 1, "{ack:#?}");
-    assert_eq!((ack[0]["outcome"].as_str(), ack[0]["text"].as_str()), (Some("playing"), Some("On it.")), "{:#}", ack[0]);
+    assert_eq!((ack[0]["outcome"].as_str(), ack[0]["text"].as_str()), (Some("played"), Some("On it.")), "{:#}", ack[0]);
     assert_eq!(log.lock().unwrap().len(), 1, "the ack played once");
     assert_eq!(cues.load(Ordering::SeqCst), 0, "no wake sound on top of the ack");
     // The supervisor took the line into that wake's text (its wording: pi_supervisor_tests).
@@ -350,7 +337,8 @@ fn a_sent_turn_is_acknowledged_the_wake_says_so_and_the_acks_echo_is_heimdalls()
     let rows = a.index.utterances_between(onset, from + 3 * S).unwrap();
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!((rows[0]["speaker"].as_str(), rows[0]["decision"]["status"].as_str()), (Some("Heimdall"), Some("archive_only")), "{}", rows[0]);
-    assert_eq!(count(&a, "voice_ack"), 1, "Heimdall's own line is never acknowledged");
+    a.tools.speech_gate.journal.settle();
+    assert_eq!(records(&a).iter().filter(|r| r.kind == crate::bridge::speech_gate::KIND && r.payload["line"] == "ack").count(), 1, "Heimdall's own line is never acknowledged");
 
     // Re-review 22 Oct: the echo merged with the user's next words is his utterance, but the echo's screen phrase is not
     // his command.
@@ -536,6 +524,7 @@ fn cue_for(path: &str, on: bool) -> (usize, Option<String>) {
 /// "the wake sound doesn't play". Every spoken path that sends to the agent plays the cue exactly
 /// once with Wake Sound on and never with it off; a typed message too.
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
 fn every_spoken_send_plays_the_cue_once_and_never_with_wake_sound_off() {
     for (path, trigger) in [("name", "name"), ("send_it", "send_it"), ("d1", "d1"), ("dropped", "dropped"), ("forced", "name")] {
         let (played, sent) = cue_for(path, true);
@@ -563,26 +552,6 @@ fn the_cue_plays_on_bluetooth_while_speaking_is_on() {
         assert_eq!(cues.load(Ordering::SeqCst), expected, "Speaking {speaking}");
         a.tools.shutdown();
     }
-}
-
-/// Bug note 2026-10-26T18-35-49: a reply held because the user was in a call left no record, so "not heard" could not be
-/// told from "never sent". One record, and one log line.
-#[test]
-fn a_reply_held_in_a_call_leaves_one_record() {
-    let (_t, mut a, _mic) = rig(true);
-    let spoken = Arc::new(AtomicUsize::new(0));
-    a.tools.test_guarded_speech_queue(Synth(spoken.clone()), Output);
-    a.tools.mcp_actions.attach(ui::Ui::handle(), Arc::new(|_, _, _| Ok(())), Arc::new(|_, _| Ok(())), Arc::new(|_, _| Ok(()))).unwrap();
-    let call = discord(&a);
-    turn(&mut a, &call, capture::host_now_ns().saturating_sub(3 * S), "did you see the new build", Detect::Final, 0, None, 0, |_| {});
-    let held = a.tools.mcp_actions.speak(&a.tools, "Mobius finished.", "en", "speak-held", &a.tools.agent_enabled.permit().unwrap()).unwrap();
-    assert_eq!(held, crate::bridge::speech_policy::held_in_conversation());
-    let session = a.tools.archive_session.lock().unwrap().clone().unwrap();
-    let records: Vec<_> = heimdall_archive::Journal::open_read_only(&session).unwrap().records().unwrap().into_iter().filter(|r| r.kind == "speech_held").collect();
-    assert_eq!(records.len(), 1);
-    let (line, _) = crate::diagnostics::evidence_line(&records[0]).unwrap();
-    assert_eq!(line, "speech: speech_held: event: in a call, shown on the island");
-    assert_eq!(spoken.load(Ordering::SeqCst), 0);
 }
 
 /// Records what it was asked to say, in order.
@@ -623,90 +592,29 @@ fn said_after(a: &Pipeline, said: &Mutex<Vec<String>>) -> Vec<String> {
     said.lock().unwrap().clone()
 }
 
-/// 4 Nov: 46 replies held in a Discord call were shown on the island and never heard. Once the call is over (and the user
-/// is quiet), each held line is said through the normal path, with no lead-in, once; nothing plays while the call
-/// lasts or while he talks.
-#[test]
-fn a_reply_held_in_a_call_is_said_once_the_call_is_over() {
-    let (_t, a, mic, said) = in_a_call();
-    assert_eq!(say_now(&a, "Mobius finished.", "speak-held"), crate::bridge::speech_policy::held_in_conversation());
-    a.tools.agent_final_answer("Tests passed.", "stop").unwrap();
-    assert_eq!(a.tools.speech_policy.test_held().iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["Mobius finished.", "Tests passed."]);
-    assert!(said_after(&a, &said).is_empty(), "a held line played during the call");
-    assert_eq!(a.tools.speech_policy.test_held().len(), 2, "held lines were lost during the call");
 
-    // The call is over but the user is talking: still nothing.
-    call_over(&a);
+
+
+/// Bug note 2026-11-27T13-08-25 (the user, 13:05 after a Discord call with Morgan, 12:36-13:04: "I just got a bunch of
+/// messages from you… were they just accumulated because I was on call… what's the newest?"): every line in a call is
+/// said as it comes, a guest talking or not, and nothing is kept back; when the call ends, nothing more is said.
+#[test]
+fn in_a_call_every_line_is_said_as_it_comes_and_nothing_bursts_after_it() {
+    let (_t, a, _mic, said) = in_a_call();
     a.tools.owner.set_quiet(std::time::Duration::ZERO);
-    a.tools.voice(&mic, true);
-    assert!(said_after(&a, &said).is_empty(), "a held line played over User");
-    // Speaking off: nothing either; the lines wait.
-    a.tools.voice(&mic, false);
-    a.tools.enabled.store(false, Ordering::Release);
-    assert!(said_after(&a, &said).is_empty(), "a held line played with Speaking off");
-    a.tools.enabled.store(true, Ordering::Release);
-
-    // He is quiet and Speaking is on: both lines, in order, as written, once.
-    assert_eq!(said_after(&a, &said), ["Mobius finished.", "Tests passed."]);
-    assert!(a.tools.speech_policy.test_held().is_empty());
-    assert_eq!(said_after(&a, &said).len(), 2, "a held line was said twice");
-}
-
-/// A held line is not said after the call when it is older than ten minutes, or when a newer reply was spoken after
-/// it: the conversation moved on. (the user's words reaching the agent after it no longer drop it: bug 2026-11-04T17-48-24,
-/// `his_words_to_heimdall_say_the_newest_held_reply_in_a_live_call`.)
-#[test]
-fn a_held_line_stale_or_superseded_is_dropped_unsaid() {
-    let held = crate::bridge::speech_policy::held_in_conversation();
-    // Stale.
-    let (_t, a, _mic, said) = in_a_call();
-    assert_eq!(say_now(&a, "Old news.", "speak-1"), held);
-    a.tools.speech_policy.test_age_held(crate::bridge::speech_policy::HELD_FOR.as_nanos() as u64 + S);
+    assert!(say_now(&a, "The EU4 report is ready.", "speak-1").starts_with("Speech queued"));
+    assert_eq!(said_after(&a, &said), ["The EU4 report is ready."], "said in the call");
+    // A guest is talking right now.
+    a.tools.speech_policy.other_voice("process:discord", Some(capture::host_now_ns()));
+    assert!(say_now(&a, "Switched to the second quota.", "speak-2").starts_with("Speech queued"));
+    a.tools.agent_final_answer("Swap is back under the limit.", "stop").unwrap();
+    assert_eq!(said_after(&a, &said), ["The EU4 report is ready.", "Switched to the second quota.", "Swap is back under the limit."], "a guest's voice held a line");
+    a.tools.speech_policy.other_voice("process:discord", None);
+    assert!(a.tools.speech_policy.test_held().is_empty(), "lines wait for the end of the call");
+    // The call ends: no burst.
     call_over(&a);
-    assert!(said_after(&a, &said).is_empty(), "a stale line was said");
-    assert!(a.tools.speech_policy.test_held().is_empty());
-
-    // The user's words reached the agent after two held lines: the older is dropped, the newer said (bug
-    // 2026-11-04T17-48-24; before, both were dropped unheard).
-    let (_t, a, _mic, said) = in_a_call();
-    assert_eq!(say_now(&a, "The build is green.", "speak-1"), held);
-    assert_eq!(say_now(&a, "The deploy is queued.", "speak-2"), held);
-    a.tools.speech_policy.owner_woke("what about the deploy", capture::host_now_ns());
-    call_over(&a);
-    assert_eq!(said_after(&a, &said), ["The deploy is queued."]);
-    assert!(a.tools.speech_policy.test_held().is_empty());
-
-    // A newer reply was spoken after it (here in the call, to a run he woke by name).
-    let (_t, a, _mic, said) = in_a_call();
-    assert_eq!(say_now(&a, "The build is green.", "speak-1"), held);
-    a.tools.speech_policy.addressed_wake();
-    assert!(say_now(&a, "It is five in Tokyo.", "speak-2").starts_with("Speech queued"));
-    a.tools.speech_policy.run_settled();
-    call_over(&a);
-    assert_eq!(said_after(&a, &said), ["It is five in Tokyo."], "a superseded line was said");
-    assert!(a.tools.speech_policy.test_held().is_empty());
-
-    // Agent Off and On again since it was held: never said (review 4 Nov).
-    let (_t, a, _mic, said) = in_a_call();
-    assert_eq!(say_now(&a, "The build is green.", "speak-1"), held);
-    a.tools.set_agent_enabled(false);
-    a.tools.set_agent_enabled(true);
-    call_over(&a);
-    assert!(said_after(&a, &said).is_empty(), "a line from before Agent Off was said");
-    assert!(a.tools.speech_policy.test_held().is_empty());
-
-    // Stop (or the user talking over Heimdall) drops what was held.
-    let (_t, a, _mic, said) = in_a_call();
-    assert_eq!(say_now(&a, "The build is green.", "speak-1"), held);
-    a.tools.interrupt();
-    call_over(&a);
-    assert!(said_after(&a, &said).is_empty(), "a line from before Stop was said");
-
-    // At most four wait; the oldest goes first.
-    let (_t, a, _mic, said) = in_a_call();
-    for i in 1..=5 { assert_eq!(say_now(&a, &format!("Line {i}."), &format!("speak-{i}")), held); }
-    call_over(&a);
-    assert_eq!(said_after(&a, &said), ["Line 2.", "Line 3.", "Line 4.", "Line 5."]);
+    a.tools.speech_policy.owner_woke("Heimdall, what's the newest?", capture::host_now_ns());
+    assert_eq!(said_after(&a, &said).len(), 3, "something was replayed after the call");
 }
 
 /// 1 Nov 00:17-00:21: three replies were lost to "database is locked" (the speak_back journal write failed, so the
@@ -764,52 +672,15 @@ fn a_goodbye_mid_line_or_his_off_the_call_ends_the_call_at_once() {
     assert!(say_now(&a, "Everything's fine.", "speak-1").starts_with("Speech queued"));
 
     let (_t, mut a2, mic2, said2) = in_a_call();
-    assert_eq!(say_now(&a2, "Held in the call.", "speak-1"), crate::bridge::speech_policy::held_in_conversation());
+    assert!(say_now(&a2, "Said in the call.", "speak-1").starts_with("Speech queued"));
     a2.tools.owner.set_quiet(std::time::Duration::ZERO);
     turn(&mut a2, &mic2, capture::host_now_ns() - 6 * S, "Okay, you can talk to me now.", Detect::Final, 0, Some(0.), 0, |_| {});
     assert!(!a2.tools.speech_policy.in_conversation(capture::host_now_ns() + S), "his 'you can talk to me now' did not end the call");
-    assert_eq!(said_after(&a2, &said2), ["Held in the call."], "the held line is said once the call is over");
+    assert_eq!(said_after(&a2, &said2), ["Said in the call."], "said once, when it was asked, not again after the call");
     assert_eq!(said_after(&a, &said), ["Everything's fine."]);
 }
 
-/// While a call is really live: a reply is held, then the user addresses Heimdall (his wake reaches the agent): the newest
-/// held reply is spoken at once, call or not, and the older one is dropped (both were shown on the island when held).
-/// A held reply with only call talk after it, his words never reaching the agent, still waits.
-#[test]
-fn his_words_to_heimdall_say_the_newest_held_reply_in_a_live_call() {
-    let held = crate::bridge::speech_policy::held_in_conversation();
-    let (_t, mut a, mic, said) = in_a_call();
-    assert_eq!(say_now(&a, "Everything's fine.", "speak-1"), held);
-    assert_eq!(say_now(&a, "Still the 08:14 build.", "speak-2"), held);
-    let n = notices(&a);
-    assert!(n.iter().any(|b| b.contains("Everything's fine.")) && n.iter().any(|b| b.contains("Still the 08:14 build.")), "held lines are on the island: {n:?}");
-    // Call talk and his aside to the call: nothing reaches the agent, nothing is said.
-    let call = discord(&a);
-    a.tools.owner.set_quiet(std::time::Duration::ZERO);
-    turn(&mut a, &call, capture::host_now_ns() - 8 * S, "so are you coming tonight", Detect::Final, 0, None, 0, |_| {});
-    turn(&mut a, &mic, capture::host_now_ns() - 5 * S, "yeah I think so", Detect::Final, 0, Some(0.), 0, |_| {});
-    assert!(said_after(&a, &said).is_empty(), "an unaddressed line released a held reply");
-    assert_eq!(a.tools.speech_policy.test_held().len(), 2);
-    // He talks to Heimdall: his wake reaches the agent while the call is still live.
-    a.tools.speech_policy.owner_woke("Heimdall, hello?", capture::host_now_ns());
-    assert!(a.tools.speech_policy.in_conversation(capture::host_now_ns()), "the call is still live");
-    assert_eq!(said_after(&a, &said), ["Still the 08:14 build."]);
-    assert!(a.tools.speech_policy.test_held().is_empty());
-    assert_eq!(said_after(&a, &said).len(), 1, "said twice");
-}
 
-/// A typed message in a live call stops what plays but keeps the held replies, and his words release the newest
-/// (before, `typed_arrived` dropped every held line as "speech was stopped").
-#[test]
-fn a_typed_message_in_a_call_says_the_newest_held_reply() {
-    let held = crate::bridge::speech_policy::held_in_conversation();
-    let (_t, a, _mic, said) = in_a_call();
-    assert_eq!(say_now(&a, "Everything's fine.", "speak-1"), held);
-    a.tools.typed_arrived("is everything ok?");
-    assert_eq!(a.tools.speech_policy.test_held().len(), 1, "the typed message dropped the held line");
-    a.tools.speech_policy.owner_woke("is everything ok?", capture::host_now_ns());
-    assert_eq!(said_after(&a, &said), ["Everything's fine."]);
-}
 
 /// The call source stopping playing ends the call a few seconds later, through the real capture event; a stalled tap
 /// (the call may go on unheard) leaves only the window.
@@ -857,4 +728,74 @@ fn his_address_by_name_with_nobody_else_speaking_ends_the_call() {
         turn(&mut a, &mic, now - 6 * S, "Okay, Hanggal, I'm back.", Detect::Final, 0, Some(0.), 0, |_| {});
         assert!(a.tools.speech_policy.in_conversation(capture::host_now_ns()), "Angel's line ended {} s ago, yet the call ended", angel / S);
     }
+}
+
+// ---- arrival settle (night 1116, bridge/speech_policy.rs `ARRIVAL_SETTLE`) ----
+/// A rig with a recording speech queue, the user at home and in no call, who arrived home just now.
+fn just_home() -> (tempfile::TempDir, Pipeline, String, Arc<Mutex<Vec<String>>>) {
+    let (t, a, mic) = rig(true);
+    let said = Arc::new(Mutex::new(vec![]));
+    a.tools.test_guarded_speech_queue(Said(said.clone()), Output);
+    a.tools.mcp_actions.attach(ui::Ui::handle(), Arc::new(|_, _, _| Ok(())), Arc::new(|_, _| Ok(())), Arc::new(|_, _| Ok(()))).unwrap();
+    a.tools.owner.set_quiet(std::time::Duration::ZERO);
+    a.tools.speech_policy.arrived(capture::host_now_ns());
+    (t, a, mic, said)
+}
+
+/// After the arrival notice the news waits "a minute or two" (90 s). The run the arrival woke
+/// says nothing at once; its line is said once the settle is over, and then as usual.
+#[test]
+fn after_arriving_home_the_news_waits_ninety_seconds() {
+    let (_t, a, _mic, said) = just_home();
+    let answer = say_now(&a, "Vella finished while you were out.", "speak-arrival");
+    assert!(answer.starts_with("Not spoken yet") && answer.contains("now set to true"), "{answer}");
+    a.tools.agent_final_answer("Two tasks wait for you.", "stop").unwrap();
+    let held = a.tools.speech_policy.test_held();
+    assert_eq!(held.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["Vella finished while you were out.", "Two tasks wait for you."]);
+    let wait = held[0].not_before.saturating_sub(capture::host_now_ns());
+    assert!((88 * S..=90 * S).contains(&wait), "waits about 90 s: {} s", wait / S);
+    assert!(said_after(&a, &said).is_empty(), "said during the settle");
+    // 90 s later (the lines aged by the settle): both, in order, once.
+    a.tools.speech_policy.test_age_held(90 * S);
+    assert_eq!(said_after(&a, &said), ["Vella finished while you were out.", "Two tasks wait for you."]);
+    assert!(a.tools.speech_policy.test_held().is_empty());
+}
+
+/// His speech before the 90 s are over ends the wait: the held news is said right after, once he is quiet.
+#[test]
+fn after_arriving_home_his_speech_ends_the_wait() {
+    let (_t, a, mic, said) = just_home();
+    assert!(say_now(&a, "The deploy is done.", "speak-arrival").starts_with("Not spoken yet"));
+    assert!(said_after(&a, &said).is_empty());
+    a.tools.voice(&mic, true);
+    assert!(said_after(&a, &said).is_empty(), "said over him");
+    a.tools.voice(&mic, false);
+    assert_eq!(said_after(&a, &said), ["The deploy is done."], "said right after he spoke");
+    // The settle is over: the next notice line goes at once.
+    assert!(say_now(&a, "Tests passed.", "speak-next").starts_with("Speech queued"));
+}
+
+/// Urgent news goes at once: the agent's `now`. A run his own words woke is not held either.
+#[test]
+fn after_arriving_home_urgent_news_and_answers_to_him_go_at_once() {
+    let (_t, a, _mic, said) = just_home();
+    let p = a.tools.agent_enabled.permit().unwrap();
+    let answer = a.tools.mcp_actions.speak_now(&a.tools, "The server is down.", "en", "speak-urgent", &p, true).unwrap();
+    assert!(answer.starts_with("Speech queued"), "{answer}");
+    assert_eq!(said_after(&a, &said), ["The server is down."]);
+    a.tools.speech_policy.run_settled();
+    // His typed or spoken words woke this run (counted as his words too, which also end the settle).
+    a.tools.speech_policy.owner_woke("Heimdall, what's new?", capture::host_now_ns());
+    assert!(say_now(&a, "Nothing else.", "speak-answer").starts_with("Speech queued"));
+    assert!(a.tools.speech_policy.test_held().is_empty());
+}
+
+/// He spoke after arriving, before the agent's first line: nothing waits at all (his voice is read as the line comes).
+#[test]
+fn after_arriving_home_a_line_after_his_speech_is_not_held() {
+    let (_t, a, mic, said) = just_home();
+    a.tools.voice(&mic, true);
+    a.tools.voice(&mic, false);
+    assert!(say_now(&a, "Welcome back; the build is green.", "speak-after").starts_with("Speech queued"));
+    assert_eq!(said_after(&a, &said), ["Welcome back; the build is green."]);
 }

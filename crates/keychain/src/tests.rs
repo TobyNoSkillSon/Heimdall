@@ -167,6 +167,14 @@ fn only_the_installed_bundle_gets_the_keychain() {
         assert_eq!(kind, Kind::Off, "{bare}");
         assert!(reason.contains("not the installed Heimdall"), "{reason}");
     }
+    // Morgan item 9 (3 Dec): a bundle run from a build's dist folder or Downloads is told where keys are kept; a bare
+    // binary is not (it has no Applications copy to become).
+    let dist = Path::new("/Users/f/src/Heimdall/dist/public").join(APP_BUNDLE).join("Contents/MacOS/Heimdall");
+    let (kind, reason) = choose(Some(&dist), Some(home), None);
+    assert_eq!(kind, Kind::Off);
+    assert!(reason.contains("runs from /Users/f/src/Heimdall/dist/public") && reason.contains("/Applications or ~/Applications"), "{reason}");
+    let (_, bare) = choose(Some(Path::new("/r/target/release/heimdall")), Some(home), None);
+    assert!(!bare.contains("Applications"), "{bare}");
     // cargo test harnesses: memory.
     assert_eq!(choose(Some(Path::new("/r/target/test/debug/deps/agent-0123abcd")), Some(home), None).0, Kind::Memory);
     // The installed app ignores the variable (review finding 10); any other copy honours it.
@@ -613,4 +621,19 @@ fn a_save_keeps_another_builds_newer_generation() {
     assert_eq!(login.owner(PROVIDER, "k#2"), None, "this build's stale copy goes");
     assert_eq!(login.store(7).read(PROVIDER, "k").unwrap().as_deref(), Some(&b"mine2"[..]));
     assert_eq!(login.store(9).read(PROVIDER, "k").unwrap().as_deref(), Some(&b"theirs"[..]));
+}
+
+#[test]
+fn the_newest_generation_of_another_apps_item_is_asked_for_first() {
+    let listed: Vec<String> = ["oauth", "oauth#3", "oauth#2", "oauth#x", "other", "oauth#1"].iter().map(|s| s.to_string()).collect();
+    assert_eq!(newest_first(&listed, "oauth"), ["oauth#3", "oauth#2", "oauth"]);
+    assert_eq!(newest_first(&["oauth#2".to_string()], "oauth"), ["oauth#2"], "the account itself is asked only when listed");
+    assert!(newest_first(&[], "oauth").is_empty());
+}
+
+#[test]
+fn a_test_binary_never_asks_for_another_apps_item() {
+    // Not the installed Heimdall T3: refused before anything is asked.
+    assert!(matches!(read_other_app("Heimdall friends identity", "endpoint-key"), Err(Error::Off { .. })));
+    assert!(matches!(listed_unprompted("Heimdall T3 API provider: Anthropic", "anthropic"), Err(Error::Off { .. })));
 }

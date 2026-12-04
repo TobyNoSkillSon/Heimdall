@@ -189,6 +189,23 @@
         assert_eq!(i.control(), Some(HealthControl::OpenAgent));
     }
 
+    /// ---- fix1203 ux ---- (bug note 2026-12-03T18-42-23) Two agent notices in a row: the second waited 3.1 s and
+    /// opened after the user had picked Wait. Withdrawing the agent's notices takes both, and leaves others alone.
+    #[test]
+    fn withdrawn_agent_notices_never_open_late() {
+        let mut i = Cues::default();
+        let agent = |label: &str| HealthCue::Notice { part: Part::Agent, label: label.into() };
+        i.health(agent("The agent is down · your words are kept"), 0.0);
+        i.health(agent("Claude did not answer · switching in a minute"), 0.01);
+        i.health(notice("AirPods Pro → MacBook Pro Microphone"), 0.02);
+        i.health(HealthCue::Clear { key: AGENT_NOTICES.into() }, 2.4);
+        assert!(matches!(i.look(), Look::Status { symbol: "mic", .. }), "the other notice goes on: {:?}", i.look());
+        for t in [3.2, 4.0, 6.0, 8.0] {
+            let look = i.tick(t);
+            assert!(!matches!(&look, Look::Status { label, .. } if label.contains("switching")), "at {t}: {look:?}");
+        }
+    }
+
     #[test]
     fn lost_outcomes_cannot_grow_the_pending_list_without_bound() {
         let mut i = Cues::default();

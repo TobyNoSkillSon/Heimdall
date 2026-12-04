@@ -16,6 +16,7 @@ Records the chosen microphones and chosen apps' audio on one host clock, archive
 | `src/archive.rs` | `Archive` (one capture segment in the store), `read_blocks`, `open_read_only` |
 | `src/tap_gate.rs` | `TapGate`, `TapAccess`: the System Audio Recording ask, apart from the microphones |
 | `src/echo.rs` | echo mux (SPSC ring, crossfades), `EchoCancel` |
+| `src/playback_match.rs` | `judge`, `judge_from`: does a microphone hear the Mac's own output (delay, echo path, near-end talk); `fixtures` (synthetic talker and room for tests) |
 | `src/macos/mod.rs` | HAL owner thread, health timer, retries and recovery |
 | `src/macos/hal.rs` | discovery, listeners, `source_objects`, `snapshot` |
 | `src/macos/tap.rs` | process taps, microphone IOProcs, `ask_system_audio` |
@@ -33,6 +34,8 @@ Events arrive on `CaptureReceiver` as `CaptureEvent::{SourceAdded, Audio(AudioCh
 - `tests/tap_onset.rs` and `tests/app_audio.rs` are ignored lab tests that need real taps and an existing grant: set
   `HEIMDALL_TAP_LAB_DIR` (an empty directory) and `HEIMDALL_TAP_LAB_WAV` (a 48 kHz PCM16 WAV), then run with
   `-- --ignored`. Rules for live runs: [docs/capture.md](../../docs/capture.md).
+- `tests/playback_match_lab.rs` (ignored) runs `playback_match` on archived audio from a read-only copy of a store:
+  `HEIMDALL_ECHO_LAB_SESSION`, `HEIMDALL_ECHO_LAB_CASES` ([lab/aec/2026-11-27-playback-match.md](../../lab/aec/2026-11-27-playback-match.md)).
 
 ## See also
 

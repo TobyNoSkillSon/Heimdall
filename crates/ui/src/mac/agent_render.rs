@@ -95,6 +95,105 @@ pub(crate) fn render(dir: &Path) -> Vec<String> {
     run.failures
 }
 
+/// `heimdall-ui-demo --grants <dir>`: the question card's grant well for a reviewed batch (bug note
+/// 2026-11-17T12-10-53), drawn offscreen at real size: 4, 40 and 64 paths in one folder, 40 scrolled by the wheel,
+/// long names, and paths from several folders with a login item. Returns the failed checks.
+pub(crate) fn render_grants(dir: &Path) -> Vec<String> {
+    let mtm = MainThreadMarker::new().expect("render_grants runs on the main thread");
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
+    app.setAppearance(NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).as_deref());
+    std::fs::create_dir_all(dir).ok();
+    let actions: Actions = Default::default();
+    let sink = actions.clone();
+    let controller = super::Controller::new(mtm);
+    let menu = objc2_app_kit::NSMenu::new(mtm);
+    let options = crate::Options { fake_permissions: true, ..Default::default() };
+    let mut s = State::new(mtm, controller, options, Box::new(move |a| sink.lock().unwrap().push(a)), None, menu, None);
+    s.agent_autosave = false;
+    STATE.with(|cell| *cell.borrow_mut() = Some(s));
+    super::island::install_offscreen(mtm);
+    let island_sink = actions.clone();
+    super::island::set_sink(Box::new(move |a| island_sink.lock().unwrap().push(a)));
+    let mut run = Run { dir: dir.into(), failures: vec![], actions };
+    grant_batches(&mut run);
+    run.failures
+}
+
+fn grant_batches(run: &mut Run) {
+    use super::island::checks::advance;
+    use crate::agent_notice::{AskOption, AskQuestion, GrantItem};
+    use crate::island::object::Event;
+    let later = super::now_ms() + 86_400_000;
+    let hub = "~/.cache/huggingface/hub";
+    let models = ["Qwen3-Coder-30B-A3B-Instruct", "Llama-3.3-70B-Instruct", "gemma-3-27b-it", "Mistral-Small-3.2-24B-Instruct-2506", "Phi-4-mini-reasoning",
+        "DeepSeek-R1-Distill-Qwen-32B", "Kokoro-82M", "whisper-large-v3-turbo"];
+    let quants = ["4bit", "8bit", "bf16", "4bit-DWQ", "6bit", "3bit", "mxfp4", "5bit"];
+    let names = |n: usize| -> Vec<String> { (0..n).map(|k| format!("models--mlx-community--{}-{}", models[k % models.len()], quants[(k / models.len()) % quants.len()])).collect() };
+    let card = |id: &str, text: &str, label: &str, grant: Vec<GrantItem>| AgentNotice {
+        action: Some(NoticeAction::Ask { request_id: id.into(), expires_ms: later, countdown: false, questions: vec![AskQuestion {
+            id: "q1".into(), header: None, text: text.into(), multi_select: false, allow_other: false, context: None, field: None,
+            options: vec![AskOption { label: label.into(), description: None, grant }, AskOption::label("Keep them")],
+        }] }),
+        ..AgentNotice::line(id, text, NoticeKind::Info)
+    };
+    let batch = |n: usize, gb: f64| vec![GrantItem::Size { count: n, bytes: (gb * 1e9) as u64, complete: true }, GrantItem::Batch { folder: hub.into(), names: names(n) }];
+    let mut long = vec!["models--mlx-community--Qwen3-Coder-480B-A35B-Instruct-mxfp4-with-a-very-long-revision-name-2026-11-17".to_string()];
+    long.extend(names(5));
+    long.push("datasets--HuggingFaceFW--fineweb-edu-score-2-sample-350BT-deduplicated-shards".into());
+    let cases: Vec<(&str, AgentNotice, f64)> = vec![
+        ("grant-batch-04", card("b4", "Delete these 4 cached models?", "Delete all 4", batch(4, 28.6)), 0.0),
+        ("grant-batch-40", card("b40", "Delete these 40 cached models?", "Delete all 40", batch(40, 412.3)), 0.0),
+        ("grant-batch-40-scrolled", card("b40s", "Delete these 40 cached models?", "Delete all 40", batch(40, 412.3)), 250.0),
+        ("grant-batch-40-end", card("b40e", "Delete these 40 cached models?", "Delete all 40", batch(40, 412.3)), 1e6),
+        ("grant-batch-64", card("b64", "Delete these 64 cached models?", "Delete all 64", batch(64, 655.0)), 0.0),
+        ("grant-batch-long-names", card("bl", "Delete these 7 cached models?", "Delete all 7", vec![
+            GrantItem::Size { count: 7, bytes: 96_400_000_000, complete: false },
+            GrantItem::Batch { folder: "~/Library/Application Support/Arsenal/models/huggingface/hub-cache-mirror".into(), names: long },
+        ]), 0.0),
+        ("grant-batch-mixed", card("bm", "Clear the old caches and the helper?", "Clear them", vec![
+            GrantItem::Size { count: 13, bytes: 31_200_000_000, complete: true },
+            GrantItem::Batch { folder: hub.into(), names: names(6) },
+            GrantItem::Batch { folder: "~/Library/Caches/org.swift.swiftpm".into(), names: vec!["repositories".into(), "manifests".into(), "artifacts".into(), "collections".into()] },
+            GrantItem::Delete("~/Backups/T3 Code (Nightly).app".into()),
+            GrantItem::Delete("/Volumes/Archive/old-renders/2026-10".into()),
+            GrantItem::Delete("~/.t3-backup-before-nightly-20261005".into()),
+            GrantItem::LoginItem("T3 Code Nightly Helper".into()),
+        ]), 0.0),
+        // One batch that scrolls beside loose paths (review 18 Nov): the folder pinned above the names, the loose
+        // paths pinned below them, scrolled to the middle.
+        ("grant-batch-mixed-scroll", card("bms", "Delete these cached models and old backups?", "Delete them", vec![
+            GrantItem::Size { count: 32, bytes: 318_000_000_000, complete: true },
+            GrantItem::Batch { folder: hub.into(), names: names(30) },
+            GrantItem::Delete("~/Backups/T3 Code (Nightly).app".into()),
+            GrantItem::Delete("/Volumes/Archive/old-renders/2026-10".into()),
+        ]), 120.0),
+    ];
+    for (name, notice, scroll) in cases {
+        let id = notice.id.clone();
+        apply(UiUpdate::AgentNotice(notice));
+        advance(1.0);
+        let pick = Target::AskPick { id: id.clone(), question: 0, option: 0 };
+        if scroll > 0.0 {
+            super::island::host::with_host(|h| {
+                h.apply(Event::Hover(Some(pick.clone())));
+                h.apply(Event::Scroll(scroll));
+            });
+            advance(0.3);
+        }
+        let ok = super::island::checks::snapshot(&run.dir.join(format!("{name}.png")));
+        run.check(&format!("{name}: rendered"), ok);
+        let (layout_h, max_h, clickable) = super::island::host::with_host(|h| {
+            let l = h.island.layout();
+            (l.h, h.island.display().island_max_h(), l.targets.iter().any(|(t, _)| *t == pick))
+        }).unwrap_or((0.0, 0.0, false));
+        run.check(&format!("{name}: fits the window ({layout_h:.0} of {max_h:.0} pt) and takes a click"), layout_h <= max_h && clickable);
+        run.take();
+        apply(UiUpdate::ClearAgentNotices);
+        advance(1.0);
+    }
+}
+
 fn session() -> AgentSession {
     AgentSession { harness: Harness::Pi, model: Some("Qwen3.8 27B".into()), session_id: Some("019a-demo".into()), agent_on: true, can_open: false }
 }
@@ -629,7 +728,7 @@ fn question_card(run: &mut Run, _mtm: MainThreadMarker) {
         use crate::agent_notice::{AskOption, AskQuestion, GrantItem};
         let grant = AgentNotice {
             action: Some(NoticeAction::Ask { request_id: "grant".into(), expires_ms: later, countdown: false, questions: vec![AskQuestion {
-                id: "q1".into(), header: None, text: "Delete the old T3 Code copies and the nightly helper?".into(), multi_select: false, allow_other: false, field: None,
+                id: "q1".into(), header: None, text: "Delete the old T3 Code copies and the nightly helper?".into(), multi_select: false, allow_other: false, context: None, field: None,
                 options: vec![
                     AskOption { label: "Delete them".into(), description: Some("Frees 1.6 GB".into()), grant: vec![
                         GrantItem::Delete("~/Backups/T3 Code (Nightly).app".into()),
@@ -667,7 +766,7 @@ fn question_card(run: &mut Run, _mtm: MainThreadMarker) {
         let path = "~/Library/Keychains/heimdall-release-signing.keychain-db";
         let card = AgentNotice {
             action: Some(NoticeAction::Ask { request_id: "keychain".into(), expires_ms: later, countdown: false, questions: vec![AskQuestion {
-                id: "q1".into(), header: None, text: "Set up the release signing keychain?".into(), multi_select: false, allow_other: false, field: None,
+                id: "q1".into(), header: None, text: "Set up the release signing keychain?".into(), multi_select: false, allow_other: false, context: None, field: None,
                 options: vec![
                     AskOption { label: "Set it up".into(), description: Some("Imports the Developer ID key".into()), grant: vec![
                         GrantItem::Keychain(path.into()),
@@ -696,7 +795,7 @@ fn question_card(run: &mut Run, _mtm: MainThreadMarker) {
         header: header.map(str::to_owned),
         text: text.into(),
         multi_select: multi,
-        allow_other: true, field: None,
+        allow_other: true, context: None, field: None,
         options,
     };
     let ask_card = |id: &str, questions: Vec<crate::agent_notice::AskQuestion>| AgentNotice {
@@ -709,6 +808,15 @@ fn question_card(run: &mut Run, _mtm: MainThreadMarker) {
     advance(1.5);
     picture(run, "island-question-multi");
     apply(UiUpdate::ClearAgentNotices);
+    // ---- night1126 mic-neon-cards ---- bug note 2026-11-23T21-16-48: the 22 Nov card the user answered without seeing
+    // what it decided, as the relay now writes it: the subject named in the question, one quiet line of context under it.
+    let gym = crate::agent_notice::AskQuestion { context: Some("Your three answers (start now, 8–10k zł net) go to the ACME GYM recruiter by email.".into()),
+        ..ask_q("q1", None, "Send your ACME GYM application answers?", false, vec![ask_opt("Send them", ""), ask_opt("Change them first", ""), ask_opt("Don't send", "")]) };
+    apply(UiUpdate::AgentNotice(ask_card("context", vec![gym])));
+    advance(1.5);
+    picture(run, "island-question-context");
+    apply(UiUpdate::ClearAgentNotices);
+    // ---- end night1126 mic-neon-cards ----
     apply(UiUpdate::AgentNotice(ask_card("tabs", vec![
         ask_q("q1", Some("Branches"), "Which stale branches should the worker delete?", false, vec![ask_opt("resampler-old", "merged in September"), ask_opt("resampler-v2", "merged in October")]),
         ask_q("q2", Some("Push"), "Push when?", false, vec![ask_opt("Yes", "push now"), ask_opt("Tomorrow", "after the call"), ask_opt("Never", "keep local")]),

@@ -76,6 +76,9 @@ impl Root {
             merge(&mut o, over);
             o.insert("id".into(), Value::String(safe_id(id)));
             write_atomic(&self.file(id), &Value::Object(o.clone()))?;
+            // ---- t3native: journal ---- a floating island page as shown, whole (integrator wiring 5).
+            #[cfg(feature = "relay-only")]
+            heimdall_journal::hook::shown(&safe_id(id), "island", island_words(&o).as_str(), Value::Object(o.clone()));
             Ok(o)
         })
     }
@@ -122,11 +125,18 @@ impl Root {
     pub fn screen_state(&self) -> Map<String, Value> { read_object(&self.state()).unwrap_or_default() }
 }
 
+/// ---- t3native ---- An island's words for the journal's `shown` line: its title and text fields, else its id.
+#[cfg_attr(not(feature = "relay-only"), allow(dead_code))]
+fn island_words(o: &Map<String, Value>) -> String {
+    let words: Vec<&str> = ["title", "text", "body", "subtitle"].iter().filter_map(|k| o.get(*k).and_then(Value::as_str)).filter(|t| !t.trim().is_empty()).collect();
+    if words.is_empty() { o.get("id").and_then(Value::as_str).unwrap_or("").to_owned() } else { words.join(" — ") }
+}
+
 /// The user's name in notices, tool results and Settled labels: Personalise's name, "the user" while none is chosen
 /// (`remote_presence::user_name`'s rule; read here so the Goals lab, which includes this file, builds too; cleanup 14
 /// Nov, ISL-5).
 pub fn user() -> String {
-    #[cfg(test)]
+#[cfg(test)]
     if let Some(n) = TEST_USER.with(|u| u.borrow().clone()) { return named(&n) }
     named(&agent::identity::current().user)
 }

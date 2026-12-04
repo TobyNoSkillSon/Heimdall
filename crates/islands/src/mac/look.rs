@@ -67,6 +67,16 @@ pub fn white(a: f64) -> Retained<NSColor> {
 pub fn black() -> Retained<NSColor> {
     NSColor::colorWithWhite_alpha(0.0, 1.0)
 }
+
+/// What an island and its keyed rows are filled with: black, a hair short of opaque (bug 23 Nov 22:21). A fully
+/// opaque layer gives the window server an opaque region for the window; while the shape moves inside its larger
+/// window (a neighbour opening pushes it down), that region trails the shape by a frame, so the band it just left was
+/// drawn as "opaque" with nothing in it: the white bars above the pushed islands, inset by the corner radius. At this
+/// alpha nothing is opaque, and nothing shows through (under a white desktop, one level of 255).
+pub const FILL_ALPHA: f64 = 0.996;
+pub fn island_fill() -> Retained<NSColor> {
+    NSColor::colorWithWhite_alpha(0.0, FILL_ALPHA)
+}
 pub fn gray(w: f64, a: f64) -> Retained<NSColor> {
     NSColor::colorWithWhite_alpha(w, a)
 }

@@ -12,7 +12,8 @@ Code: `crates/listen/src/vocabulary.rs`, `crates/listen/src/default-vocabulary.j
 
 ## The word lists
 
-- Personal edition: `default-vocabulary.json`, 20 entries. Entries may be phrases (`T3 Code`).
+- Personal edition: `default-vocabulary.json`, 20 entries, and `loki-vocabulary.json` (Loki, its private mode; personal
+  edition only). Entries may be phrases (`T3 Code`).
 - Public edition (`public` feature): `public-vocabulary.json` (Heimdall, Claude, Codex, T3 Code) and no language
   prior (penalty 0). A test checks the public list holds none of the personal words.
 - Personalise: when the assistant's name is not Heimdall, it is added at the next model load

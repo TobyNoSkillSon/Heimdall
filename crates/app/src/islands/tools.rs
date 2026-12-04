@@ -159,8 +159,9 @@ pub fn put(h: &super::Host, a: &Value) -> Result<String> {
     }
     let title = title_of(&out, &id);
     let line = match (new, newly_bound) {
-        (_, true) => format!("Island '{title}' shown, following T3 thread {}.", thread.unwrap_or_default()),
-        (true, _) => format!("Island '{title}' shown."),
+        // Night1201 viewer: written, not seen; islands_list says what is on screen.
+        (_, true) => format!("Island '{title}' added, following T3 thread {}.", thread.unwrap_or_default()),
+        (true, _) => format!("Island '{title}' added."),
         _ => format!("Island '{title}' updated."),
     };
     Ok(match dropped {
@@ -205,13 +206,25 @@ fn next_line(list: &str, next: Option<Map<String, Value>>) -> String {
     next.map(|p| format!(" Next on screen: {}", super::proposals::notice(list, &p))).unwrap_or_default()
 }
 
-/// `islands_view`: any file in a viewer island, with optional proposed-action buttons.
-pub fn view(h: &super::Host, a: &Value) -> Result<String> {
+/// `islands_view`: any file in a viewer island, with optional proposed-action buttons. The answer says what the
+/// helper's viewer reported it loaded (`view_with`), never "loaded" without that report.
+pub fn view(h: &super::Host, a: &Value) -> Result<String> { view_with(h, a, &LoadWait::live()) }
+
+pub fn view_with(h: &super::Host, a: &Value, wait: &LoadWait) -> Result<String> {
     let path = std::path::Path::new(a["path"].as_str().context("path: required")?);
     ensure!(path.is_absolute(), "path: use an absolute path");
     ensure!(path.exists(), "no file at {}", path.display());
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    let id = format!("view-{}", safe_id(name));
+    // Bug note 2026-11-21T21-07-15: another file of the same name (ten `report.html` on 21 Nov) gets its own viewer
+    // instead of taking the open one's place (the helper's `viewer_id`, crates/islands/src/model/file.rs).
+    let id = {
+        let base = format!("view-{}", safe_id(name));
+        let shown = h.root.read(&base).and_then(|o| o.get("path").and_then(Value::as_str).map(str::to_owned));
+        match (shown, path.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str())) {
+            (Some(s), Some(folder)) if s != path.to_string_lossy() => format!("view-{}-{}", safe_id(folder), safe_id(name)),
+            _ => base,
+        }
+    };
     let title = a["title"].as_str().map(str::to_owned)
         .unwrap_or_else(|| path.file_stem().and_then(|s| s.to_str()).unwrap_or(name).to_string());
     if a.get("title").is_some() {
@@ -219,6 +232,14 @@ pub fn view(h: &super::Host, a: &Value) -> Result<String> {
     }
     let mut over = json!({"preset": "viewer", "path": path.to_string_lossy(), "title": title, "expanded": true, "hidden": false});
     over["actions"] = a.get("actions").filter(|v| v.as_array().is_some_and(|l| !l.is_empty())).cloned().unwrap_or(Value::Null);
+    // ---- night1202 islands (bug note 2026-11-30T23-00-00) ----
+    // A viewer the user asked to see must appear: with every island hidden (Show Islands off), islands_view turns them back
+    // on before it writes the viewer, and says so. The menu's setting follows in `mcp_actions` (islands_view).
+    let reshown = (wait.all_hidden)();
+    if reshown { (wait.show_all)() }
+    let said = |line: String| if reshown { format!("Show Islands turned back on (every island was hidden). {line}") } else { line };
+    // ---- end night1202 islands ----
+
     h.root.locked(|| {
         let old = h.root.read(&id);
         let mut o = old.clone().unwrap_or_default();
@@ -227,11 +248,120 @@ pub fn view(h: &super::Host, a: &Value) -> Result<String> {
         stamp(&mut o, old.as_ref());
         // Shown again: a new `updated` makes the helper look at the file again, so an edited file is read anew
         // (bug 22 Oct 20:46: the viewer kept the first version when the same path was viewed again).
-        o.insert("updated".into(), json!(now_s()));
-        write_atomic(&h.root.file(&id), &Value::Object(o))
-    })?;
-    Ok(format!("Showing '{title}' in a viewer."))
+        // Always a new stamp, even twice within a tenth of a second: the viewer's report names the version it loaded.
+        let before = old.as_ref().and_then(|o| o.get("updated")).and_then(Value::as_f64).unwrap_or(0.0);
+        let updated = if now_s() > before { now_s() } else { ((before + 0.1) * 10.0).round() / 10.0 };
+        o.insert("updated".into(), json!(updated));
+        write_atomic(&h.root.file(&id), &Value::Object(o))?;
+        Ok(updated)
+    }).map(|updated| said(load_answer(&h.root, &id, &title, updated, wait)))
 }
+
+// ---- load report (night 1120): islands_view says what the viewer actually loaded ----
+
+/// How `view` waits for the helper's load report (`islands::model::viewer_loaded`, written by the helper alone into
+/// `<root>/viewer-loaded/<id>.json`). Tests shorten the wait and say whether a helper runs.
+pub struct LoadWait {
+    pub timeout: std::time::Duration,
+    pub poll: std::time::Duration,
+    pub helper_running: fn(&super::files::Root) -> bool,
+    /// Night1202 islands: whether every island is hidden (Show Islands off), and showing them all again.
+    pub all_hidden: fn() -> bool,
+    pub show_all: fn(),
+    /// Night1203 islands (bug note 2026-12-02T01-59-42): why nothing can be seen (displays asleep or dark, Mac
+    /// locked), read when the answer is made; `None` when a display is awake.
+    pub dark: fn() -> Option<String>,
+}
+
+impl LoadWait {
+    pub fn live() -> LoadWait {
+        // Night1201 viewer: the helper waits up to a second for the window to be on screen before it reports.
+        LoadWait { timeout: std::time::Duration::from_millis(2500), poll: std::time::Duration::from_millis(50), helper_running: helper_running, all_hidden: super::visibility::hidden, show_all: || super::visibility::set(false), dark: super::visibility::displays_dark }
+    }
+}
+
+/// A FloatingIslands helper owns this folder: its `.app.pid` names a live FloatingIslands process.
+fn helper_running(root: &super::files::Root) -> bool {
+    use super::supervisor::Launcher;
+    let Some(pid) = std::fs::read_to_string(root.pid()).ok().and_then(|s| s.trim().parse::<i32>().ok()) else { return false };
+    pid > 1 && super::supervisor::Native::new(Default::default(), None).is_helper(pid)
+}
+
+pub fn loaded_report_path(root: &super::files::Root, id: &str) -> std::path::PathBuf {
+    root.0.join("viewer-loaded").join(format!("{}.json", safe_id(id)))
+}
+
+/// The helper's report, when it is about the version stamped `updated`.
+fn report_for(root: &super::files::Root, id: &str, updated: f64) -> Option<Map<String, Value>> {
+    let r = super::files::read_object(&loaded_report_path(root, id))?;
+    r.get("updated").and_then(Value::as_f64).is_some_and(|u| (u - updated).abs() < 1e-6).then_some(r)
+}
+
+/// A resource's file name for the answer (`file:///a/b/c.mp3?x` → `c.mp3`).
+fn short_name(url: &str) -> String {
+    let u = url.split(['?', '#']).next().unwrap_or(url).trim_end_matches('/');
+    let name = u.rsplit('/').next().unwrap_or(u);
+    let name = if name.is_empty() { u } else { name };
+    name.replace("%20", " ")
+}
+
+/// The one line `view` answers with, from the report. Night1201 viewer (bug note 2026-11-30T18-23-55; the user, 30 Nov
+/// 18:23: "No, it's not fucking open on my screen."): "Showing" only when the helper says the viewer's window is on
+/// screen (`visible`); a load alone is "loaded but not visible", with the helper's reason.
+pub fn report_line(title: &str, r: &Map<String, Value>) -> String {
+    let failed: Vec<String> = r.get("failed").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(short_name).collect();
+    let js = r.get("js_errors").and_then(Value::as_u64).unwrap_or(0);
+    if r.get("ok").and_then(Value::as_bool) != Some(true) {
+        let kind = r.get("kind").and_then(Value::as_str).unwrap_or("file");
+        let what = if failed.is_empty() { String::new() } else { format!(": {}", failed.join(", ")) };
+        return format!("Not shown: the viewer could not open '{title}' ({kind}){what}.");
+    }
+    let visible = r.get("visible").and_then(Value::as_bool) == Some(true);
+    let mut line = match (visible, r.get("kept").and_then(Value::as_bool) == Some(true)) {
+        (true, true) => format!("Showing '{title}' on screen: an earlier version is still shown while the new one loads"),
+        (true, false) => format!("Showing '{title}' on screen: loaded"),
+        (false, _) => {
+            let why = r.get("why").and_then(Value::as_str).unwrap_or("this Islands helper does not report whether it is on screen");
+            format!("'{title}' loaded but not visible: {why}")
+        }
+    };
+    if !failed.is_empty() {
+        let n = failed.len();
+        line.push_str(&format!("; {n} resource{} failed: {} (outside the page's folder or missing)", if n == 1 { "" } else { "s" }, failed.join(", ")));
+    }
+    if js > 0 { line.push_str(&format!("; {js} script error{}", if js == 1 { "" } else { "s" })) }
+    line.push('.');
+    if !visible { line.push_str(&format!(" Call islands_view again, or tell {} it is not on screen.", super::user())) }
+    line
+}
+
+/// Waits (up to `wait.timeout`, polling) for the helper's report on the version just written, then answers.
+pub fn load_answer(root: &super::files::Root, id: &str, title: &str, updated: f64, wait: &LoadWait) -> String {
+    if !(wait.helper_running)(root) { return format!("Not shown: no Islands viewer is running, so '{title}' is not on screen.") }
+    let end = std::time::Instant::now() + wait.timeout;
+    loop {
+        if let Some(mut r) = report_for(root, id, updated) {
+            // Night1203 islands: the helper's word "visible" counts only while a display is awake and lit.
+            if let Some(why) = (wait.dark)() {
+                if r.get("visible").and_then(Value::as_bool) == Some(true) {
+                    r.insert("visible".into(), Value::Bool(false));
+                    r.insert("why".into(), Value::String(why));
+                }
+            }
+            return report_line(title, &r)
+        }
+        let now = std::time::Instant::now();
+        if now >= end { break }
+        let nap = wait.poll.min(end - now);
+        // On a multi-thread runtime the worker steps aside while it waits; elsewhere it simply sleeps.
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) if rt.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(|| std::thread::sleep(nap)),
+            _ => std::thread::sleep(nap),
+        }
+    }
+    format!("Not confirmed: the viewer did not report on '{title}' within {} s (Islands may be off), so it may not be on screen.", wait.timeout.as_secs_f64())
+}
+// ---- end load report ----
 
 /// `islands_remove`: islands by id (thread bindings go with them); a plan list is hidden instead.
 pub fn remove(h: &super::Host, a: &Value) -> Result<String> {
@@ -288,11 +418,12 @@ fn leading_quote(s: &str) -> Option<&str> {
     Some(rest[..end].trim()).filter(|q| !q.is_empty())
 }
 
-/// `plan_edit` (one system, `docs/one-system.md`): nothing enters Goals or Scheduled without his yes.
-/// `propose` drafts a goal, a next step under a goal, or a promise with a time; `accept` is his yes by voice (`quote`
-/// his words; `due` when he named another time), `decline` his no. `add` puts an ask in Goals (something only he can do
-/// now; it shows on Scheduled's guarantee line), a promise in Scheduled only with a time and his own words asking for it
-/// (`quote`), and something in Settled only with its proof. Move, tick, undo, remove change what is there; `show` puts
+/// `plan_edit` (one system, `docs/one-system.md`; Goals reworked 15 Nov). A goal is added at once from his
+/// own words (`add`, list goals, `quote`): never proposed ("you don't propose it, you just actually
+/// just add it when I say something"). `propose` drafts a promise with a time for Scheduled; `accept` is his yes by
+/// voice (`quote` his words; `due` when he named another time), `decline` his no. `add` with `kind` puts an ask in
+/// Goals (something only he can do now; it shows on Scheduled's guarantee line), a promise in Scheduled only with a
+/// time and his own words asking for it (`quote`), and something in Settled only with its proof. Move, tick, undo, remove change what is there; `show` puts
 /// a list on screen again and returns what it holds, proposals included. "todo" is Goals (old callers).
 pub fn plan_edit(h: &super::Host, a: &Value) -> Result<String> {
     let root = &h.root;
@@ -321,18 +452,19 @@ pub fn plan_edit(h: &super::Host, a: &Value) -> Result<String> {
     let due_at = a.get("due").and_then(Value::as_str).map(plan::due_seconds).transpose()?;
     match action {
         "propose" => {
-            let list = list.unwrap_or(if due_at.is_some() { "scheduled" } else { "goals" });
+            let list = list.unwrap_or("scheduled");
+            ensure!(list != "goals", "{}", super::proposals::NO_GOALS);
             ensure!(!item.contains('\n') && item.chars().count() <= 64, "item: one short line naming the thing (\"Release: check model licences\")");
             let goal = a.get("goal").and_then(Value::as_str).unwrap_or("").to_owned();
             let d = super::proposals::Draft {
                 list: list.into(),
-                kind: if list == "goals" { if goal.is_empty() { "goal".into() } else { "step".into() } } else { String::new() },
+                kind: String::new(),
                 title: item.into(), goal, due: due_at,
                 icon: a.get("icon").and_then(Value::as_str).unwrap_or("").into(),
                 about: a.get("about").and_then(Value::as_str).unwrap_or("").into(),
                 why: a.get("why").and_then(Value::as_str).or_else(|| a.get("detail").and_then(Value::as_str)).unwrap_or(quote).into(),
                 by: "heimdall".into(),
-                ongoing: list == "goals" && a.get("ongoing").and_then(Value::as_bool) == Some(true),
+                ongoing: false,
             };
             let (id, shown) = super::proposals::propose(root, &d, now)?;
             return Ok(format!("Proposed '{item}' in {} [{id}]{}; say it to {} in one short line. Their yes: accept; their no: decline; unanswered, it is archived in two days.",
@@ -346,6 +478,25 @@ pub fn plan_edit(h: &super::Host, a: &Value) -> Result<String> {
         "decline" => {
             let (title, l, next) = super::proposals::decline(root, list, item, now)?;
             return Ok(format!("Declined '{title}': it left {} and is not proposed again.{}", plan::list_title(l), next_line(l, next)));
+        }
+        // A goal, from his words (15 Nov): `add` naming Goals itself (`list: "goals"`, as the tool text says), without
+        // `kind` (an ask carries one) and without `due`. With no list (or the old "todo"), `add` is an ask as before (review n16: a quote
+        // alone made a goal of what was an ask).
+        "add" if a["list"].as_str() == Some("goals") && a.get("kind").is_none() && a.get("group").is_none() && a.get("goal").is_none() && due_at.is_none() => {
+            ensure!(!quote.is_empty(), "a goal is added only when {} points at one: quote their own words (action add, list goals, item, quote, about). Goals take no proposals", super::user());
+            ensure!(!item.contains('\n') && item.chars().count() <= 80, "item: the goal's name, in their words (\"Ship Arsenal\")");
+            let about = a.get("about").and_then(Value::as_str).unwrap_or("");
+            let icon = a.get("icon").and_then(Value::as_str).unwrap_or("");
+            let ongoing = a.get("ongoing").and_then(Value::as_bool) == Some(true);
+            let id = root.locked(|| {
+                let mut o = crate::goals::ops::current(root, crate::goals::ops::ID).unwrap_or_else(crate::goals::ops::fresh);
+                let id = crate::goals::ops::add_goal(&mut o, item, about, icon, ongoing, quote, now).map_err(anyhow::Error::msg)?;
+                o.remove("hidden");
+                o.insert("updated".into(), json!(now));
+                crate::goals::ops::write_list(root, crate::goals::ops::ID, &o)?;
+                Ok(id)
+            })?;
+            return Ok(format!("Added the goal '{item}' to Goals [{id}] from {}'s words.", super::user()));
         }
         _ => {}
     }
@@ -477,16 +628,16 @@ pub fn plan_edit(h: &super::Host, a: &Value) -> Result<String> {
             }
             Ok(format!("Removed '{}' from {}.", f.item["title"].as_str().unwrap_or(item), plan::list_title(f.list)))
         }
-        other => bail!("action: {other} is not propose, accept, decline, add, move, tick, undo, remove, complete or show"),
+        other => bail!("action: {other} is not add, propose, accept, decline, move, tick, undo, remove, complete or show"),
     }
 }
 
 // ---- plan_edit on goals and their steps (bug note 2026-11-06T11-42-43) ----
 
 /// `plan_edit` tick, undo, remove, move or complete when `item` names a goal or a step under one (`None`: an item of
-/// a list, handled as before). A goal finishes only on the user's yes: with his words (`quote`) at once, else as a
-/// "done?" card he answers; undo makes it active again; move with `ongoing` marks it open-ended or gives it an end; a
-/// goal is never removed. A step is ticked, unticked or removed (a finished one stays; a removed one is not written
+/// a list, handled as before). A goal finishes only on the user's words (`quote`; no "done?" card since 15 Nov: Goals take
+/// no proposals); undo makes it active again; move sets its `status` line (where it stands), its `about`, or with
+/// `ongoing` marks it open-ended or gives it an end; a goal is never removed by the agent. A step is ticked, unticked or removed (a finished one stays; a removed one is not written
 /// again).
 fn goal_edit(h: &super::Host, a: &Value, action: &str, item: &str, quote: &str, now: i64) -> Result<Option<String>> {
     use plan::Kind;
@@ -496,10 +647,7 @@ fn goal_edit(h: &super::Host, a: &Value, action: &str, item: &str, quote: &str, 
     let title = f.item.get("title").and_then(Value::as_str).unwrap_or(item).to_owned();
     Ok(Some(match (&f.kind, action) {
         (Kind::Goal, "tick" | "complete") if quote.is_empty() => {
-            let why = a.get("why").and_then(Value::as_str).unwrap_or("");
-            let (pid, shown) = super::proposals::propose(root, &crate::goals::ops::complete_draft(&f.item, why, "heimdall"), now)?;
-            format!("Asked {} whether '{title}' is done [{pid}]{}; say it in one short line. Their yes: accept; their no: decline. A goal finishes only on their yes (with their words in quote it finishes now).",
-                super::user(), if shown { ", on screen" } else { ", queued behind the one on screen" })
+            bail!("a goal finishes only on {}'s own words: complete it with them in quote. Nothing is proposed in Goals", super::user())
         }
         (Kind::Goal, "tick" | "complete") => {
             let yes = json!({"by": "voice", "at": now, "quote": crate::goals::ops::cap(quote, 200)});
@@ -508,12 +656,24 @@ fn goal_edit(h: &super::Host, a: &Value, action: &str, item: &str, quote: &str, 
         }
         (Kind::Goal, "undo") => { plan::reopen_goal(root, &id, now)?; format!("The goal '{title}' is active again.") }
         (Kind::Goal, "move") => {
-            let on = a.get("ongoing").and_then(Value::as_bool)
-                .context("a goal does not move: move with ongoing true marks it open-ended (no end), false gives it an end")?;
-            plan::set_ongoing(root, &id, on, now)?;
-            if on { format!("'{title}' is ongoing now: no end, never asked done.") } else { format!("'{title}' has an end again.") }
+            let on = a.get("ongoing").and_then(Value::as_bool);
+            let status = a.get("status").and_then(Value::as_str).map(str::trim);
+            let about = a.get("about").and_then(Value::as_str).map(str::trim);
+            ensure!(on.is_some() || status.is_some() || about.is_some(),
+                "a goal does not move: move sets its status (one line of where it stands), its about, or ongoing (true: no end; false: an end)");
+            let mut said = Vec::new();
+            if let Some(on) = on {
+                plan::set_ongoing(root, &id, on, now)?;
+                said.push(if on { "ongoing (no end)".to_owned() } else { "with an end".to_owned() });
+            }
+            if status.is_some() || about.is_some() {
+                plan::set_goal_lines(root, &id, status, about, now)?;
+                if let Some(t) = status { said.push(format!("status '{}'", crate::goals::ops::cap(t, crate::goals::ops::NOW_CHARS))) }
+                if about.is_some() { said.push("about changed".into()) }
+            }
+            format!("'{title}': {}.", said.join(", "))
         }
-        (Kind::Goal, _) => bail!("a goal is not removed (its steps are the memory): complete it (their words in quote, else a \"done?\" card they answer)"),
+        (Kind::Goal, _) => bail!("a goal is not removed: complete it with their words in quote"),
         (Kind::Task { .. }, "tick" | "complete") => {
             plan::tick(root, "goals", &id, true)?;
             format!("Ticked '{title}' done under its goal.")
@@ -523,7 +683,7 @@ fn goal_edit(h: &super::Host, a: &Value, action: &str, item: &str, quote: &str, 
             plan::remove_task(root, goal, &id, now)?;
             format!("Removed the step '{title}' from its goal; it is not written there again.")
         }
-        (Kind::Task { .. }, _) => bail!("a step stays under its goal: tick it, remove it, or propose a new one"),
+        (Kind::Task { .. }, _) => bail!("a step stays under its goal: tick or remove it. Goals take no new steps"),
         (Kind::Item, "complete") => {
             let t = plan::tick(root, f.list, &id, true)?.unwrap_or(title);
             if f.list == "goals" { format!("Answered '{t}'; it left Goals.") } else { format!("Ticked '{t}'.") }
@@ -539,7 +699,7 @@ fn goal_edit(h: &super::Host, a: &Value, action: &str, item: &str, quote: &str, 
 fn list_text(list: &str, o: &Map<String, Value>) -> String {
     let props = super::proposals::text(o, now_s() as i64);
     let props = if props.is_empty() { String::new() } else { format!("\nProposals (waiting for {}'s yes):\n{}", super::user(), props.trim_end()) };
-    if list == "goals" { return format!("Goals (on screen):\n{}{props}", crate::goals::ops::compact(o, true).trim_end()) }
+    if list == "goals" { return format!("Goals (on screen):\n{}", crate::goals::ops::compact(o, true).trim_end()) }
     let lines: Vec<String> = plan::items(o).iter().map(|i| {
         let mut l = format!("- {} · {}", i.get("id").and_then(Value::as_str).unwrap_or(""), i.get("title").and_then(Value::as_str).unwrap_or(""));
         if i.get("done").and_then(Value::as_bool) == Some(true) { l.push_str(" · done") }
@@ -575,8 +735,8 @@ mod tests {
         h.root.put("goals", json!({"preset": "todo", "list": "goals", "title": "Goals", "items": [], "goals": [
             {"id": "g-get-a-job", "title": "Get a job", "state": "active", "icon": "briefcase", "tasks": [
                 {"id": "t-728cec13", "title": "Apply to mechanic-parts startup job", "state": "now"},
-                {"id": "t-90baf5e3", "title": "RINVO CV beauty climb to 9.5", "state": "now"},
-                {"id": "t-e05a1507", "title": "RINVO CV PDF and cover letter drafted", "state": "done"}]},
+                {"id": "t-90baf5e3", "title": "NOVUM CV beauty climb to 9.5", "state": "now"},
+                {"id": "t-e05a1507", "title": "NOVUM CV PDF and cover letter drafted", "state": "done"}]},
             {"id": "g-ship-arsenal", "title": "Ship Arsenal", "state": "active", "icon": "shippingbox", "tasks": [
                 {"id": "t-1fb75168", "title": "Arsenal 1.0.2 published", "state": "done"}]},
             {"id": "g-improve-heimdall-and-arsenal", "title": "Improve Heimdall and Arsenal", "state": "active", "tasks": []}],
@@ -602,7 +762,7 @@ mod tests {
         let o = h.root.read("goals").unwrap();
         assert!(o["removed"].as_array().unwrap().iter().any(|r| r["title"] == "Apply to mechanic-parts startup job"));
         // By title, and a tick: done, his.
-        assert!(plan_edit(&h, &json!({"action": "tick", "item": "RINVO CV beauty climb to 9.5"})).unwrap().starts_with("Ticked"));
+        assert!(plan_edit(&h, &json!({"action": "tick", "item": "NOVUM CV beauty climb to 9.5"})).unwrap().starts_with("Ticked"));
         let t = goal_of(&h, "g-get-a-job")["tasks"].as_array().unwrap().iter().find(|t| t["id"] == "t-90baf5e3").cloned().unwrap();
         assert_eq!((t["state"].as_str(), t["ticked"].as_bool()), (Some("done"), Some(true)));
         plan_edit(&h, &json!({"action": "undo", "item": "t-90baf5e3"})).unwrap();
@@ -619,63 +779,88 @@ mod tests {
         assert!(plan_edit(&h, &json!({"action": "tick", "item": "Arsenal: pick the icon"})).unwrap().starts_with("Answered"));
     }
 
-    /// Bug note 2026-11-06T11-42-43, items 1 and 4: a goal whose aim is met is asked about ("this goal is done,
-    /// continue?") with a card his Yes answers, or finished at once on his words; it is never closed on Heimdall's
-    /// word alone. What was proposed under it leaves with it, so no Yes shows for dropped work.
+    /// A goal finishes only on the user's words (15 Nov: no "done?" card; Goals take no proposals); undo opens it again.
     #[test]
-    fn a_goal_completes_only_on_owners_yes_and_its_stale_proposals_leave() {
+    fn a_goal_completes_only_on_owners_words() {
         let (_d, h) = host();
         goals_of_6_nov(&h);
-        let line = plan_edit(&h, &json!({"action": "complete", "item": "g-ship-arsenal", "why": "Arsenal 1.0.3 is out and installed"})).unwrap();
-        assert!(line.starts_with("Asked the user whether 'Ship Arsenal' is done"), "{line}");
-        assert_eq!(goal_of(&h, "g-ship-arsenal")["state"], "active", "not closed without his yes");
-        let o = h.root.read("goals").unwrap();
-        let card = crate::islands::proposals::queue(&o).into_iter().find(|p| p["kind"] == "complete").unwrap();
-        assert_eq!((card["goal"].as_str(), card["title"].as_str()), (Some("g-ship-arsenal"), Some("Ship Arsenal looks done: close it?")));
-        // Asked once.
-        assert!(plan_edit(&h, &json!({"action": "complete", "item": "g-ship-arsenal"})).is_err());
-        // Another goal's card is not taken for this one's, though the titles share most words (night review, 6 Nov).
-        let other = plan_edit(&h, &json!({"action": "complete", "item": "g-get-a-job", "why": "test"})).unwrap();
-        assert!(other.starts_with("Asked the user whether 'Get a job' is done"), "{other}");
-        let o = h.root.read("goals").unwrap();
-        let other_id = crate::islands::proposals::queue(&o).into_iter().find(|p| p["goal"] == "g-get-a-job").unwrap()["id"].as_str().unwrap().to_owned();
-        crate::islands::proposals::decline(&h.root, Some("goals"), &other_id, 5).unwrap();
-        // His Yes (a click arrives as accept): finished, and the step proposed under it is gone to the record as stale.
-        let id = card["id"].as_str().unwrap().to_owned();
-        crate::islands::proposals::accept(&h.root, Some("goals"), &id, crate::islands::proposals::Yes::Click, None, 5).unwrap();
-        let g = goal_of(&h, "g-ship-arsenal");
-        assert_eq!((g["state"].as_str(), g["finish_yes"]["by"].as_str()), (Some("done"), Some("click")));
-        let o = h.root.read("goals").unwrap();
-        assert!(crate::islands::proposals::queue(&o).is_empty(), "no Yes left for work under a finished goal: {:?}", o["proposals"]);
-        let rec = std::fs::read_to_string(crate::islands::proposals::record_dir(&h.root).join("proposals.jsonl")).unwrap();
-        assert!(rec.contains("\"outcome\":\"stale\"") && rec.contains("Arsenal 1.0.4 release notes"), "{rec}");
-        // undo opens it again.
-        assert!(plan_edit(&h, &json!({"action": "undo", "item": "g-ship-arsenal"})).unwrap().contains("active again"));
-        assert_eq!(goal_of(&h, "g-ship-arsenal")["state"], "active");
-        // His words finish it at once.
+        let e = plan_edit(&h, &json!({"action": "complete", "item": "g-ship-arsenal", "why": "Arsenal 1.0.3 is out and installed"})).unwrap_err().to_string();
+        assert!(e.contains("only on the user's own words"), "{e}");
+        assert_eq!(goal_of(&h, "g-ship-arsenal")["state"], "active", "not closed without his words");
         let line = plan_edit(&h, &json!({"action": "complete", "item": "Ship Arsenal", "quote": "Arsenal is shipped, close that goal"})).unwrap();
         assert!(line.starts_with("Finished the goal 'Ship Arsenal'"), "{line}");
         assert_eq!(goal_of(&h, "g-ship-arsenal")["finish_yes"]["quote"], "Arsenal is shipped, close that goal");
+        assert!(plan_edit(&h, &json!({"action": "undo", "item": "g-ship-arsenal"})).unwrap().contains("active again"));
+        assert_eq!(goal_of(&h, "g-ship-arsenal")["state"], "active");
     }
 
-    /// Bug note 2026-11-06T11-42-43, item 3: an open-ended goal is marked ongoing (drawn with a loop, no ring) and is
-    /// never asked "done?" or finished.
+    /// "you don't propose it, you just actually just add it when I say something". A goal he points
+    /// at is added at once from his words (active, his quote as its yes, about and icon kept); without his words it is
+    /// refused; propose on Goals (a goal or a step) is refused; nothing queues.
     #[test]
-    fn an_ongoing_goal_is_marked_by_move_or_proposed_so_and_never_completes() {
+    fn his_words_add_a_goal_at_once_and_goals_take_no_proposals() {
+        let (_d, h) = host();
+        goals_of_6_nov(&h);
+        let line = plan_edit(&h, &json!({"action": "add", "list": "goals", "item": "Ship the website", "about": "The new product site, live",
+            "icon": "globe", "quote": "my goal now is to ship the website"})).unwrap();
+        assert!(line.starts_with("Added the goal 'Ship the website' to Goals [g-ship-the-website]"), "{line}");
+        let g = goal_of(&h, "g-ship-the-website");
+        assert_eq!((g["state"].as_str(), g["about"].as_str(), g["icon"].as_str(), g["yes"]["quote"].as_str(), g["tasks"].as_array().map(Vec::len)),
+            (Some("active"), Some("The new product site, live"), Some("globe"), Some("my goal now is to ship the website"), Some(0)));
+        // The same name again is refused; without his words nothing is added.
+        assert!(plan_edit(&h, &json!({"action": "add", "list": "goals", "item": "Ship the website", "quote": "ship the website"})).unwrap_err().to_string().contains("already"));
+        let e = plan_edit(&h, &json!({"action": "add", "list": "goals", "item": "Learn Rust"})).unwrap_err().to_string();
+        assert!(e.contains("quote their own words") && e.contains("no proposals"), "{e}");
+        // Propose on Goals: refused, for a goal and for a step.
+        for a in [json!({"action": "propose", "list": "goals", "item": "Learn Rust", "why": "came up"}),
+                  json!({"action": "propose", "list": "goals", "item": "Mock interview", "goal": "g-get-a-job"})] {
+            assert_eq!(plan_edit(&h, &a).unwrap_err().to_string(), crate::islands::proposals::NO_GOALS);
+        }
+        // An ask still goes in with its kind; a promise without a time is not a goal.
+        assert!(plan_edit(&h, &json!({"action": "add", "list": "goals", "item": "Arsenal: pick the icon", "kind": "pick"})).unwrap().contains("(an ask)"));
+        let o = h.root.read("goals").unwrap();
+        assert_eq!(o["goals"].as_array().unwrap().len(), 4);
+        // show lists goals by name, about and status, never steps or proposals.
+        let shown = plan_edit(&h, &json!({"action": "show", "list": "goals"})).unwrap();
+        assert!(shown.contains("g-ship-the-website · Ship the website · active · about: The new product site, live"), "{shown}");
+        assert!(!shown.contains("NOVUM") && !shown.contains("Arsenal 1.0.4 release notes") && !shown.contains("Proposal"), "{shown}");
+    }
+
+    /// Review n16: only `add` naming Goals itself (`list: "goals"`) adds a goal. `add` with his words and no list (or the
+    /// old "todo") is an ask in Goals, as it was before goals were added from his words.
+    #[test]
+    fn add_with_a_quote_and_no_list_is_an_ask_not_a_goal() {
+        let (_d, h) = host();
+        goals_of_6_nov(&h);
+        let goals = |h: &Host| h.root.read("goals").unwrap()["goals"].as_array().unwrap().len();
+        let before = goals(&h);
+        let line = plan_edit(&h, &json!({"action": "add", "item": "Arsenal: sign the build", "quote": "sign the build for me"})).unwrap();
+        assert_eq!(line, "Added 'Arsenal: sign the build' to Goals (an ask).");
+        let line = plan_edit(&h, &json!({"action": "add", "list": "todo", "item": "Arsenal: pick a name", "quote": "pick a name"})).unwrap();
+        assert_eq!(line, "Added 'Arsenal: pick a name' to Goals (an ask).");
+        assert_eq!(goals(&h), before, "no goal was added");
+        assert!(plan_edit(&h, &json!({"action": "add", "list": "goals", "item": "Ship the website", "quote": "my goal is to ship the website"})).unwrap()
+            .starts_with("Added the goal 'Ship the website'"));
+        assert_eq!(goals(&h), before + 1);
+    }
+
+    /// An open-ended goal is marked ongoing (drawn with a loop) and is never finished; move sets a goal's status line.
+    #[test]
+    fn an_ongoing_goal_is_marked_by_move_and_never_completes_and_move_sets_its_status() {
         let (_d, h) = host();
         goals_of_6_nov(&h);
         assert!(plan_edit(&h, &json!({"action": "move", "item": "g-improve-heimdall-and-arsenal"})).unwrap_err().to_string().contains("ongoing"));
         let line = plan_edit(&h, &json!({"action": "move", "item": "g-improve-heimdall-and-arsenal", "ongoing": true})).unwrap();
-        assert!(line.contains("ongoing now"), "{line}");
+        assert!(line.contains("ongoing (no end)"), "{line}");
         assert_eq!(goal_of(&h, "g-improve-heimdall-and-arsenal")["ongoing"], true);
-        assert!(plan_edit(&h, &json!({"action": "complete", "item": "g-improve-heimdall-and-arsenal"})).unwrap_err().to_string().contains("ongoing"));
         assert!(plan_edit(&h, &json!({"action": "complete", "item": "g-improve-heimdall-and-arsenal", "quote": "we are done improving it"})).unwrap_err().to_string().contains("ongoing"));
         assert!(plan_edit(&h, &json!({"action": "show", "list": "goals"})).unwrap().contains("ongoing (no end)"));
         plan_edit(&h, &json!({"action": "move", "item": "g-improve-heimdall-and-arsenal", "ongoing": false})).unwrap();
         assert!(goal_of(&h, "g-improve-heimdall-and-arsenal").get("ongoing").is_none());
-        // A new goal proposed as ongoing is ongoing on his yes.
-        plan_edit(&h, &json!({"action": "propose", "list": "goals", "item": "Keep fit", "icon": "figure.run", "ongoing": true})).unwrap();
-        crate::islands::proposals::accept(&h.root, Some("goals"), "Keep fit", crate::islands::proposals::Yes::Click, None, 5).unwrap();
+        let line = plan_edit(&h, &json!({"action": "move", "item": "g-get-a-job", "status": "Two interviews this week"})).unwrap();
+        assert!(line.contains("status 'Two interviews this week'"), "{line}");
+        assert_eq!(goal_of(&h, "g-get-a-job")["now"], "Two interviews this week");
+        plan_edit(&h, &json!({"action": "add", "list": "goals", "item": "Keep fit", "icon": "figure.run", "ongoing": true, "quote": "keeping fit is a goal, forever"})).unwrap();
         assert_eq!(goal_of(&h, "g-keep-fit")["ongoing"], true);
     }
 
@@ -767,7 +952,7 @@ mod tests {
     #[test]
     fn put_creates_merges_clears_lists_and_stamps() {
         let (_d, h) = host();
-        assert_eq!(put(&h, &json!({"id": "tests", "title": "Tests", "stage": "Building", "steps": [{"title": "Build", "state": "now"}]})).unwrap(), "Island 'Tests' shown.");
+        assert_eq!(put(&h, &json!({"id": "tests", "title": "Tests", "stage": "Building", "steps": [{"title": "Build", "state": "now"}]})).unwrap(), "Island 'Tests' added.");
         let o = h.root.read("tests").unwrap();
         assert!(o.contains_key("started") && o.contains_key("updated"));
         assert_eq!(put(&h, &json!({"id": "tests", "state": "done", "steps": []})).unwrap(), "Island 'Tests' updated.");
@@ -783,7 +968,7 @@ mod tests {
     fn put_with_a_thread_binds_once_and_drops_out_of_the_notch() {
         let (_d, h) = host();
         let line = put(&h, &json!({"id": "voices", "title": "Voices", "thread": "th-1"})).unwrap();
-        assert_eq!(line, "Island 'Voices' shown, following T3 thread th-1.");
+        assert_eq!(line, "Island 'Voices' added, following T3 thread th-1.");
         let o = h.root.read("voices").unwrap();
         assert_eq!(o["thread"], json!({"id": "th-1", "title": "Voices"}));
         assert_eq!(o["origin"], json!({"from": "notch"}));
@@ -800,7 +985,8 @@ mod tests {
         let f = d.path().join("notes.md");
         std::fs::write(&f, "# Hi").unwrap();
         let line = view(&h, &json!({"path": f.to_str().unwrap(), "actions": [{"label": "Do all of it", "action": "do-all"}]})).unwrap();
-        assert_eq!(line, "Showing 'notes' in a viewer.");
+        // No helper owns this lab folder: nothing is claimed.
+        assert_eq!(line, "Not shown: no Islands viewer is running, so 'notes' is not on screen.");
         let o = h.root.read("view-notes.md").unwrap();
         assert_eq!((o["preset"].as_str(), o["expanded"].as_bool()), (Some("viewer"), Some(true)));
         assert_eq!(o["actions"][0]["action"], "do-all");
@@ -810,6 +996,14 @@ mod tests {
         assert_eq!(remove(&h, &json!({"ids": ["a", "zzz"]})).unwrap(), "Removed 'Alpha'. No island zzz.");
         assert!(h.bindings.get("a").is_none());
         assert_eq!(remove(&h, &json!({"ids": ["view-notes.md", "zzz"]})).unwrap(), "Removed 'notes'. No island zzz.");
+        // Bug note 2026-11-21T21-07-15: two reports named alike get two viewers; the same one again reuses its own.
+        let (a, b) = (d.path().join("jobs"), d.path().join("poland"));
+        for p in [&a, &b] { std::fs::create_dir_all(p).unwrap(); std::fs::write(p.join("report.html"), "<p>r</p>").unwrap() }
+        view(&h, &json!({"path": a.join("report.html").to_str().unwrap()})).unwrap();
+        view(&h, &json!({"path": b.join("report.html").to_str().unwrap()})).unwrap();
+        view(&h, &json!({"path": a.join("report.html").to_str().unwrap()})).unwrap();
+        assert_eq!(h.root.read("view-report.html").unwrap()["path"], a.join("report.html").to_str().unwrap());
+        assert_eq!(h.root.read("view-poland-report.html").unwrap()["path"], b.join("report.html").to_str().unwrap());
     }
 
     #[test]
@@ -857,13 +1051,11 @@ mod tests {
         assert!(plan_edit(&h, &json!({"action": "accept", "item": "licences"})).is_err(), "a yes quotes him");
         assert_eq!(plan_edit(&h, &json!({"action": "accept", "item": "licences", "quote": "yes"})).unwrap(), "'Release: check model licences' is in Scheduled on the user's yes.");
         assert_eq!(plan::items(&h.root.read("scheduled").unwrap()).len(), 1);
-        // A goal, then a step under it.
-        plan_edit(&h, &json!({"action": "propose", "item": "Get a job", "list": "goals", "icon": "briefcase"})).unwrap();
-        plan_edit(&h, &json!({"action": "accept", "item": "Get a job", "quote": "yes"})).unwrap();
+        // A goal comes from his words, at once; a step under it is never proposed.
+        plan_edit(&h, &json!({"action": "add", "item": "Get a job", "list": "goals", "icon": "briefcase", "quote": "getting a job is my goal"})).unwrap();
         let gid = h.root.read("goals").unwrap()["goals"][0]["id"].as_str().unwrap().to_owned();
-        plan_edit(&h, &json!({"action": "propose", "item": "Prepare CV drafts", "list": "goals", "goal": gid})).unwrap();
-        assert_eq!(plan_edit(&h, &json!({"action": "decline", "item": "CV drafts"})).unwrap(), "Declined 'Prepare CV drafts': it left Goals and is not proposed again.");
         assert!(plan_edit(&h, &json!({"action": "propose", "item": "Prepare CV drafts", "list": "goals", "goal": gid})).is_err());
+        assert!(crate::islands::proposals::queue(&h.root.read("goals").unwrap()).is_empty());
         // Settled: proof or nothing.
         assert!(plan_edit(&h, &json!({"action": "add", "item": "Menu motion", "list": "settled"})).unwrap_err().to_string().contains("proof"));
         assert!(plan_edit(&h, &json!({"action": "add", "item": "Menu motion", "list": "settled", "proof": "merged as 5eadbeef1"})).is_err(), "a commit no repo has");
@@ -886,7 +1078,7 @@ mod tests {
         assert_eq!(plan_edit(&h, &json!({"action": "add", "item": "Arsenal: pick the icon", "kind": "pick", "goal": "g-arsenal"})).unwrap(), "Added 'Arsenal: pick the icon' to Goals (an ask).");
         // Old callers: list todo, a waiting group and a proposal are an ask in Goals.
         assert_eq!(plan_edit(&h, &json!({"action": "add", "item": "Delete caches", "list": "todo", "group": "waiting", "proposal": {"text": "rm -rf ~/x"}})).unwrap(), "Added 'Delete caches' to Goals (an ask).");
-        assert!(plan_edit(&h, &json!({"action": "add", "item": "Delete caches"})).unwrap_err().to_string().contains("already"));
+        assert!(plan_edit(&h, &json!({"action": "add", "item": "Delete caches", "kind": "approve"})).unwrap_err().to_string().contains("already"));
         assert!(plan_edit(&h, &json!({"action": "add", "item": "X", "goal": "g-nope"})).unwrap_err().to_string().contains("no goal g-nope"));
         let asks = plan::items(&h.root.read("goals").unwrap());
         assert_eq!((asks[0]["kind"].as_str(), asks[0]["goal"].as_str(), asks[0]["asked"].is_i64()), (Some("pick"), Some("g-arsenal"), true));
@@ -903,7 +1095,7 @@ mod tests {
         // show: the agent reads Goals (ids included), and a list the user closed comes back on screen.
         h.root.patch("goals", |o| { o.insert("hidden".into(), json!(true)); }).unwrap();
         let shown = plan_edit(&h, &json!({"action": "show", "list": "goals"})).unwrap();
-        assert!(shown.starts_with("Goals (on screen):") && shown.contains("g-arsenal · Ship Arsenal") && shown.contains("now t-1 Homebrew tap"), "{shown}");
+        assert!(shown.starts_with("Goals (on screen):") && shown.contains("g-arsenal · Ship Arsenal") && !shown.contains("Homebrew tap"), "{shown}");
         assert!(!h.root.read("goals").unwrap().contains_key("hidden"));
         assert_eq!(plan_edit(&h, &json!({"action": "show", "list": "settled"})).unwrap(), "Settled (on screen):\nnothing");
     }
@@ -949,10 +1141,207 @@ mod tests {
         let e = plan_edit(&h, &json!({"action": "tick", "item": "Arsenal release"})).unwrap_err().to_string();
         assert!(e.contains("'Ship Arsenal' (g-ship-arsenal)"), "{e}");
         let e = plan_edit(&h, &json!({"action": "remove", "item": "GitHub: check new apps and key", "list": "todo"})).unwrap_err().to_string();
-        assert!(e.starts_with("no item 'GitHub: check new apps and key'") && e.ends_with("plan_edit show lists what is there, with ids"), "{e}");
+        assert!(e.starts_with("no item 'GitHub: check new apps and key'"), "{e}");
+        assert!(e.contains("no title shares a word; nearest by spelling: ") && e.ends_with("; pass the id or the exact title"), "{e}");
+        assert_eq!(e.matches(" (t-").count() + e.matches(" (g-").count(), 3, "three items with their ids: {e}");
     }
 
-    /// A goal named by its title where its id is expected: a step proposed under "Get a job" lands under g-get-a-job.
+    /// Night 1120: a miss that shares no word still names the three nearest items, by spelling, open before done.
+    #[test]
+    fn a_miss_sharing_no_word_names_the_three_nearest_by_spelling() {
+        let (_d, h) = host();
+        goals_of_6_nov(&h);
+        let e = plan_edit(&h, &json!({"action": "tick", "item": "Arsnal publshed"})).unwrap_err().to_string();
+        let names = e.split("nearest by spelling: ").nth(1).unwrap_or_default();
+        assert!(names.starts_with("'Ship Arsenal' (g-ship-arsenal), 'Improve Heimdall and Arsenal' (g-improve-heimdall-and-arsenal)"), "{e}");
+        assert!(!names.contains("t-1fb75168"), "open items come before the finished step 'Arsenal 1.0.2 published': {e}");
+        assert_eq!(names.matches("' (").count(), 3, "{e}");
+        // One word shared: that item first, two more by spelling after it.
+        let e = plan_edit(&h, &json!({"action": "remove", "item": "Beauty of the cover"})).unwrap_err().to_string();
+        assert!(e.contains("closest: 'NOVUM CV beauty climb to 9.5' (t-90baf5e3), "), "{e}");
+        assert_eq!(e.matches("' (").count(), 3, "{e}");
+        // Nothing in the lists at all.
+        let (_d2, h2) = host();
+        h2.root.ensure().unwrap();
+        let e = plan_edit(&h2, &json!({"action": "remove", "item": "anything"})).unwrap_err().to_string();
+        assert!(e.ends_with("the plan lists are empty; plan_edit show lists what is there, with ids"), "{e}");
+    }
+
+    // ---- load report (night 1120) ----
+    fn quick(running: bool) -> LoadWait {
+        LoadWait { timeout: std::time::Duration::from_millis(300), poll: std::time::Duration::from_millis(10), helper_running: if running { |_| true } else { |_| false }, all_hidden: || false, show_all: || {}, dark: || None }
+    }
+
+    /// Plays the helper: once the island file is written, reports on its `updated` stamp after a short delay.
+    fn fake_helper(h: &Host, id: &str, report: Value) -> std::thread::JoinHandle<()> {
+        let (island, out) = (h.root.file(id), loaded_report_path(&h.root, id));
+        std::thread::spawn(move || {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::time::Instant::now() < end {
+                if let Some(u) = crate::islands::files::read_object(&island).and_then(|o| o.get("updated").and_then(Value::as_f64)) {
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                    let mut r = report.clone();
+                    r["updated"] = json!(u);
+                    std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+                    write_atomic(&out, &r).unwrap();
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        })
+    }
+
+    #[test]
+    fn view_answers_loaded_only_from_the_viewers_report_on_this_version() {
+        let (d, h) = host();
+        let f = d.path().join("page.html");
+        std::fs::write(&f, "<p>hi</p>").unwrap();
+        let a = json!({"path": f.to_str().unwrap(), "title": "Page"});
+        let t = fake_helper(&h, "view-page.html", json!({"ok": true, "kind": "html", "failed": [], "js_errors": 0, "visible": true, "at": 1}));
+        assert_eq!(view_with(&h, &a, &quick(true)).unwrap(), "Showing 'Page' on screen: loaded.");
+        t.join().unwrap();
+        // The report left from that view is about the old version: a second view does not take it.
+        let line = view_with(&h, &a, &quick(true)).unwrap();
+        assert_eq!(line, "Not confirmed: the viewer did not report on 'Page' within 0.3 s (Islands may be off), so it may not be on screen.");
+        std::fs::remove_file(h.root.file("view-page.html")).unwrap();
+        let t = fake_helper(&h, "view-page.html", json!({"ok": true, "kind": "html", "failed": ["file:///x/a.mp3", "file:///x/b.png?v=2"], "js_errors": 0, "visible": true}));
+        assert_eq!(view_with(&h, &a, &quick(true)).unwrap(), "Showing 'Page' on screen: loaded; 2 resources failed: a.mp3, b.png (outside the page's folder or missing).");
+        t.join().unwrap();
+        assert_eq!(view_with(&h, &a, &quick(false)).unwrap(), "Not shown: no Islands viewer is running, so 'Page' is not on screen.");
+    }
+
+    // ---- night1201 viewer (bug note 2026-11-30T18-23-55) ----
+    /// 30 Nov 18:23: the viewer loaded the CV but sat closed; islands_view said "Showing". A load the helper cannot see
+    /// on screen is "loaded but not visible", with its reason, and never "Showing".
+    #[test]
+    fn view_never_says_showing_when_the_helper_cannot_see_the_viewer() {
+        let (d, h) = host();
+        let f = d.path().join("Fabrikam CV.pdf");
+        std::fs::write(&f, b"%PDF-1.4").unwrap();
+        let a = json!({"path": f.to_str().unwrap(), "title": "Fabrikam CV"});
+        let id = format!("view-{}", safe_id("Fabrikam CV.pdf"));
+        let t = fake_helper(&h, &id, json!({"ok": true, "kind": "pdf", "failed": [], "js_errors": 0, "visible": false, "why": "it is closed to a pill"}));
+        let line = view_with(&h, &a, &quick(true)).unwrap();
+        t.join().unwrap();
+        assert!(!line.contains("Showing"), "{line}");
+        assert_eq!(line, "'Fabrikam CV' loaded but not visible: it is closed to a pill. Call islands_view again, or tell the user it is not on screen.");
+        // A helper from before the visibility report (no `visible`): not claimed either. The first round's report goes
+        // too: a new island stamped in the same millisecond would otherwise match it (night 1201, a flaky full check).
+        std::fs::remove_file(h.root.file(&id)).unwrap();
+        std::fs::remove_file(loaded_report_path(&h.root, &id)).unwrap();
+        let t = fake_helper(&h, &id, json!({"ok": true, "kind": "pdf", "failed": [], "js_errors": 0}));
+        let line = view_with(&h, &a, &quick(true)).unwrap();
+        t.join().unwrap();
+        assert!(line.starts_with("'Fabrikam CV' loaded but not visible: this Islands helper does not report whether it is on screen."), "{line}");
+    }
+
+    /// Whatever state the viewer island was in (closed, hidden by an old write, never made), islands_view writes it
+    /// open and shown with a new stamp, so the helper opens it and reports on this version.
+    #[test]
+    fn view_opens_the_island_from_any_state() {
+        let (d, h) = host();
+        let f = d.path().join("cv.pdf");
+        std::fs::write(&f, b"%PDF-1.4").unwrap();
+        let a = json!({"path": f.to_str().unwrap(), "title": "CV"});
+        for before in [None, Some(json!({"expanded": false})), Some(json!({"expanded": false, "hidden": true})), Some(json!({"expanded": true}))] {
+            if let Some(b) = &before {
+                let mut o = b.as_object().unwrap().clone();
+                o.insert("preset".into(), json!("viewer"));
+                o.insert("path".into(), json!(f.to_str().unwrap()));
+                o.insert("updated".into(), json!(now_s() + 100.0));
+                h.root.put("view-cv.pdf", &o).unwrap();
+            }
+            let was = h.root.read("view-cv.pdf").and_then(|o| o.get("updated").and_then(Value::as_f64)).unwrap_or(0.0);
+            view_with(&h, &a, &quick(false)).unwrap();
+            let o = h.root.read("view-cv.pdf").unwrap();
+            assert_eq!((o["expanded"].as_bool(), o["hidden"].as_bool(), o["preset"].as_str()), (Some(true), Some(false), Some("viewer")), "{before:?}");
+            assert!(o["updated"].as_f64().unwrap() > was, "a new stamp every time: {before:?}");
+        }
+    }
+    // ---- end night1201 viewer ----
+
+    // ---- night1202 islands (bug note 2026-11-30T23-00-00) ----
+    static HIDDEN_HERE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+    /// 30 Nov 22:59: with Show Islands off, islands_view answered "Showing 'Applications' on screen" though every island
+    /// was hidden. A viewer the user asked for must appear: islands_view shows the islands again first, and says so.
+    #[test]
+    fn view_with_every_island_hidden_shows_them_again_and_says_so() {
+        use std::sync::atomic::Ordering;
+        let (d, h) = host();
+        let f = d.path().join("Applications.md");
+        std::fs::write(&f, "# Apps").unwrap();
+        let a = json!({"path": f.to_str().unwrap(), "title": "Applications"});
+        let wait = LoadWait {
+            all_hidden: || HIDDEN_HERE.load(Ordering::SeqCst),
+            show_all: || HIDDEN_HERE.store(false, Ordering::SeqCst),
+            ..quick(true)
+        };
+        let t = fake_helper(&h, &format!("view-{}", safe_id("Applications.md")), json!({"ok": true, "kind": "markdown", "failed": [], "js_errors": 0, "visible": true}));
+        let line = view_with(&h, &a, &wait).unwrap();
+        t.join().unwrap();
+        assert!(!HIDDEN_HERE.load(Ordering::SeqCst), "Show Islands is on again");
+        assert_eq!(line, "Show Islands turned back on (every island was hidden). Showing 'Applications' on screen: loaded.");
+        // Shown already: no word about it.
+        let line = view_with(&h, &a, &LoadWait { helper_running: |_| false, ..wait }).unwrap();
+        assert_eq!(line, "Not shown: no Islands viewer is running, so 'Applications' is not on screen.");
+    }
+    // ---- end night1202 islands ----
+
+    // ---- night1203 islands ----
+    /// Bug note 2026-12-02T01-59-42: 2 Dec 02:02, islands_view answered "Showing 'Round 6 data' on screen: loaded."
+    /// while look found the display asleep or dark. The helper's visible counts only with a display awake and lit.
+    #[test]
+    fn never_showing_while_the_display_is_dark() {
+        let (d, h) = host();
+        let f = d.path().join("round6.html");
+        std::fs::write(&f, "<p>r6</p>").unwrap();
+        let a = json!({"path": f.to_str().unwrap(), "title": "Round 6 data"});
+        let id = format!("view-{}", safe_id("round6.html"));
+        let t = fake_helper(&h, &id, json!({"ok": true, "kind": "html", "failed": [], "js_errors": 0, "visible": true}));
+        let line = view_with(&h, &a, &LoadWait { dark: || Some("the display is asleep or dark".into()), ..quick(true) }).unwrap();
+        t.join().unwrap();
+        assert!(!line.contains("Showing"), "{line}");
+        assert_eq!(line, "'Round 6 data' loaded but not visible: the display is asleep or dark. Call islands_view again, or tell the user it is not on screen.");
+        // Awake again: the same report is "Showing".
+        std::fs::remove_file(h.root.file(&id)).unwrap();
+        let t = fake_helper(&h, &id, json!({"ok": true, "kind": "html", "failed": [], "js_errors": 0, "visible": true}));
+        assert_eq!(view_with(&h, &a, &quick(true)).unwrap(), "Showing 'Round 6 data' on screen: loaded.");
+        t.join().unwrap();
+    }
+    // ---- end night1203 islands ----
+
+    #[test]
+    fn report_lines_for_every_outcome() {
+        let r = |v: Value| v.as_object().unwrap().clone();
+        assert_eq!(report_line("X", &r(json!({"ok": true, "visible": true, "failed": ["file:///p/one%20two.mp3"], "js_errors": 1}))),
+            "Showing 'X' on screen: loaded; 1 resource failed: one two.mp3 (outside the page's folder or missing); 1 script error.");
+        assert_eq!(report_line("X", &r(json!({"ok": true, "visible": true, "js_errors": 3}))), "Showing 'X' on screen: loaded; 3 script errors.");
+        assert_eq!(report_line("X", &r(json!({"ok": false, "kind": "pdf", "visible": true}))), "Not shown: the viewer could not open 'X' (pdf).");
+        assert_eq!(report_line("X", &r(json!({"ok": false, "kind": "html", "failed": ["file:///p/x.html"]}))), "Not shown: the viewer could not open 'X' (html): x.html.");
+        assert_eq!(report_line("X", &r(json!({"ok": true, "kept": true, "visible": true}))), "Showing 'X' on screen: an earlier version is still shown while the new one loads.");
+        assert_eq!(report_line("X", &r(json!({"ok": true, "kept": true, "visible": false, "why": "every island is hidden"}))),
+            "'X' loaded but not visible: every island is hidden. Call islands_view again, or tell the user it is not on screen.");
+        assert_eq!(report_line("X", &r(json!({"ok": true, "visible": false, "why": "its window is not on screen", "js_errors": 1}))),
+            "'X' loaded but not visible: its window is not on screen; 1 script error. Call islands_view again, or tell the user it is not on screen.");
+    }
+
+    /// The report the helper writes (`islands::model::viewer_loaded::report`) parses here, by its stamp only.
+    #[test]
+    fn the_helpers_report_file_parses_and_must_match_the_stamp() {
+        let (_d, h) = host();
+        let p = loaded_report_path(&h.root, "view-a b.md");
+        assert!(p.ends_with("viewer-loaded/view-a-b.md.json"));
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, r#"{"updated": 1763600000.1, "ok": true, "kind": "markdown", "failed": [], "js_errors": 0, "at": 1763600000.4}"#).unwrap();
+        assert!(report_for(&h.root, "view-a b.md", 1763600000.1).is_some());
+        assert!(report_for(&h.root, "view-a b.md", 1763600000.2).is_none());
+        std::fs::write(&p, "{torn").unwrap();
+        assert!(report_for(&h.root, "view-a b.md", 1763600000.1).is_none());
+    }
+    // ---- end load report ----
+
+    /// A goal named by its title where its id is expected: a promise proposed for "Get a job" names g-get-a-job.
     #[test]
     fn a_goal_title_stands_for_its_id() {
         let (_d, h) = host();
@@ -960,10 +1349,10 @@ mod tests {
         assert_eq!(goal_id(&h.root, "ship arsenal"), "g-ship-arsenal");
         assert_eq!(goal_id(&h.root, "g-get-a-job"), "g-get-a-job");
         assert_eq!(goal_id(&h.root, "No such goal"), "No such goal");
-        // (Ship Arsenal already has a step proposed in the 6 Nov file, so the step goes under Get a job.)
-        plan_edit(&h, &json!({"action": "propose", "list": "goals", "goal": "Get a job", "item": "Jobs: send the RINVO application"})).unwrap();
-        let o = h.root.read("goals").unwrap();
-        let p = crate::islands::proposals::queue(&o).into_iter().find(|p| p["title"] == "Jobs: send the RINVO application").unwrap();
+        let later = (chrono::Local::now() + chrono::Duration::days(1)).format("%Y-%m-%dT%H:%M").to_string();
+        plan_edit(&h, &json!({"action": "propose", "list": "scheduled", "goal": "Get a job", "item": "Jobs: send the NOVUM application", "due": later})).unwrap();
+        let o = h.root.read("scheduled").unwrap();
+        let p = crate::islands::proposals::queue(&o).into_iter().find(|p| p["title"] == "Jobs: send the NOVUM application").unwrap();
         assert_eq!(p["goal"], "g-get-a-job");
         put(&h, &json!({"id": "job-1", "title": "Release notes", "goal": "Ship Arsenal"})).unwrap();
         assert_eq!(h.root.read("job-1").unwrap()["goal"], "g-ship-arsenal");

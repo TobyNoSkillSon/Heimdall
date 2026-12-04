@@ -24,6 +24,8 @@ pub struct TextRow {
     pub y: f64,
     /// Bold (`STRONG`): the answer or a heading.
     pub strong: bool,
+    /// Drawn at a little over half the body's ink: a grant list's folder above its names (bug note 2026-11-17T12-10-53).
+    pub dim: bool,
 }
 
 impl TextRow {
@@ -180,7 +182,7 @@ pub fn lay(m: &dyn Measure, lines: &[String], max_w: f64, line_h: f64) -> Prose 
                 let font = if strong { STRONG } else { Font::Spoken };
                 let (ls, w) = wrap(m, &text, font, max_w, usize::MAX);
                 for l in ls {
-                    rows.push(TextRow { text: l, x: 0.0, y, strong });
+                    rows.push(TextRow { text: l, x: 0.0, y, strong, dim: false });
                     y += line_h;
                 }
                 widest = widest.max(w);
@@ -191,7 +193,7 @@ pub fn lay(m: &dyn Measure, lines: &[String], max_w: f64, line_h: f64) -> Prose 
                 let (ls, w) = wrap(m, &text, Font::Spoken, (max_w - indent).max(1.0), usize::MAX);
                 for (j, l) in ls.into_iter().enumerate() {
                     let (text, x) = if j == 0 { (format!("{lead}{l}"), 0.0) } else { (l, indent) };
-                    rows.push(TextRow { text, x, y, strong: false });
+                    rows.push(TextRow { text, x, y, strong: false, dim: false });
                     y += line_h;
                 }
                 widest = widest.max(indent + w);

@@ -76,19 +76,21 @@ fn no_general_skill_names_the_owner() {
 
 /// The runtime text of the relay (emergency/relay mode), the suggester, the agent's notices, the tool descriptions and
 /// results, T3's notices and the deny list's refusals.
-const RUNTIME: [&str; 31] = [
+const RUNTIME: [&str; 33] = [
     "crates/agent/src/actions.rs",
     "crates/agent/src/emergency.rs",
     "crates/agent/src/maintenance.rs",
     "crates/agent/src/mcp_contract.rs",
     "crates/agent/src/notice.rs",
     "crates/agent/src/wakes.rs",
+    "crates/archive/src/forget.rs",
     "crates/app/src/bridge/questions.rs",
     "crates/app/src/bridge/speech_policy.rs",
     "crates/app/src/bridge/unread.rs",
     "crates/app/src/day_timeline.rs",
     "crates/app/src/drops.rs",
     "crates/app/src/emergency.rs",
+    "crates/app/src/forget.rs",
     "crates/app/src/mcp_actions.rs",
     "crates/app/src/pipeline/listen_to.rs",
     "crates/app/src/pipeline/suggest.rs",
@@ -142,7 +144,7 @@ fn string_lines(text: &str) -> Vec<(usize, String)> {
     let mut current: Option<(usize, String)> = None;
     // Brace depth, and the depth a test module's body opened at while one is being skipped.
     let (mut depth, mut skip_at): (usize, Option<usize>) = (0, None);
-    let mut keep = |out: &mut Vec<(usize, String)>, skipping: bool, at: usize, s: &str| {
+    let keep = |out: &mut Vec<(usize, String)>, skipping: bool, at: usize, s: &str| {
         if !skipping { for (k, l) in s.split('\n').enumerate() { out.push((at + k, l.to_owned())); } }
     };
     while i < chars.len() {

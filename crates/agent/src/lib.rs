@@ -17,6 +17,11 @@ pub mod plain;
 pub mod actions;
 pub mod protocol;
 pub mod reply;
+pub mod speakable;
+// Quoted voices in the speak tool (personal edition only, docs/personal/quoted-voices.md). `quoted_voices` (build.rs):
+// the file is here and this is not the public edition; an export without it still builds.
+#[cfg(quoted_voices)]
+pub mod quoted_voices;
 pub mod runtime;
 pub mod provider;
 pub mod console;
@@ -37,9 +42,16 @@ pub mod environment;
 pub mod skill_index;
 /// The relay's system prompt: Heimdall's own, composed at build time (docs/claude-relay.md).
 pub mod relay_prompt;
+/// The relay thread's message per held input, without the lines that repeat on every one (bug note 2026-11-21T20-24-33).
+pub mod relay_envelope;
 pub mod routing;
 /// A spent plan limit or prepaid balance as T3 reports a failed run (bug note 2026-11-02T14-47-37).
 pub mod limits;
+/// The provider served another model than the configured one (bug note 2026-11-14T17-22-39).
+pub mod downgrade;
+// ---- night1201 network ---- the internet as Heimdall sees it: a drop's words and one reachability watcher
+// (bug note 2026-11-30T16-06-00).
+pub mod net;
 use anyhow::{ensure, Result};
 use harness::Harness;
 use protocol::{message, Attachment, Event, Observation};
@@ -467,6 +479,9 @@ impl<H: Harness> Bridge<H> {
         );
         // The utterance's own wall time when it carries one, else when the harness received it.
         let at = if o.timestamp_ms > 1_500_000_000_000 { o.timestamp_ms } else { self.clock.now_ms() };
+        // ---- t3native: journal (heard) ----
+        #[cfg(feature = "relay-only")]
+        heimdall_journal::hook::heard(&o.id, at, &o.source, &o.speaker, &o.text, o.speaker.eq_ignore_ascii_case(identity::DEFAULT_USER) || o.speaker.eq_ignore_ascii_case(&identity::user()));
         let labelled = o.labelled();
         // One utterance heard on two microphones (both are "Mic"): the second copy is kept with its reason and never
         // rides a wake, so its wake finds nothing new and starts no second delivery (`wake_keyed_through`).
@@ -535,6 +550,15 @@ impl<H: Harness> Bridge<H> {
             let names = identity::current();
             for part in parts { if let Some(text) = part["text"].as_str() { part["text"] = Value::String(identity::for_agent(text, &names)); } }
         }
+        // ---- t3native: journal (sent: recorded once the harness accepted it, below) ----
+        #[cfg(feature = "relay-only")]
+        let journal_sent = {
+            let parts = wire["message"]["content"].as_array().cloned().unwrap_or_default();
+            let text = parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n");
+            let mut data = serde_json::json!({"query": query, "notice": wire["notice"], "observation_ids": wire["observation_ids"]});
+            if parts.iter().any(|p| p["type"] == "image") { data["content"] = Value::Array(parts); }
+            (text, data)
+        };
         let result = match permit {
             Some(p) => self.harness.send_with_permit(wire, p).await,
             None => self.harness.send(wire).await,
@@ -568,6 +592,8 @@ impl<H: Harness> Bridge<H> {
             }
             return Err(e);
         }
+        #[cfg(feature = "relay-only")]
+        heimdall_journal::hook::sent(id, None, &journal_sent.0, journal_sent.1);
         if !query {
             let tx = self.db.unchecked_transaction()?;
             for observation in &ids { tx.execute("UPDATE observations SET supplied=1 WHERE id=?1", [observation])?; }
@@ -666,6 +692,9 @@ impl<H: Harness> Bridge<H> {
             self.awaiting_owner = false;
             self.owner_input().await?;
         }
+        // ---- t3native: journal (wake; relay mode included) ----
+        #[cfg(feature = "relay-only")]
+        heimdall_journal::hook::wake(&id, instruction, &text);
         if self.hold.is_some() {
             self.hold_input(&id, "wake", &text, images, &ids, last_seq, epoch).await?;
             return Ok(WakeOutcome::Pending(id));
@@ -899,6 +928,9 @@ impl<H: Harness> Bridge<H> {
         // A typed message is the user addressing Heimdall (notices use `notice`).
         self.awaiting_owner = false;
         self.owner_input().await?;
+        // ---- t3native: journal (typed; relay mode included) ----
+        #[cfg(feature = "relay-only")]
+        heimdall_journal::hook::typed(&id, text);
         if self.hold.is_some() {
             self.hold_input(&id, "typed", text, images, &[], 0, epoch).await?;
             return Ok(None);
@@ -1488,6 +1520,9 @@ impl<H: Harness> Bridge<H> {
         // The user's click on Heimdall's question is his input: an idle compaction gives way to it (night review 9).
         if kind == NoticeKind::Answer { self.awaiting_owner = false; self.owner_input().await?; }
         let kind = if self.awaiting_owner && kind == NoticeKind::Event { NoticeKind::Context } else { kind };
+        // ---- t3native: journal (notice: once kept, never a repeat; keyed by its stable id, the label) ----
+        #[cfg(feature = "relay-only")]
+        if !repeated { heimdall_journal::hook::notice(label, "bridge", text); }
         if self.hold.is_some() && kind.wakes() && !repeated && !label.starts_with(notice::EMERGENCY_LATE) {
             self.hold_input(key, kind.as_str(), &format!("[Heimdall notice: {label}]\n{text}"), &[], &[], 0, epoch).await?;
             return Ok(true);
@@ -1871,6 +1906,9 @@ impl<H: Harness> Bridge<H> {
         tx.execute("INSERT OR IGNORE INTO deliveries VALUES(?1,?2,0,?3,'queued')", params![id, wire.to_string(), last_seq])?;
         for o in observations { tx.execute("UPDATE observations SET supplied=1,settled=1 WHERE id=?1", [o])?; }
         tx.commit()?;
+        // ---- t3native: journal (handed to the relay: a `sent` record, and the relay thread is read now) ----
+        #[cfg(feature = "relay-only")]
+        heimdall_journal::hook::relayed(id, kind, &text);
         relay(emergency::Relayed { id: id.into(), kind: kind.into(), text, images: images.to_vec() });
         self.flush_notices().await
     }

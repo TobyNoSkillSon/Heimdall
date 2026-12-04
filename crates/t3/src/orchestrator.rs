@@ -74,18 +74,24 @@ fn first_sentence(text: &str) -> String {
 }
 
 /// Destructive T3 tools without a dedicated question: they act on someone's thread or work in ways that are hard to
-/// undo (answering for the user, merging, handing off a worktree, reconfiguring).
+/// undo (answering for the user, merging, handing off a worktree).
 const DESTRUCTIVE: &[(&str, &str)] = &[
     ("t3_pending_request_respond", "Answer a pending question in T3 thread {}?"),
     ("t3_thread_merge_back", "Merge T3 thread {} back?"),
     ("t3_worktree_handoff", "Hand off the worktree of T3 thread {}?"),
-    ("t3_thread_configure", "Change the model settings of T3 thread {}?"),
 ];
 /// Tools T3 marks destructive that only add to a thread (a message, a pin, a fork, a new thread): the user asked for full
-/// use of his threads (18 Oct), so these stay free; their harmful forms (restart, archive) have named rules above.
+/// use of his threads (18 Oct), so these stay free; their harmful form (a restart) has a named rule above.
 const ADDITIVE: &[&str] = &["t3_thread_send", "t3_thread_organize", "t3_thread_fork", "t3_thread_launch"];
+/// Reversible, local calls that never ask, whatever T3's annotations say ("you cannot archive my
+/// threads in T3 Code like I need to click on the screen … you don't need this kind of like a check"; lab/gates-1123.md):
+/// archiving (unarchive undoes it; `ADDITIVE` above), a thread's model settings, the queue's order and T3's own
+/// environment settings. His request, relayed by the agent, is enough. Except his custom instructions
+/// (`customInstructions` in an environment update): T3 keeps no earlier copy, so changing or clearing them asks
+/// (`named_guard`; review 23 Nov: `customInstructions: ''` wiped them with no undo).
+const FREE: &[&str] = &["t3_thread_configure", "t3_queue_reorder", "t3_environment_preferences_update"];
 fn destructive(tool: &Value, op: &str) -> bool {
-    tool["annotations"]["destructiveHint"] == true && !ADDITIVE.contains(&op) && !READS.contains(&op)
+    tool["annotations"]["destructiveHint"] == true && !ADDITIVE.contains(&op) && !READS.contains(&op) && !FREE.contains(&op)
 }
 
 /// Which operations need the user's confirmation, and whether only on threads Heimdall did not start. Named rules first;
@@ -113,17 +119,27 @@ fn named_guard(tool: &str, args: &Value) -> Option<(&'static str, Target, bool)>
     Some(match tool {
         "t3_project_delete" => ("Delete T3 project {}?", Target::Project(args["projectId"].as_str().unwrap_or("").into()), false),
         "delete_scheduled_task" => ("Delete T3 scheduled task {}?", Target::Plain(args["scheduledTaskId"].as_str().unwrap_or("").into()), false),
-        "t3_environment_preferences_update" => ("Change T3 environment settings?", Target::None, false),
         "t3_thread_interrupt" => ("Interrupt T3 thread {}?", thread(), true),
         "t3_workflow_stop" => ("Stop a workflow in T3 thread {}?", thread(), true),
         "t3_queue_cancel" => ("Cancel a queued message in T3 thread {}?", thread(), true),
         "t3_queue_edit" => ("Edit a queued message in T3 thread {}?", thread(), true),
-        "t3_queue_reorder" => ("Reorder the queue of T3 thread {}?", thread(), true),
         "t3_queue_promote_to_steer" => ("Send a queued message in T3 thread {} now?", thread(), true),
         "t3_thread_send" if args["mode"] == "restart" => ("Restart the run in T3 thread {}?", thread(), true),
-        "t3_thread_organize" if args["action"] == "archive" => ("Archive T3 thread {}?", thread(), true),
+        "t3_environment_preferences_update" => match custom_instructions(args) {
+            Some(v) if v.as_str().is_none_or(|t| t.trim().is_empty()) => ("Clear T3's custom instructions?", Target::None, false),
+            Some(_) => ("Change T3's custom instructions?", Target::None, false),
+            None => return None,
+        },
         _ => return None,
     })
+}
+/// The `customInstructions` an environment update sets, wherever in its arguments it sits.
+fn custom_instructions(args: &Value) -> Option<&Value> {
+    match args {
+        Value::Object(o) => o.get("customInstructions").or_else(|| o.values().find_map(custom_instructions)),
+        Value::Array(a) => a.iter().find_map(custom_instructions),
+        _ => None,
+    }
 }
 enum Target {
     Thread(Option<String>),
@@ -135,14 +151,14 @@ enum Target {
 fn marker(entry: &Value) -> &'static str {
     let name = entry["name"].as_str().unwrap_or("");
     match name {
-        "t3_project_delete" | "delete_scheduled_task" | "t3_environment_preferences_update" => " [confirm]",
+        "t3_project_delete" | "delete_scheduled_task" => " [confirm]",
         "t3_thread_interrupt" | "t3_workflow_stop" => " [confirm unless yours]",
         // The action tools: only their writing actions confirm.
-        "t3_queue" => " [edit, cancel, reorder, promote_to_steer: confirm unless yours]",
+        "t3_queue" => " [edit, cancel, promote_to_steer: confirm unless yours]",
         "t3_pending_request" => " [respond: confirm unless yours]",
         "t3_thread_transfer" => " [merge_back: confirm unless yours]",
         "t3_thread_send" => " [restart: confirm unless yours]",
-        "t3_thread_organize" => " [archive: confirm unless yours]",
+        "t3_environment_preferences_update" => " [customInstructions: confirm]",
         _ if DESTRUCTIVE.iter().any(|(n, _)| *n == name) || destructive(entry, name) => " [confirm unless yours]",
         _ => "",
     }
@@ -467,8 +483,29 @@ impl Workers {
             deadline = Duration::from_secs(65);
         }
         check(&tool["inputSchema"], &args, "args").map_err(|e| anyhow::anyhow!("INVALID_ARGUMENT: {e}"))?;
+        // ---- Bug note 2026-11-18T15-03-35: a move that kills running work ----
+        // Moving a thread to another account restarts its provider session, which kills its background commands and
+        // sub-agents (the latency task's bench, killed 2 s after the relay's move at 14:47:03). Refused while
+        // Heimdall's record shows such work running; the same move goes through once it has ended.
+        if let (Some(thread), Some(to)) = (args["threadId"].as_str().filter(|_| name == "t3_thread_configure"), args["modelSelection"]["instanceId"].as_str()) {
+            // Review 19 Nov (N1): another model on the same account restarts the session too.
+            let on: Option<(String, String)> = self.db.lock().unwrap().query_row("SELECT provider,model FROM workers WHERE thread=? AND archived=0", [thread], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            let to_model = args["modelSelection"]["model"].as_str().filter(|m| !m.is_empty());
+            let moves = on.as_ref().is_none_or(|(provider, model)| provider != to || to_model.is_some_and(|m| !model.is_empty() && !agent::downgrade::same(model, m)));
+            if moves {
+                if let Some(work) = self.work_a_move_kills_now(thread).await? {
+                    bail!(
+                        "MOVE_KILLS_WORK: moving {thread} to {to} restarts its session and kills what still runs there: {work}. Wait until it has ended (its end comes as a notice), then move it; or stop that work first if it may be lost"
+                    );
+                }
+            }
+        }
+        // Archiving asks no card any more (lab/gates-1123.md), so the check its card made stays here: Heimdall has no
+        // "this thread" for T3 to pick.
+        ensure!(!(name == "t3_thread_organize" && args["threadId"].as_str().is_none()), "args.threadId: required; Heimdall has no current T3 thread");
         if direct(&tool, &args) && guarded(&tool, &args).is_none() {
             let envelope = permit.run(self.client.call_raw(&name, args.clone(), deadline)).await?;
+            crate::journal_triggers::fire(&name, &args, &envelope["structuredContent"]); // relay-only: a finished wait
             let mut text = crate::threads::compact(&name, &args, &envelope["structuredContent"]).unwrap_or_else(|| render(&envelope));
             if operation(&name, &args) == "t3_pending_request_list" {
                 if let Some(thread) = args["threadId"].as_str() {
@@ -545,6 +582,7 @@ impl Workers {
             Err(e) => {
                 // A definite rejection applied nothing; only a lost response leaves the call uncertain.
                 let text = e.to_string();
+                crate::journal_triggers::refused(&name, &text); // relay-only: kept beside the conversation
                 if text.starts_with("T3_TOOL_FAILED") || text.starts_with("T3_RPC_ERROR") || text.starts_with("T3_TOOL_UNKNOWN") {
                     self.db.lock().unwrap().execute("UPDATE operations SET state='rejected' WHERE id=?", [op])?;
                 }
@@ -552,6 +590,7 @@ impl Workers {
             }
         };
         let result = envelope.get("structuredContent").cloned().unwrap_or(Value::Null);
+        crate::journal_triggers::fire(&name, &args, &result); // relay-only: a send or launch (the agent's, the crew's)
         let mut note = self.effects(&operation(&name, &args), &args, &result)?;
         // New work for a task whose island the user cleared: its run shows on an island again, so it is not archived.
         if let ("t3_thread_send", Some(thread)) = (name.as_str(), args["threadId"].as_str()) {
@@ -728,74 +767,17 @@ impl Workers {
     }
 }
 
-// ---- Batch archive on one card (bug note 2026-11-13T18-04-30) ----
-// The user asked to clean up his T3 threads and clicked "Archive them too" on one card covering 46 of his finished
-// threads; the guard then wanted one exact card per thread. Archiving keeps a thread's history and is undone by
-// unarchive, so archive alone (never a delete, interrupt or any other guarded action) may cover a named set on one
-// card: `t3_call {tool: t3_thread_organize, args: {action: archive}, threads: [ids]}`. Heimdall's own threads in the
-// set archive at once; his are covered by one question naming their count, when they were last active and a tag of
-// their exact ids. His click on Yes approves archiving exactly that set, once, within 30 minutes of the question.
+// ---- Batch archive (bug note 2026-11-13T18-04-30) ----
+// The user asked to clean up his T3 threads, and the guard wanted one card per thread. Archiving keeps a thread's history
+// and is undone by unarchive, so a named set archives in one call: `t3_call {tool: t3_thread_organize, args: {action:
+// archive}, threads: [ids]}`. Since 23 Nov no card at all ("you cannot archive my threads in T3 Code
+// like I need to click on the screen so that you can archive them … you don't need this kind of like a check"): his
+// request, relayed by the agent, is enough. lab/gates-1123.md lists every gate removed and kept.
 /// The most threads one batch archives.
 pub const BATCH_MAX: usize = 100;
-/// How long a batch question stays good for its click.
-const BATCH_LIFETIME_MS: u64 = 30 * 60 * 1000;
-/// One of the user's threads in a batch: id, title, last active (`updatedAt`).
-pub struct BatchThread {
-    pub id: String,
-    pub title: String,
-    pub updated: Option<String>,
-}
-/// The tag of an exact set of thread ids shown on the card: six hex digits of the SHA-256 of the sorted ids, so any
-/// other set (one thread more or less) almost always asks a different question. The binding itself is the full hash
-/// (`batch_key`), the card's titles and the order of question and card.
-pub fn batch_tag(ids: &[String]) -> String {
-    use sha2::{Digest, Sha256};
-    let mut sorted: Vec<&str> = ids.iter().map(String::as_str).collect();
-    sorted.sort_unstable();
-    let digest = Sha256::digest(sorted.join("\n").as_bytes());
-    digest.iter().take(3).map(|b| format!("{b:02X}")).collect()
-}
-/// The key a batch question is kept under: the full SHA-256 of the sorted ids.
-fn batch_key(ids: &[String]) -> String {
-    use sha2::{Digest, Sha256};
-    let mut sorted: Vec<&str> = ids.iter().map(String::as_str).collect();
-    sorted.sort_unstable();
-    Sha256::digest(sorted.join("\n").as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
-}
-/// "12 Oct" from an ISO time.
-fn day_month(iso: &str) -> Option<(String, String)> {
-    let date = iso.get(..10)?;
-    let month: usize = date.get(5..7)?.parse().ok()?;
-    let day: u32 = date.get(8..10)?.parse().ok()?;
-    let name = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"].get(month.checked_sub(1)?)?;
-    Some((date.to_owned(), format!("{day} {name}")))
-}
-/// The batch card's exact question and the Yes option's description (the first titles): count, when they were last
-/// active, and the set's tag.
-pub fn batch_question(threads: &[BatchThread]) -> (String, String) {
-    let ids: Vec<String> = threads.iter().map(|t| t.id.clone()).collect();
-    let mut days: Vec<(String, String)> = threads.iter().filter_map(|t| t.updated.as_deref().and_then(day_month)).collect();
-    days.sort();
-    let active = match (days.first(), days.last()) {
-        (Some(a), Some(b)) if a.0 == b.0 => format!(", last active {}", a.1),
-        (Some(a), Some(b)) => format!(", last active {} to {}", a.1, b.1),
-        _ => String::new(),
-    };
-    let what = if threads.len() == 1 { "this T3 thread of yours".to_owned() } else { format!("these {} T3 threads of yours", threads.len()) };
-    let question = format!("Archive {what}{active} (set {})?", batch_tag(&ids));
-    // The first titles that fit the option's description, then how many more.
-    let titles: Vec<String> = threads.iter().map(|t| bounded_text(&t.title.replace(['\'', '"', '\n'], " "), 30)).collect();
-    let more = |shown: usize| if shown < titles.len() { format!(" and {} more", titles.len() - shown) } else { String::new() };
-    let mut shown = 1;
-    while shown < titles.len() && titles[..=shown].join(", ").chars().count() + more(shown + 1).chars().count() <= agent::mcp_contract::DESCRIPTION_CHARS {
-        shown += 1;
-    }
-    let description = format!("{}{}", titles[..shown].join(", "), more(shown));
-    (question, bounded_text(&description, agent::mcp_contract::DESCRIPTION_CHARS))
-}
 
 impl Workers {
-    /// `t3_call` with `threads`: archive every listed thread, Heimdall's own at once and the user's on one click.
+    /// `t3_call` with `threads`: archive every listed thread, Heimdall's own and the user's alike.
     async fn archive_batch(&self, a: &Value, tool: &Value, op: &str, permit: &DeliveryPermit) -> Result<String> {
         let name = tool["name"].as_str().unwrap_or("");
         let args = a.get("args").cloned().unwrap_or_else(|| json!({}));
@@ -828,84 +810,10 @@ impl Workers {
         if let Some(done) = self.prepare(op, "t3_call", &body, permit)? {
             return Ok(done.as_str().map(agent::plain::text).unwrap_or_else(|| agent::plain::render(&done)));
         }
-        // Whose each thread is, as the one-thread rule judges it (`confirmation`).
-        let mut his = vec![];
-        for id in &ids {
-            if self.heimdall_s(id)? {
-                continue;
-            }
-            let shell = self
-                .client
-                .call("t3_thread_read", json!({"threadId":id,"limit":1,"maxCharsPerItem":1,"runLimit":1}))
-                .await
-                .with_context(|| format!("T3_TOOL_FAILED: reading thread {id} for the card failed; check the id or leave it out of threads"))?;
-            let t = &shell["thread"];
-            if relay_shell(t) {
-                continue;
-            }
-            his.push(BatchThread { id: id.clone(), title: t["title"].as_str().unwrap_or(id).to_owned(), updated: t["updatedAt"].as_str().map(str::to_owned) });
-        }
-        let mut confirm = None;
-        if !his.is_empty() {
-            let his_ids: Vec<String> = his.iter().map(|t| t.id.clone()).collect();
-            let key = batch_key(&his_ids);
-            let set = serde_json::to_string(&{ let mut s = his_ids.clone(); s.sort(); s })?;
-            match a["confirm"].as_str() {
-                None => {
-                    let (question, description) = batch_question(&his);
-                    // One live set per question (review: a set chosen to share another's short tag and days would
-                    // otherwise take over its click); its own key is the full hash of the exact set. The question and
-                    // titles are kept with it: a thread active again before the click keeps its card.
-                    {
-                        let db = self.db.lock().unwrap();
-                        db.execute("DELETE FROM batch_confirms WHERE question=? AND key!=?", params![question, key])?;
-                        db.execute("INSERT OR REPLACE INTO batch_confirms(key,ids,question,description,created_ms) VALUES(?,?,?,?,?)", params![key, set, question, description, crate::now_ms() as i64])?;
-                    }
-                    self.actions.require_click(&question);
-                    let user = agent::identity::user();
-                    bail!(
-                        "CONFIRM_REQUIRED: call ask with questions [{{question: {question:?}, options: [{{label: \"Yes\", description: {description:?}}}, \"No\"]}}], exactly so. When {user} clicks Yes, repeat this call with the same threads and confirm set to that ask's request_id. Their click archives exactly these {} threads of theirs, once. A spoken yes does not count",
-                        his.len()
-                    )
-                }
-                Some(id) => {
-                    let row: Option<(String, String, String, i64)> = self
-                        .db
-                        .lock()
-                        .unwrap()
-                        .query_row("SELECT ids,question,description,created_ms FROM batch_confirms WHERE key=?", [&key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-                        .optional()?;
-                    let Some((_, question, description, created)) = row.filter(|r| r.0 == set) else {
-                        let consumed: bool = self.db.lock().unwrap().query_row("SELECT EXISTS(SELECT 1 FROM consumed_confirms WHERE id=?)", [id], |r| r.get(0))?;
-                        ensure!(!consumed, "CONFIRM_USED: that click already approved an earlier call, and each approves one call; call again without confirm and ask again");
-                        bail!("CONFIRM_MISMATCH: that card was not asked for these threads; call again without confirm and ask its question")
-                    };
-                    self.verify_confirmation(id, &question)?;
-                    // The card he clicked: asked after this question was issued (an older click never revives with a
-                    // later question of the same words), and showing these threads' titles under Yes.
-                    let (card, asked_ms) = self.actions.ask_card(id)?.context("CONFIRM_MISMATCH: that card's contents are not on record; ask again")?;
-                    ensure!(asked_ms >= created as u64, "CONFIRM_MISMATCH: that card was asked before this question; ask again with it");
-                    let yes = card.iter().flat_map(|q| &q.options).find(|o| approves(&o.label));
-                    ensure!(
-                        card.len() == 1 && yes.and_then(|o| o.description.as_deref()) == Some(description.as_str()),
-                        "CONFIRM_MISMATCH: the card must show Yes with the description {description:?}; ask again exactly as CONFIRM_REQUIRED said"
-                    );
-                    ensure!(crate::now_ms().saturating_sub(created as u64) <= BATCH_LIFETIME_MS, "CONFIRM_EXPIRED: that question is more than 30 minutes old; call again without confirm and ask again");
-                    confirm = Some((id.to_owned(), key));
-                }
-            }
-        }
         permit.with(|| {
             self.db.lock().unwrap().execute("UPDATE operations SET state='calling' WHERE id=?", [op])?;
             Ok(())
         })?;
-        // His click approves this one batch: spent before the first archive, so a second call racing this one finds it
-        // used (review), and the question's set goes with it.
-        if let Some((id, key)) = &confirm {
-            let db = self.db.lock().unwrap();
-            ensure!(db.execute("INSERT OR IGNORE INTO consumed_confirms VALUES(?)", [id])? == 1, "CONFIRM_USED: that click already approved an earlier call, and each approves one call; call again without confirm and ask again");
-            db.execute("DELETE FROM batch_confirms WHERE key=?", [key])?;
-        }
         let (mut archived, mut failed) = (0usize, vec![]);
         for id in &ids {
             permit.check()?;

@@ -13,6 +13,17 @@ static HIDDEN: AtomicBool = AtomicBool::new(false);
 /// Whether every floating island is hidden now.
 pub fn hidden() -> bool { HIDDEN.load(Ordering::Acquire) }
 
+// ---- night1203 islands (bug note 2026-12-02T01-59-42) ----
+/// Why no island can be seen however the helper drew it: the displays asleep or dark, or the Mac locked (the gate
+/// `look` uses). 2 Dec 02:02: islands_view said "Showing 'Round 6 data' on screen" while look found the display dark.
+pub fn displays_dark() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    { screen::displays_dark() }
+    #[cfg(not(target_os = "macos"))]
+    { None }
+}
+// ---- end night1203 islands ----
+
 /// Hide or show every island: the live host's folder gets the flag; without a host (replays, tests) only the
 /// in-memory state changes.
 pub fn set(hidden: bool) {

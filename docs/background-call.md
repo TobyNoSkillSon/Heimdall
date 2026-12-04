@@ -93,7 +93,8 @@ Background Tasks ▸ a task's Model (`UiAction::SetTaskModel`; an empty provider
 
 - Every task reads its own model (`background_model::reads_own_model`); a task without an entry runs the shared model.
 - Suggestions is a tool loop (`background_model::tool_task`), so a T3 pick for it is refused
-  (`background_model::task_accepts`, in the menu action and the settings tool).
+  (`background_model::task_accepts`, in the menu action and the settings tool). The t3 edition is the exception: there
+  Suggestions runs on T3 as two calls (see below), so it takes a T3 pick and falls back like any task.
 - Defaults (`background_model::default_task_models`): the public edition has none; the personal edition gives the
   island agent and Goals `ui::ISLANDS_DEFAULT`.
 - The `settings` tool sets it as `background_model` with the task as item (`shared` goes back); see
@@ -208,8 +209,14 @@ error reply (`agent::emergency::harness_error_reply`) or a failed run is a plain
 reply marks `t3:<instance>` spent with the reset Claude states, any other harness error marks it down, and T3 not
 answering marks every instance down. The next answer ends the episode.
 
-Tool loops (`ask_tools_blocking`, the suggester) never run on T3: their tools run inside Heimdall and a T3 thread
-cannot call them, so the call fails with `NoToolsOnT3`. Point such a job at an API or local model.
+Tool loops (`ask_tools_blocking`) never run on T3: their tools run inside Heimdall and a T3 thread cannot call them,
+so the call fails with `NoToolsOnT3`. Point such a job at an API or local model.
+
+The suggester on a T3 endpoint is no tool loop (`suggester::t3`): two stateless calls through `ask`. The first returns
+the searches it wants (at most two, or none and the answer at once); Heimdall runs them with the tool loop's own code
+(`suggester::run_search`); the second gets their results and answers in the `submit_suggestion` schema, checked by
+`suggester::verify` as before. The t3 edition routes Suggestions there; the personal edition keeps it off T3
+(`background_model::tool_task`).
 
 ### Which T3 instances are offered
 

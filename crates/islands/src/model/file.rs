@@ -240,7 +240,11 @@ impl IslandFile {
     /// element instead of the notch. Without one, any origin a reused viewer still carries goes.
     pub fn view_from(abs: &str, id: Option<String>, title: Option<String>, actions: Vec<Value>, origin: Option<Value>) -> (String, Json) {
         let name = last_path_component(abs);
-        let id = id.unwrap_or_else(|| format!("view-{}", Paths::safe_id(&name)));
+        let id = id.unwrap_or_else(|| {
+            let base = format!("view-{}", Paths::safe_id(&name));
+            let shown = Self::read(&Paths::file(&base)).and_then(|o| o.get("path").and_then(Value::as_str).map(str::to_owned));
+            viewer_id(abs, shown.as_deref())
+        });
         let title = title.unwrap_or_else(|| deleting_path_extension(&name));
         let o = Self::locked(|| {
             let old = Self::read(&Paths::file(&id)).unwrap_or_default();
@@ -415,5 +419,31 @@ impl Streams {
         let mut o = Json::new();
         o.insert("shown".into(), Value::Bool(shown));
         IslandFile::write_atomic(&o, &Paths::streams())
+    }
+}
+
+/// Bug note 2026-11-21T21-07-15: a viewer island's id. `view-<file name>`, unless that viewer already shows another file
+/// of the same name (`shown`): then `view-<folder>-<file name>`. Ten of the twelve reports shown on 21 Nov were named
+/// `report.html`, and each new one took the open viewer's place, which read as islands disappearing. The app's
+/// `islands_view` (crates/app/src/islands/tools.rs) keeps the same rule.
+pub fn viewer_id(abs: &str, shown: Option<&str>) -> String {
+    let path = std::path::Path::new(abs);
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let base = format!("view-{}", Paths::safe_id(name));
+    match (shown, path.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str())) {
+        (Some(s), Some(folder)) if s != abs => format!("view-{}-{}", Paths::safe_id(folder), Paths::safe_id(name)),
+        _ => base,
+    }
+}
+
+#[cfg(test)]
+mod viewer_id_tests {
+    #[test]
+    fn two_reports_of_the_same_name_get_two_viewers() {
+        use super::viewer_id;
+        assert_eq!(viewer_id("/a/jobs/report.html", None), "view-report.html");
+        assert_eq!(viewer_id("/a/jobs/report.html", Some("/a/jobs/report.html")), "view-report.html", "the same file: its own viewer");
+        assert_eq!(viewer_id("/a/poland/report.html", Some("/a/jobs/report.html")), "view-poland-report.html");
+        assert_eq!(viewer_id("/a/my run/report.html", Some("/x/report.html")), "view-my-run-report.html");
     }
 }

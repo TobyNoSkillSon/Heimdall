@@ -66,10 +66,24 @@ pub struct AskOption {
 pub enum GrantItem {
     /// Deleting exactly this path (`~/` for the home folder).
     Delete(String),
+    /// Deleting exactly these children of one folder (bug note 2026-11-17T12-10-53): the folder drawn once (`~/` for
+    /// the home folder), the names under it. The grant names each child's path; the folder itself is never deleted.
+    Batch { folder: String, names: Vec<String> },
+    /// The option's deletes: how many paths and their measured size on disk (`complete`: every file counted; else at
+    /// least this much). Drawn first, above the paths.
+    Size { count: usize, bytes: u64, complete: bool },
     /// Removing the login item of exactly this name.
     LoginItem(String),
     /// Making and filling exactly this one new keychain file (bug note 2026-11-04T23-01-22; `~/` for the home folder).
     Keychain(String),
+    // ---- night1201 system ----
+    /// Removing one of the user's own launch agents (bug note 2026-11-30T15-01-46): its label, and its plist (`~/` for
+    /// the home folder).
+    LaunchAgent { label: String, plist: String },
+    /// Pruning the transcripts an archive holds byte-exact (bug note 2026-11-30T13-19-30): what the card says,
+    /// a line each.
+    Prune(Vec<String>),
+    // ---- end night1201 system ----
 }
 
 /// One question of an `ask` card. `id` is the agent's question id ("q1".."q4"), the key of its answer.
@@ -79,6 +93,8 @@ pub struct AskQuestion {
     /// The step chip's word (one to twelve characters), when the card has tabs.
     pub header: Option<String>,
     pub text: String,
+    /// One quiet line under the question: what it decides (bug note 2026-11-23T21-16-48).
+    pub context: Option<String>,
     /// The user may pick several options (a box per option) rather than one (a dot).
     pub multi_select: bool,
     /// The Other row: the user may type his own answer.
@@ -110,7 +126,7 @@ impl AskOption {
 impl AskQuestion {
     /// One single-select question with plain labels, no header, Other allowed.
     pub fn plain(id: &str, text: &str, labels: &[&str]) -> Self {
-        Self { id: id.into(), header: None, text: text.into(), multi_select: false, allow_other: true, field: None, options: labels.iter().map(|l| AskOption::label(l)).collect() }
+        Self { id: id.into(), header: None, text: text.into(), context: None, multi_select: false, allow_other: true, field: None, options: labels.iter().map(|l| AskOption::label(l)).collect() }
     }
 }
 
@@ -676,7 +692,7 @@ mod tests {
             header: header.map(str::to_owned),
             text: format!("{id}?"),
             multi_select: multi,
-            allow_other: true, field: None,
+            allow_other: true, context: None, field: None,
             options: labels.iter().map(|l| opt(l)).collect(),
         }
     }

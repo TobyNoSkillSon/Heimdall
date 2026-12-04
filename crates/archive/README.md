@@ -26,6 +26,8 @@ Code: `crates/archive/src/`. Behaviour: [docs/archive.md](../../docs/archive.md)
 | `src/clip.rs`, `src/clip_writer.rs` | A time window as a movie (`heimdall-clip`, MCP `archive_clip`). |
 | `src/snapshot.rs` | `View::session`: one session as TEMP tables of live and packed rows. |
 | `src/export.rs`, `src/export_join.rs` | Dataset export. |
+| `src/input.rs` | Seeing's input journal (`input_events`): pointer, click, scroll and active-window records on the recorder's clock, `Writer`, `range`, the forget step. Never keystrokes. |
+| `src/forget.rs` | Forgetting a wall-clock range on the owner's request: `dry_run`, `run` (catalogue step, then secure collection), `collect`, the `forgotten_ranges` journal and `forgotten_images` tombstones. |
 | `src/migrate.rs`, `src/legacy.rs` | Migration from per-launch folders and the legacy container reader. |
 | `src/diagnostics.rs` | Optional hooks at the evidence boundary (the app's log lines and checks). |
 
@@ -84,6 +86,7 @@ Rules:
 | `tests/fd_bound.rs` | Bounded file handles to the index and packs. |
 | `tests/timeline.rs`, `tests/screen_chunks.rs`, `tests/vector_search.rs`, `tests/embedding_native.rs` | Timeline index, screen chunks, vector search, the embedding worker (scripted fake). |
 | `tests/clip.rs`, `tests/night_export.rs` | Clips over a synthetic store; export with night output. |
+| `tests/forget.rs` | Forgetting a range of synthetic footage: three epochs (one open), screen states, moments, screenshots, embeddings and the vector copy, audio and a transcript line left as they were, a split epoch, a crash between catalogue and collection, idempotence, the input journal of the range. |
 
 Opt-in lab tests run with `-- --ignored`, one at a time: `hardening.rs` `realistic_size_with_a_long_reader` (an
 11.5 GB index, release build), `write_volume.rs` (disk writes under VAD notes, about two minutes), `lab_probe.rs`

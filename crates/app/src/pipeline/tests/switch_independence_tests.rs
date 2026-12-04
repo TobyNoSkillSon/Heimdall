@@ -62,6 +62,7 @@ impl speak::AudioOutput for Output {
 /// latch closed delivery). Now the agent keeps running: a typed message, a worker notice and a scheduled wake all
 /// reach Pi, it still speaks with Speaking on, the screen buffer stays, and nothing it is sent says Listening is off.
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
 fn listening_off_leaves_the_agent_running_and_delivering() {
     let (_t, mut a, mic) = rig(true);
     turn(&mut a, &mic, 2 * S, "I was thinking about the build", Detect::Final, 0, Some(0.), 0, |_| {});
@@ -186,6 +187,7 @@ fn no_agent_visible_text_names_listening_or_seeing() {
 /// delivered, a typed message and a worker notice still reach Pi, Listening and Agent stay on, and nothing the agent
 /// is sent says Seeing is off.
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
 fn seeing_off_leaves_listening_the_decider_and_the_agent_running() {
     let (_t, mut a, mic) = rig(true);
     turn(&mut a, &mic, 2 * S, "I was thinking about the build", Detect::Final, 0, Some(0.), 0, |_| {});
@@ -221,6 +223,7 @@ fn seeing_off_leaves_listening_the_decider_and_the_agent_running() {
 /// [n23-menu] Listening off and back on is silent to the agent: the next typed message arrives with no note that the
 /// microphone was closed or reopened.
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
 fn listening_off_and_on_again_tells_the_agent_nothing() {
     let (_t, mut a, mic) = rig(true);
     turn(&mut a, &mic, 2 * S, "I was thinking about the build", Detect::Final, 0, Some(0.), 0, |_| {});

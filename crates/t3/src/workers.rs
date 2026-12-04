@@ -61,6 +61,10 @@ pub(super) struct Final {
     carried: Vec<String>,
     /// This run's own last reply, without the earlier turns `reply` carries.
     own: Option<String>,
+    /// The carried turns' replies, oldest first (a crewmate's interim turns: `Crew::on_result`).
+    earlier: Vec<String>,
+    /// Bug note 2026-11-14T17-22-39: the run's (asked, served) model from `recentRuns` (`agent::downgrade::served_of`).
+    models: Option<(String, String)>,
 }
 // --- Steers from Heimdall (bug note 2026-11-08T06-13-58) ---
 /// What every message Heimdall sends a thread (`t3_thread_send`: a steer, a follow-up, `GO INSTALL`) starts with: one
@@ -85,8 +89,10 @@ fn mark_len(start: &str) -> Option<usize> {
 /// keeps one mark. An empty message stays empty.
 /// Lane S (proposal 10): said after the first job island note of a session.
 pub const ISLAND_HINT: &str = " Add details with islands_put on that id.";
-/// Lane S: the line a self-closed task's final notice carries (`close_finished`).
-pub const CLOSED: &str = "It closes itself now (archived once nothing of it runs), so no task_cancel; a message to it reopens it.";
+// ---- relay envelope (bug note 2026-11-21T20-25-31) ---- A self-closed task's notice no longer ends with "It closes
+// itself now (archived once nothing of it runs), so no task_cancel; a message to it reopens it." (13 of 230 relay
+// messages on 21 Nov): the prompt says it once (prompt/heimdall.md, "## T3 Code is your orchestrator"), and a task
+// that stays open says why (`text::still`, `text::waits_on_delegated`, `text::waits_open`). ---- end relay envelope ----
 pub fn from_heimdall(message: &str, task: bool) -> String {
     let start = message.trim_start();
     if start.is_empty() || mark_len(start).is_some() { return message.to_owned(); }
@@ -152,6 +158,11 @@ pub struct Workers {
     self_close: Mutex<bool>,
     /// Crewmates (crew.rs): the crew layer, once the app attached it (`set_crew`). The crew holds these workers weakly.
     crew: Mutex<Option<Arc<super::crew::Crew>>>,
+    /// ---- t3native ---- Where `scan_work` goes on reading each thread the passes do not follow (the relay).
+    work_scan: Mutex<std::collections::HashMap<String, i64>>,
+    /// night1126 crew-switchover: when each finished run's open sub-agents were last looked up in T3
+    /// (`settle_dead_children`, at most once a minute per run).
+    settled: Mutex<std::collections::HashMap<String, u64>>,
 }
 /// An approval a followed thread waits on (`Workers::approval_wait`): its run, the card's text (the command and
 /// Claude's reason) when T3 shows the card, and the `t3-thread://` link that opens the thread in T3.
@@ -285,6 +296,13 @@ impl Workers {
         // When a thread's sub-agent or background command (not a monitor) was last seen closing: a turn T3 starts
         // after Heimdall last heard of the work may be handing that result over, which is news (`closes`). When a
         // notice last named each monitor description (`watch_notices`): the same watch re-armed is not news.
+        // ---- night1126 crew-switchover (bug notes 2026-11-24T08-06-35, 09-48-50) ----
+        // A sub-agent item's own T3 thread (`childThreadId`), and the sub-agents T3's own record shows ended (failed,
+        // paused on a usage limit, archived, gone) while the parent's item still reads "running" (`settle_dead_children`):
+        // such an item never closes by itself, so it is not opened again.
+        db.execute_batch("CREATE TABLE IF NOT EXISTS child_threads(thread TEXT NOT NULL,id TEXT NOT NULL,child TEXT NOT NULL,PRIMARY KEY(thread,id));
+          CREATE TABLE IF NOT EXISTS ended_children(thread TEXT NOT NULL,id TEXT NOT NULL,ms INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(thread,id));")?;
+        // ---- end night1126 crew-switchover ----
         db.execute_batch("CREATE TABLE IF NOT EXISTS closes(thread TEXT PRIMARY KEY,ms INTEGER NOT NULL);
           CREATE TABLE IF NOT EXISTS watch_notices(thread TEXT NOT NULL,label TEXT NOT NULL,noticed_ms INTEGER NOT NULL,PRIMARY KEY(thread,label));")?;
         // Bug note 2026-10-30T21-56-20 ("any thread running for Heimdall gets its job island without a separate
@@ -302,6 +320,8 @@ impl Workers {
         db.execute_batch("CREATE TABLE IF NOT EXISTS kept_for_children(thread TEXT PRIMARY KEY,ms INTEGER NOT NULL);")?;
         // Bug note 2026-11-04T18-30-26: the approval each followed thread waits on now (`approval_wait`).
         db.execute_batch("CREATE TABLE IF NOT EXISTS approval_waits(thread TEXT PRIMARY KEY,run TEXT NOT NULL,call TEXT,text TEXT,link TEXT,ms INTEGER NOT NULL);")?;
+        // Bug note 2026-11-14T09-16-42: what the user was already told about each task (told.rs).
+        crate::told::schema(&db)?;
         // Review 5 Nov: the runs Heimdall's own messages started (`sent_run`), so one T3 drops before it starts reads
         // cancelled (`threads::followed_run`).
         db.execute_batch("CREATE TABLE IF NOT EXISTS sent_runs(thread TEXT NOT NULL,run TEXT NOT NULL,ms INTEGER NOT NULL,PRIMARY KEY(thread,run));")?;
@@ -311,6 +331,12 @@ impl Workers {
             "CREATE TABLE IF NOT EXISTS task_failovers(thread TEXT NOT NULL,run TEXT NOT NULL,from_instance TEXT NOT NULL,to_instance TEXT NOT NULL,model TEXT NOT NULL,limit_window TEXT NOT NULL,at_ms INTEGER NOT NULL,until_ms INTEGER NOT NULL,sent_ms INTEGER,PRIMARY KEY(thread,run));
              CREATE TABLE IF NOT EXISTS spent_accounts(instance TEXT PRIMARY KEY,until_ms INTEGER NOT NULL);",
         )?;
+        // Bug note 2026-11-18T15-03-35: background commands Claude stopped before they finished (their output file
+        // ends "[killed]"), until a notice has said so (`killed_line`, `killed_notice`).
+        db.execute_batch("CREATE TABLE IF NOT EXISTS killed(thread TEXT NOT NULL,id TEXT NOT NULL,label TEXT NOT NULL,ms INTEGER NOT NULL,reported INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(thread,id));")?;
+        // Review 19 Nov (S1): a kill line in a notice whose first delivery failed waits here until the outbox delivers
+        // that notice (`retire_carried`); only then is it marked said, and meanwhile no other notice repeats it.
+        db.execute_batch("CREATE TABLE IF NOT EXISTS killed_pending(notice TEXT NOT NULL,thread TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(notice,thread,id));")?;
         let column = |name: &str| -> Result<bool> {
             Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('workers') WHERE name=?)", [name], |r| r.get(0))?)
         };
@@ -358,6 +384,8 @@ impl Workers {
             told: Mutex::new(Default::default()),
             self_close: Mutex::new(true),
             crew: Mutex::new(None),
+            work_scan: Mutex::new(Default::default()),
+            settled: Mutex::new(Default::default()),
         })
     }
     // ---- crewmates (crew.rs) ----
@@ -391,6 +419,18 @@ impl Workers {
             }
             _ => vec![],
         };
+        // ---- night1126 crew-switchover (bug note 2026-11-24T05-42-14) ----
+        // The user, 05:41 on 24 Nov, of T3's sidebar: "this is too many". An idle crew thread (no turn running or starting,
+        // as Heimdall follows it) may be archived or settled like any other: crew_tell reopens an archived one when it
+        // next has work. A crew thread with a turn under way stays the crew's.
+        let tidy = name == "t3_call"
+            && a["tool"] == "t3_thread_organize"
+            && matches!(a["args"]["action"].as_str().or(a["action"].as_str()), Some("archive" | "settle"));
+        let idle = |t: &str| {
+            self.task_row(t).ok().flatten().is_some_and(|r| !crate::threads::ACTIVE.contains(&r.1.as_str())) && self.open_work(t).is_ok_and(|w| w.is_empty())
+        };
+        let threads: Vec<String> = threads.into_iter().filter(|t| !(tidy && idle(t))).collect();
+        // ---- end night1126 crew-switchover ----
         let (thread, crewmate) = threads.iter().find_map(|t| self.crewmate_of(t).map(|c| (t.clone(), c)))?;
         Some(format!("CREW_THREAD: {thread} is crewmate {crewmate}'s thread; everything for it goes through the crew: crew_tell to talk to it, crew_change to re-brief, pause or move it, crew_retire to stop it"))
     }
@@ -435,6 +475,42 @@ impl Workers {
         self.changed.notify_one();
         Ok(())
     }
+    /// Bug note 2026-11-22T13-30-45: the tasks Heimdall follows that run on provider instance `instance` (crewmates'
+    /// threads left out: the crew moves those). Review 23 Nov: where each runs is T3's own word now (a thread moved in
+    /// T3 by hand, or by a move Heimdall did not record, would otherwise be chosen by a stale account), kept for the next
+    /// time; the stored account only when T3 cannot be read.
+    pub async fn tasks_on(&self, instance: &str) -> Result<Vec<String>> {
+        let rows: Vec<(String, String)> = self.db.lock().unwrap()
+            .prepare("SELECT thread,provider FROM workers WHERE kind='task' AND archived=0 ORDER BY rowid")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        let mut out = vec![];
+        for (thread, stored) in rows {
+            if self.crewmate_of(&thread).is_some() { continue; }
+            let live = self.client.call("t3_thread_read", json!({"threadId":thread,"limit":1,"maxCharsPerItem":1,"runLimit":1})).await
+                .ok().and_then(|r| r["thread"]["providerInstanceId"].as_str().filter(|s| !s.is_empty()).map(str::to_owned));
+            let on = match live {
+                Some(live) => {
+                    if live != stored { self.set_provider(&thread, &live)?; }
+                    live
+                }
+                None => stored,
+            };
+            if on == instance { out.push(thread); }
+        }
+        Ok(out)
+    }
+    /// Review 23 Nov: `thread` runs on `instance` now (a move of the harness engine): the stored account follows.
+    pub fn set_provider(&self, thread: &str, instance: &str) -> Result<()> {
+        self.db.lock().unwrap().execute("UPDATE workers SET provider=? WHERE thread=?", params![instance, thread])?;
+        Ok(())
+    }
+    /// Review 23 Nov: a task other than `except` whose turn failed on `instance`'s sign-in at or after `since_ms`, its
+    /// episode still open (no turn worked since: `auth_episode` ends it).
+    pub fn sign_in_failed_on(&self, instance: &str, except: &str, since_ms: u64) -> Result<Option<String>> {
+        Ok(self.db.lock().unwrap().query_row(
+            "SELECT a.thread FROM auth_failures a JOIN workers w ON w.thread=a.thread WHERE w.provider=? AND a.thread<>? AND a.failed_ms>=? AND w.archived=0 LIMIT 1",
+            params![instance, except, since_ms as i64], |r| r.get(0)).optional()?)
+    }
     /// A crew thread gone from T3: no longer followed (a scan of a missing thread fails every pass).
     pub(crate) fn forget(&self, thread: &str) -> Result<()> {
         let db = self.db.lock().unwrap();
@@ -443,6 +519,162 @@ impl Workers {
         db.execute("DELETE FROM children WHERE thread=?", [thread])?;
         Ok(())
     }
+    // ---- night1126 crew-switchover: dead children (bug notes 2026-11-24T08-06-35, 08-09-51, 09-48-50) ----
+    /// The background work T3 says is still open on `thread` (`pendingBackgroundTasks`: sub-agents with their own
+    /// `childThreadId`, commands, monitors; None from a T3 that does not report it), and the thread's status.
+    async fn background_tasks(&self, thread: &str) -> Result<(Option<Vec<Value>>, String)> {
+        let r = self.client.call("t3_thread_read", json!({"threadId":thread,"limit":1,"maxCharsPerItem":1,"runLimit":1})).await?;
+        Ok((r["thread"]["pendingBackgroundTasks"].as_array().cloned(), r["thread"]["status"].as_str().unwrap_or("running").to_owned()))
+    }
+    /// Sub-agent `id` of `thread` has ended by T3's record: no longer open, and not opened again by its stale item.
+    fn end_child(&self, thread: &str, id: &str) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        db.execute("INSERT OR REPLACE INTO ended_children VALUES(?1,?2,?3)", params![thread, id, crate::now_ms() as i64])?;
+        if db.execute("DELETE FROM children WHERE thread=?1 AND id=?2", params![thread, id])? > 0 {
+            db.execute("INSERT OR REPLACE INTO closes VALUES(?,?)", params![thread, crate::now_ms() as i64])?;
+        }
+        Ok(())
+    }
+    /// The delegated children of `thread` as T3 lists them (sub-agent threads, every project, archived ones left out
+    /// by T3's list), newest first.
+    async fn child_rows(&self, thread: &str) -> Result<Vec<Value>> {
+        let mut rows = vec![];
+        let mut cursor = Value::Null;
+        for _ in 0..5 {
+            let mut args = json!({"allProjects":true,"limit":100,"includeSubagents":true});
+            if !cursor.is_null() {
+                args["cursor"] = cursor.clone();
+            }
+            let page = self.client.call("t3_thread_list", args).await?;
+            rows.extend(page["threads"].as_array().context("T3 thread list missing")?.iter().filter(|r| r["parentThreadId"] == thread && r["relationshipToParent"] == "subagent").cloned());
+            cursor = page["nextCursor"].clone();
+            if cursor.is_null() {
+                break;
+            }
+        }
+        Ok(rows)
+    }
+    /// At 08:00 on 24 Nov claude_code_2 hit its weekly limit and every delegated child of crewmate EU4 stopped there
+    /// (T3 "pauses" such a turn: its run is failed, with the limit as its error). Their sub-agent items on EU4's own
+    /// timeline kept reading "running", so Heimdall counted 22 sub-agents at work for good: `crew_change` account
+    /// waited on them for eight minutes, `crew_status` said "waiting on its sub-jobs", and every later turn of EU4 was
+    /// held back as one waiting on its sub-agents, so its reports never reached the relay (09:16 to 09:33).
+    ///
+    /// Each sub-agent of `thread` Heimdall still counts open is looked up by its own thread (the item's `childThreadId`,
+    /// else the child of `thread` with its title): one that T3 shows ended (not preparing, queued, starting, running or
+    /// waiting), archived or gone counts as ended. One that cannot be found or read stays open, so a provider's own
+    /// sub-agent without a thread is never counted dead. Returns the labels counted ended now.
+    ///
+    /// Bug note 2026-12-03T22-17-41: only positive evidence ends a child. A provider's own sub-agent (a Claude Code
+    /// background Agent) has a mirror thread in T3 (`thread:subagent:…`) with no run of its own: it reads "idle", no
+    /// `latestRunId`, whether the sub-agent is compiling or long done, so its status says nothing; only archived or gone
+    /// ends it here (its item closing or its "Subagent … finished" notification end it in `track`). Nor does a parent
+    /// listing no sub-agent among its background tasks end one: T3 leaving an entry out is no word that it stopped.
+    /// Before, crewmate "Heimdall app"'s background Agent "Fix two check-only test flakes", compiling for 30+ minutes,
+    /// was counted ended every minute from 22:04 (its idle mirror read as dead), the crew woke the crewmate with "the
+    /// work you were waiting on has ended", and its item's next update opened it again.
+    pub(crate) async fn settle_dead_children(&self, thread: &str) -> Result<Vec<String>> {
+        let open: Vec<(String, String, Option<String>, i64)> = self
+            .db
+            .lock()
+            .unwrap()
+            .prepare("SELECT c.id,c.label,t.child,c.since_ms FROM children c LEFT JOIN child_threads t ON t.thread=c.thread AND t.id=c.id WHERE c.thread=? AND c.kind='subagent'")?
+            .query_map([thread], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        if open.is_empty() {
+            return Ok(vec![]);
+        }
+        // The parent's own background tasks name each sub-agent's thread (`childThreadId`); T3's list of its children
+        // (archived ones left out) is the fallback. A sub-agent missing from both is not ended by that (bug note
+        // 2026-12-03T22-17-41): it stays open until its own item or notification closes it, or the hold runs out.
+        let pending = self.background_tasks(thread).await?.0.unwrap_or_default();
+        let mut listed: Option<Vec<Value>> = None;
+        let mut ended = vec![];
+        for (id, label, child, since) in open {
+            let named = pending.iter().find(|t| t["kind"] == "subagent" && t["description"].as_str().map(str::trim) == Some(label.trim())).and_then(|t| t["childThreadId"].as_str().map(str::to_owned));
+            let child = match child.or(named) {
+                Some(c) => Some(c),
+                None => {
+                    if listed.is_none() {
+                        listed = Some(self.child_rows(thread).await?);
+                    }
+                    // Only a child made around or after the item was first seen: an older child of the same title
+                    // ("Explore codebase") is another sub-agent's (review of night1126).
+                    let fresh = |r: &&Value| r["createdAt"].as_str().and_then(at).is_none_or(|c| c / 1_000_000 >= since - 10 * 60 * 1000);
+                    listed.as_ref().and_then(|rows| rows.iter().filter(fresh).find(|r| r["title"].as_str() == Some(label.as_str())).and_then(|r| r["threadId"].as_str().map(str::to_owned)))
+                }
+            };
+            let Some(child) = child else { continue };
+            let dead = match self.client.call("t3_thread_read", json!({"threadId":child,"limit":1,"maxCharsPerItem":1,"runLimit":1})).await {
+                // A child whose turn ended while its own background work still runs reads its run's state, with T3's
+                // "waiting" kept in `t3Status` (`threads::settle_own_work`): alive (review of night1126).
+                // A mirror thread with no run of its own (a provider's sub-agent) has no state to read: only archived
+                // ends it (bug note 2026-12-03T22-17-41).
+                Ok(r) => r["thread"]["archived"] == true || (has_own_run(&r["thread"]) && !crate::threads::ACTIVE.contains(&r["thread"]["status"].as_str().unwrap_or("running")) && r["thread"]["t3Status"] != "waiting"),
+                Err(e) => crate::crew::gone(&format!("{e:#}")),
+            };
+            if !dead {
+                continue;
+            }
+            self.end_child(thread, &id)?;
+            ended.push(label);
+        }
+        if !ended.is_empty() {
+            eprintln!("t3: {thread}'s sub-agents ended in T3 (failed, stopped on a limit, archived or gone), no longer waited on: {}", ended.join("; "));
+            self.changed.notify_one();
+        }
+        Ok(ended)
+    }
+    /// T3 refused EU4's move ("The current session is still running background agents or commands")
+    /// while its children sat paused on the spent account; archiving the 22 children in one batch let it through. The
+    /// children of `thread` whose own run failed or was interrupted (a usage limit's pause is a failed run), and not
+    /// archived yet, are archived; finished and live ones are left alone. Returns their titles.
+    pub(crate) async fn archive_dead_children(&self, thread: &str) -> Result<Vec<String>> {
+        // The children T3 counts as the parent's background work, read one by one, then its other listed children.
+        let mut rows: Vec<Value> = vec![];
+        for child in self.background_tasks(thread).await?.0.unwrap_or_default().iter().filter_map(|t| t["childThreadId"].as_str()) {
+            if let Ok(r) = self.client.call("t3_thread_read", json!({"threadId":child,"limit":1,"maxCharsPerItem":1,"runLimit":1})).await {
+                rows.push(r["thread"].clone());
+            }
+        }
+        for row in self.child_rows(thread).await? {
+            if !rows.iter().any(|r| r["threadId"] == row["threadId"]) {
+                rows.push(row);
+            }
+        }
+        let mut done = vec![];
+        for row in rows {
+            let (Some(child), Some(status)) = (row["threadId"].as_str(), row["status"].as_str()) else { continue };
+            // One still waiting on its own background work is alive, whatever its last run says (review of night1126).
+            if row["archived"] == true || !matches!(status, "failed" | "interrupted") || row["t3Status"] == "waiting" || crate::threads::holds_work(&row).is_some() {
+                continue;
+            }
+            match self.client.call("t3_thread_organize", json!({"threadId":child,"action":"archive"})).await {
+                Ok(_) => done.push(crate::text::title(row["title"].as_str().unwrap_or(child))),
+                Err(e) if e.to_string().contains("already archived") => {}
+                Err(e) => eprintln!("t3: {thread}'s stopped child {child} not archived: {e:#}"),
+            }
+        }
+        if !done.is_empty() {
+            eprintln!("t3: archived {thread}'s stopped children so its account can move: {}", done.join("; "));
+        }
+        Ok(done)
+    }
+    /// `t3_thread_configure` of `thread` to `selection`. T3 refusing it for the session's background work, when only
+    /// stopped children hold it (`archive_dead_children` archived some), is tried once more.
+    pub(crate) async fn configure_freeing(&self, thread: &str, selection: &Value) -> Result<Value> {
+        let args = json!({"threadId":thread,"modelSelection":selection});
+        match self.client.call("t3_thread_configure", args.clone()).await {
+            Err(e) if background_refusal(&e.to_string()) => {
+                if self.archive_dead_children(thread).await.unwrap_or_default().is_empty() {
+                    return Err(e);
+                }
+                self.client.call("t3_thread_configure", args).await
+            }
+            other => other,
+        }
+    }
+    // ---- end night1126 crew-switchover ----
     // ---- end crewmates ----
     /// Bug note 2026-11-06T12-26-36: the accounts' quota that a task failing on a usage limit moves by (`failover`).
     /// Unset (tests, the lab): such a task is reported as before.
@@ -658,22 +890,84 @@ impl Workers {
             .filter(|p| target["providerInstanceId"].as_str().is_none_or(|id| p["providerInstanceId"] == id))
             .filter(|p| p["models"].as_array().is_some_and(|m| m.iter().any(|m| m["id"] == model_id)))
             .collect();
+        // ---- night1130 accounts-routing ---- "only this, that and that sub is available to you, and
+        // that will be enforced unless I tell you to change it, or you will ask me if you need it." An account off his
+        // list is never used, named or not: the agent asks him, and his yes adds it (settings allowed_accounts).
+        let allowed = |p: &&Value| p["providerInstanceId"].as_str().is_some_and(agent::accounts::allowed);
+        if !candidates.is_empty() && !candidates.iter().any(allowed) {
+            let ids: Vec<&str> = candidates.iter().filter_map(|p| p["providerInstanceId"].as_str()).collect();
+            let list = agent::accounts::allowed_list().unwrap_or_default().join(", ");
+            // night1130 review-fixes: the user by `agent::identity::user()`, never by name (owner_name test).
+            let user = agent::identity::user();
+            anyhow::bail!(
+                "ACCOUNT_NOT_ALLOWED: {model_id} would run on {}, which is not on the accounts {user} allowed ({list}). Name an allowed account in target.providerInstanceId, or ask {user}; with their yes, add it with the settings tool (allowed_accounts).",
+                ids.join(" or ")
+            );
+        }
+        let candidates: Vec<&Value> = candidates.into_iter().filter(allowed).collect();
+        // ---- end night1130 accounts-routing ----
+        // ---- night1130 review 1130 #2 ---- never an account seen dead (billing, sign-in; the reading's own read errors
+        // count, `gone_from_reading`); a signed-out one only when nothing else is left (a sign-in may come back by
+        // itself), a lapsed payment never. The same rule for one candidate (a named account, or the only one offering
+        // the model) as for several: a named account is honoured unless its payment lapsed, which fails clearly here
+        // rather than launching on it.
+        let now = crate::now_ms();
+        let usable = |ids: &[&str]| -> Result<Vec<String>> {
+            let gone = |i: &str| agent::accounts::gone(i, now);
+            let live: Vec<&str> = ids.iter().copied().filter(|i| gone(i).is_none()).collect();
+            let not_billing: Vec<&str> = ids.iter().copied().filter(|i| gone(i).is_none_or(|g| g.reason != agent::accounts::GoneReason::Billing)).collect();
+            if !live.is_empty() { return Ok(live.into_iter().map(str::to_owned).collect()) }
+            if !not_billing.is_empty() { return Ok(not_billing.into_iter().map(str::to_owned).collect()) }
+            let why: Vec<String> = ids.iter().filter_map(|i| gone(i).map(|g| format!("{} ({}: {})", crate::failover::account_name(i), g.reason.said(), g.why))).collect();
+            anyhow::bail!("ACCOUNT_UNAVAILABLE: every allowed account that offers {model_id} cannot answer now: {}. Tell {}; {} tries them again by itself.", why.join("; "), agent::identity::user(), agent::identity::current().assistant)
+        };
+        // ---- end night1130 review 1130 #2 ----
         let provider = match candidates.as_slice() {
-            [one] => *one,
+            [one] => {
+                usable(&[one["providerInstanceId"].as_str().unwrap_or("")])?;
+                *one
+            }
             [] => anyhow::bail!("MODEL_UNAVAILABLE: {model_id} is not in T3's live catalog. Usable models:\n{}", choices()),
             many => {
                 // Bug note 2026-11-08T02-03-49: several Claude accounts offer it and none was named: the one with quota
                 // (`failover::default_account`); MODEL_AMBIGUOUS only when the candidates are not all Claude accounts.
                 let ids: Vec<&str> = many.iter().filter_map(|p| p["providerInstanceId"].as_str()).collect();
-                let spent = self.spent_accounts().unwrap_or_default();
+                // ---- night1130 accounts-routing ---- dead accounts skipped (`usable` above).
                 let reading = match self.read_accounts(false).await {
                     Some(Ok(a)) => a,
                     _ => vec![],
                 };
-                match crate::failover::default_account(&ids, &reading, &spent, crate::now_ms()) {
-                    Some(id) => *many.iter().find(|p| p["providerInstanceId"] == id.as_str()).unwrap(),
-                    None => anyhow::bail!("MODEL_AMBIGUOUS: {model_id} is offered by {}; set target.providerInstanceId", ids.join(" and ")),
+                agent::accounts::gone_from_reading(&reading, now);
+                let live = usable(&ids)?;
+                let live: Vec<&str> = live.iter().map(String::as_str).collect();
+                // ---- night1202 persona-crew ---- bug note 2026-12-01T22-24-23: crew_add at 22:22 answered
+                // MODEL_AMBIGUOUS for claude-opus-5-5 offered by claudeAgent, claude_code_2 and antigravity. The pool
+                // is what may really be chosen (`choosable`): allowed, live, and for a Claude model the Claude accounts
+                // when any offers it. One left is used; MODEL_AMBIGUOUS names only a real choice.
+                let pool = choosable(model_id, &live, &reading);
+                let mut pick = match pool.as_slice() {
+                    [one] => Some(one.to_string()),
+                    _ => crate::failover::default_account(&pool, &reading, &self.spent_accounts().unwrap_or_default(), now),
+                };
+                // Bug note 2026-11-30T09-43-35: a choice away from T3's first account is made on a fresh reading, so a
+                // stale "no quota" never moves a task.
+                if pool.len() > 1 && pick.as_deref().is_some_and(|p| Some(p) != pool.first().copied()) {
+                    if let Some(fresh) = self.refreshed_reading().await {
+                        let live = usable(&ids)?;
+                        let live: Vec<&str> = live.iter().map(String::as_str).collect();
+                        let pool = choosable(model_id, &live, &fresh);
+                        pick = match pool.as_slice() {
+                            [one] => Some(one.to_string()),
+                            _ => crate::failover::default_account(&pool, &fresh, &self.spent_accounts().unwrap_or_default(), now),
+                        };
+                    }
                 }
+                // ---- end night1130 accounts-routing ----
+                match pick {
+                    Some(id) => *many.iter().find(|p| p["providerInstanceId"] == id.as_str()).unwrap(),
+                    None => anyhow::bail!("MODEL_AMBIGUOUS: {model_id} is offered by {}; set target.providerInstanceId", pool.join(" and ")),
+                }
+                // ---- end night1202 persona-crew ----
             }
         };
         let provider_id = provider["providerInstanceId"].as_str().context("T3 provider id missing")?.to_owned();
@@ -985,30 +1279,192 @@ impl Workers {
     /// note 22-19-38: only those within it were, so a check run and a commit that ended at 21:47 and 21:57 were named
     /// "still running" in every notice of the voice-pipeline task until 22:35).
     async fn settle_background(&self, thread: &str) -> Result<()> {
-        let rows: Vec<(String, String)> = self
+        let rows: Vec<(String, String, String)> = self
             .db
             .lock()
             .unwrap()
-            .prepare("SELECT id,output FROM children WHERE thread=? AND kind='background' AND output IS NOT NULL")?
-            .query_map([thread], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .prepare("SELECT id,output,label FROM children WHERE thread=? AND kind='background' AND output IS NOT NULL")?
+            .query_map([thread], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?;
         // Only files that exist: their real paths are what lsof reports.
-        let files: Vec<(String, String)> = rows
+        let files: Vec<(String, String, String)> = rows
             .into_iter()
-            .filter_map(|(id, path)| std::fs::canonicalize(&path).ok().map(|real| (id, real.to_string_lossy().into_owned())))
+            .filter_map(|(id, path, label)| std::fs::canonicalize(&path).ok().map(|real| (id, real.to_string_lossy().into_owned(), label)))
             .collect();
         if files.is_empty() {
             return Ok(());
         }
-        let Some(open) = writers(&files.iter().map(|(_, f)| f.clone()).collect::<Vec<_>>()).await else { return Ok(()) };
-        for (id, file) in files.iter().filter(|(_, f)| !open.contains(f)) {
-            eprintln!("t3: background command {id} of {thread} has finished (nothing writes {file})");
-            self.db.lock().unwrap().execute("DELETE FROM children WHERE thread=? AND id=?", params![thread, id])?;
-            self.db.lock().unwrap().execute("INSERT OR REPLACE INTO closes VALUES(?,?)", params![thread, crate::now_ms() as i64])?;
+        let Some(open) = writers(&files.iter().map(|(_, f, _)| f.clone()).collect::<Vec<_>>()).await else { return Ok(()) };
+        for (id, file, label) in files.iter().filter(|(_, f, _)| !open.contains(f)) {
+            // Bug note 2026-11-18T15-03-35: Claude ends a command it stopped with "[killed]" (the relay moved the
+            // latency task to the other account at 14:47:03; T3 restarted its session and its bench was killed at
+            // 14:47:05). Not a finish: the task waited for it, and nothing will wake it.
+            let killed = was_killed(file);
+            eprintln!("t3: background command {id} of {thread} has {} (nothing writes {file})", if killed { "been killed" } else { "finished" });
+            let db = self.db.lock().unwrap();
+            db.execute("DELETE FROM children WHERE thread=? AND id=?", params![thread, id])?;
+            db.execute("INSERT OR REPLACE INTO closes VALUES(?,?)", params![thread, crate::now_ms() as i64])?;
+            if killed {
+                db.execute("INSERT OR IGNORE INTO killed(thread,id,label,ms) VALUES(?,?,?,?)", params![thread, id, label, crate::now_ms() as i64])?;
+            }
         }
         Ok(())
     }
-    /// `task_status`: every open task in one line each, or one task's state and latest reply in full.
+    /// Bug note 2026-11-18T15-03-35: the line naming the background commands of `thread` that were killed and that
+    /// no notice has named yet, with their ids (marked once the notice carrying the line is recorded, `killed_said`).
+    fn killed_line(&self, thread: &str) -> Result<Option<(String, Vec<String>)>> {
+        let rows: Vec<(String, String)> = self
+            .db
+            .lock()
+            .unwrap()
+            .prepare("SELECT id,label FROM killed WHERE thread=?1 AND reported=0 AND NOT EXISTS(SELECT 1 FROM killed_pending p WHERE p.thread=?1 AND p.id=killed.id) ORDER BY ms")?
+            .query_map([thread], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let labels: Vec<String> = rows.iter().map(|(_, l)| if l.is_empty() { "a background command".to_owned() } else { l.clone() }).collect();
+        Ok(Some((crate::text::killed(&labels), rows.into_iter().map(|(id, _)| id).collect())))
+    }
+    fn killed_said(&self, thread: &str, ids: &[String]) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        for id in ids {
+            db.execute("UPDATE killed SET reported=1 WHERE thread=? AND id=?", params![thread, id])?;
+        }
+        Ok(())
+    }
+    /// Review 19 Nov (S1): the kill line went out in notice `key` but its delivery failed; it is marked said once the
+    /// outbox delivers that notice (`retire_carried`).
+    fn killed_waits(&self, key: &str, thread: &str, ids: &[String]) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        for id in ids {
+            db.execute("INSERT OR IGNORE INTO killed_pending VALUES(?,?,?)", params![key, thread, id])?;
+        }
+        Ok(())
+    }
+    /// Bug note 2026-11-18T15-03-35: a background command killed after its task's result went out (that notice said
+    /// it still ran, so the task stayed open): its own notice, since T3 starts no turn for a killed command of a
+    /// restarted session. A turn still to be reported carries the line itself (`terminal_notice_as`).
+    async fn killed_notice(&self, current: &Worker, who: &str, permit: &DeliveryPermit) -> Result<()> {
+        let Some(run) = current.run.as_deref() else { return Ok(()) };
+        let reported = self.db.lock().unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM notices WHERE thread=?1 AND run=?2 AND kind IN ('terminal','crew','quiet')) AND NOT EXISTS(SELECT 1 FROM pending_finals WHERE thread=?1 AND run=?2)",
+            params![current.thread, run],
+            |r| r.get::<_, bool>(0),
+        )?;
+        if !reported {
+            return Ok(());
+        }
+        let Some((line, ids)) = self.killed_line(&current.thread)? else { return Ok(()) };
+        // Heimdall's own stop or archive killed it: not news (as `terminal_notice_as` keeps such endings quiet).
+        if self.quiet(&current.thread)? {
+            return self.killed_said(&current.thread, &ids);
+        }
+        let key = format!("killed:{}:{}", current.thread, ids.join(","));
+        self.emit(&key, current, "killed", &format!("{who}: {line}"), permit).await?;
+        self.killed_said(&current.thread, &ids)
+    }
+    /// Bug note 2026-11-18T15-03-35: the work a model or account move of `thread` would kill (a move restarts its
+    /// provider session, and every background command and sub-agent of that session ends), or None when nothing of
+    /// it runs by Heimdall's record.
+    /// ---- t3native ---- The same guard for Heimdall T3's harness engine (`harness::Port::live_work`): an unreadable
+    /// record counts as work running, so a move waits rather than kill something.
+    pub fn live_work(&self, thread: &str) -> Option<String> {
+        self.work_a_move_kills(thread).unwrap_or_else(|e| Some(format!("work Heimdall could not check ({e})")))
+    }
+    /// ---- t3native ---- The same record for a thread the passes do not follow (the relay acting as the agent, which
+    /// the observer and the task follower leave alone): its activity since the last look goes through `track`, so its
+    /// sub-agents and background commands hold a move back like a task's (integration review 21 Nov, F21). No notice is
+    /// made of them. The first look starts `SCAN_BACK` items before the end (or at the first item). A thread the passes
+    /// follow is left to them.
+    /// Review r3 (neon B3): its open sub-agents are read again in place (`reread_subagents`), its background commands
+    /// settled as a finished turn's are (`settle_background`), and every read names its position (`afterPosition`, -1
+    /// for the first item): without one T3 answers the newest page, newest first.
+    pub async fn scan_work(&self, thread: &str) -> Result<()> {
+        const SCAN_BACK: i64 = 400;
+        const PAGES: usize = 10;
+        let followed: bool = self.db.lock().unwrap().query_row("SELECT EXISTS(SELECT 1 FROM workers WHERE thread=? AND archived=0)", [thread], |r| r.get(0))?;
+        if followed { return Ok(()); }
+        let known = self.work_scan.lock().unwrap().get(thread).copied();
+        let mut after = match known {
+            Some(p) => p,
+            None => {
+                let head = self.client.call("t3_thread_read", json!({"threadId":thread,"view":"activity","limit":1,"maxCharsPerItem":1,"runLimit":1})).await?;
+                head["thread"]["itemCount"].as_i64().map_or(-1, |n| n - SCAN_BACK - 1)
+            }
+        };
+        self.reread_subagents(thread).await?;
+        for _ in 0..PAGES {
+            let args = json!({"threadId":thread,"view":"activity","limit":ACTIVITY_PAGE,"maxCharsPerItem":4000,"runLimit":1,"afterPosition":after.max(-1)});
+            let page = self.client.call("t3_thread_read", args).await?;
+            let items = page["items"].as_array().cloned().unwrap_or_default();
+            for item in &items {
+                self.track(thread, item)?;
+                if let Some(p) = item["position"].as_i64() { after = after.max(p); }
+            }
+            self.work_scan.lock().unwrap().insert(thread.to_owned(), after);
+            if page["hasMore"] != true || items.is_empty() { break; }
+        }
+        // Which of its background commands really still run (a move is weighed only on a failed, finished run).
+        self.settle_background(thread).await
+    }
+    /// The open sub-agents of `thread` read again by their item: T3 updates a `subagent` item in place at its first
+    /// position, so a forward read never sees it close (and a finished one without a "finished" notification would
+    /// count as open for good). One gone from the thread is dropped.
+    async fn reread_subagents(&self, thread: &str) -> Result<()> {
+        let subagents: Vec<String> = self.db.lock().unwrap().prepare("SELECT id FROM children WHERE thread=? AND kind='subagent'")?.query_map([thread], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        for item in subagents {
+            let r = self.client.call("t3_thread_read", json!({"threadId":thread,"view":"activity","itemId":item,"limit":1,"maxCharsPerItem":200,"runLimit":1})).await?;
+            match r["items"].as_array().and_then(|i| i.first()) {
+                Some(i) => self.track(thread, i)?,
+                None => {
+                    self.db.lock().unwrap().execute("DELETE FROM children WHERE thread=? AND id=?", params![thread, item])?;
+                }
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn work_a_move_kills(&self, thread: &str) -> Result<Option<String>> {
+        if !self.background_open(thread)? {
+            return Ok(None);
+        }
+        let open = self.open_children(thread)?;
+        let mut names: Vec<String> = open.agents.iter().map(|a| format!("sub-agent '{a}'")).collect();
+        names.extend(open.commands.iter().chain(&open.stale).chain(&open.unchecked).cloned());
+        if names.is_empty() {
+            names.push("background work".into());
+        }
+        Ok(Some(names.join("; ")))
+    }
+    /// T3's own word on work that holds `thread` (`threads::holds_work`, review 22 Nov S5).
+    async fn held_in_t3(&self, thread: &str) -> Result<Option<String>> {
+        let r = self.client.call("t3_thread_read", json!({"threadId":thread,"limit":1,"maxCharsPerItem":1,"runLimit":3})).await?;
+        Ok(crate::threads::holds_work(&r["thread"]))
+    }
+    /// What a move or restart of `thread` would kill: Heimdall's record, else T3's word. A thread that cannot be read
+    /// counts as working; one that is gone holds nothing.
+    pub(crate) async fn work_a_move_kills_now(&self, thread: &str) -> Result<Option<String>> {
+        // night1126 crew-switchover (bug note 2026-11-24T08-06-35): children T3 shows ended no longer hold a move.
+        if let Err(e) = self.settle_dead_children(thread).await {
+            eprintln!("t3: {thread}'s sub-agents not checked in T3 ({e:#}); Heimdall's record decides");
+        }
+        if let Some(work) = self.work_a_move_kills(thread)? {
+            return Ok(Some(work));
+        }
+        Ok(match self.held_in_t3(thread).await {
+            Ok(work) => work,
+            Err(e) if crate::crew::gone(&format!("{e:#}")) => None,
+            Err(e) => Some(format!("work Heimdall could not check ({e:#})")),
+        })
+    }
+    /// Whether the `counted` requests T3 shows on thread row `t` (no question among them) are all leftovers of cards
+    /// already answered (`text::count_stale`, read with `waits_on_approval`'s items and cached with it; review 22 Nov
+    /// S6). "No approval waits" is not enough: a request without a card is a wait (re-review R1).
+    pub async fn count_is_stale(&self, thread: &str, t: &Value, counted: u64) -> Result<bool> {
+        Ok(crate::look_at_count(&self.client, thread, t, counted).await?.1)
+    }
+    /// `task_status`: every open task in one line each, or one task's state and the start of its latest reply
+    /// (`detail`: the whole reply).
     async fn task_status(&self, a: &Value) -> Result<String> {
         let Some(id) = a["taskId"].as_str() else {
             let rows: Vec<(String, Option<String>, String, String)> = self
@@ -1044,6 +1500,13 @@ impl Workers {
         let labels = open.commands;
         let state = crate::text::task_state(status, open.agents.len(), labels.len());
         let t = &l.thread;
+        // ---- bug notes 2026-11-21T20-08-01, 2026-11-20T18-17-04: T3's own count of the work a finished turn waits on,
+        // when Heimdall's record has none of it (work started before Heimdall followed the thread). ----
+        let state = match crate::threads::own_work_words(t) {
+            Some(w) if status == "completed" && open.agents.is_empty() && labels.is_empty() => w,
+            _ => state,
+        };
+        // ---- end own work ----
         let name = self.title(id, t["title"].as_str())?.unwrap_or_else(|| id.to_owned());
         let mut out = format!("'{}' · {state}", crate::text::title(&name));
         if let Some(ago) = t["updatedAt"].as_str().and_then(|u| crate::text::ago(u, crate::now_ms())) {
@@ -1069,7 +1532,20 @@ impl Workers {
             return Ok(out);
         };
         let (text, whole) = self.whole_text(id, item.clone(), REPLY_BYTES).await?;
-        out.push_str(&format!("\n{}:\n{}", if state == "done" { "Final reply" } else { "Latest reply" }, text.trim()));
+        let heading = if state == "done" { "Final reply" } else { "Latest reply" };
+        if a["detail"] != true {
+            // MCP audit (f): the start of the reply by default; the rest on request.
+            let body = text.trim();
+            let (kept, cut) = crate::threads::first_chars(body, REPLY_PREVIEW_CHARS);
+            out.push_str(&format!("\n{heading}:\n{}", kept.trim_end()));
+            if cut || !whole {
+                let rest = crate::threads::thousands(body.chars().count() - kept.chars().count());
+                let more = if whole { rest } else { format!("over {rest}") };
+                out.push_str(&format!("\n… {more} more characters; task_status with detail true for the whole reply"));
+            }
+            return Ok(out);
+        }
+        out.push_str(&format!("\n{heading}:\n{}", text.trim()));
         if !whole {
             let offset = text.encode_utf16().count();
             out.push_str(&format!(
@@ -1179,6 +1655,11 @@ impl Workers {
         if self.background_open(thread)? {
             return Ok(None);
         }
+        // Bug note 2026-11-18T15-03-35: a killed command no notice has named yet keeps it open until one has (the scan
+        // says it, `killed_notice`), so the task it belongs to is still there to be told to run it again.
+        if self.db.lock().unwrap().query_row("SELECT EXISTS(SELECT 1 FROM killed WHERE thread=? AND reported=0)", [thread], |r| r.get::<_, bool>(0))? {
+            return Ok(None);
+        }
         let r = self.client.call("t3_thread_read", json!({"threadId":thread,"limit":1,"maxCharsPerItem":1,"runLimit":3})).await?;
         let t = &r["thread"];
         // The run it is on, past a run T3 cancelled before it started (bug note 2026-11-04T22-25-15).
@@ -1186,7 +1667,7 @@ impl Workers {
         let recorded: Option<String> = self.db.lock().unwrap().query_row("SELECT status FROM workers WHERE thread=?", [thread], |r| r.get(0)).optional()?;
         let (current, status) = self.followed_run(thread, t, r["recentRuns"].as_array().map(Vec::as_slice).unwrap_or_default(), run.zip(recorded.as_deref()))?;
         let newer = current.as_deref().is_some_and(|l| Some(l) != run);
-        if !t["activeRunId"].is_null() || crate::threads::ACTIVE.contains(&status.as_str()) || newer {
+        if !t["activeRunId"].is_null() || crate::threads::ACTIVE.contains(&status.as_str()) || newer || crate::threads::holds_work(t).is_some() {
             return Ok(None);
         }
         // A question T3 still lists keeps it open; a finished run's leftover approval does not (bug note
@@ -1360,6 +1841,9 @@ impl Workers {
             if last.title.is_none() {
                 last.title = r["thread"]["title"].as_str().map(str::to_owned);
             }
+            if last.models.is_none() {
+                last.models = agent::downgrade::served_of(&r, run);
+            }
             let Some(item) = r["items"].as_array().and_then(|a| a.first()) else {
                 finished = true;
                 break;
@@ -1421,6 +1905,7 @@ impl Workers {
         last.carried = carry.iter().filter(|c| earlier.iter().find(|(r, _, _)| r == *c).is_none_or(|(_, p, _)| before(*p))).cloned().collect();
         let replies: Vec<String> = earlier.into_iter().filter(|(_, p, _)| before(*p)).filter_map(|(_, _, reply)| reply).collect();
         last.own = last.reply.clone();
+        last.earlier = replies.clone();
         last.reply = with_earlier(&replies, last.reply);
         Ok(last)
     }
@@ -1462,6 +1947,12 @@ impl Workers {
                 .query_map(params![w.thread, run], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
             let last = permit.run(self.collect_final(w, &carry, permit)).await?;
+            // ---- night1130 accounts-routing ---- a turn that finished on an account seen dead: it answers again, and
+            // Heimdall routes there again (bug note 2026-11-30T12-00-06: it comes back by itself).
+            if state == "completed" && last.own.as_deref().is_none_or(|t| agent::accounts::gone_reason(t).is_none()) {
+                let provider: Option<String> = self.db.lock().unwrap().query_row("SELECT provider FROM workers WHERE thread=?", [&w.thread], |r| r.get(0)).optional()?.flatten();
+                if let Some(p) = provider { agent::accounts::back(&p); }
+            }
             let mut still = still.map(str::to_owned);
             // Bug note 2026-11-06T12-26-36: a usage limit moves the task to an account with quota (`failover_moves`);
             // not news yet, like the sign-in retry below.
@@ -1490,6 +1981,13 @@ impl Workers {
                     AuthStep::None => {}
                 }
             }
+            // Bug note 2026-11-18T15-03-35: background work killed since the last notice is said plainly ("completed,
+            // closes itself" went out at 14:48 for a task whose bench had been killed at 14:47), and with it named the
+            // task does not close itself (`still` is set).
+            let killed = self.killed_line(&w.thread)?;
+            if let Some((line, _)) = &killed {
+                still = Some(still.map_or(line.clone(), |s| format!("{s} {line}")));
+            }
             // Bug note 2026-11-12T00-19-55: a turn after one kept open for delegated tasks decides afresh; the cleared mark
             // that keeping set goes (not one the user set by closing its island since).
             if kind == "task" {
@@ -1502,8 +2000,21 @@ impl Workers {
             let crewmate = if kind == "task" && usual { self.crewmate_of(&w.thread) } else { None };
             if crewmate.is_some() {
                 let reply = last.own.as_deref().or(last.reply.as_deref());
-                let quiet = self.crew().map(|c| c.on_result(&w.thread, run, state, reply, still.as_deref(), &last.carried)).unwrap_or(false);
+                // Bug note 2026-11-15T22-53-59: a turn T3 itself started (no message did), with only an interim waiting
+                // line, and only such turns carried, wakes nobody (`Crew::on_result`).
+                let started = |r: &str| -> Result<bool> {
+                    let kind: Option<String> = self.db.lock().unwrap().query_row("SELECT kind FROM run_starts WHERE thread=? AND run=?", params![w.thread, r], |x| x.get(0)).optional()?;
+                    Ok(kind.is_some_and(|k| k != "user_message"))
+                };
+                let mut interim = state == "completed" && last.own.as_deref().is_some_and(crate::text::interim) && last.earlier.iter().all(|r| crate::text::interim(r)) && started(run)?;
+                for c in &last.carried {
+                    interim = interim && started(c)?;
+                }
+                let quiet = self.crew().map(|c| c.on_result(&w.thread, run, state, reply, still.as_deref(), &last.carried, interim)).unwrap_or(false);
                 if quiet {
+                    if let Some((_, ids)) = &killed {
+                        self.killed_said(&w.thread, ids)?;
+                    }
                     let db = self.db.lock().unwrap();
                     db.execute("INSERT OR IGNORE INTO notices VALUES(?1,?2,?3,'crew')", params![key, w.thread, run])?;
                     for done in last.carried.iter().chain([run]) {
@@ -1517,11 +2028,14 @@ impl Workers {
             // thread never does: it stays open between messages (the user, 16:07: "you never close him, you just steer him").
             let close = if kind == "task" && usual && !keep && crewmate.is_none() && state == "completed" && still.is_none() && *self.self_close.lock().unwrap() { self.closes_itself(&w.thread, last.own.as_deref().or(last.reply.as_deref())).await } else { None };
             // Bug note 2026-11-12T00-19-55: a task kept open for its delegated tasks says so instead.
+            let close_waits = matches!(close, Some(Close::Waits));
             let (closed, kept) = match close {
-                Some(Close::Closes(line)) => (Some(line), None),
-                Some(Close::Kept(line)) => (None, Some(line)),
-                None => (None, None),
+                Some(Close::Closes) => (true, None),
+                Some(Close::Kept(line)) => (false, Some(line)),
+                Some(Close::Waits) | None => (false, None),
             };
+            // ---- relay envelope (bug note 2026-11-21T20-25-31) ---- closing goes unsaid, so the unusual case is said.
+            let waits = close_waits.then(crate::text::waits_open);
             let still = still.as_deref();
             carried = last.carried.clone();
             // The reply itself, whole: Heimdall never needs a read just to see the answer.
@@ -1538,11 +2052,32 @@ impl Workers {
                     crate::text::finished_with(&w.thread, title.as_deref(), state, last.reply.as_deref(), 0, still),
                 )
             };
-            // Lane S: the self-closed task's line after its reply.
-            let (text, short) = match closed.as_deref().or(kept.as_deref()) {
+            // Bug note 2026-11-12T00-19-55: the kept task's line after its reply (a closed one says nothing: the prompt's rule).
+            let (text, short) = match kept.as_deref().or(waits.as_deref()) {
                 Some(line) => (crate::text::with_line(&text, line), crate::text::with_line(&short, line)),
                 None => (text, short),
             };
+            // ---- downgrade (bug note 2026-11-14T17-22-39): a task T3 ran on another model than it was started on ----
+            let downgrade = last.models.as_ref().filter(|(asked, served)| !agent::downgrade::same(asked, served)).map(|(asked, served)| agent::downgrade::worker_line(asked, served));
+            let (text, short) = match &downgrade {
+                Some(line) => (crate::text::with_line(&text, line), crate::text::with_line(&short, line)),
+                None => (text, short),
+            };
+            // ---- end downgrade ----
+            // ---- already told (bug note 2026-11-14T09-16-42): what the user already heard of this task ----
+            let (text, short) = match self.told_annotation(&w.thread, title.as_deref(), state, last.reply.as_deref())? {
+                crate::told::Told::New => (text, short),
+                crate::told::Told::Heard(line) => (crate::text::with_line(&text, &line), crate::text::with_line(&short, &line)),
+                // Review 19 Nov (S1): "nothing new" replaces the restated reply only; what this turn adds beside it (a
+                // killed command, a sign-in or failover line, what still runs, the close or kept line, a model downgrade)
+                // is still said.
+                crate::told::Told::NothingNew(notice) => {
+                    let extra: Vec<&str> = still.into_iter().chain(kept.as_deref().or(waits.as_deref())).chain(downgrade.as_deref()).collect();
+                    let notice = extra.iter().fold(notice, |n, line| crate::text::with_line(&n, line));
+                    (notice.clone(), notice)
+                }
+            };
+            // ---- end already told ----
             // Written to the outbox and recorded as sent before the delivery is tried: a delivery that fails now goes
             // out from the outbox later. The turns it carries are retired once it is delivered: at once, or by
             // `retire_carried` when the outbox (or the heartbeat's resend, which carries them again) delivers it
@@ -1552,6 +2087,19 @@ impl Workers {
             let recorded = self.db.lock().unwrap().query_row("SELECT EXISTS(SELECT 1 FROM notices WHERE id=?)", [&key], |r| r.get::<_, bool>(0))?;
             if !recorded {
                 return emitted;
+            }
+            // Merged review N8: a task left open for his answer is named again at a restart (`restart_notice`). An
+            // existing table, so an older build reads the store as before.
+            if waits.is_some() {
+                self.db.lock().unwrap().execute("INSERT OR REPLACE INTO observer_meta VALUES(?1,?2)", params![format!("waits:{}", w.thread), run])?;
+            }
+            // Review 19 Nov (S1): marked said only once delivered; a failed delivery waits for the outbox's.
+            if let Some((_, ids)) = &killed {
+                if emitted.is_ok() { self.killed_said(&w.thread, ids)? } else { self.killed_waits(&key, &w.thread, ids)? }
+            }
+            // Bug note 2026-11-14T09-16-42: the result reached Heimdall; the next reply that speaks of it is what the user heard.
+            if emitted.is_ok() && kind == "task" {
+                if let Err(e) = self.told_result_delivered(&w.thread, title.as_deref(), last.reply.as_deref()) { eprintln!("t3: told record not kept: {e:#}"); }
             }
             // Bug note 2026-11-13T12-27-46: the result reached Heimdall; its job island may leave after a short grace.
             if emitted.is_ok() {
@@ -1578,7 +2126,7 @@ impl Workers {
             // Lane S: delivered now, so it closes: archived at once when nothing of it runs (`archive_if_finished`, the
             // cleared-island rule), else by a later pass once it is (`archive_cleared`). A delivery that failed leaves it
             // open, so the outbox and the heartbeat still have a task to bring the result for.
-            if closed.is_some() && emitted.is_ok() {
+            if closed && emitted.is_ok() {
                 self.close_delivered(&w.thread, run).await;
             }
             if kept.is_some() && emitted.is_ok() {
@@ -1610,7 +2158,7 @@ impl Workers {
     // ---- Lane S (night 10–11 Nov, proposal 1): tasks that close themselves. ----
     // The relay closed 254 of 363 delivered tasks with task_cancel ("Delivered."), 79 of them a step on their own.
     // A task whose run completed with nothing of it still open (no sub-agent or background work named, no question or
-    // approval in T3) closes itself: its final notice says so, and once that notice is delivered the task is closed the
+    // approval in T3) closes itself: once its final notice is delivered (which no longer says so: the prompt does) it is closed the
     // way an island the user cleared is (`clear_task`, `archive_if_finished`): archived only when T3 shows no run, question
     // or approval and none of its background work still runs, so nothing it started is cut off. A later message to it
     // unarchives it and starts a turn (`orchestrator::resend_archived`). Returns the notice's line, or None when it stays
@@ -1618,7 +2166,7 @@ impl Workers {
     async fn closes_itself(&self, thread: &str, reply: Option<&str>) -> Option<Close> {
         // Review 1111 S1: a reply that asks the user something or reports a staged build waits on him (`text::waits_on_user`).
         if reply.is_some_and(crate::text::waits_on_user) {
-            return None;
+            return Some(Close::Waits);
         }
         if self.approval_wait(thread).ok()?.is_some() || self.background_open(thread).ok()? {
             return None;
@@ -1634,7 +2182,11 @@ impl Workers {
         if !live.is_empty() {
             return Some(Close::Kept(crate::text::waits_on_delegated(&live)));
         }
-        Some(Close::Closes(CLOSED.into()))
+        // T3's own word (review 22 Nov S5): work Heimdall recorded nothing of. Unread, it stays open.
+        if let Some(work) = self.held_in_t3(thread).await.ok()? {
+            return Some(Close::Kept(crate::text::waits_on_held(&work)));
+        }
+        Some(Close::Closes)
     }
     /// Bug note 2026-11-12T00-19-55 (night 11–12 Nov): the titles of the tasks `thread` started with T3's own
     /// `delegate_task` (child threads `thread:delegated-task:…` whose `parentThreadId` is it) that are still live
@@ -1848,8 +2400,31 @@ impl Workers {
     /// account `failover::choose` names, unless the failover is off, the task already moved since that limit
     /// (`failover::may_move`), or no account has quota left (then the notice says why it stayed).
     async fn failover_step(&self, thread: &str, run: &str, state: &str, reply: Option<&str>) -> Result<FailStep> {
+        // ---- t3native ---- a crewmate's thread is moved by the relay-only harness engine (another Claude account, then
+        // Codex or Grok): one owner of a crew thread's account moves (integration review 21 Nov, F05).
+        if cfg!(feature = "relay-only") && self.crewmate_of(thread).is_some() {
+            return Ok(FailStep::None);
+        }
         let first = reply.and_then(|r| r.lines().map(str::trim).find(|l| !l.is_empty()));
-        let Some(window) = first.filter(|_| state == "failed").and_then(crate::failover::usage_limit) else { return Ok(FailStep::None) };
+        // ---- night1130 accounts-routing ---- bug notes 2026-11-30T09-43-35, 12-00-06: a lapsed payment moves the task
+        // like a usage limit, and the account is skipped from now on (`agent::accounts::mark_gone`, told once); a lost
+        // sign-in only marks it (the thread's own retry is `auth_episode`'s).
+        let gone = first.filter(|_| state == "failed").and_then(agent::accounts::gone_reason);
+        let window = match (first.filter(|_| state == "failed").and_then(crate::failover::usage_limit), gone) {
+            (Some(window), _) => window,
+            (None, Some(reason @ (agent::accounts::GoneReason::Billing | agent::accounts::GoneReason::SignIn))) => {
+                // Marked whether or not the task can move (the failover may be off).
+                let provider: Option<String> = self.db.lock().unwrap().query_row("SELECT provider FROM workers WHERE thread=?", [thread], |r| r.get(0)).optional()?.flatten();
+                if let Some(p) = provider.filter(|p| !p.is_empty()) {
+                    agent::accounts::mark_gone(&p, reason, first.unwrap_or(""), None, crate::now_ms());
+                }
+                if reason == agent::accounts::GoneReason::SignIn { return Ok(FailStep::None) }
+                crate::failover::BILLING
+            }
+            _ => return Ok(FailStep::None),
+        };
+        let billing = window == crate::failover::BILLING;
+        // ---- end night1130 accounts-routing ----
         // A notice tried again after the plan was made: the plan stands.
         let planned = self.db.lock().unwrap().query_row("SELECT EXISTS(SELECT 1 FROM task_failovers WHERE thread=? AND run=?)", params![thread, run], |r| r.get::<_, bool>(0))?;
         if planned {
@@ -1869,25 +2444,32 @@ impl Workers {
         if !crate::failover::is_claude(&from, &accounts) {
             return Ok(FailStep::None);
         }
-        let until = crate::failover::back_ms(&from, &accounts, reply.unwrap_or(""), now);
-        self.db.lock().unwrap().execute(
-            "INSERT INTO spent_accounts VALUES(?1,?2) ON CONFLICT(instance) DO UPDATE SET until_ms=MAX(until_ms,?2)",
-            params![from, until as i64],
-        )?;
-        let name = crate::failover::account_name(&from);
+        let until = if billing {
+            agent::accounts::mark_gone(&from, agent::accounts::GoneReason::Billing, first.unwrap_or(""), None, now);
+            now + agent::accounts::GONE_RECHECK_MS
+        } else {
+            let until = crate::failover::back_ms(&from, &accounts, reply.unwrap_or(""), now);
+            self.db.lock().unwrap().execute(
+                "INSERT INTO spent_accounts VALUES(?1,?2) ON CONFLICT(instance) DO UPDATE SET until_ms=MAX(until_ms,?2)",
+                params![from, until as i64],
+            )?;
+            until
+        };
+        let cause = crate::failover::stop_cause(window, &from);
         if let Err(why) = reading {
-            return Ok(FailStep::Report(format!("It stopped on {name}'s {window} limit; Heimdall could not read the other accounts' quota ({why}), so it did not move it.")));
+            return Ok(FailStep::Report(format!("It stopped on {cause}; Heimdall could not read the other accounts' quota ({why}), so it did not move it.")));
         }
         // Only plans that moved or still may: a dropped plan or a give-up has `until_ms` 0 (night review H1, 6 Nov).
         let last: Option<i64> = self.db.lock().unwrap().query_row("SELECT MAX(until_ms) FROM task_failovers WHERE thread=? AND until_ms>0", [thread], |r| r.get(0))?;
         if !crate::failover::may_move(last.map(|u| u as u64), now) {
             return Ok(FailStep::Report(format!(
-                "It stopped on {name}'s {window} limit after Heimdall had already moved it once since the last limit; it was not moved again (one move per limit reset)."
+                "It stopped on {cause} after Heimdall had already moved it once since the last limit; it was not moved again (one move per limit reset)."
             )));
         }
-        let Some(to) = crate::failover::choose(&from, &accounts, &self.spent_accounts()?, now) else {
-            let why = if accounts.iter().any(|a| a.kind == agent::accounts::Kind::Claude && a.instance != from) { "no other Claude account has quota left" } else { "the quota reading lists no other Claude account" };
-            return Ok(FailStep::Report(format!("It stopped on {name}'s {window} limit; {why}, so Heimdall did not move it.")));
+        let may = |i: &str| agent::accounts::routable(i, now);
+        let Some(to) = crate::failover::choose(&from, &accounts, &self.spent_accounts()?, now, &may) else {
+            let why = if accounts.iter().any(|a| a.kind == agent::accounts::Kind::Claude && a.instance != from && may(&a.instance)) { "no other allowed Claude account has quota left" } else { "no other Claude account Heimdall may use is in the quota reading" };
+            return Ok(FailStep::Report(format!("It stopped on {cause}; {why}, so Heimdall did not move it.")));
         };
         self.db.lock().unwrap().execute(
             "INSERT OR IGNORE INTO task_failovers(thread,run,from_instance,to_instance,model,limit_window,at_ms,until_ms,sent_ms) VALUES(?,?,?,?,?,?,?,?,NULL)",
@@ -1919,6 +2501,24 @@ impl Workers {
                 self.db.lock().unwrap().execute("UPDATE task_failovers SET sent_ms=?,until_ms=0 WHERE thread=? AND run=?", params![now as i64, thread, run])?;
                 continue;
             }
+            // Bug note 2026-11-18T15-03-35: the move restarts the task's session and would kill its background work; it
+            // waits for that work to end, and past `GIVE_UP_MS` the limit is reported instead (a later failed turn plans
+            // the move again).
+            if let Some(work) = self.work_a_move_kills_now(&thread).await? {
+                if now.saturating_sub(at as u64) < crate::failover::GIVE_UP_MS {
+                    eprintln!("t3: {thread} waits to move to {to}: its work still runs ({work})");
+                    continue;
+                }
+                self.db.lock().unwrap().execute("UPDATE task_failovers SET sent_ms=?,until_ms=0 WHERE thread=? AND run=?", params![now as i64, thread, run])?;
+                let w = Worker { thread: thread.clone(), run: Some(run.clone()), status: "failed".into() };
+                let line = format!(
+                    "It stopped on {}; Heimdall did not move it to {}, because a move restarts its session and would kill what still runs there: {work}.",
+                    crate::failover::stop_cause(&window, &from),
+                    crate::failover::account_name(&to)
+                );
+                self.terminal_notice_as(&w, "failed", Some(&line), false, Some(format!("terminal:{thread}:{run}:failed:failover")), permit).await?;
+                continue;
+            }
             let key: String = run.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' }).collect();
             let message = crate::failover::resume_message(&window, &from, &to);
             // The task's own options (its effort) go with it: a selection without them would resume at the default
@@ -1938,7 +2538,8 @@ impl Workers {
                 selection["options"] = options;
             }
             let moved = async {
-                self.client.call("t3_thread_configure", json!({"threadId": thread, "modelSelection": selection})).await?;
+                // night1126 crew-switchover: children stopped on the spent account no longer block the move.
+                self.configure_freeing(&thread, &selection).await?;
                 self.client.call("t3_thread_send", json!({"threadId": thread, "message": message, "mode": "auto", "clientRequestId": format!("heimdall-failover-{key}")})).await
             };
             match permit.run(moved).await {
@@ -1956,10 +2557,11 @@ impl Workers {
                     }
                     let title = crate::text::title(&self.task_title(&thread).unwrap_or_default());
                     let (a, b) = (crate::failover::account_name(&from), crate::failover::account_name(&to));
-                    let text = format!("Task '{title}' ({thread}) stopped on {a}'s {window} limit; Heimdall moved it to {b} and resumed it there. Nothing to do.");
+                    let cause = crate::failover::stop_cause(&window, &from);
+                    let text = format!("Task '{title}' ({thread}) stopped on {cause}; Heimdall moved it to {b} and resumed it there. Nothing to do.");
                     let w = Worker { thread: thread.clone(), run: next, status: "running".into() };
                     self.emit(&format!("{FAILOVER_NOTICE}{thread}:{run}"), &w, "failover", &text, permit).await?;
-                    let _ = self.actions.notice(&format!("{FAILOVER_NOTICE}island:{thread}:{run}"), &format!("'{title}' moved to {b} ({a} hit its {window} limit)"), "success", None, permit);
+                    let _ = self.actions.notice(&format!("{FAILOVER_NOTICE}island:{thread}:{run}"), &format!("'{title}' moved to {b} ({})", if window == crate::failover::BILLING { format!("{a}'s payment is past due") } else { format!("{a} hit its {window} limit") }), "success", None, permit);
                 }
                 Err(e) if now.saturating_sub(at as u64) < crate::failover::GIVE_UP_MS => eprintln!("t3: moving {thread} to {to} did not go through ({e:#}); trying again on the next pass"),
                 Err(e) => {
@@ -1967,8 +2569,8 @@ impl Workers {
                     self.db.lock().unwrap().execute("UPDATE task_failovers SET sent_ms=?,until_ms=0 WHERE thread=? AND run=?", params![now as i64, thread, run])?;
                     let w = Worker { thread: thread.clone(), run: Some(run.clone()), status: "failed".into() };
                     let line = format!(
-                        "It stopped on {}'s {window} limit and Heimdall's move to {} could not be made ({e:#}).",
-                        crate::failover::account_name(&from),
+                        "It stopped on {} and Heimdall's move to {} could not be made ({e:#}).",
+                        crate::failover::stop_cause(&window, &from),
                         crate::failover::account_name(&to)
                     );
                     self.terminal_notice_as(&w, "failed", Some(&line), false, Some(format!("terminal:{thread}:{run}:failed:failover")), permit).await?;
@@ -1980,8 +2582,16 @@ impl Workers {
     /// A new task's Claude account (`delegate_task`): one Heimdall saw hit its limit, or the reading shows spent, gives
     /// way to the account `failover::choose` names when that one offers the same model. Returns the selection and a
     /// line for the answer saying so; anything that fails keeps the original choice.
+    ///
+    /// Bug note 2026-11-30T09-43-35 (09:43: two Haiku tasks named `claudeAgent` went to `claudeAgent_2`,
+    /// "no quota left", while main had 15% left and account 2's payment had lapsed): an account named in
+    /// `target.providerInstanceId` is always used; a reroute is decided on a fresh reading (a stale record goes); and
+    /// only to an account the user allowed that is not seen dead (`agent::accounts::routable`).
     async fn quota_route(&self, target: &Value, selection: Value, family: String, provider: String) -> (Value, String, String, String) {
         let keep = |s: Value, f: String, p: String| (s, f, p, String::new());
+        if target["providerInstanceId"].as_str().is_some_and(|p| !p.trim().is_empty()) {
+            return keep(selection, family, provider);
+        }
         if family != "claude" || self.accounts.lock().unwrap().is_none() {
             return keep(selection, family, provider);
         }
@@ -1992,27 +2602,58 @@ impl Workers {
             Some(Ok(a)) => a,
             _ => vec![],
         };
+        agent::accounts::gone_from_reading(&quick, now);
         let reading_spent = quick.iter().find(|a| a.instance == provider).is_some_and(|a| agent::accounts::spent_until(a, now).is_some());
-        if !seen && !reading_spent {
+        let dead = agent::accounts::gone(&provider, now).is_some();
+        if !seen && !reading_spent && !dead {
             return keep(selection, family, provider);
         }
-        let accounts = match self.read_accounts(true).await {
-            Some(Ok(a)) => a,
-            _ => quick,
-        };
-        let Some(to) = crate::failover::choose(&provider, &accounts, &spent, now) else { return keep(selection, family, provider) };
+        // Before any reroute, a fresh reading: when it shows quota on the chosen account, the task stays there.
+        let fresh = self.refreshed_reading().await;
+        let spent = self.spent_accounts().unwrap_or(spent);
+        if let Some(a) = &fresh {
+            let has_quota = a.iter().find(|a| a.instance == provider).is_some_and(|a| a.error.is_none() && agent::accounts::spent_until(a, now).is_none());
+            if has_quota && !dead && !spent.iter().any(|(i, until)| *i == provider && *until > now) {
+                return keep(selection, family, provider);
+            }
+        }
+        let accounts = fresh.unwrap_or(quick);
+        let may = |i: &str| agent::accounts::routable(i, now);
+        let Some(to) = crate::failover::choose(&provider, &accounts, &spent, now, &may) else { return keep(selection, family, provider) };
         let mut other = target.clone();
         other["providerInstanceId"] = json!(to);
         // The model picked for the spent account, also when the target named none (the public edition's default).
         other["model"] = selection["model"].clone();
         match self.selection(&other).await {
             Ok((s, f, p)) => {
-                let line = format!(" It runs on {}: {} has no quota left.", crate::failover::account_name(&p), crate::failover::account_name(&provider));
+                let why = match agent::accounts::gone(&provider, now) {
+                    Some(g) => g.reason.said().to_owned(),
+                    None => "has no quota left".to_owned(),
+                };
+                let line = format!(" It runs on {}: {} {why}.", crate::failover::account_name(&p), crate::failover::account_name(&provider));
                 (s, f, p, line)
             }
             Err(_) => keep(selection, family, provider),
         }
     }
+    // ---- night1130 accounts-routing ----
+    /// Bug note 2026-11-30T09-43-35: the reading a reroute is decided on, fresh (waited for, `read_accounts(true)`). An
+    /// account it shows with quota loses the limit Heimdall recorded for it (a stale "spent": at 09:42 the main account
+    /// had 15% left), and billing or sign-in failures in it mark their accounts (`agent::accounts::gone_from_reading`).
+    /// `None`: no fresh reading.
+    async fn refreshed_reading(&self) -> Option<Vec<agent::accounts::AccountQuota>> {
+        let a = match self.read_accounts(true).await {
+            Some(Ok(a)) => a,
+            _ => return None,
+        };
+        let now = crate::now_ms();
+        agent::accounts::gone_from_reading(&a, now);
+        for x in a.iter().filter(|x| x.error.is_none() && agent::accounts::spent_until(x, now).is_none()) {
+            let _ = self.db.lock().unwrap().execute("DELETE FROM spent_accounts WHERE instance=?", [&x.instance]);
+        }
+        Some(a)
+    }
+    // ---- end night1130 accounts-routing ----
     // ---- end account failover ----
     /// Bug note 2026-10-24T23-42-04 (seven of Heimdall's messages stacked on one worker): a send to a thread where
     /// Heimdall's own earlier message still waits in T3's queue joins that message (`t3_queue` edit, the same queued
@@ -2083,7 +2724,19 @@ impl Workers {
             "subagent" if !id.is_empty() => {
                 let label = item["title"].as_str().unwrap_or("sub-agent");
                 db.execute("INSERT OR IGNORE INTO subagents(thread,item,label,position) VALUES(?1,?2,?3,?4)", params![thread, id, label, item["position"].as_i64()])?;
-                if open(item["status"].as_str().unwrap_or("")) {
+                // night1126 crew-switchover: its own thread, read when the item never closes (`settle_dead_children`).
+                if let Some(child) = item["childThreadId"].as_str().filter(|c| !c.is_empty()) {
+                    db.execute("INSERT OR REPLACE INTO child_threads VALUES(?1,?2,?3)", params![thread, id, child])?;
+                }
+                // Counted ended by T3's record while its item still read "running": opened again only by an item that
+                // changed since (T3 resumed the child after its limit reset; review of night1126).
+                let ended_ms: Option<i64> = db.query_row("SELECT ms FROM ended_children WHERE thread=?1 AND id=?2", params![thread, id], |r| r.get(0)).optional()?;
+                let changed = item["updatedAt"].as_str().and_then(at).is_some_and(|u| ended_ms.is_some_and(|e| u / 1_000_000 > e));
+                if changed {
+                    db.execute("DELETE FROM ended_children WHERE thread=?1 AND id=?2", params![thread, id])?;
+                }
+                let ended = ended_ms.is_some() && !changed;
+                if open(item["status"].as_str().unwrap_or("")) && !ended {
                     db.execute("INSERT OR IGNORE INTO children(thread,id,kind,label,since_ms) VALUES(?1,?2,'subagent',?3,?4)", params![thread, id, label, now])?;
                 } else if db.execute("DELETE FROM children WHERE thread=? AND id=?", params![thread, id])? > 0 {
                     db.execute("INSERT OR REPLACE INTO closes VALUES(?,?)", params![thread, now])?;
@@ -2334,16 +2987,7 @@ impl Workers {
     async fn scan(&self, w: &Worker, permit: &DeliveryPermit) -> Result<()> {
         // Open sub-agents change in place: re-read them first, so a child that closed before the state read below
         // is never counted as open while T3 has already started the turn that reads its result.
-        let subagents: Vec<String> = self.db.lock().unwrap().prepare("SELECT id FROM children WHERE thread=? AND kind='subagent'")?.query_map([&w.thread], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-        for item in subagents {
-            let r = self.client.call("t3_thread_read", json!({"threadId":w.thread,"view":"activity","itemId":item,"limit":1,"maxCharsPerItem":200,"runLimit":1})).await?;
-            match r["items"].as_array().and_then(|i| i.first()) {
-                Some(i) => self.track(&w.thread, i)?,
-                None => {
-                    self.db.lock().unwrap().execute("DELETE FROM children WHERE thread=? AND id=?", params![w.thread, item])?;
-                }
-            }
-        }
+        self.reread_subagents(&w.thread).await?;
         let (cursor, target, trail_until, trail_run): (Option<i64>, Option<String>, Option<i64>, Option<String>) = self.db.lock().unwrap().query_row(
             "SELECT activity_cursor,target_run,trail_until,trail_run FROM workers WHERE thread=?",
             [&w.thread],
@@ -2485,6 +3129,18 @@ impl Workers {
         if terminal(&state) || behind.is_some() {
             // A finished turn: which of its background commands really still run (bug note 01-28-46).
             self.settle_background(&w.thread).await?;
+            // Bug note 2026-11-18T15-03-35: one killed after this run's result went out is said on its own.
+            self.killed_notice(&current, &who, permit).await?;
+            // night1126 crew-switchover (bug note 2026-11-24T09-48-50): sub-agents T3 shows ended no longer hold this
+            // turn's result back; looked up once a minute at most per run.
+            let key = format!("{}:{}", w.thread, run.as_deref().unwrap_or(""));
+            let due = self.settled.lock().unwrap().get(&key).is_none_or(|at| crate::now_ms().saturating_sub(*at) >= 60_000);
+            if due && self.open_children(&w.thread)?.agents.len() > 0 {
+                self.settled.lock().unwrap().insert(key, crate::now_ms());
+                if let Err(e) = self.settle_dead_children(&w.thread).await {
+                    eprintln!("t3: {}'s sub-agents not checked in T3 ({e:#})", w.thread);
+                }
+            }
         }
         let mut open = self.open_children(&w.thread)?;
         // A task's turn that ended while a message queued behind it was already waiting: T3 starts the queued turn at
@@ -2594,6 +3250,18 @@ impl Workers {
             if waiting {
                 // T3's waiting_for_children: a finished turn while its own work still runs is not the result.
                 let Some((_, _, since, _)) = held else {
+                    // Bug note 2026-11-18T17-15-37: a turn that answers a message, while the only work still open was
+                    // started before that message, is the answer, not the wait. The Social media worker's nine render
+                    // builders ran for 1.5 h; each of its replies to the relay's six crew_tells (17:00 to 17:09) was
+                    // held for them, each new message restarted the hold, and none reached the relay. It goes out now,
+                    // naming that work, and its later turns are followed as after a hold that ran out.
+                    if self.answers_message(&w.thread, &run, &runs)? {
+                        eprintln!("t3: {} run {run} answers a message; delivered while earlier work still runs", w.thread);
+                        self.db.lock().unwrap().execute("INSERT OR REPLACE INTO held VALUES(?,?,'released',?,NULL)", params![w.thread, run, now as i64])?;
+                        let background: Vec<String> = open.commands.iter().chain(&open.stale).cloned().collect();
+                        let still = crate::text::still_with(&open.agents, &background, &open.unchecked);
+                        return self.terminal_notice(&current, &state, still.as_deref(), true, permit).await;
+                    }
                     self.db.lock().unwrap().execute("INSERT OR REPLACE INTO held VALUES(?,?,?,?,NULL)", params![w.thread, run, state, now as i64])?;
                     return Ok(());
                 };
@@ -2710,6 +3378,19 @@ impl Workers {
         self.db.lock().unwrap().execute("INSERT OR IGNORE INTO sent_runs VALUES(?,?,?)", params![thread, run, crate::now_ms() as i64])?;
         Ok(())
     }
+    /// Bug note 2026-11-18T17-15-37: whether finished run `run` answers a message (Heimdall's own send or steer into
+    /// it, or a user message that started it) while every sub-agent and background command still open was seen before
+    /// the run started: work of an earlier turn, which this turn did not start and does not wait on. Work first seen
+    /// during the run (started by it, or a sub-agent it resumed) keeps the usual hold.
+    fn answers_message(&self, thread: &str, run: &str, runs: &[Value]) -> Result<bool> {
+        let start: Option<String> = self.db.lock().unwrap().query_row("SELECT kind FROM run_starts WHERE thread=? AND run=?", params![thread, run], |r| r.get(0)).optional()?;
+        if !(self.sent(thread, run)? || start.as_deref() == Some("user_message")) {
+            return Ok(false);
+        }
+        let Some(started) = runs.iter().find(|x| x["runId"] == run).and_then(|x| x["startedAt"].as_str()).and_then(at).map(|n| n / 1_000_000) else { return Ok(false) };
+        let newest: Option<i64> = self.db.lock().unwrap().query_row("SELECT MAX(since_ms) FROM children WHERE thread=?", [thread], |r| r.get(0))?;
+        Ok(newest.is_some_and(|n| n < started))
+    }
     fn sent(&self, thread: &str, run: &str) -> Result<bool> {
         Ok(self.db.lock().unwrap().query_row("SELECT EXISTS(SELECT 1 FROM sent_runs WHERE thread=? AND run=?)", [thread, run], |r| r.get(0))?)
     }
@@ -2801,7 +3482,7 @@ impl Workers {
             return Ok(true);
         }
         let pending: bool = self.db.lock().unwrap().query_row(
-            "SELECT EXISTS(SELECT 1 FROM held WHERE thread=?1) OR EXISTS(SELECT 1 FROM children WHERE thread=?1) OR EXISTS(SELECT 1 FROM workers WHERE thread=?1 AND (target_run IS NOT NULL OR trail_until<?2))",
+            "SELECT EXISTS(SELECT 1 FROM held WHERE thread=?1) OR EXISTS(SELECT 1 FROM children WHERE thread=?1) OR EXISTS(SELECT 1 FROM killed WHERE thread=?1 AND reported=0) OR EXISTS(SELECT 1 FROM workers WHERE thread=?1 AND (target_run IS NOT NULL OR trail_until<?2))",
             params![w.thread, crate::now_ms() as i64],
             |r| r.get(0),
         )?;
@@ -3034,6 +3715,16 @@ impl Workers {
     /// The withheld turns of result notices whose delivery failed at first (`carried`): retired once the notice or
     /// the heartbeat's `:again` resend of it reached the agent.
     fn retire_carried(&self) -> Result<()> {
+        // Review 19 Nov (S1): kill lines of notices the outbox has delivered since are said now.
+        let waiting: Vec<String> = self.db.lock().unwrap().prepare("SELECT DISTINCT notice FROM killed_pending")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        for key in waiting {
+            let delivered = |id: &str| -> Result<bool> { Ok(self.actions.outbox_state(id)?.is_some_and(|(d, _)| d == 1)) };
+            if delivered(&key)? || delivered(&format!("{key}:again"))? {
+                let db = self.db.lock().unwrap();
+                db.execute("UPDATE killed SET reported=1 WHERE EXISTS(SELECT 1 FROM killed_pending p WHERE p.notice=?1 AND p.thread=killed.thread AND p.id=killed.id)", [&key])?;
+                db.execute("DELETE FROM killed_pending WHERE notice=?1", [&key])?;
+            }
+        }
         let keys: Vec<String> = self.db.lock().unwrap().prepare("SELECT DISTINCT notice FROM carried")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         for key in keys {
             let delivered = |id: &str| -> Result<bool> { Ok(self.actions.outbox_state(id)?.is_some_and(|(d, _)| d == 1)) };
@@ -3047,13 +3738,17 @@ impl Workers {
     }
     /// After a restart, one short notice listing the T3 work the agent still follows, one line
     /// each with its state, so it can re-check them. None when nothing is followed.
+    /// ---- relay envelope (bug note 2026-11-21T20-25-31) ---- Only work still running, or finished with its result not
+    /// yet reported: a finished task or idle crewmate whose result already reached the agent is one count at the end
+    /// (21 Nov: each restart listed the same six done tasks again, with what the user heard of each), and with only those
+    /// there is no notice.
     pub fn restart_notice(&self, reachable: bool) -> Result<Option<String>> {
-        let rows: Vec<(String, Option<String>, String, String)> = self
+        let rows: Vec<(String, Option<String>, String, String, Option<String>)> = self
             .db
             .lock()
             .unwrap()
-            .prepare("SELECT thread,title,status,kind FROM workers WHERE archived=0 ORDER BY rowid")?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .prepare("SELECT thread,title,status,kind,run FROM workers WHERE archived=0 ORDER BY rowid")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
             .collect::<rusqlite::Result<_>>()?;
         if rows.is_empty() {
             return Ok(None);
@@ -3063,14 +3758,42 @@ impl Workers {
         } else {
             "Heimdall restarted; T3 is not reachable yet. T3 work you still follow, as last seen:".to_owned()
         }];
-        for (thread, title, status, kind) in rows {
+        let mut reported = 0;
+        for (thread, title, status, kind, run) in rows {
             let open = self.open_children(&thread)?;
             let state = crate::text::task_state(&status, open.agents.len(), open.commands.len());
+            let waits = state == "done" && self.waits_for_answer(&thread, run.as_deref())?;
+            if state == "done" && !waits && self.result_noticed(&thread, run.as_deref())? {
+                reported += 1;
+                continue;
+            }
             let what = if kind == "watch" { "thread" } else { "task" };
-            lines.push(format!("- {what} {}", crate::text::task_line(&thread, title.as_deref(), &state, "")));
+            // Bug note 2026-11-14T09-16-42: what the user already heard of it, so a new relay or a restarted agent knows.
+            let extra = if waits { crate::text::waits_open() } else { String::new() };
+            lines.push(format!("- {what} {}{}", crate::text::task_line(&thread, title.as_deref(), &state, &extra), self.told_suffix(&thread)?));
+        }
+        // Nothing running and nothing unreported: no news, no notice.
+        if lines.len() == 1 {
+            return Ok(None);
+        }
+        match reported {
+            0 => {}
+            1 => lines.push("- 1 more is done, its result already reported.".to_owned()),
+            n => lines.push(format!("- {n} more are done, their results already reported.")),
         }
         Ok(Some(lines.join("\n")))
     }
+    /// Whether the result of `thread`'s run `run` already reached the agent (or its crewmate's quiet record).
+    fn result_noticed(&self, thread: &str, run: Option<&str>) -> Result<bool> {
+        let Some(run) = run else { return Ok(false) };
+        Ok(self.db.lock().unwrap().query_row("SELECT EXISTS(SELECT 1 FROM notices WHERE thread=?1 AND run=?2 AND kind IN ('terminal','crew','adopted','quiet'))", params![thread, run], |r| r.get::<_, bool>(0))?)
+    }
+    /// Whether `thread` stays open because run `run`'s delivered reply waits on his answer (merged review N8).
+    fn waits_for_answer(&self, thread: &str, run: Option<&str>) -> Result<bool> {
+        let Some(run) = run else { return Ok(false) };
+        Ok(self.db.lock().unwrap().query_row("SELECT EXISTS(SELECT 1 FROM observer_meta WHERE key=?1 AND value=?2)", params![format!("waits:{thread}"), run], |r| r.get::<_, bool>(0))?)
+    }
+    // ---- end relay envelope ----
     /// The restart notice, once per app process and store; a later start of the agent in the same process (a model
     /// switch) is not a restart. Once it is in the outbox it is announced: a drain that times out (Pi still starting)
     /// leaves it to the next drain under the same id, never a second notice with fresh text; one an Agent Off/On
@@ -3272,10 +3995,12 @@ async fn hold_sleep(due: Option<u64>) {
         None => std::future::pending().await,
     }
 }
-/// What `Workers::closes_itself` decided for a finished task: it closes (the notice's line), or it stays open for the
-/// delegated tasks it still waits on (the line naming them; bug note 2026-11-12T00-19-55).
+/// What `Workers::closes_itself` decided for a finished task: it closes, or it stays open for the delegated tasks it
+/// still waits on (the line naming them; bug note 2026-11-12T00-19-55).
 enum Close {
-    Closes(String),
+    Closes,
+    /// It stays open: its reply waits on the user (`text::waits_on_user`).
+    Waits,
     Kept(String),
 }
 /// The work a followed thread still waits on (`Workers::open_children`): sub-agent labels, background commands
@@ -3330,6 +4055,17 @@ pub fn default_target(target: &Value) -> Value {
 pub fn default_target(target: &Value) -> Value {
     if target.is_object() { target.clone() } else { json!({}) }
 }
+// ---- night1202 persona-crew ----
+/// Bug note 2026-12-01T22-24-23: the accounts a task naming no account may really go to, out of `live` (the candidates
+/// already allowed, `agent::accounts::allowed`, and not seen dead, in T3's order). A Claude model (`claude-*`) goes to a
+/// Claude account when any offers it: another harness that also lists the model (antigravity offered claude-opus-5-5
+/// beside both Claude accounts at 22:22 on 1 Dec) is a second route, never a reason to ask. `accounts`: the quota
+/// reading, which tells a Claude account by its kind (`failover::is_claude`).
+pub fn choosable<'a>(model_id: &str, live: &[&'a str], accounts: &[agent::accounts::AccountQuota]) -> Vec<&'a str> {
+    let claude: Vec<&'a str> = live.iter().copied().filter(|i| crate::failover::is_claude(i, accounts)).collect();
+    if model_id.starts_with("claude") && !claude.is_empty() { claude } else { live.to_vec() }
+}
+// ---- end night1202 persona-crew ----
 /// The model a task without one gets from T3's live catalog (`orchestrator_capabilities`), never a hard-coded vendor:
 /// the model T3 says the caller runs (`inheritedProviderInstanceId`/`inheritedModel`) when it is usable, else the first
 /// usable provider's (enabled, full access) model T3 marks as default (`isDefault`/`default`), else its first listed
@@ -3341,9 +4077,20 @@ pub fn catalog_default(catalog: &Value, provider: Option<&str>) -> Option<(Strin
         let full_access = p["runtimeModes"].is_null() || p["runtimeModes"].as_array().is_some_and(|m| m.iter().any(|x| x == "full-access"));
         !disabled && full_access && provider.is_none_or(|id| p["providerInstanceId"] == id)
     };
-    let providers: Vec<&Value> = catalog["providers"].as_array().into_iter().flatten().filter(|p| usable(p)).collect();
+    let mut providers: Vec<&Value> = catalog["providers"].as_array().into_iter().flatten().filter(|p| usable(p)).collect();
+    // ---- night1130 review 1130 #2 ---- the default comes from the accounts the user allowed and not seen dead first, then
+    // allowed ones (`selection` then says why it cannot run), and an account off his list only last, so `selection`
+    // refuses it with ACCOUNT_NOT_ALLOWED rather than "no usable model".
+    let now = crate::now_ms();
+    let rank = |p: &Value| {
+        let id = p["providerInstanceId"].as_str().unwrap_or("");
+        (!agent::accounts::allowed(id), agent::accounts::gone(id, now).is_some())
+    };
+    providers.sort_by_key(|p| rank(p));
+    let best = providers.iter().filter(|p| p["models"].as_array().is_some_and(|m| !m.is_empty())).map(|p| rank(p)).min();
+    // ---- end night1130 review 1130 #2 ----
     if let (Some(id), Some(model)) = (catalog["inheritedProviderInstanceId"].as_str(), catalog["inheritedModel"].as_str()) {
-        let listed = providers.iter().any(|p| p["providerInstanceId"] == id && p["models"].as_array().is_some_and(|m| m.iter().any(|m| m["id"] == model)));
+        let listed = providers.iter().any(|p| p["providerInstanceId"] == id && p["models"].as_array().is_some_and(|m| m.iter().any(|m| m["id"] == model)) && Some(rank(p)) == best);
         if listed {
             return Some((id.to_owned(), model.to_owned()));
         }
@@ -3555,6 +4302,8 @@ async fn worktree_owner(folder: &Path) -> Option<String> {
 }
 /// A reply up to this size (about 16k tokens) comes back in one `task_status`; longer ones continue by itemId.
 const REPLY_BYTES: usize = 64 * 1024;
+/// Characters of a reply `task_status` shows without `detail`.
+const REPLY_PREVIEW_CHARS: usize = 800;
 /// A run among T3's recent runs that has ended: its status, and the run after it when that one was requested before
 /// it ended (queued behind it: a message, or T3's own turn for sub-agents that finished meanwhile, which T3 requests
 /// in the same millisecond, 20 Oct 19:18:59.539 before .541; `Workers::started_by_message` tells them apart). None
@@ -3644,8 +4393,20 @@ fn with_earlier(earlier: &[String], last: Option<String>) -> Option<String> {
     Some(parts.join("\n\n"))
 }
 /// An activity item that is still going (T3 timeline item statuses).
+/// night1126 crew-switchover: T3 refusing a move or setting change because the thread's session still runs background
+/// agents or commands (its words on 24 Nov 08:07: "The current session is still running background agents or commands,
+/// and this change would end them").
+pub(crate) fn background_refusal(error: &str) -> bool {
+    error.contains("running background agents or commands")
+}
 fn open(state: &str) -> bool {
     matches!(state, "pending" | "running" | "waiting")
+}
+/// Whether a T3 thread shell has a run of its own, so its status is its run's. A provider's sub-agent mirror
+/// (`thread:subagent:…`, T3 Code read 3 Dec 22:30: "status":"idle","latestRunId":null,"runCount":0 while the Claude
+/// background Agent it mirrors was still running commands) has none (bug note 2026-12-03T22-17-41).
+fn has_own_run(t: &Value) -> bool {
+    t["latestRunId"].as_str().is_some_and(|r| !r.is_empty()) || t["runCount"].as_u64().is_some_and(|n| n > 0)
 }
 fn terminal(state: &str) -> bool {
     matches!(
@@ -3683,6 +4444,22 @@ async fn writers(files: &[String]) -> Option<std::collections::HashSet<String>> 
         return None;
     }
     Some(String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.strip_prefix('n')).map(str::to_owned).collect())
+}
+/// Whether a finished background command's output file ends with the line Claude Code writes when it stops the command
+/// ("[killed]": the latency bench's bn3yh7xwe.output, 18 Nov 14:47:05, held only that). A command's own output ending
+/// so mid-line, or a file that cannot be read, is no kill.
+fn was_killed(file: &str) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(file) else { return false };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    if f.seek(SeekFrom::Start(len.saturating_sub(64))).is_err() {
+        return false;
+    }
+    let mut tail = vec![];
+    if f.read_to_end(&mut tail).is_err() {
+        return false;
+    }
+    String::from_utf8_lossy(&tail).trim_end().rsplit('\n').next().is_some_and(|last| last.trim() == "[killed]")
 }
 fn flat(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")

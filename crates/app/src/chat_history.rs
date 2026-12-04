@@ -286,11 +286,11 @@ impl History {
             if let Some(reply) = body.strip_prefix("[Relay agent] ") {
                 if !agent::reply::is_silent(reply) {
                     self.held_wake = None;
-                    self.heimdall(reply, at_ms, Heard::Whole);
+                    self.heimdall(agent::reply::answer(reply), at_ms, Heard::Whole);
                 }
             } else if part.is_some_and(|n| n > 1) {
                 if let Some(ChatEntry { kind: ChatKind::Heimdall { text, .. }, .. }) = self.pi.last_mut() {
-                    text.push_str(body);
+                    text.push_str(&speak::drama3::without_point_and_scope_tags(body));
                 }
             }
         }
@@ -487,6 +487,9 @@ impl History {
     }
 
     pub fn heimdall(&mut self, text: &str, at_ms: u64, heard: Heard) {
+        // Drama 3's delivery tags (21 Nov) are for the voice alone: the chat, on the Mac and the phone, reads the line
+        // without them, and marks match the island's words.
+        let text = speak::drama3::without_delivery_tags(text);
         let text = text.trim();
         if text.is_empty() {
             return;
@@ -707,6 +710,21 @@ fn wake() -> &'static (crossbeam_channel::Sender<()>, crossbeam_channel::Receive
     W.get_or_init(|| crossbeam_channel::bounded(1))
 }
 
+/// Until when the reader re-reads his spoken lines although the session file did not grow (`voice_decided`).
+static VOICE_UNTIL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// How long after a decision the reader keeps looking (the decision's archive write is queued, so the first look may
+/// come before it lands).
+const VOICE_LOOK_MS: u64 = 4_000;
+/// 16 Nov (the user on the phone: "it only updates when you resend it"): the decider just recorded a verdict on one of his
+/// lines. His spoken words come from the archive, but the reader re-read them only when the agent's session file
+/// grew, which is when the agent answers: his line reached the chat together with the reply, ~6 s late on the
+/// phone. Now the reader looks at once and for `VOICE_LOOK_MS` after.
+pub fn voice_decided(now_ms: u64) {
+    VOICE_UNTIL_MS.fetch_max(now_ms + VOICE_LOOK_MS, std::sync::atomic::Ordering::AcqRel);
+    let _ = wake().0.try_send(());
+}
+fn voice_pending(now_ms: u64) -> bool { now_ms < VOICE_UNTIL_MS.load(std::sync::atomic::Ordering::Acquire) }
+
 /// The user just sent `text` (`Tools::window_action`): the pulled-down notch shows it now, before the agent has it (bug
 /// note 2026-11-01T00-20-27); the session file's copy takes its place.
 pub fn typed_pending(id: &str, text: &str) {
@@ -804,10 +822,11 @@ fn withdrawals() -> &'static Mutex<Vec<(String, u64)>> {
 /// How long a withdrawal waits for its reply's record.
 const WITHDRAW_WAIT_MS: u64 = 120_000;
 
-/// The reply with `text` never reached the user after all (`Tools::withdraw_final`): marked so once its record is read
+/// The reply with `text` never reached the user after all (`Tools::final_dropped`, a held line dropped): marked so once its record is read
 /// (it usually is not yet: the reader looks every `POLL`).
 pub fn withdrawn(text: &str) {
-    withdrawals().lock().unwrap_or_else(|e| e.into_inner()).push((text.to_string(), agent::now_ms()));
+    let text = speak::drama3::without_delivery_tags(text);
+    withdrawals().lock().unwrap_or_else(|e| e.into_inner()).push((text, agent::now_ms()));
 }
 
 fn session_path(data: &Path) -> Option<PathBuf> {
@@ -843,8 +862,12 @@ impl Live {
     /// Reads what was added since the last look; returns whether the conversation may have changed.
     fn refresh(&mut self, data: &Path, now_ms: u64) -> bool {
         let day = day_start(now_ms);
-        let path = session_path(data);
-        let size = path.as_ref().and_then(|p| std::fs::metadata(p).ok()).map_or(0, |m| m.len());
+        // ---- t3native ---- Heimdall T3 reads its own record (`crate::record`): the record's cursor stands for the size,
+        // and no session file is opened.
+        let path = if crate::edition::RELAY_ONLY { None } else { session_path(data) };
+        // Review 20 Nov, F04: the record's change token (every landed append), not its newest time.
+        let size = if crate::edition::RELAY_ONLY { crate::record::generation() }
+            else { path.as_ref().and_then(|p| std::fs::metadata(p).ok()).map_or(0, |m| m.len()) };
         // A new day, another session file, or one rewritten shorter (rotated past its size limit): read it again.
         if day != self.day || path != self.session || size < self.offset {
             self.history = History::default();
@@ -858,9 +881,14 @@ impl Live {
         let relay = std::mem::take(&mut *relay_calls().lock().unwrap_or_else(|e| e.into_inner()));
         let (typed, failed) = with_typed(std::mem::take);
         let typed_changed = !typed.is_empty() || !failed.is_empty() || !self.history.typed.is_empty();
-        if size == self.offset && relay.is_empty() {
+        if size == self.offset && relay.is_empty() && !voice_pending(now_ms) {
             self.history.typed(typed, &failed, now_ms);
             return typed_changed;
+        }
+        if crate::edition::RELAY_ONLY && size != self.offset {
+            let entries = crate::record::read_changed("chat", self.offset == 0);
+            self.offset = size;
+            for e in &entries { self.history.entry(e, self.day); }
         }
         if let Some(p) = path.as_ref().filter(|_| size != self.offset) {
             if let Ok(mut f) = std::fs::File::open(p) {

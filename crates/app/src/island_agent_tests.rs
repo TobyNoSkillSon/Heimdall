@@ -71,8 +71,8 @@ fn a_run_end_a_picture_and_an_eval_wake_it_and_loss_is_throttled() {
     t.observe(s.clone(), 3000.0);
     assert_eq!(t.next(3000.0 + COALESCE), Some(("d".into(), Reason::Picture)));
     t.begin("d", 3000.0 + COALESCE).unwrap();
-    // A helper finished.
-    s.signals.subs_done = 1;
+    // A helper finished (any helper's state changing is news).
+    s.raw.children = vec![json!({"title": "Judge", "status": "completed", "settled": true})];
     t.observe(s.clone(), 3500.0);
     assert_eq!(t.next(3500.0 + COALESCE), Some(("d".into(), Reason::Helper)));
     t.begin("d", 3500.0 + COALESCE).unwrap();
@@ -84,23 +84,117 @@ fn a_run_end_a_picture_and_an_eval_wake_it_and_loss_is_throttled() {
     assert_eq!(t.next(4000.0 + COALESCE), Some(("d".into(), Reason::End)));
 }
 
+/// Islands audit, 17 Nov: 137 gaps over 30 minutes while the job kept working, and the same now line through 204 new
+/// replies. Now something new said wakes the writer, and while the job works a heartbeat comes every ten minutes, with or
+/// without a change; a job at rest gets none.
 #[test]
-fn the_heartbeat_comes_after_thirty_minutes_only_when_something_changed() {
+fn the_heartbeat_comes_every_ten_minutes_while_the_job_works_and_never_at_rest() {
     let mut t = Triggers::default();
     let mut s = snap("h", "Testing", "running");
+    s.raw.read = json!({"thread": {"status": "running"}});
     t.observe(s.clone(), 0.0);
     t.begin("h", 100.0).unwrap();
-    t.observe(s.clone(), 100.0 + HEARTBEAT + 10.0);
-    assert_eq!(t.next(100.0 + HEARTBEAT + 200.0), None, "nothing changed: no heartbeat");
-    s.signals.passed = Some(12);
     t.observe(s.clone(), 100.0 + HEARTBEAT - 60.0);
-    assert_eq!(t.next(100.0 + HEARTBEAT), None, "changed, but not thirty minutes yet");
-    t.observe(s.clone(), 100.0 + HEARTBEAT + 20.0);
-    assert_eq!(t.next(100.0 + HEARTBEAT + 20.0 + COALESCE), Some(("h".into(), Reason::Heartbeat)));
+    assert_eq!(t.next(100.0 + HEARTBEAT - 60.0 + COALESCE), None, "not ten minutes yet");
+    t.observe(s.clone(), 100.0 + HEARTBEAT + 10.0);
+    assert_eq!(t.next(100.0 + HEARTBEAT + 10.0 + COALESCE), Some(("h".into(), Reason::Heartbeat)), "the job works: no change needed");
     // Deferred (no key, Islands off): looked at again after DEFER.
     t.defer("h", 5000.0);
     assert_eq!(t.next(5000.0 + DEFER - 1.0), None);
     assert_eq!(t.next(5000.0 + DEFER), Some(("h".into(), Reason::Heartbeat)));
+    // At rest (its turn over, nothing known to run): no heartbeat, however long.
+    let mut r = Triggers::default();
+    let mut rest = snap("r", "Testing", "running");
+    rest.raw.read = json!({"thread": {"status": "completed"}});
+    r.observe(rest.clone(), 0.0);
+    r.begin("r", 100.0).unwrap();
+    r.observe(rest.clone(), 100.0 + 3.0 * HEARTBEAT);
+    assert_eq!(r.next(100.0 + 3.0 * HEARTBEAT + COALESCE), None);
+    // A background command it started keeps it working.
+    rest.signals.background_open = 1;
+    r.observe(rest.clone(), 100.0 + 3.0 * HEARTBEAT + 1.0);
+    assert_eq!(r.next(100.0 + 3.0 * HEARTBEAT + 1.0 + COALESCE), Some(("r".into(), Reason::Heartbeat)));
+}
+
+/// Review 18 Nov: a helper waiting on the user is not work, and heartbeats stop after `QUIET_BEATS` in a row with the thread
+/// unmoved (a background command left open), until the thread moves again.
+#[test]
+fn heartbeats_skip_waiting_helpers_and_stop_on_a_quiet_thread_until_it_moves() {
+    use crate::islands::helpers::State;
+    // Its turn over, one helper asking the user: at rest.
+    let mut w = snap("w", "Testing", "running");
+    w.raw.read = json!({"thread": {"status": "completed"}});
+    w.raw.children = vec![json!({"threadId": "c1", "title": "Ideas", "status": "waiting", "updatedAt": "2026-11-18T01:00:00Z"})];
+    assert!(helpers_of(&w).iter().any(|h| h.state == State::Waiting), "{:?}", helpers_of(&w));
+    let mut t = Triggers::default();
+    t.observe(w.clone(), 0.0);
+    t.begin("w", 100.0).unwrap();
+    t.observe(w.clone(), 100.0 + 3.0 * HEARTBEAT);
+    assert_eq!(t.next(100.0 + 3.0 * HEARTBEAT + COALESCE), None, "a waiting helper is no heartbeat");
+    // The same helper working is.
+    w.raw.children[0]["status"] = json!("running");
+    assert!(helpers_of(&w).iter().any(|h| h.state == State::Working));
+
+    // A background command open, the thread unmoved: three heartbeats, then none.
+    let mut q = snap("q", "Testing", "running");
+    q.raw.read = json!({"thread": {"status": "completed", "itemCount": 40}, "items": [{"type": "command", "updatedAt": "2026-11-18T01:00:00Z"}]});
+    q.signals.background_open = 1;
+    let mut t = Triggers::default();
+    t.observe(q.clone(), 0.0);
+    let mut now = 100.0;
+    t.begin("q", now).unwrap();
+    for beat in 1..=QUIET_BEATS {
+        now += HEARTBEAT + 1.0;
+        t.observe(q.clone(), now);
+        assert_eq!(t.next(now + COALESCE), Some(("q".into(), Reason::Heartbeat)), "beat {beat}");
+        now += COALESCE;
+        t.begin("q", now).unwrap();
+    }
+    for _ in 0..3 {
+        now += HEARTBEAT + 1.0;
+        t.observe(q.clone(), now);
+        assert_eq!(t.next(now + COALESCE), None, "quiet: no more heartbeats");
+    }
+    // The thread moves (a new item): heartbeats resume, and the count starts again.
+    q.raw.read["thread"]["itemCount"] = json!(41);
+    q.raw.read["items"].as_array_mut().unwrap().push(json!({"type": "command", "updatedAt": "2026-11-18T03:00:00Z"}));
+    now += 1.0;
+    t.observe(q.clone(), now);
+    assert_eq!(t.next(now + COALESCE), Some(("q".into(), Reason::Heartbeat)), "resumes on a change");
+    now += COALESCE;
+    t.begin("q", now).unwrap();
+    for beat in 1..=QUIET_BEATS {
+        now += HEARTBEAT + 1.0;
+        t.observe(q.clone(), now);
+        assert_eq!(t.next(now + COALESCE), Some(("q".into(), Reason::Heartbeat)), "beat {beat} after the change");
+        now += COALESCE;
+        t.begin("q", now).unwrap();
+    }
+    now += HEARTBEAT + 1.0;
+    t.observe(q.clone(), now);
+    assert_eq!(t.next(now + COALESCE), None);
+}
+
+/// Something new the agent said wakes the writer (after the coalescing window and two minutes after the last call); the
+/// same sentence again does not.
+#[test]
+fn something_new_the_agent_said_wakes_the_writer() {
+    let mut t = Triggers::default();
+    let mut s = snap("s", "Testing", "running");
+    s.signals.say = Some("Reading the transcript of the channel.".into());
+    t.observe(s.clone(), 0.0);
+    t.begin("s", 100.0).unwrap();
+    t.observe(s.clone(), 200.0);
+    assert_eq!(t.next(1000.0), None, "the same sentence");
+    s.signals.say = Some("Writing the channel notes.".into());
+    t.observe(s.clone(), 300.0);
+    assert_eq!(t.next(300.0 + COALESCE), Some(("s".into(), Reason::Said)));
+    // A helper stopped: news too, as itself.
+    t.begin("s", 400.0).unwrap();
+    s.raw.native = vec![json!({"type": "subagent", "itemId": "i1", "title": "Ideas", "status": "interrupted", "updatedAt": "2026-11-17T11:22:43Z"})];
+    t.observe(s.clone(), 450.0);
+    assert_eq!(t.next(450.0 + COALESCE - 1.0), None, "the coalescing window first");
+    assert_eq!(t.next(450.0 + COALESCE), Some(("s".into(), Reason::Helper)));
 }
 
 #[test]
@@ -186,14 +280,20 @@ fn checks_catch_long_lines_banned_counters_invented_numbers_and_unreal_paths() {
     let c = check(&format!("```json\n{}\n```", answer(json!({"parts": [{"type": "text", "value": "rm -rf x"}, {"type": "button", "label": "Allow", "action": "allow"}]}))), &sig, &s);
     assert!(c.parts.is_empty() && c.failures.is_empty());
     assert_eq!(check("not json", &sig, &s).failures, vec!["not one JSON object".to_string()]);
-    // State: only a stop or an ask the code cannot see, over a run it reads as done.
-    assert_eq!(check(&answer(json!({"state": "done"})), &sig, &s).state, None);
-    let mut done = s.clone();
-    done.state = "done".into();
-    assert_eq!(check(&answer(json!({"state": "failed", "summary": "Stopped at the usage limit"})), &sig, &done).state.as_deref(), Some("failed"));
-    // Helpers: names only, four at most.
-    let c = check(&answer(json!({"helpers": [{"title": "Fresh review", "state": "now"}, {"title": "Curate models", "state": "done"}, {"title": "a b c d e", "state": "now"}]})), &sig, &s);
-    assert_eq!(c.helpers.unwrap().len(), 2);
+    // State: code's (islands audit, 17 Nov). An answer's state, even an odd one, is no failure and is never written.
+    assert!(check(&answer(json!({"state": "exploded"})), &sig, &s).failures.is_empty());
+    // Words only: an answer without state or stage passes.
+    let c = check(&json!({"title": "Decider V5", "icon": "brain", "summary": "Training; step 400 is the new best"}).to_string(), &sig, &s);
+    assert!(c.failures.is_empty(), "{:?}", c.failures);
+    assert_eq!(c.summary.as_deref(), Some("Training; step 400 is the new best"));
+    // Helpers: short names by the ids the signals give; no id, an unknown id or five words name nothing; a state is
+    // ignored (code's).
+    let mut h = s.clone();
+    h.raw.children = vec![json!({"title": "Fresh review of the fix", "status": "running"}), json!({"title": "Curate the models", "status": "completed", "settled": true})];
+    let hsig = signals(&h, &Map::new(), None);
+    let c = check(&answer(json!({"helpers": [{"id": "a", "title": "Curate models", "state": "now"}, {"id": "b", "title": "Fresh review"},
+        {"id": "zz", "title": "Ghost"}, {"title": "No id"}, {"id": "a", "title": "a b c d e"}]})), &hsig, &h);
+    assert_eq!(c.helpers.unwrap(), vec![json!({"id": "a", "title": "Curate models"}), json!({"id": "b", "title": "Fresh review"})]);
 }
 
 #[test]
@@ -216,10 +316,14 @@ fn applying_writes_the_checked_island_and_hands_the_now_line_to_the_agent() {
     assert_eq!(o["helpers"][0]["title"], "Fresh review");
     assert_eq!(o["state"], "running", "state is code's");
     assert!(!apply(&root, "d", "run-1", "Training", "", &c).unwrap(), "unchanged: not rewritten");
-    // A failed run code reads as done: the agent's reading stands.
+    // The now line's first writing is kept with it (`summaryAt`); the same line again keeps its time.
+    let at = root.read("d").unwrap()["summaryAt"].as_f64().unwrap();
+    assert!(at > 0.0);
+    // A done island stays done whatever the answer said (the state is code's, islands audit 17 Nov).
     root.patch("d", |o| { o.insert("state".into(), json!("done")); }).unwrap();
-    apply(&root, "d", "run-1", "end", "", &Checked { state: Some("failed".into()), ..c.clone() }).unwrap();
-    assert_eq!(root.read("d").unwrap()["state"], "failed");
+    apply(&root, "d", "run-1", "end", "", &Checked { summary: Some("Stopped at the usage limit".into()), ..c.clone() }).unwrap();
+    assert_eq!(root.read("d").unwrap()["state"], "done");
+    assert!(root.read("d").unwrap()["summaryAt"].as_f64().unwrap() >= at, "a new line, a new time");
     assert!(!apply(&root, "gone", "run-1", "Training", "", &c).unwrap(), "a removed island stays removed");
     // Bug note 2026-11-06T12-02-01: the title is code's, from the task; an agent naming it after its latest lines
     // ("Acme CVs" on a four-CV task) changes nothing.
@@ -304,7 +408,7 @@ fn the_input_is_the_goal_a_recent_window_each_sub_agent_and_the_previous_island(
     assert!(goal.starts_with("Prepare the Arsenal promo for X. Run a beauty climb") && goal.chars().count() <= GOAL_CHARS, "{goal}");
     let subs = v["subagents"].as_array().unwrap();
     assert_eq!(subs.iter().map(|x| (x["name"].as_str().unwrap(), x["state"].as_str().unwrap())).collect::<Vec<_>>(),
-        [("Sol judge round 2", "working"), ("Opus judge round 2", "failed"), ("Opus judge round 1", "done")], "working first, then the newest");
+        [("Sol judge round 2", "working"), ("Opus judge round 2", "failed"), ("Opus judge round 1", "finished")], "working first, then the newest");
     assert_eq!(subs[0]["model"], "gpt-6.1-sol");
     assert_eq!(v["previous_island"], json!({"title": "Arsenal promo", "summary": "Judging round 1", "html": "<x-line series=\"6.1\"></x-line>"}), "the history it carries, without its fallback");
     assert_eq!(v["counters"], json!({}), "no zero counters");
@@ -324,8 +428,8 @@ fn counts_of_the_signals_lists_are_grounded_and_invented_numbers_still_fail() {
         json!({"title": "Fresh review", "status": "running", "updatedAt": now}),
     ];
     let sig = signals(&s, &Map::new(), None);
-    let digits = numbers(&sig.to_string());
-    assert!(!digits.contains(&4.0) && !digits.contains(&3.0), "the counts are not written as digits: {sig}");
+    // Islands audit, 17 Nov: the counts are code's, given as numbers (no model counts helpers).
+    assert_eq!(sig["helper_counts"], json!({"finished": 3, "working": 1, "total": 4}));
     let c = check(&answer(json!({"summary": "Reviewing the solver port", "html": "<p>4 sub-agents, 3 done</p>",
         "parts": [{"type": "stat", "value": "4", "unit": "sub-agents"}]})), &sig, &s);
     assert!(c.failures.is_empty(), "{:?}", c.failures);
@@ -407,6 +511,7 @@ async fn one_call_carries_the_signals_a_failed_check_gets_one_repair_turn_and_no
 /// reach the main Claude account, spent since 6 Nov, and its update was lost on the weekly limit while Goals ran on
 /// Claude code 2. Now the call that meets the limit goes once more on the route Goals uses (`background_fallback`),
 /// at once, and the island is written; the next call starts on account 2 directly.
+#[cfg_attr(feature = "public", ignore = "personal edition: its defaults (turn backend, voice, vocabulary, a second account)")]
 #[tokio::test]
 async fn a_call_that_meets_a_spent_account_runs_once_more_on_the_other_account() {
     use crate::background_call::t3 as bt3;
@@ -462,7 +567,8 @@ async fn a_call_that_meets_a_spent_account_runs_once_more_on_the_other_account()
 #[test]
 fn the_schema_is_the_prompts_output_contract() {
     let s = schema();
-    assert_eq!(s["required"], json!(["title", "icon", "state", "stage", "summary"]));
+    // Islands audit, 17 Nov: the model writes words; state and stage are code's (accepted, not required).
+    assert_eq!(s["required"], json!(["title", "icon", "summary"]));
     for k in ["parts", "helpers", "open", "progress", "sent"] { assert!(s["properties"].get(k).is_some(), "{k}") }
     let text = s.to_string();
     for banned in ["minLength", "maxLength", "minItems", "maxItems", "minimum", "maximum"] { assert!(!text.contains(banned), "{banned}") }
@@ -493,7 +599,8 @@ fn the_prompt_is_the_final_agent_prompt_and_its_reference_islands_parse() {
         let islands: Vec<Map<String, Value>> = text.split("```json").skip(1).filter_map(|b| parse(b.split("```").next().unwrap()).ok()).filter(|o| o.contains_key("summary")).collect();
         assert!(islands.len() >= 6, "{}", islands.len());
         for o in islands {
-            for k in ["title", "icon", "state", "stage", "summary"] { assert!(o.contains_key(k), "{k} in {o:?}") }
+            for k in ["title", "icon", "summary"] { assert!(o.contains_key(k), "{k} in {o:?}") }
+            assert!(!o.contains_key("state"), "the reference islands leave the state to code: {o:?}");
             assert!(o["summary"].as_str().unwrap().chars().count() <= SUMMARY_CHARS, "{o:?}");
         }
     }
@@ -740,4 +847,132 @@ fn a_count_the_signals_spell_out_is_grounded() {
     let c = check(&answer(json!({"summary": "Fix round running", "html": r#"<span class="big">17</span><span class="unit">fixes</span>"#})), &sig, &s);
     assert!(c.failures.iter().any(|f| f == "the html's 17 is not in the signals"), "{:?}", c.failures);
     assert_eq!(word_numbers("Three fixes, two commits; someone, often, twenty-one"), vec![1.0, 2.0, 3.0, 20.0]);
+}
+
+/// Islands audit, 17 Nov, the live case (island task-mediadesk-renders, thread
+/// mcp:2908c865-3462-4abc-810b-3ae52e381e42): "Haiku: space-series ideas with primary sources" was interrupted at
+/// 11:22:43Z and "Haiku: map of space missions and moments" started 8 s later. The writer was told "failed" and drew
+/// "Space-idea agent failed; two Opus builds run" with a red ✗ row. Now it is told "replaced", and a cross is refused.
+#[test]
+fn the_space_series_helper_reaches_the_writer_as_replaced_and_a_cross_for_it_is_refused() {
+    let mut s = snap("task-mediadesk-renders", "Sub-agents", "running");
+    let it = |title: &str, status: &str, started: &str, updated: &str| json!({"type": "subagent", "itemId": title, "title": title, "status": status, "startedAt": started, "updatedAt": updated});
+    s.raw.native = vec![
+        it("Opus: finish the Mars helicopter Short", "running", "2026-11-17T11:20:10Z", "2026-11-17T11:23:00Z"),
+        it("Opus: Eiffel Tower with real materials", "running", "2026-11-17T11:20:40Z", "2026-11-17T11:23:05Z"),
+        it("Haiku: space-series ideas with primary sources", "interrupted", "2026-11-17T11:22:32Z", "2026-11-17T11:22:43Z"),
+        it("Haiku: map of space missions and moments", "running", "2026-11-17T11:22:51Z", "2026-11-17T11:23:08Z"),
+    ];
+    s.raw.children = vec![json!({"title": "Haiku: space-series ideas with primary sources", "status": "interrupted", "settled": true,
+        "createdAt": "2026-11-17T11:22:32Z", "updatedAt": "2026-11-17T11:22:43Z"})];
+    let sig = signals(&s, &Map::new(), None);
+    let space = sig["subagents"].as_array().unwrap().iter().find(|a| a["name"].as_str().unwrap().contains("space-series")).unwrap();
+    assert_eq!(space["state"], "replaced");
+    assert!(sig["subagents"].as_array().unwrap().iter().all(|a| a["state"] != "failed" && a["state"] != "done"), "{sig}");
+    assert_eq!(sig["helper_counts"], json!({"working": 3, "replaced": 1, "total": 4}));
+    // The 12:23 island's body, with its ✗ row: refused (the repair turn), so it is never written.
+    let html = r#"<div class="rows"><div class="r now"><span class="dot"></span>Eiffel with real materials</div><div class="r"><span class="bad">✗</span>Space-series ideas</div></div>"#;
+    let c = check(&answer(json!({"summary": "Mapping space missions", "html": html})), &sig, &s);
+    assert!(c.failures.iter().any(|f| f.contains("where nothing failed")), "{:?}", c.failures);
+    assert!(c.html.is_none());
+    // The same rows with the code's word: accepted.
+    let ok = r#"<div class="rows"><div class="r now"><span class="dot"></span>Eiffel with real materials</div><div class="r wait"><span class="hollow"></span>Space-series ideas<span class="v">replaced</span></div></div>"#;
+    let c = check(&answer(json!({"summary": "Mapping space missions", "html": ok})), &sig, &s);
+    assert!(c.failures.is_empty(), "{:?}", c.failures);
+    // A helper that really failed may carry its cross.
+    s.raw.native[2]["status"] = json!("failed");
+    let sig = signals(&s, &Map::new(), None);
+    assert!(check(&answer(json!({"summary": "Mapping space missions", "html": html})), &sig, &s).failures.is_empty());
+}
+
+/// Islands audit, 17 Nov: the job's own state is code's, from the thread: T3's run, the helpers at work, background
+/// commands; unknown when nothing says (its turn ended and no helper or command is known to run).
+#[test]
+fn the_jobs_state_comes_from_the_run_its_helpers_and_its_background_commands() {
+    let job = |run: &str, state: &str, children: Vec<Value>, background: usize| {
+        let mut s = snap("j", "Testing", state);
+        s.raw.read = json!({"thread": {"status": run}});
+        s.raw.children = children;
+        s.signals.background_open = background;
+        job_of(&s, &helpers_of(&s))
+    };
+    assert_eq!(job("running", "running", vec![], 0), json!({"state": "working", "run": "running"}));
+    assert_eq!(job("completed", "running", vec![json!({"title": "Judge", "status": "running"})], 0), json!({"state": "working", "run": "completed", "helpers_at_work": 1}));
+    assert_eq!(job("completed", "running", vec![], 2), json!({"state": "working", "run": "completed", "background_commands": 2}));
+    assert_eq!(job("completed", "running", vec![json!({"title": "Delegated", "status": "idle", "settled": false})], 0), json!({"state": "unknown", "run": "completed"}));
+    assert_eq!(job("completed", "done", vec![], 0)["state"], "finished");
+    assert_eq!(job("interrupted", "failed", vec![], 0)["state"], "stopped");
+    assert_eq!(job("failed", "failed", vec![], 0)["state"], "failed");
+    assert_eq!(job("running", "waiting", vec![], 0)["state"], "waiting");
+}
+
+/// Islands audit, 17 Nov: the last island is what was shown, not what is true now. The writer gets its age, and `old`
+/// once its line is ten minutes old.
+#[test]
+fn the_previous_island_carries_its_age_and_an_old_line_is_marked() {
+    let s = snap("p", "Testing", "running");
+    let prev = json!({"title": "Build", "summary": "Building the Ingenuity and Eiffel renders"});
+    let mut v = signals(&s, &Map::new(), Some(&prev));
+    age_previous(&mut v, 4.0 * 60.0);
+    assert_eq!((v["previous_island"]["age_min"].clone(), v["previous_island"].get("old").cloned()), (json!(4.0), None));
+    age_previous(&mut v, 11.0 * 60.0);
+    assert_eq!((v["previous_island"]["age_min"].clone(), v["previous_island"]["old"].clone()), (json!(11.0), json!(true)));
+    let mut none = signals(&s, &Map::new(), None);
+    age_previous(&mut none, 600.0);
+    assert!(none.get("previous_island").is_none());
+    // The loop records when the drawn island was drawn.
+    let mut t = Triggers::default();
+    t.observe(snap("p", "Testing", "running"), 0.0);
+    t.begin("p", 100.0).unwrap();
+    t.drew("p", prev.clone());
+    assert_eq!(t.previous_at("p"), Some(100.0));
+}
+
+/// Bug note 2026-11-22T23-51-34, back on 24 Nov 01:54: the "Heimdall T3" island said "Waiting for T3 to quit to swap in"
+/// with its rows "Swap in · waiter armed" while no waiter ran. The crewmate thread's first brief (the 22 Nov install
+/// errand, its waiter and "when Heimdall T3 quits") stays the `goal` for every later run, and `sent` and the title name it
+/// too; the model drew progress toward it. The sequence: the install wait is live, the install is done, later runs are
+/// tests and other work: the wait may show only while the newest lines say it.
+#[test]
+fn a_quit_wait_shows_only_while_the_newest_lines_say_it() {
+    let brief = "Task: install the staged Heimdall T3 build NOW. Staged: commit 72b6b91f, all tests passed, signature checked. \
+                 A waiter (pid 5410) swaps it in when Heimdall T3 quits; then write the handshake file.";
+    let island = json!({"title": "Heimdall T3", "sent": "install staged Heimdall T3 now", "state": "running", "stage": "Testing"});
+    let previous = json!({"title": "Heimdall T3", "summary": "Waiting for T3 to quit to swap in",
+        "html": "<div class=\"rows\"><div class=\"r now\">Swap in<span class=\"v\">waiter armed</span></div><div class=\"r wait\">Installed</div></div>"});
+    let wait_answer = answer(json!({"title": "Heimdall T3", "icon": "arrow.down.circle", "stage": "Testing", "summary": "Waiting for T3 to quit to swap in",
+        "html": "<div class=\"rows\"><div class=\"r now\"><span class=\"dot\"></span>Swap in<span class=\"v\">waiter armed</span></div></div>"}));
+    let moment = |recent: Vec<(f64, &str)>| {
+        let mut s = snap("task-heimdall-t3-build", "Testing", "running");
+        s.signals.brief = Some(brief.into());
+        s.signals.recent = recent.into_iter().map(|(t, l)| (t, l.to_owned())).collect();
+        let sig = signals(&s, island.as_object().unwrap(), Some(&previous));
+        (s, sig)
+    };
+    // 1. The wait is live: the agent just armed the waiter.
+    let (s, sig) = moment(vec![(500.0, "said: The build is staged and the quit waiter is armed; it swaps in when Heimdall T3 quits.")]);
+    let c = check(&wait_answer, &sig, &s);
+    assert!(c.failures.is_empty(), "{:?}", c.failures);
+    assert_eq!(c.summary.as_deref(), Some("Waiting for T3 to quit to swap in"));
+    assert!(c.html.is_some());
+    // 2. The install is done, and 3. later runs are tests and other work: the goal, `sent`, the title and the previous
+    // island still name the wait, the newest lines do not.
+    for recent in [
+        vec![(500.0, "said: The waiter swapped the build in when Heimdall T3 quit."), (540.0, "said: Installed and checked: d8082ff3 answers, hears and speaks."),
+             (560.0, "said: Merging the settings fix with pinch zoom."), (570.0, "test: cargo nextest run -p heimdall --features t3native"),
+             (580.0, "said: Loki's worker is still on its comparison test run."), (590.0, "said: Loki is under a last re-review.")],
+        vec![(590.0, "said: Command \"Full in-process run without Loki tests\" finished.")],
+        vec![],
+    ] {
+        let (s, sig) = moment(recent);
+        assert!(sig["goal"].as_str().unwrap().contains("quits"), "the goal still names the wait");
+        let c = check(&wait_answer, &sig, &s);
+        assert_eq!(c.summary, None, "no stale wait line");
+        assert_eq!(c.html, None, "no stale waiter rows");
+        assert!(c.failures.iter().any(|f| f.contains("waits for an app to quit")), "{:?}", c.failures);
+        // What the newest lines show stands.
+        let c = check(&answer(json!({"title": "Heimdall T3", "icon": "arrow.down.circle", "stage": "Testing", "summary": "Re-reviewing the Loki fixes"})), &sig, &s);
+        assert!(c.failures.is_empty(), "{:?}", c.failures);
+        assert_eq!(c.summary.as_deref(), Some("Re-reviewing the Loki fixes"));
+    }
 }

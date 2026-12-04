@@ -197,6 +197,7 @@
         Ok(OrderTally { iterations: cases.len(), file_applied, file_yielded, callbacks, max_callback })
     }
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
     fn all_5040_orders_of_settings_file_off_on_send_mcp_and_held_speech() -> Result<()> {
         let mut orders = vec![];
         permutations(&mut [0, 1, 2, 3, 4, 5, 6], 0, &mut orders);

@@ -10,11 +10,15 @@
 //! std::thread::spawn(move || ui.send(ui::UiUpdate::Listen(ui::ListenState::Listening)));
 //! ui::run(ui::Options::default(), |action| println!("{action:?}"));
 //! ```
+// The menu target's `define_class!` (crates/ui/src/mac/mod.rs) has more methods than the default macro recursion
+// limit expands (Heimdall T3's menu actions and Camera ▸ Calibrate Gaze… took it past 128).
+#![recursion_limit = "256"]
 
 /// The island domain (one object: pill, notes, questions, pull-down, reader, drawing overlay, pointing) lives in
 /// `src/island/` — its models here, its AppKit renderer in `src/island/mac/` (declared from `mac/mod.rs`).
 pub mod island;
-pub use island::{agent_notice, chat, drawing, drop, reader};
+pub use island::{agent_notice, chat, drawing, drop, persona, reader};
+pub use island::hand_bar; // hands (g1122/hand-motions)
 pub mod agent_view;
 pub mod agent_debug;
 pub mod model;
@@ -26,12 +30,55 @@ pub mod shortcuts;
 pub mod speech_voice;
 // Personalise (26 Oct): the assistant's name (its wake word too), the user's name and the mark.
 pub mod identity;
+// Move to Applications: the launch offer of a public copy run from outside Applications (Morgan item 9).
+pub mod move_offer;
 // ---- islands display (night 1107, bug note 2026-11-07T02-02-35) ----
 // Settings `islands_display`: the islands follow the pointer, or stay on one named display.
 pub mod islands_display;
 // ---- end islands display ----
 pub use island::{Activity, CommandCue, CommandKind, HealthControl, HealthCue, IslandReport, Part, ISLAND_WINDOW_TITLE};
 pub use model::*;
+/// Camera ▸ Show Gaze's marker window (personal edition): Heimdall's screen capture leaves it out
+/// (`screen::EXCLUDED_WINDOW_TITLES`, kept equal by a test in crates/app).
+pub const GAZE_WINDOW_TITLE: &str = "Heimdall Gaze";
+// ---- night1203 review-fixes (review 1203 #4) ----
+static GAZE_CAPTURE_CHECK: std::sync::OnceLock<fn() -> bool> = std::sync::OnceLock::new();
+/// The app hands the marker its screen capture's answer (`screen::gaze_window_excluded`): whether every running
+/// Heimdall recording leaves the marker's window out. Only then is the marker shared with other apps' captures (his
+/// streams); unset (a lab, a render) or false, it stays out of every capture.
+pub fn set_gaze_capture_check(check: fn() -> bool) {
+    let _ = GAZE_CAPTURE_CHECK.set(check);
+}
+/// The answer now; false when no check was set.
+pub fn gaze_capture_excludes() -> bool {
+    GAZE_CAPTURE_CHECK.get().is_some_and(|check| check())
+}
+// ---- end night1203 review-fixes ----
+/// Camera ▸ Calibrate Gaze…'s overlay window (personal edition; bug note 2026-11-20T17-12-13): left out of Heimdall's
+/// screen capture the same way.
+pub const GAZE_CALIBRATION_WINDOW_TITLE: &str = "Heimdall Gaze Calibration";
+/// Hand motions' ring round what his gaze and pinch picked (Heimdall T3): left out of the capture the same way.
+pub const HAND_TARGET_WINDOW_TITLE: &str = "Heimdall Hand Target";
+// ---- t3native ----
+/// Heimdall T3 (the `t3native` feature): the personal edition's UI with no built-in agent, no local engine and no
+/// provider settings; the agent is always a T3 Code relay thread (menu: no Engine tile or section, Agent and Model
+/// lists T3's models and accounts; Setup: no Providers step, Connect T3 Code third and required).
+// ---- public-t3 ---- The parts of t3native (docs/editions.md): (a) relay-only, the agent part above, which the public
+// edition takes too; (b) t3-identity; (c) t3-coexist; and Heimdall T3 as a whole.
+pub const RELAY_ONLY: bool = cfg!(feature = "relay-only");
+pub const T3_IDENTITY: bool = cfg!(feature = "t3-identity");
+pub const COEXIST: bool = cfg!(feature = "t3-coexist");
+pub const T3_EDITION: bool = cfg!(feature = "t3native");
+// ---- end public-t3 ----
+/// The line Setup's Camera step shows about the gaze calibration copied from the installed Heimdall (set by the app at
+/// its first run, before Setup opens).
+#[cfg(feature = "t3-coexist")]
+static CAMERA_NOTE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+#[cfg(feature = "t3-coexist")]
+pub fn set_camera_note(note: Option<String>) { *CAMERA_NOTE.lock().unwrap_or_else(|e| e.into_inner()) = note; }
+#[cfg(feature = "t3-coexist")]
+pub fn camera_note() -> Option<String> { CAMERA_NOTE.lock().unwrap_or_else(|e| e.into_inner()).clone() }
+// ---- end t3native ----
 mod updates;
 
 #[cfg(target_os = "macos")]
@@ -290,6 +337,26 @@ pub fn render_relay_account(dir: &std::path::Path) -> Vec<String> {
     mac::model_choice_render::render_accounts(dir)
 }
 
+// ---- t3native ---- (Heimdall T3 only lab render)
+/// Heimdall T3's menu (no Engine, Agent and Model, Background Tasks ▸ Model) and Setup's Connect T3 Code step, rendered
+/// and checked offscreen into `dir` with fake T3 data (`heimdall-ui-demo --t3native`); returns what failed.
+#[cfg(target_os = "macos")]
+#[cfg(feature = "lab")]
+#[cfg(feature = "t3native")]
+pub fn render_t3native(dir: &std::path::Path) -> Vec<String> {
+    mac::t3native_render::render(dir)
+}
+
+/// ---- public-t3 ---- The relay-only public edition's Connect T3 Code in every state, the no-account screen and the
+/// update's one-page Setup, rendered and checked offscreen at real size (`heimdall-ui-demo --public-t3`).
+#[cfg(target_os = "macos")]
+#[cfg(all(feature = "lab", feature = "public", feature = "relay-only"))]
+pub fn render_public_t3(dir: &std::path::Path) -> Vec<String> {
+    let mtm = objc2_foundation::MainThreadMarker::new().expect("--public-t3 runs on the main thread");
+    objc2_app_kit::NSApplication::sharedApplication(mtm).setActivationPolicy(objc2_app_kit::NSApplicationActivationPolicy::Prohibited);
+    mac::setup::render_public_t3(dir, mtm)
+}
+
 /// The Claude relay's menu states (docs/claude-relay.md) rendered and checked offscreen into `dir`; returns what failed.
 #[cfg(target_os = "macos")]
 #[cfg(feature = "lab")]
@@ -338,6 +405,14 @@ pub fn render_bug_notes(dir: &std::path::Path) -> Vec<String> {
 #[cfg(feature = "lab")]
 pub fn render_agent(dir: &std::path::Path) -> Vec<String> {
     mac::agent_render::render(dir)
+}
+
+/// The question card's grant well for reviewed batches of deletes, drawn offscreen into `dir` (bug note
+/// 2026-11-17T12-10-53). Returns the failed checks.
+#[cfg(target_os = "macos")]
+#[cfg(feature = "lab")]
+pub fn render_grants(dir: &std::path::Path) -> Vec<String> {
+    mac::agent_render::render_grants(dir)
 }
 
 /// The island checked offscreen: stills of every card's states (`island-*.png` in `dir`), its windows' properties,
@@ -405,6 +480,15 @@ pub fn render_islands_display(dir: &std::path::Path) -> Vec<String> {
     mac::offscreen::islands_display(dir)
 }
 
+/// Camera ▸ (bug notes 2026-11-20T13-35-29, 13-34-01), offscreen into `dir`: the submenu in its states and the whole
+/// menu with Camera below Recording, the gaze marker at real size over a dark and a light page, and the marker window's
+/// checks (never shown). Personal edition only. Returns what failed.
+#[cfg(target_os = "macos")]
+#[cfg(all(feature = "lab", not(feature = "public")))]
+pub fn render_camera(dir: &std::path::Path) -> Vec<String> {
+    mac::offscreen::camera(dir)
+}
+
 /// The real menu popped up for a few seconds (no events, the cursor never moves): a row's expansion recorded frame by
 /// frame, and clicks inside the menu that must keep it open. Returns the failed checks.
 #[cfg(target_os = "macos")]
@@ -461,6 +545,22 @@ pub fn render_drop(dir: &std::path::Path) -> Vec<String> {
 #[cfg(feature = "lab")]
 pub fn render_pulldown_drop(dir: &std::path::Path) -> Vec<String> {
     mac::drop_target::check::run_pulldown(dir)
+}
+
+/// The gaze dot and calibration overlay join the overlay space whenever shown, at alpha 0 with the joins recorded.
+/// Returns the failed checks.
+#[cfg(target_os = "macos")]
+#[cfg(all(feature = "lab", not(feature = "public")))]
+pub fn check_gaze_windows(dir: &std::path::Path) -> Vec<String> {
+    mac::gaze_windows_check::run(dir)
+}
+
+/// Links dropped on the notch, several at once and taken late, on private pasteboards, offscreen; nothing is
+/// rendered. Returns the failed checks.
+#[cfg(target_os = "macos")]
+#[cfg(feature = "lab")]
+pub fn check_drop_links(dir: &std::path::Path) -> Vec<String> {
+    mac::drop_target::check::run_links(dir)
 }
 
 /// The real drop target over the notch for `seconds`, watching real drags from other apps; each drop printed, never

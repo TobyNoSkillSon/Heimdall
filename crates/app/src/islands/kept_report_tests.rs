@@ -118,6 +118,30 @@ async fn a_job_with_no_deliverable_goes_as_before() {
     assert!(settled_rows(&h.root).is_empty());
 }
 
+/// Bug note 2026-11-21T21-07-15: a self-closed job with nothing to keep no longer vanishes on the pass that sees its
+/// thread archived (4 to 69 s after its last change, five times on 21 Nov): it leaves by `Retire`'s rules, a minute
+/// after its result was told.
+#[tokio::test]
+async fn a_job_with_no_deliverable_leaves_a_minute_after_its_result_was_told() {
+    let (_d, h) = host();
+    task_island(&h, "th", "Empik job pay", "").unwrap();
+    let id = &island_of(&h, "th");
+    let fake = Fake(Mutex::new(ThreadView { status: "completed".into(), archived: true, ..Default::default() }));
+    h.bindings.told("th", crate::islands::tools::now_s() + 1.0);
+    assert!(sync_one(&h.root, &h.bindings, &fake, id).await.unwrap());
+    assert_eq!(h.root.read(id).expect("still on screen")["state"], "done");
+    assert!(h.bindings.get(id).is_some(), "still bound: the retire tick sees it");
+    let mut retire = Retire::default();
+    let tick = std::time::Duration::from_secs(10);
+    let mut gone = vec![];
+    for _ in 0..5 { gone.extend(retire.tick(&h.root, &h.bindings, || true, tick)) }
+    assert!(gone.is_empty() && h.root.read(id).is_some(), "40 s after it was told: still there");
+    for _ in 0..3 { gone.extend(retire.tick(&h.root, &h.bindings, || true, tick)) }
+    assert_eq!(gone, [(id.clone(), "th".to_owned())]);
+    assert!(h.root.read(id).is_none());
+    assert!(settled_rows(&h.root).is_empty());
+}
+
 /// The other way a done island leaves (two minutes seen, `Retire`) keeps its report the same way; one whose file
 /// The user already opened from it goes (he read it; the viewer is its own island and stays).
 #[test]
@@ -140,30 +164,35 @@ fn a_retired_done_island_keeps_its_report_unless_owner_opened_it() {
     assert_eq!(settled_rows(&h.root).len(), 2, "both files are in Settled");
 }
 
+/// "I want them to disappear only when I close them or I tell you to close them." Opening a report
+/// island keeps it.
 #[test]
-fn a_report_island_goes_once_opened_and_a_running_island_does_not_remember_an_open() {
+fn a_report_island_stays_once_opened_and_a_running_island_does_not_remember_an_open() {
     let (d, h) = host();
     let a = report(&d, "a.html");
     h.root.put("task-a", &obj(json!({"preset": "result", "title": "Bench", "open": a, "report": {"thread": "th", "at": 1}}))).unwrap();
     opened(&h.root, "task-a").unwrap();
-    assert!(h.root.read("task-a").is_none());
+    assert_eq!(h.root.read("task-a").unwrap()["preset"], "result", "opened, it stays until closed");
     // A draft opened while the job still runs is not the final report.
     h.root.put("task-r", &obj(json!({"title": "R", "state": "running", "open": a}))).unwrap();
     opened(&h.root, "task-r").unwrap();
     assert!(h.root.read("task-r").unwrap().get("opened").is_none());
 }
 
+/// Report islands never leave by themselves; no cap sends the oldest away (it was three).
 #[test]
-fn at_most_three_report_islands_stay_and_a_job_coming_back_takes_its_own() {
+fn every_report_island_stays_and_a_job_coming_back_takes_its_own() {
     let (d, h) = host();
     let f = report(&d, "r.html");
+    // Forty minutes apart, four reports.
     for (k, id) in ["r1", "r2", "r3", "r4"].iter().enumerate() {
         let o = obj(json!({"title": format!("Job {k}"), "state": "done", "open": f}));
-        h.root.locked(|| leave_locked(&h.root, id, &o, &format!("th-{id}"), 100 + k as i64)).unwrap();
-        settled(&h.root, &o, &f, 100 + k as i64);
+        let at = 10_000 + 2_400 * k as i64;
+        h.root.locked(|| leave_locked(&h.root, id, &o, &format!("th-{id}"), at)).unwrap();
+        settled(&h.root, &o, &f, at);
     }
     let left: Vec<String> = h.root.all().into_iter().filter(|(_, o)| is_report(o)).map(|(id, _)| id).collect();
-    assert_eq!(left, ["r2", "r3", "r4"], "the oldest went");
+    assert_eq!(left, ["r1", "r2", "r3", "r4"], "none is sent away, the oldest neither");
     job_back(&h.root, "th-r3");
     assert!(h.root.read("r3").is_none());
     assert!(h.root.read("r2").is_some());
@@ -249,3 +278,4 @@ fn a_web_address_or_an_existing_open_target_is_never_replaced() {
     assert!(!open_free(&obj(json!({"open": "http://localhost:5173/"}))));
     assert!(!open_free(&obj(json!({"open": r}))));
 }
+

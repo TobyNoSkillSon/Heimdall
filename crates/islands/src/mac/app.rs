@@ -82,6 +82,10 @@ pub struct App {
     /// no island arms a repeating timer.
     pub screens_awake: Cell<bool>,
     pub session_active: Cell<bool>,
+    // ---- night1130 islands-viewer: the column tidies itself (`model::tidy`) ----
+    /// The one wall-clock timer for the next island to age out.
+    tidy_timer: RefCell<Option<sys::WallTimer>>,
+    // ---- end night1130 islands-viewer ----
 }
 
 impl App {
@@ -111,6 +115,7 @@ impl App {
             display_watch: RefCell::new(None),
             screens_awake: Cell::new(true),
             session_active: Cell::new(true),
+            tidy_timer: RefCell::new(None),
         });
         APP.with(|x| *x.borrow_mut() = Some(a.clone()));
         a
@@ -207,6 +212,8 @@ impl App {
             // An open list shown again: its proposal is in front of the user now.
             for c in &all { c.tell_seen(&c.island()); }
         }
+        // Night1201 viewer: the state readback's `visible` follows (after the shrink or growth has had its time).
+        sys::after(0.8, || app().state_changed());
     }
 
     /// Whether an island's window belongs on screen: every island while shown; while hidden, one up for news.
@@ -356,6 +363,7 @@ impl App {
         if running {
             self.review_due(false);
         }
+        self.review_tidy();
     }
 
     // MARK: State readback (state.json), written shortly after anything changes; nothing at rest.
@@ -385,6 +393,8 @@ impl App {
             let i = c.island();
             let mut o = Json::new();
             o.insert("open".into(), Value::Bool(c.expanded()));
+            // Night1201 viewer: whether its window can be seen now, so "open on screen" is never said of a hidden one.
+            o.insert("visible".into(), Value::Bool(c.window_seen()));
             o.insert("placed".into(), Value::Bool(i.position().is_some()));
             o.insert("x".into(), j::number(r.min_x() - scr.min_x()));
             o.insert("y".into(), j::number(scr.max_y() - r.max_y()));
@@ -499,7 +509,8 @@ impl App {
             }
             let sizes: Vec<Size> = stack.iter().map(|c| c.slot_size()).collect();
             let bottom = f.max_y() - visible.min_y() - 8.0;
-            let pins: Vec<Option<f64>> = stack.iter().map(|c| c.island().edge_y()).collect();
+            // The right column packs from its top (`tidy::pin`).
+            let pins: Vec<Option<f64>> = stack.iter().map(|c| crate::model::tidy::pin(side, c.island().edge_y())).collect();
             let slots = match side {
                 "left" => left_edge_column(&sizes, &pins, f.w, Self::column_top(&screen), f.max_y() - top, bottom, 8.0, 8.0, &obstacles),
                 "top" => top_row(&sizes, f.w, f.max_y() - top, None, 8.0, 8.0),
@@ -657,6 +668,52 @@ impl App {
         *self.due_timer.borrow_mut() = w;
     }
 }
+
+// ---- night1130 islands-viewer: the column tidies itself (`model::tidy`) ----
+/// When an island was last touched: its file's change time (Heimdall rewrote it, or a click opened or closed it).
+fn touched(id: &str) -> f64 {
+    std::fs::metadata(Paths::file(id))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or_else(time::now, |d| d.as_secs_f64())
+}
+
+impl App {
+    /// Bug note 2026-11-30T09-45-54 and 09-46-45: islands nobody touched for a while leave by themselves (each with a
+    /// `closed` response whose action is `aged`, so Heimdall lets go of it as of a close, and the journal tells it from
+    /// The user's), then one wall-clock timer is set for the next.
+    pub fn review_tidy(&self) {
+        use crate::model::tidy;
+        let now = time::now();
+        let mut next: Option<f64> = None;
+        for c in self.all() {
+            if c.removing() {
+                continue;
+            }
+            let i = c.island();
+            let since = touched(&c.id);
+            let Some(at) = tidy::leaves_at(&i, since) else { continue };
+            if at <= now {
+                super::island::debug(&format!("tidy: {} untouched for {:.0} min, it leaves", c.id, (now - since) / 60.0));
+                IslandFile::respond(&c.id, "closed", Some("aged"), Some(Value::from(((now - since) / 60.0).round())));
+                super::island::close_file(&c.id);
+            } else {
+                next = Some(next.map_or(at, |n: f64| n.min(at)));
+            }
+        }
+        *self.tidy_timer.borrow_mut() = next.and_then(|t| {
+            sys::after_wall((t - now).max(1.0) + 1.0, || {
+                let a = app();
+                let fired = a.tidy_timer.borrow_mut().take();
+                drop(fired);
+                a.review_tidy();
+            })
+        });
+    }
+
+}
+// ---- end night1130 islands-viewer ----
 
 fn dock_order(mut cs: Vec<Rc<Ctl>>) -> Vec<Rc<Ctl>> {
     cs.sort_by(|a, b| {

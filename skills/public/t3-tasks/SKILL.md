@@ -19,7 +19,7 @@ metadata:
 - A thread's question you can answer from the user's words: answer it. Otherwise ask the user.
 - You cannot approve permissions or stop a thread's own sub-agents: tell the user which thread waits.
 - Tell them only what they need; threads they work in themselves need no report.
-- Archiving several threads at once (a clean-up): one `t3_call` with tool t3_thread_organize, args {action: "archive"} and the thread ids in threads. Your own archive at once; the user's get one question for the whole set, naming how many, when they were last active and a set tag. Ask it exactly as returned, with the Yes description it gives, then repeat the same call with confirm. That click archives exactly that set, once; another set needs a new card. Only archiving works this way: deleting and every other confirmed action still ask per thread.
+- Archiving needs no card, the user's threads included: when they ask, archive (it is undone by unarchive). Several at once (a clean-up): one `t3_call` with tool t3_thread_organize, args {action: "archive"} and the thread ids in threads. A thread's model settings and the queue's order need none either. Deleting, interrupting, restarting, answering for the user and the other destructive calls on their threads still return CONFIRM_REQUIRED: ask exactly its question and repeat the call with confirm after their click.
 
 Gather everything you have for a running task into one `steer`; never send several in a row.
 
@@ -65,11 +65,11 @@ one line that you are back.
 
 ## Finishing tasks
 
-Only live work stays in T3. A task whose run completed with nothing open closes itself when its result reaches you:
-the notice says so, and it needs no `task_cancel`. A message to it later reopens it (any mode; a steer with no
+Only live work stays in T3. A task whose run completed with nothing open closes itself when its result reaches you,
+without saying so, and it needs no `task_cancel`. A message to it later reopens it (any mode; a steer with no
 running turn starts one). `task_cancel` stops one of your tasks and archives it: when the user drops the work, or a
-finished task the notice did not close (a failed run, an open question) once nothing is left for them to act on. A
-review is a new task given the original brief.
+finished task that stayed open (a failed run, an open question, a reply waiting on them; `task_status` lists it) once
+nothing is left for them to act on. A review is a new task given the original brief.
 
 Archiving a finished task also removes its worktree's build output, keeping its branch, commits and deliverables.
 

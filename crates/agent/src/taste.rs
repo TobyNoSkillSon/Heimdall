@@ -39,6 +39,10 @@ pub const MAX_LINES: usize = 20;
 pub const MAX_FILES: usize = 10;
 /// `taste_search` answers at most this many entries.
 pub const SEARCH_LIMIT: usize = 20;
+/// `taste_search` answers this many entries when no limit is given (MCP audit (f): short by default).
+pub const SEARCH_DEFAULT: usize = 5;
+/// Characters of an entry's words and of its why in a `taste_search` line.
+pub const SEARCH_TEXT_CHARS: usize = 160;
 /// A review page's size in characters: what one file read of a worker takes comfortably.
 pub const PAGE_CHARS: usize = 24_000;
 /// Two entries with the same words (or one's inside the other's) are the same judgement only this close in time, or
@@ -157,6 +161,14 @@ impl Entry {
         let when = Local.timestamp_millis_opt(self.at_ms()).single().map_or_else(|| self.at.clone(), |t| t.format("%a %-d %b %H:%M").to_string());
         let follows = self.follows.as_ref().map(|f| format!(" after {f}")).unwrap_or_default();
         format!("{when} · {} · {} · {}: \"{}\" ({}) [{}]{follows}", self.verdict, self.kind, self.subject, clip(&self.words, 300), self.why, self.id)
+    }
+    /// `line` for a search hit: one line, the words and the why each cut to `SEARCH_TEXT_CHARS`.
+    pub fn search_line(&self) -> String {
+        let when = Local.timestamp_millis_opt(self.at_ms()).single().map_or_else(|| self.at.clone(), |t| t.format("%a %-d %b %H:%M").to_string());
+        let follows = self.follows.as_ref().map(|f| format!(" after {f}")).unwrap_or_default();
+        let flat = |s: &str| clip(&s.split_whitespace().collect::<Vec<_>>().join(" "), SEARCH_TEXT_CHARS);
+        let subject = self.subject.split_whitespace().collect::<Vec<_>>().join(" ");
+        format!("{when} · {} · {} · {subject}: \"{}\" ({}) [{}]{follows}", self.verdict, self.kind, flat(&self.words), flat(&self.why), self.id)
     }
 }
 
@@ -296,7 +308,7 @@ pub fn search<'a>(entries: &'a [Entry], query: Option<&str>, verdict: Option<&st
     hits.into_iter().take(limit).map(|(_, e)| e).collect()
 }
 
-/// `taste_search` and `--taste search`: one line per entry, under the tool answer's size.
+/// `taste_search` and `--taste search`: one short line per entry (`Entry::search_line`), under the tool answer's size.
 pub fn search_answer(ledger: &Path, query: Option<&str>, verdict: Option<&str>, since: Option<&str>, limit: usize) -> Result<String> {
     let since_ms = since.map(parse_time).transpose()?;
     let entries = load(ledger)?;
@@ -306,7 +318,7 @@ pub fn search_answer(ledger: &Path, query: Option<&str>, verdict: Option<&str>, 
     }
     let mut out = format!("{} of {} judgements, best match first:\n", hits.len(), entries.len());
     for e in hits {
-        let line = e.line();
+        let line = e.search_line();
         if out.len() + line.len() + 1 > crate::mcp_contract::TEXT_BYTES - 200 {
             out.push_str("… narrow the query for more.\n");
             break;
@@ -835,6 +847,25 @@ mod tests {
         assert_eq!(search_answer(&path(d.path()), Some("icon"), None, None, 5).unwrap(), "No judgements match (0 in the ledger).");
     }
 
+    /// MCP audit (f): a hit is one line, its words and why each cut to 160 characters.
+    #[test]
+    fn search_hits_are_one_short_line_each() {
+        let d = tempfile::tempdir().unwrap();
+        let ledger = path(d.path());
+        let mut long = args(&format!("first line\n{}", "word ".repeat(200)));
+        long["why"] = json!(format!("because\n{}", "reason ".repeat(50)));
+        append(&ledger, &Entry::from_args(&long, "seed", 3_600_000, |_| None).unwrap()).unwrap();
+        let out = search_answer(&ledger, None, None, None, SEARCH_DEFAULT).unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 2, "{out}");
+        let hit = lines[1];
+        let words = hit.split('"').nth(1).unwrap();
+        assert!(words.starts_with("first line word") && words.ends_with('…'), "{hit}");
+        assert_eq!(words.chars().count(), SEARCH_TEXT_CHARS + 1);
+        let why = hit.rsplit_once(" (").unwrap().1.split_once(") [").unwrap().0;
+        assert!(why.starts_with("because reason") && why.chars().count() == SEARCH_TEXT_CHARS + 1, "{why}");
+    }
+
     fn archive_with_lines(data: &Path) {
         let db = archive_path(data);
         std::fs::create_dir_all(db.parent().unwrap()).unwrap();
@@ -857,6 +888,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(feature = "public", ignore = "personal edition: the taste ledger and approval grants are not in public")]
     #[test]
     fn a_review_lists_the_users_and_heimdalls_lines_and_what_is_known() {
         let d = tempfile::tempdir().unwrap();

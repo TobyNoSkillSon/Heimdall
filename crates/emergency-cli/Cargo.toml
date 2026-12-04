@@ -16,9 +16,19 @@ name = "heimdall-emergency"
 path = "src/main.rs"
 
 [features]
-# The public edition (docs/editions.md): the user's click grants nothing there (`grants::ENABLED`). The public bundle builds
-# this CLI with it too (scripts/bundle.sh), so `grants status` tells the truth for either app.
+# The public edition (docs/editions.md). Grants are on in it too since 4 Dec (`grants::ENABLED`); the public bundle
+# still builds this CLI with the feature (scripts/bundle.sh), so edition-specific behaviour stays possible.
 public = []
+# ---- t3native ---- Heimdall T3 (app's `t3native` feature, docs/editions.md): its own names beside the other editions,
+# and the proxy serves a session with no T3 thread id that holds the relay's one-time binding (`binding.rs`), so a relay
+# moved to Codex or Grok keeps Heimdall's tools. Off: behaviour exactly as before.
+t3native = ["relay-only", "t3-identity", "t3-coexist", "heimdall-home/t3native"]
+# The parts of t3native (docs/editions.md): (a) the relay-only agent (the one-time binding for a relay on Codex or
+# Grok), (b) Heimdall T3's identity (its MCP name `heimdall_t3`), (c) coexistence and switchover (the deny-list hook's
+# owner beside another Heimdall, the switchover's names). The public edition takes (a) only.
+relay-only = []
+t3-identity = ["heimdall-home/t3-identity"]
+t3-coexist = []
 
 [dependencies]
 heimdall-home = { path = "../home" }

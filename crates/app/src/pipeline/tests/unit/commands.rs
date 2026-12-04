@@ -150,6 +150,7 @@
     }
     /// A command that fails before its cue (its decision cannot be recorded) still settles the island, and nothing of
     /// that final stays held.
+    #[cfg_attr(feature = "public", ignore = "personal edition: the failure is forced through the bug inbox, which public does not have")]
     #[test]
     fn a_failed_command_settles_its_cue_and_keeps_the_rest() {
         use decide::{CommandIntent as I, CommandSelection as C};
@@ -205,6 +206,7 @@
         let cues: Vec<_> = a.hooks.ui.lock().unwrap().iter().filter_map(|u| match u { ui::UiUpdate::Command(c) => Some(c.clone()), _ => None }).collect();
         assert_eq!(cues, [ui::CommandCue::Heard { id, kind: ui::CommandKind::LookAtThis }, ui::CommandCue::Dropped { id }]);
     }
+    #[cfg_attr(feature = "public", ignore = "personal edition: bug notes and approval grants are off in public")]
     #[test]
     fn command_escapes_are_archived_and_auto_entries_are_distinct_from_spoken_notes() {
         let (_t, mut a) = app();

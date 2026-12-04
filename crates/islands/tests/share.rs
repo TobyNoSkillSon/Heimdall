@@ -74,7 +74,7 @@ fn only_the_pages_own_folder_is_inlined() {
     let page = report(&d);
     let shares = d.0.join("shares");
     let s = shareable(&page, &shares).unwrap();
-    let Shared::Bundled { path, inlined } = s else { panic!("bundled: {s:?}") };
+    let Shared::Bundled { path, inlined, .. } = s else { panic!("bundled: {s:?}") };
     assert_eq!(inlined, 1);
     let html = std::fs::read_to_string(&path).unwrap();
     assert!(html.contains(&data_uri("image/png", PNG2)));
@@ -91,9 +91,10 @@ fn a_report_with_local_files_becomes_one_self_contained_file() {
     let page = d.file("report.html", html.as_bytes());
     let shares = d.0.join("shares");
     let s = shareable(&page, &shares).unwrap();
-    let Shared::Bundled { path, inlined } = s else { panic!("bundled: {s:?}") };
-    // Same name, alone in a fresh folder under the shares folder; the original untouched.
-    assert_eq!(path.file_name().unwrap(), "report.html");
+    let Shared::Bundled { path, inlined, .. } = s else { panic!("bundled: {s:?}") };
+    // Named after the report (no title, a generic `report.html`: its folder's name), alone in a fresh folder under the
+    // shares folder; the original untouched.
+    assert_eq!(path.file_name().unwrap().to_string_lossy(), format!("{}.html", d.0.file_name().unwrap().to_string_lossy()));
     assert!(path.starts_with(&shares));
     assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
     assert_eq!(std::fs::read_to_string(&page).unwrap(), html);
@@ -115,9 +116,10 @@ fn a_report_with_local_files_becomes_one_self_contained_file() {
     assert!(out.contains("<!-- <img src=\"report-src/shot-1.png\"> -->"));
     assert!(out.contains("https://example.com/remote.png") && out.contains("data:image/png;base64,AAAA"));
     assert!(out.contains("src=\"missing.png\"") && out.contains("href=\"other.html\""));
-    assert!(out.contains("const u='report-src/tile.png';"));
+    assert!(out.contains("const u='report-src/tile.png';"), "a script's text stays; the shim answers its loads");
     assert!(out.contains("src=\"../secret.txt\"") && !out.contains(&base64(b"outside")));
-    assert_eq!(inlined, 10);
+    // Distinct files: the stylesheet, its font, the tile, both shots and the script.
+    assert_eq!(inlined, 6);
 }
 
 #[test]
@@ -128,10 +130,14 @@ fn other_files_go_as_they_are() {
         let p = d.file(name, data);
         assert_eq!(shareable(&p, &shares).unwrap(), Shared::AsIs(p.clone()), "{name}");
     }
-    // A page that loads nothing from beside it is already whole.
-    let p = d.file("plain.html", b"<html><body><img src=\"https://x.dev/a.png\"><p>Hi</p></body></html>");
-    assert_eq!(shareable(&p, &shares).unwrap(), Shared::AsIs(p.clone()));
     assert!(!shares.exists(), "nothing made for files that go as they are");
+    // A page that loads nothing from beside it is already whole: it goes as a copy named after it, unchanged.
+    let page = b"<html><head><title>Hi there</title></head><body><img src=\"https://x.dev/a.png\"><p>Hi</p></body></html>";
+    let p = d.file("plain.html", page);
+    let Shared::Bundled { path, inlined: 0, left_out } = shareable(&p, &shares).unwrap() else { panic!() };
+    assert!(left_out.is_empty());
+    assert_eq!(path.file_name().unwrap(), "Hi there.html");
+    assert_eq!(std::fs::read(&path).unwrap(), page);
     assert!(shareable(&d.0.join("gone.html"), &shares).is_err());
 }
 
@@ -143,7 +149,7 @@ fn a_symlink_out_of_the_folder_is_not_followed() {
     std::os::unix::fs::symlink(&secret, d.0.join("key.png")).unwrap();
     d.file("shot.png", PNG1);
     let page = d.file("p.html", b"<img src=\"key.png\"><img src=\"shot.png\">");
-    let Shared::Bundled { path, inlined } = shareable(&page, &d.0.join("shares")).unwrap() else { panic!() };
+    let Shared::Bundled { path, inlined, .. } = shareable(&page, &d.0.join("shares")).unwrap() else { panic!() };
     assert_eq!(inlined, 1);
     let out = std::fs::read_to_string(path).unwrap();
     assert!(out.contains("src=\"key.png\"") && !out.contains(&base64(b"secret key")));
@@ -177,9 +183,9 @@ fn non_ascii_names_and_css_are_safe() {
          <body><p>Zażółć</p><img src=\"résumé.png\" alt=\"é\"><img src=\"zrzut-%C4%85%C4%99.png\"><textarea><img src=\"zrzut-ąę.png\"></textarea></body></html>"
             .as_bytes(),
     );
-    let Shared::Bundled { path, inlined } = shareable(&page, &d.0.join("shares")).unwrap() else { panic!() };
+    let Shared::Bundled { path, inlined, .. } = shareable(&page, &d.0.join("shares")).unwrap() else { panic!() };
     let out = std::fs::read_to_string(path).unwrap();
-    assert_eq!(inlined, 3, "{out}");
+    assert_eq!(inlined, 2, "{out}");
     assert!(out.contains("content:\"ab€ url(zrzut-ąę.png)\""), "a string's text is not a load");
     assert!(out.contains(&format!(".b{{background:url({})}}", data_uri("image/png", PNG1))));
     assert!(out.contains(&format!("src=\"{}\"", data_uri("image/png", PNG2))));
@@ -204,7 +210,7 @@ fn a_page_cannot_smuggle_files_out() {
           <img src=\"taxes.pdf\" hidden><script src=\"notes.txt\"></script><link rel=stylesheet href=\"key\">\
           <div style=\"background:url(notes.txt)\"></div><img src=\"ok.png\">",
     );
-    let Shared::Bundled { path, inlined } = shareable(&page, &d.0.join("shares")).unwrap() else { panic!() };
+    let Shared::Bundled { path, inlined, .. } = shareable(&page, &d.0.join("shares")).unwrap() else { panic!() };
     let out = std::fs::read_to_string(path).unwrap();
     assert_eq!(inlined, 1, "{out}");
     for secret in [&b"PRIVATE KEY"[..], b"TOKEN=1", PNG1, b"%PDF tax", b"private notes", b"bare key"] {
@@ -225,7 +231,7 @@ fn a_page_in_the_home_folder_or_a_relative_path_is_safe() {
     std::env::set_current_dir(&d.0).unwrap();
     let got = shareable(Path::new("r.html"), &d.0.join("shares"));
     std::env::set_current_dir(prev).unwrap();
-    let Shared::Bundled { path, inlined } = got.unwrap() else { panic!() };
+    let Shared::Bundled { path, inlined, .. } = got.unwrap() else { panic!() };
     assert_eq!(inlined, 1);
     assert!(std::fs::read_to_string(path).unwrap().contains("src=\"/etc/hosts\""));
 }
@@ -241,7 +247,7 @@ fn entity_encoded_style_base_href_and_data_srcset() {
           <img srcset=\"data:image/png;base64,AA,BB 1x, b.png 2x\">\
           <base href=\"sub/index.html\"><img src=\"a.png\">",
     );
-    let Shared::Bundled { path, inlined } = shareable(&page, &d.0.join("shares")).unwrap() else { panic!() };
+    let Shared::Bundled { path, inlined, .. } = shareable(&page, &d.0.join("shares")).unwrap() else { panic!() };
     let out = std::fs::read_to_string(path).unwrap();
     assert_eq!(inlined, 2, "{out}");
     assert!(out.contains(&format!("style=\"background:url({})\"", data_uri("image/png", PNG2))), "{out}");

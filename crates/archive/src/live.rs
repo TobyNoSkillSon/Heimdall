@@ -275,6 +275,10 @@ fn guarded<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
 pub fn on_writer() -> bool {
     WRITER.with(|w| w.get())
 }
+/// True while this thread starts a store's writer (`Queue::shared` opening the writer's connections).
+pub fn starting() -> bool {
+    STARTING.with(|s| s.get())
+}
 /// True while this thread holds the store's writer aside (inside `Queue::turn`).
 pub fn in_turn() -> bool {
     TURN.with(|t| t.get())

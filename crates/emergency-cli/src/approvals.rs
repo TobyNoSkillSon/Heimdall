@@ -34,6 +34,10 @@ pub const LAUNCHES: &str = "approvals/launched";
 pub const BACKGROUND_LAUNCHES: &str = "approvals/launched-background";
 /// T3 thread ids of Heimdall's own threads (its launches, and the task and relay threads it follows), one per line.
 pub const THREADS: &str = "approvals/threads";
+/// T3 thread ids of Heimdall's relay threads, active or idle, one per line: one of the records the swap guard never
+/// pauses (app `swap_guard::Roster`, bug note 2026-12-02T03-17-44). The guard pauses only crew and task threads, so a
+/// thread missing here is still safe (review 1203 #1).
+pub const RELAYS: &str = "approvals/relays";
 /// The environment variable T3 sets for the provider it runs a thread in (the hook inherits it from Claude).
 pub const THREAD_ENV: &str = "T3CODE_THREAD_ID";
 /// A background call's first message (and thread title) starts with this.
@@ -59,14 +63,28 @@ pub fn record(data: &Path, message: &str) -> std::io::Result<()> {
 
 /// Records T3 thread ids as Heimdall's (`THREADS`); ids already there are not added again.
 pub fn record_threads(data: &Path, threads: &[&str]) -> std::io::Result<()> {
-    let path = data.join(THREADS);
-    let known = std::fs::read_to_string(&path).unwrap_or_default();
+    record_new(&data.join(THREADS), threads)
+}
+
+/// Records T3 thread ids as Heimdall's relay threads (`RELAYS`); ids already there are not added again.
+pub fn record_relays(data: &Path, threads: &[&str]) -> std::io::Result<()> {
+    record_new(&data.join(RELAYS), threads)
+}
+
+/// Appends the thread ids the file does not hold yet.
+fn record_new(path: &Path, threads: &[&str]) -> std::io::Result<()> {
+    let known = std::fs::read_to_string(path).unwrap_or_default();
     let mut new: Vec<String> = vec![];
     for t in threads.iter().map(|t| t.trim()).filter(|t| !t.is_empty() && !t.contains('\n')) {
         if !known.lines().any(|l| l == t) && !new.iter().any(|n| n == t) { new.push(t.to_owned()); }
     }
     if new.is_empty() { return Ok(()); }
-    append(&path, &new)
+    append(path, &new)
+}
+
+/// Whether a T3 thread is one of Heimdall's relay threads (`RELAYS`); its `delegate_task` children are not.
+pub fn relay_thread(data: &Path, thread: &str) -> bool {
+    std::fs::read_to_string(data.join(RELAYS)).is_ok_and(|t| t.lines().any(|l| l.trim() == thread.trim()))
 }
 
 /// Appends lines to one of the record files (folder 0700, file 0600), keeping the newest `KEEP` past `2 * KEEP`.
@@ -250,26 +268,35 @@ fn granted(data: &Path, tool: &str, input: &Value, vault: &Path, user: &Path, cw
     let transcript = hook["transcript_path"].as_str().map(Path::new);
     let env_thread = std::env::var(THREAD_ENV).ok();
     let received = |thread: &str, clicked_ms: u64| received_go_install(transcript, env_thread.as_deref(), thread, clicked_ms);
-    granted_at(data, tool, input, vault, user, cwd, now, &received)
+    granted_for(data, tool, input, vault, user, cwd, now, &received, env_thread.as_deref())
 }
+/// `granted` at `now_ms` for the T3 thread `caller` (night1201 system: a launch agent's grant holds only for its
+/// card's session).
 #[allow(clippy::too_many_arguments)]
-fn granted_at(data: &Path, tool: &str, input: &Value, vault: &Path, user: &Path, cwd: Option<&Path>, now_ms: u64, received: &dyn Fn(&str, u64) -> bool) -> Option<Result<Vec<String>, String>> {
+fn granted_for(data: &Path, tool: &str, input: &Value, vault: &Path, user: &Path, cwd: Option<&Path>, now_ms: u64, received: &dyn Fn(&str, u64) -> bool, caller: Option<&str>) -> Option<Result<Vec<String>, String>> {
     // Review 4 Nov: beside the delete or the removal, only a few read-only programs; nothing that sets HOME.
     let mut narrow = true;
+    let mut launchctl = false;
     if tool == "Bash" {
         let command = input["command"].as_str().unwrap_or("");
         let programs = crate::deny::programs(command);
         const BESIDE: [&str; 9] = ["rm", "rmdir", "unlink", "trash", "du", "ls", "stat", "echo", "test"];
+        // `launchctl`: only a launch agent's exact bootout beside the rm of its plist (night1201 system), and only when
+        // that grant is the one used (below). Review 1201 #4: any launchctl rode beside any granted delete, so a granted
+        // rm line could carry `launchctl asuser 501 /bin/ln -s …`.
+        let bootouts = crate::deny::launchctl_only_bootouts(command);
+        launchctl = programs.iter().any(|p| p == "launchctl");
         let removal = programs == ["osascript"];
         // A keychain grant (bug note 2026-11-04T23-01-22): `security` calls and a few readers only, so nothing in the
         // line can swap the file for a link to another keychain (`ln`, `mv`, `cp`) between this check and the call.
         const KEYCHAIN_BESIDE: [&str; 6] = ["security", "cat", "echo", "test", "ls", "stat"];
         let keychain = programs.iter().any(|p| p == "security") && programs.iter().all(|p| KEYCHAIN_BESIDE.contains(&p.as_str()));
         if command.contains("HOME=") { return None; }
-        narrow = removal || keychain || programs.iter().all(|p| BESIDE.contains(&p.as_str()));
+        narrow = removal || keychain || programs.iter().all(|p| BESIDE.contains(&p.as_str()) || (p == "launchctl" && bootouts));
     }
     let mut ledger = grants::Ledger::load(data, &format!("{tool}\n{input}"), now_ms);
     ledger.quit_only_for(received);
+    ledger.launch_agents_only_for(caller); // night1201 system
     if ledger.is_empty() { return None; }
     let used = std::cell::RefCell::new(Vec::<grants::Scope>::new());
     let covered = |s: &grants::Scope| { let ok = ledger.covers(s); if ok { used.borrow_mut().push(s.clone()); } ok };
@@ -279,6 +306,8 @@ fn granted_at(data: &Path, tool: &str, input: &Value, vault: &Path, user: &Path,
     // Review 1110 item 3: the install's quit grant has no path to swap, so the click may sit in the install's own
     // script (wait, swap, launch); every other refusal in the line still needs its own scope.
     if !narrow && used.iter().any(|s| *s != grants::Scope::QuitInstall) { return None; }
+    // Review 1201 #4: a launchctl in the line holds only with a launch agent's grant used for it.
+    if launchctl && !used.iter().any(|s| matches!(s, grants::Scope::Bootout(_))) { return None; }
     Some(ledger.consume(&used))
 }
 
@@ -289,12 +318,19 @@ fn granted_at(data: &Path, tool: &str, input: &Value, vault: &Path, user: &Path,
 /// recorded no earlier than the grant (a second's grace), as a user turn or a message queued mid-turn; and its thread,
 /// when the environment names one (`THREAD_ENV`, which T3 sets and the hook inherits), must be the grant's. Another
 /// worker, a `delegate_task` child or the user's own session therefore never gets the one click, nor its repeat window.
-/// A caller with no transcript gets none either.
+/// A caller with no transcript gets none either. T3 Code puts its own line before every message it relays
+/// (`T3_CODE_RELAYED`, bug note 2026-11-21T18-40-00): exactly that line, then blank lines, may come before Heimdall's
+/// mark; any other text there still refuses.
 pub fn received_go_install(transcript: Option<&Path>, env_thread: Option<&str>, thread: &str, clicked_ms: u64) -> bool {
     if env_thread.is_some_and(|t| grants::quit_thread(t) != thread) { return false; }
     let Some(file) = transcript.and_then(|t| std::fs::File::open(t).ok()) else { return false };
     let from_heimdall = |text: &str| {
         let text = text.trim_start();
+        let text = match text.strip_prefix(T3_CODE_RELAYED) {
+            Some(rest) if rest.starts_with('\n') => rest.trim_start(),
+            Some(_) => return false,
+            None => text,
+        };
         text.strip_prefix("[From Heimdall").and_then(|rest| rest.split_once(']')).is_some_and(|(_, rest)| grants::go_install(rest))
     };
     let texts = |content: &Value| -> Vec<String> {
@@ -318,6 +354,9 @@ pub fn received_go_install(transcript: Option<&Path>, env_thread: Option<&str>, 
     }
     false
 }
+/// The line T3 Code puts before a message that reached the session through its tools (`t3_thread_send`), as the
+/// transcript records it: "<this line>\n\n[From Heimdall, …] GO INSTALL" (21 Nov 18:3x, both GO INSTALLs).
+pub const T3_CODE_RELAYED: &str = "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]";
 /// Milliseconds since the epoch of a transcript's UTC timestamp (`2026-11-10T01:02:03.456Z`).
 fn iso_ms(text: &str) -> Option<u64> {
     let b = text.as_bytes();
@@ -573,6 +612,35 @@ mod tests {
         assert!(std::fs::read_to_string(data.join(LOG)).unwrap().contains("[The user's yes on ask-7]"));
     }
 
+    /// Bug note 2026-11-17T12-10-53: one click on a reviewed batch of 40 cache folders lets exactly those 40 through,
+    /// in one rm or several, once each; a 41st beside them, the folder itself or a wildcard over it stays refused.
+    #[test]
+    fn one_click_on_a_batch_of_forty_lets_exactly_those_forty_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let hub = "/Users/t/.cache/huggingface/hub";
+        let paths: Vec<String> = (0..41).map(|k| format!("{hub}/models--mlx-community--Qwen3-Coder-30B-A3B-Instruct-{k}bit-DWQ")).collect();
+        let quoted = |ps: &[String]| ps.iter().map(|p| format!("'{p}'")).collect::<Vec<_>>().join(" ");
+        assert_eq!(verdict(&pre(&data, &format!("rm -rf {}", quoted(&paths[..40])))), "deny", "no click, no grant");
+        grants::write(&data, &user(), &vault(), "ask-hf", "q1", "Delete all 40", &paths[..40], &[], now()).unwrap();
+        for c in [
+            format!("rm -rf {}", quoted(&paths)), format!("rm -rf '{}'", paths[40]), format!("rm -rf '{hub}'"), format!("rm -rf '{hub}'/models--*"),
+            format!("rm -rf {} ~/Documents", quoted(&paths[..40])), format!("rm -rf '{}/blobs'", paths[0]),
+        ] {
+            assert_eq!(verdict(&pre(&data, &c)), "deny", "{c}");
+        }
+        let first = format!("du -sh {} && rm -rf {}", quoted(&paths[..30]), quoted(&paths[..30]));
+        assert_eq!(verdict(&pre(&data, &first)), "allow", "thirty in one line");
+        assert_eq!(verdict(&pre(&data, &format!("rm -rf '{}'", paths[0]))), "deny", "each path once");
+        assert_eq!(verdict(&pre(&data, &format!("rm -rf {}", quoted(&paths[30..40])))), "allow", "the other ten");
+        assert_eq!(verdict(&pre(&data, &format!("rm -rf '{}'", paths[40]))), "deny", "the 41st was never granted");
+        // More than 64, or more than 8 outside a batch, is never written.
+        let many: Vec<String> = (0..65).map(|k| format!("{hub}/m{k}")).collect();
+        assert!(grants::write(&data, &user(), &vault(), "ask-x", "q1", "Delete", &many, &[], now()).is_err());
+        let loose: Vec<String> = (0..9).map(|k| format!("/Users/t/Backups-{k}/old.app")).collect();
+        assert!(grants::write(&data, &user(), &vault(), "ask-y", "q1", "Delete", &loose, &[], now()).is_err());
+    }
+
     /// Bug note 2026-11-04T18-59-48: the relay's card carried no grant (its tool schema was the one it loaded on 3 Nov,
     /// before grants), so nothing was written and the rm was refused. With a grant on the card (here written as
     /// `~/…`, as the relay wrote it), the plain rm of the absolute path passes; the `~` form and a path beside it do not.
@@ -631,6 +699,87 @@ mod tests {
         assert!(out["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap().contains("ask-k"));
         assert_eq!(verdict(&pre(&data, &format!("security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k pw {k} >/dev/null"))), "allow", "a later step");
         assert!(std::fs::read_to_string(data.join(LOG)).unwrap().contains("[The user's yes on ask-k] security create-keychain"));
+    }
+
+    /// Bug note 2026-11-30T15-01-46: the user clicked "Remove it" on a card naming Agon's Ghidra launch agent and the deny
+    /// list still refused the bootout. A launch agent's grant lets exactly `launchctl bootout gui/<uid>/<label>` and a
+    /// plain rm of its plist through, once each, for the card's session; every other command stays refused.
+    #[test]
+    fn a_launch_agent_grant_allows_exactly_its_bootout_and_plist_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let (label, plist) = ("local.gamerust.ghidra-mcp", "/Users/t/Library/LaunchAgents/local.gamerust.ghidra-mcp.plist");
+        let remove = format!("launchctl bootout gui/501/{label} && rm -f {plist}");
+        let judge = |c: &str, caller: Option<&str>| -> &'static str {
+            let input = json!({"command": c});
+            if crate::deny::refuse("Bash", &input, &vault(), &user(), Some(Path::new("/Users/t"))).is_none() { return "passes anyway"; }
+            match granted_for(&data, "Bash", &input, &vault(), &user(), Some(Path::new("/Users/t")), now(), &|_, _| false, caller) {
+                None => "refused",
+                Some(Ok(_)) => "allowed",
+                Some(Err(_)) => "used",
+            }
+        };
+        assert_eq!(judge(&remove, Some("thread-relay")), "refused", "no click, no grant");
+        // A launch daemon or a system-wide agent is never written.
+        for p in ["/Library/LaunchDaemons/x.plist", "/Library/LaunchAgents/x.plist"] {
+            let extra = grants::Extra { launch_agent: Some(("x", p)), thread: Some("thread-relay"), uid: Some(501), ..Default::default() };
+            assert!(grants::write_grant(&data, &user(), &vault(), "ask-d", "q1", "Remove it", &extra, now()).is_err(), "{p}");
+        }
+        let extra = grants::Extra { launch_agent: Some((label, "~/Library/LaunchAgents/local.gamerust.ghidra-mcp.plist")), thread: Some("thread-relay"), uid: Some(501), ..Default::default() };
+        grants::write_grant(&data, &user(), &vault(), "ask-la", "q1", "Remove it", &extra, now()).unwrap();
+        for c in [
+            format!("launchctl bootout gui/501/com.other.agent"), format!("launchctl bootout gui/502/{label}"), format!("launchctl bootout system/{label}"),
+            format!("launchctl bootout user/501/{label}"), format!("launchctl bootout gui/501 {plist}"), format!("launchctl bootout gui/$(id -u)/{label}"),
+            format!("launchctl bootout gui/501/{label} extra"), format!("launchctl unload {plist}"), format!("launchctl disable gui/501/{label}"),
+            format!("launchctl kickstart -k gui/501/{label}"), format!("launchctl bootstrap gui/501 {plist}"), format!("launchctl remove {label}"),
+            "rm -f /Users/t/Library/LaunchAgents/other.plist".into(), format!("rm -f ~/Library/LaunchAgents/{label}.plist"),
+            "rm -rf /Users/t/Library/LaunchAgents".into(), "rm -rf /Users/t/Library/LaunchAgents/*".into(), format!("cp /tmp/x.plist {plist}"),
+            format!("rm -f {plist} /Users/t/Documents/x"), format!("{remove} && launchctl bootout gui/501/com.other.agent"),
+            format!("{remove} && sudo true"), format!("{remove} && cp a /Users/t/Library/LaunchAgents/new.plist"),
+            format!("rm -f /Library/LaunchDaemons/{label}.plist"), format!("bash -c 'launchctl bootout gui/501/{label}'"),
+        ] {
+            assert_eq!(judge(&c, Some("thread-relay")), "refused", "{c}");
+        }
+        assert_eq!(judge(&remove, Some("thread-other")), "refused", "another session");
+        assert_eq!(judge(&remove, None), "refused", "a session with no thread id");
+        assert_eq!(judge(&remove, Some("thread-relay")), "allowed");
+        assert_eq!(judge(&remove, Some("thread-relay")), "allowed", "the same command may repeat at once");
+        assert_eq!(judge(&format!("launchctl bootout gui/501/{label}"), Some("thread-relay")), "refused", "once: used");
+        assert_eq!(judge(&format!("rm {plist}"), Some("thread-relay")), "refused", "once: used");
+        // Reading stays free, before and after.
+        for c in ["launchctl list", "ls ~/Library/LaunchAgents", "launchctl print gui/501/x"] { assert_eq!(judge(c, None), "passes anyway", "{c}"); }
+    }
+
+    /// Review 1201 #4: `launchctl` went on the list allowed beside any granted delete, so a granted rm line could carry
+    /// `launchctl asuser 501 /bin/ln -s …`; and `launchctl asuser 501 rm -rf …` passed with no grant at all, because only
+    /// the word launchctl was judged. Now `asuser`, `bsexec`, `reboot` and `limit` are refused outright, the command
+    /// they wrap is judged as itself, and launchctl rides beside a grant only as a launch agent's exact bootout.
+    #[test]
+    fn launchctl_rides_beside_a_grant_only_as_its_exact_bootout_and_never_wraps_a_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let nightly = "/Users/t/Backups/T3 Code (Nightly).app";
+        for c in [
+            "launchctl asuser 501 rm -rf /Users/t/Documents", "launchctl bsexec 1 rm -rf /Users/t/Documents", "launchctl asuser 501 ls",
+            "launchctl asuser 501 launchctl load /Users/t/Library/LaunchAgents/x.plist", "launchctl reboot", "launchctl reboot userspace",
+            "launchctl limit maxfiles 1 1", "nice -n 19 launchctl asuser 501 /bin/rm -rf /Users/t/Documents",
+        ] {
+            assert_eq!(verdict(&pre(&data, c)), "deny", "{c}");
+        }
+        // Judged as itself: the wrapped delete is named in the refusal.
+        let wrapped = crate::deny::refuse("Bash", &json!({"command": "launchctl asuser 501 rm -rf /Users/t/Documents"}), &vault(), &user(), None).unwrap();
+        assert!(!wrapped.contains("launch agents"), "the wrapped rm's own refusal, not launchctl's: {wrapped}");
+        grants::write(&data, &user(), &vault(), "ask-8", "q1", "Delete nightly", &[nightly.into()], &[], now()).unwrap();
+        for c in [
+            format!("rm -rf '{nightly}' && launchctl asuser 501 /bin/ln -s /Users/t/Documents /tmp/x"),
+            format!("rm -rf '{nightly}' && launchctl bsexec 1 /bin/ln -s /Users/t/Documents /tmp/x"),
+            format!("launchctl asuser 501 rm -rf '{nightly}'"),
+            format!("rm -rf '{nightly}' && launchctl list"),
+            format!("rm -rf '{nightly}' && launchctl bootout gui/501/com.owner.x"),
+        ] {
+            assert_eq!(verdict(&pre(&data, &c)), "deny", "{c}");
+        }
+        assert_eq!(verdict(&pre(&data, &format!("rm -rf '{nightly}'"))), "allow", "the grant itself still works");
     }
 
     #[test]
@@ -742,7 +891,8 @@ mod tests {
         let vault = user.join("Vault");
         std::fs::create_dir_all(vault.join("Projects/Heimdall/dist")).unwrap();
         let doc = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/personal/nightly-build.md")).unwrap();
-        let section = &doc[doc.find("## 4. Install").unwrap()..doc.find("## 5.").unwrap()];
+        // The personal steps; Heimdall T3's own follow under their heading (the next test).
+        let section = &doc[doc.find("## 4. Install").unwrap()..doc.find("### Heimdall (t3 edition)").unwrap()];
         let steps: Vec<String> = section.split("```bash\n").skip(1).map(|b| b[..b.find("```").unwrap()].replace("/Users/user", &user.display().to_string())).collect();
         assert_eq!(steps.len(), 3, "stage, quit and swap, take the stage away");
         assert!(steps[1].contains("whose name begins with \"Quit \"") && steps[1].contains("failed-stage"), "{}", steps[1]);
@@ -818,6 +968,45 @@ mod tests {
         assert_eq!(verdict(&pre(alone)), "allow", "and the refused line used nothing");
     }
 
+    /// Review 22 Nov B5: Heimdall T3's steps in the doc pass the gate as written: staging, the wait and swap, the
+    /// handshake, taking the stage away and the rollback need no go-ahead (nothing in them clicks); only step 2b does.
+    #[cfg_attr(feature = "public", ignore = "personal edition: camera, gaze, Supertonic, Drama 3 or Heimdall T3")]
+    #[test]
+    fn heimdall_t3s_install_steps_in_the_doc_pass_the_gate_and_only_its_click_needs_go_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let (user, data) = (root.join("home"), root.join("data"));
+        let vault = user.join("Vault");
+        std::fs::create_dir_all(vault.join("Projects/Heimdall/dist")).unwrap();
+        let doc = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/personal/nightly-build.md")).unwrap();
+        let section = &doc[doc.find("### Heimdall (t3 edition)").unwrap()..doc.find("## 5.").unwrap()];
+        let steps: Vec<String> = section.split("```bash\n").skip(1).map(|b| b[..b.find("```").unwrap()].replace("/Users/user", &user.display().to_string())).collect();
+        assert_eq!(steps.len(), 8, "bundle, stage, wait and swap, the click, verify, handshake, take away, rollback");
+        let transcript = root.join("integrator.jsonl");
+        std::fs::write(&transcript, "").unwrap();
+        let pre = |c: &str| {
+            let stdin = json!({"hook_event_name":"PreToolUse","cwd":vault.join("Projects/Heimdall"),"transcript_path":transcript,"tool_name":"Bash","tool_input":{"command":c}}).to_string();
+            serde_json::from_str::<Value>(&pretool_for(&data, &vault, &user, &stdin)).unwrap_or(Value::Null)
+        };
+        let reason = |v: &Value| v["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap_or("").to_owned();
+        // Re-review R6: the build command, and a verify of Heimdall T3's own app and log.
+        assert!(steps[0].contains("scripts/bundle.sh\" --edition t3"), "{}", steps[0]);
+        // The rename (pub1204/rename): the t3 edition is Heimdall.app, its log in `Heimdall Data`.
+        assert!(steps[4].contains("Applications/Heimdall.app") && steps[4].contains("Heimdall Data/logs/heimdall.log"), "{}", steps[4]);
+        assert!(section.contains("within 25 minutes") && !section.contains("after section 5 passes"), "T3's own list");
+        for k in [0, 1, 2, 4, 5, 6, 7] {
+            let out = pre(&steps[k]);
+            assert_eq!(verdict(&out), "none", "block {k}: {out}");
+        }
+        let out = pre(&steps[3]);
+        assert!(verdict(&out) == "deny" && reason(&out).contains("new build staged"), "the click without its stage: {out}");
+        let stage = user.join("Applications/.Heimdall.app.stage/Contents");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("Info.plist"), "x").unwrap();
+        let out = pre(&steps[3]);
+        assert!(verdict(&out) == "deny" && reason(&out).contains("GO INSTALL"), "staged, no go-ahead: {out}");
+    }
+
     /// RFC 3339 UTC text for `ms`, the way Claude's transcripts stamp lines (tests only; `iso_ms` reads it back).
     fn iso(ms: u64) -> String {
         let (secs, frac) = ((ms / 1000) as i64, ms % 1000);
@@ -865,6 +1054,44 @@ mod tests {
         ] {
             std::fs::write(&t, line(v.clone())).unwrap();
             assert!(!received_go_install(Some(&t), None, "thread-a", at), "{v}");
+        }
+    }
+
+    /// Bug note 2026-11-21T18-40-00: T3 Code's line before Heimdall's mark, as both refused GO INSTALLs of 21 Nov were
+    /// recorded (a user turn whose text is the relayed message, and the same queued mid-turn). Only that exact line.
+    #[test]
+    fn go_install_relayed_through_t3_code_passes_and_nothing_else_before_the_mark_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = dir.path().join("t.jsonl");
+        let at = 1_794_042_747_031;
+        let line = |v: Value| v.to_string() + "\n";
+        let go = "[From Heimdall, the orchestrator that started this task, speaking for User] GO INSTALL";
+        let relayed = format!("[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]\n\n{go}");
+        assert!(relayed.starts_with(T3_CODE_RELAYED));
+        for v in [
+            json!({"type":"user","message":{"content":[{"type":"text","text":relayed}]},"timestamp":iso(at + 5)}),
+            json!({"type":"user","message":{"content":relayed},"timestamp":iso(at + 5)}),
+            json!({"type":"attachment","attachment":{"type":"queued_command","prompt":relayed},"timestamp":iso(at + 5)}),
+        ] {
+            std::fs::write(&t, line(v.clone())).unwrap();
+            assert!(received_go_install(Some(&t), Some("thread-a"), "thread-a", at), "{v}");
+            assert!(!received_go_install(Some(&t), Some("thread-b"), "thread-a", at), "another thread still refused: {v}");
+            assert!(!received_go_install(Some(&t), None, "thread-a", at + 10_000), "an older go-ahead still refused: {v}");
+        }
+        // Every other text before the mark refuses: another T3 Code line, the line with words after it, text before
+        // it, the line twice, the line without Heimdall's mark, and the line glued to the mark.
+        for text in [
+            format!("[T3 Code: the agent in T3 thread \"mcp:x\" sent this message, not the user.]\n\n{go}"),
+            format!("{T3_CODE_RELAYED} please\n\n{go}"),
+            format!("note: {T3_CODE_RELAYED}\n\n{go}"),
+            format!("{T3_CODE_RELAYED}\n\n{T3_CODE_RELAYED}\n\n{go}"),
+            format!("{T3_CODE_RELAYED}\n\nGO INSTALL"),
+            format!("{T3_CODE_RELAYED}{go}"),
+            format!("{T3_CODE_RELAYED}\n\nthe doc says {go}"),
+            format!("{T3_CODE_RELAYED}\n\n[From Heimdall, User's voice assistant] ready for your GO INSTALL?"),
+        ] {
+            std::fs::write(&t, line(json!({"type":"user","message":{"content":text},"timestamp":iso(at + 5)}))).unwrap();
+            assert!(!received_go_install(Some(&t), None, "thread-a", at), "{text}");
         }
     }
 }

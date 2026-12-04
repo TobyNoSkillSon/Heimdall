@@ -111,7 +111,10 @@ impl PlanList {
     /// key, is kept, hidden and minimised (the returned object; bug 2026-10-31T15-57-16: the user closed To do by accident
     /// and the whole list was deleted). `None`: any other island's file is removed, as before.
     pub fn closed(id: &str, raw: &Json) -> Option<Json> {
-        if !(Self::ALL.contains(&id) || j::str(raw.get("list")).is_some_and(|l| Self::ALL.contains(&l))) {
+        // The Crew island is Heimdall's, rewritten as the crew changes: closed, it stays hidden rather than coming
+        // straight back.
+        let crew = id == super::crew::ISLAND;
+        if !(crew || Self::ALL.contains(&id) || j::str(raw.get("list")).is_some_and(|l| Self::ALL.contains(&l))) {
             return None;
         }
         let mut o = raw.clone();

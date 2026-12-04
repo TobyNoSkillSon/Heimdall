@@ -601,8 +601,12 @@ fn spawned_children_are_read_and_stopped() {
     let missing = Engine::spawn(vec!["/nonexistent/splash".into()], WAIT).err().unwrap();
     assert!(missing.to_string().starts_with("native engine executable is missing"));
 
-    // Exits when its stdin closes.
-    let engine = Engine::spawn(sh(format!("printf '{}'; exec cat >/dev/null", ready_printf())), WAIT).unwrap();
+    // Exits when its stdin closes. Its stdout stays open on fd 3 until then, as a real engine's does: stdout ending is
+    // an engine failure, and `wait_ready` reports the failure over a READY that came before it. With
+    // `exec cat >/dev/null` stdout ended right after READY, and a waiter that came late (a loaded Mac, 3 Dec full
+    // checks) saw "native protocol reached EOF". The pause stands in for that late waiter.
+    let engine = Engine::spawn(sh(format!("printf '{}'; exec cat 3>&1 >/dev/null", ready_printf())), WAIT).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
     let ready = engine.wait_ready(Some(WAIT)).unwrap();
     assert_eq!((ready.max_concurrent_requests, ready.max_context_tokens, ready.vision), (3, 8192, true));
     let started = Instant::now();

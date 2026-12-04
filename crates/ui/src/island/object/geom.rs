@@ -107,7 +107,22 @@ impl Display {
 
     /// The island window's height on this display (`mac/island/host.rs`): anything drawn below it is cut off.
     pub fn island_max_h(&self) -> f64 {
-        (self.height * 0.5 + 80.0).min(self.height).max(260.0)
+        window_h(self.height)
+    }
+
+    /// Shorter than the shortest default scaling (`DEFAULT_H`, a 14" at its default): only here do the window-bound
+    /// rules of Morgan item 3 (the overshoot reserve, a shorter grant list, the simulator's window check) apply, so
+    /// every default and taller scaling lays out exactly as it did before.
+    pub fn below_default(&self) -> bool {
+        self.height < DEFAULT_H
+    }
+
+    /// The deepest a laid-out shape may be on this display: the window's height less the height spring's overshoot
+    /// (about 1 %: random-962 peaked at 524.8 for a 519.5 target), so the shape is never cut off by its window
+    /// (Morgan item 3, 3 Dec: on scaled displays the bound used to be `height / 2 + 120`, 40 pt deeper than the window,
+    /// and a question under his words ran past it on a "Larger Text" 14" and 16").
+    pub fn shape_max_h(&self) -> f64 {
+        self.island_max_h() * SHAPE_FIT
     }
 
     /// The notch, or the band standing in for it.
@@ -140,6 +155,19 @@ impl Display {
         }
     }
 }
+
+/// The island window's height on a display `height` points tall (`Display::island_max_h`).
+pub fn window_h(height: f64) -> f64 {
+    (height * 0.5 + 80.0).min(height).max(260.0)
+}
+
+/// The shortest default scaling's height in points (a 14" MacBook Pro at its default, 1512 × 982; the 16"'s default is
+/// 1728 × 1117). The island's depth rules were tuned at the defaults and stay as they were from here up.
+pub const DEFAULT_H: f64 = 982.0;
+
+/// The share of the island window a laid-out shape may fill (`Display::shape_max_h`): the rest is the height
+/// spring's overshoot.
+pub const SHAPE_FIT: f64 = 0.985;
 
 /// The notch the template is designed on (DESIGN.md §2).
 pub const NOTCH_W: f64 = 185.0;

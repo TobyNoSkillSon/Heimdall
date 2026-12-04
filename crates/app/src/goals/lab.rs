@@ -98,7 +98,13 @@ pub fn replay(r: &Replay) -> Result<Value> {
     for d in [&root.0, &dir] { if d.exists() { std::fs::remove_dir_all(d)? } }
     root.ensure()?;
     match r.seed.as_str() {
-        "default" => {}
+        // The built-in seed goals (personal edition), written as a goals file: a live first run starts empty.
+        "default" => {
+            let mut f = ops::fresh();
+            f.insert("goals".into(), Value::Array(ops::seed_goals()));
+            f.insert("seeded".into(), Value::Bool(true));
+            write_atomic(&root.file(ops::ID), &Value::Object(f))?
+        }
         "empty" => write_atomic(&root.file(ops::ID), &Value::Object(ops::fresh()))?,
         path => {
             let v: Value = serde_json::from_slice(&std::fs::read(path).with_context(|| format!("seed {path}"))?)?;

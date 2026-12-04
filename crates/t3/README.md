@@ -20,6 +20,7 @@ Code: `crates/t3/src/`; the agent's tool descriptions are in `crates/agent/src/m
 | `text` | every line the agent reads from these tools: plain text, worker replies and questions in full |
 | `crew` | crewmates: the crew store `<data>/agent/crew.sqlite` (records, inbox, history, schedules), the `crew_*` tools, the crew pass, the `heimdall --crew` command ([docs/crew.md](../../docs/crew.md)) |
 | `failover` | moves a task whose turn hit a Claude usage limit to another Claude account in T3 that has quota |
+| `harness` | Heimdall T3: trouble on the relay and crew threads (failed run, usage limit, T3 closed), the move in place to the other Claude account, then Codex or Grok, at most once per reset; the check that Heimdall's MCP answers the new agent (or the move back); the relay's one-time binding on Codex and Grok (`heimdall_emergency::binding`); records in `<data>/harness/journal.jsonl` |
 | `install` | finds T3 Code, checks it speaks orchestrator v2, installs the newest public release (Setup) |
 | `lib.rs` | `waits_on_approval`, and the pending-question calls on `t3_pending_request` (`question_ids`, `read_question`, `answer_question`) |
 

@@ -19,12 +19,36 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+// ---- t3native: the one folder that moves between Macs (docs/t3native/one-folder.md) ----
+pub mod relocate;
+// ---- rename (pub1204/rename): `Heimdall T3`'s data folder becomes `Heimdall Data` at the first start ----
+pub mod rename;
+
 /// The folder inside home that holds Heimdall's own files.
 pub const DIR: &str = ".heimdall";
 /// The personal edition's app ID; it never changes, so macOS keeps its permission grants.
 pub const PERSONAL_ID: &str = "dev.heimdall.app";
 /// The public edition's app ID.
 pub const PUBLIC_ID: &str = "com.tobynoskillson.heimdall";
+// ---- t3native ----
+/// Heimdall T3's app ID (the `t3native` edition, docs/editions.md). Not `dev.heimdall.t3`: that is the personal app's
+/// T3 Keychain service.
+pub const T3_ID: &str = "dev.heimdall.t3app";
+/// The t3 edition's data folder until a home is picked: its own, never `~/.heimdall` (the public edition's fresh profile)
+/// and never the personal app's legacy folder `Heimdall`, which the personal pointer still names. Named `Heimdall T3`
+/// until the rename of 4 Dec (the user, 09:58: "It should be just Heimdall"): the app renames that folder to this one at its
+/// first start and leaves a link at the old name (`rename`, docs/editions.md).
+pub const T3_DATA: &str = "Library/Application Support/Heimdall Data";
+/// Heimdall T3's folder inside a picked home (review 20 Nov, F02): never `<home>/.heimdall`, which the public edition
+/// or a fresh personal profile resolves as its own.
+pub const T3_DIR: &str = ".heimdall-t3";
+/// The folder inside home that holds this edition's own files: `.heimdall-t3` for Heimdall T3, else `.heimdall`.
+pub fn dir_for(env: &Env) -> &'static str {
+    if env.bundle_id == T3_ID { T3_DIR } else { DIR }
+}
+/// The app ID a process outside any bundle takes: this build's edition (cargo runs, the workers).
+pub const FALLBACK_ID: &str = if cfg!(feature = "t3-identity") { T3_ID } else { PERSONAL_ID };
+// ---- end t3native ----
 const POINTER: &str = "home.json";
 
 /// What the current process knows about its user and edition. `current()` reads it once; tests build their own.
@@ -80,14 +104,23 @@ impl Env {
 fn test_binary_data() -> Option<PathBuf> {
     test_folder(&std::env::current_exe().ok()?)
 }
+/// A test binary sits in a `deps` folder, and either a folder above it is named `target` or its name ends in cargo's
+/// 16-hex-digit hash (`app-0123456789abcdef`). Review 1203 #6: the first rule alone let a test built in a differently
+/// named build folder (`CARGO_TARGET_DIR=…/target-lane`) resolve the user's live profile.
 fn test_folder(exe: &Path) -> Option<PathBuf> {
     let deps = exe.parent()?;
+    if deps.file_name()? != "deps" { return None; }
     let in_target = deps.ancestors().any(|a| a.file_name().is_some_and(|n| n == "target"));
-    (deps.file_name()? == "deps" && in_target).then(|| std::env::temp_dir().join(format!("heimdall-test-{}", std::process::id())))
+    (in_target || cargo_hashed(exe)).then(|| std::env::temp_dir().join(format!("heimdall-test-{}", std::process::id())))
+}
+/// Whether a file name (without its extension) ends in `-` and cargo's 16 lowercase hex digits.
+fn cargo_hashed(exe: &Path) -> bool {
+    let Some(stem) = exe.file_stem().and_then(|n| n.to_str()) else { return false };
+    stem.rsplit_once('-').is_some_and(|(name, hash)| !name.is_empty() && hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
 }
 
 /// The app ID of the running bundle: `HEIMDALL_BUNDLE_ID`, else the Info.plist of the app the executable sits in,
-/// else the personal edition (cargo runs, the personal workers).
+/// else this build's edition (`FALLBACK_ID`: the personal app, or Heimdall T3 in a `t3-identity` build).
 pub fn bundle_id() -> String {
     if let Some(id) = std::env::var("HEIMDALL_BUNDLE_ID").ok().filter(|v| !v.is_empty()) {
         return id;
@@ -97,7 +130,13 @@ pub fn bundle_id() -> String {
         .and_then(|exe| exe.ancestors().find(|p| p.extension().is_some_and(|e| e == "app")).map(Path::to_path_buf))
         .and_then(|app| fs::read_to_string(app.join("Contents/Info.plist")).ok())
         .and_then(|plist| plist_string(&plist, "CFBundleIdentifier"))
-        .unwrap_or_else(|| PERSONAL_ID.to_string())
+        .unwrap_or_else(|| FALLBACK_ID.to_string())
+}
+
+/// ---- rename (pub1204/rename) ---- The app ID in a bundle's `Contents/Info.plist` (the XML `scripts/bundle.sh`
+/// writes), whatever the bundle's folder is called; `None` when it cannot be read.
+pub fn bundle_id_of(bundle: &Path) -> Option<String> {
+    plist_string(&fs::read_to_string(bundle.join("Contents/Info.plist")).ok()?, "CFBundleIdentifier")
 }
 
 fn plist_string(plist: &str, key: &str) -> Option<String> {
@@ -179,12 +218,17 @@ pub fn resolve_in(env: &Env) -> Location {
         return Location { home, data: data.clone(), source: Source::Env };
     }
     if let Some(p) = read_pointer(env) {
-        let mut data = p.data.clone().unwrap_or_else(|| p.home.join(DIR));
+        let mut data = p.data.clone().unwrap_or_else(|| p.home.join(dir_for(env)));
         // A move whose files moved but whose pointer was not rewritten: the files are at the new place.
         if let Some(m) = p.pending.as_ref().filter(|_| !data.exists()) {
-            if m.to_home.join(DIR).is_dir() {
-                data = m.to_home.join(DIR);
+            if m.to_home.join(dir_for(env)).is_dir() {
+                data = m.to_home.join(dir_for(env));
             }
+        }
+        // ---- rename ---- a pointer that still names `Heimdall T3` after the folder was renamed (a start that stopped
+        // between the rename and the pointer's rewrite, or a binary that resolves before the app's first start).
+        if env.bundle_id == T3_ID {
+            data = rename::settled(env, data);
         }
         return Location { home: p.home, data, source: Source::Pointer };
     }
@@ -193,6 +237,14 @@ pub fn resolve_in(env: &Env) -> Location {
         let notes = env.user_home.join("Vault");
         let home = if notes.is_dir() { notes } else { env.user_home.clone() };
         return Location { home, data: env.legacy_data(), source: Source::Legacy };
+    }
+    // ---- t3native ---- Heimdall T3's fresh profile is its own folder (docs/editions.md).
+    if env.bundle_id == T3_ID {
+        // ---- rename ---- a `Heimdall T3` folder that is still a real folder (not renamed yet, or its rename refused
+        // because `Heimdall Data` was taken) stays this edition's folder: never a fresh one beside it.
+        let before = env.user_home.join(rename::BEFORE);
+        let data = if rename::real_dir(&before) { before } else { env.user_home.join(T3_DATA) };
+        return Location { home: env.user_home.clone(), data, source: Source::Fresh };
     }
     Location { home: env.user_home.clone(), data: env.user_home.join(DIR), source: Source::Fresh }
 }
@@ -237,7 +289,7 @@ pub fn plan_move(env: &Env, current: &Location, new_home: &Path) -> Result<MoveP
     if !new_home.is_dir() {
         return Err(format!("{} is not a folder.", new_home.display()));
     }
-    let to = new_home.join(DIR);
+    let to = new_home.join(dir_for(env));
     // A data folder that is a link moves the folder it points at.
     let from_real = fs::canonicalize(&current.data).unwrap_or_else(|_| current.data.clone());
     let from = from_real.clone();
@@ -248,7 +300,7 @@ pub fn plan_move(env: &Env, current: &Location, new_home: &Path) -> Result<MoveP
         return Err("Home can't be inside Heimdall's own folder.".into());
     }
     if fs::read_dir(&to).map(|mut d| d.next().is_some()).unwrap_or(false) {
-        return Err(format!("{} already has a .heimdall folder; move or remove it first.", new_home.display()));
+        return Err(format!("{} already has a {} folder; move or remove it first.", new_home.display(), dir_for(env)));
     }
     let probe = new_home.join(format!(".heimdall-probe-{}", std::process::id()));
     fs::write(&probe, b"").map_err(|_| format!("Heimdall can't write in {}.", new_home.display()))?;
@@ -294,7 +346,7 @@ pub enum Applied {
 pub fn apply_pending(env: &Env) -> Result<Option<Applied>, String> {
     let Some(pointer) = read_pointer(env) else { return Ok(None) };
     let Some(m) = pointer.pending.clone() else { return Ok(None) };
-    let to = m.to_home.join(DIR);
+    let to = m.to_home.join(dir_for(env));
     let done = |env: &Env| write_pointer(env, &Pointer { home: m.to_home.clone(), data: None, pending: None });
     let abandon = |env: &Env, why: String| -> Result<Option<Applied>, String> {
         let _ = write_pointer(env, &Pointer { pending: None, ..pointer.clone() });
@@ -328,7 +380,7 @@ pub fn apply_pending(env: &Env) -> Result<Option<Applied>, String> {
         }
         Applied::Renamed { from: m.from.clone(), to: to.clone() }
     } else {
-        let partial = m.to_home.join(format!("{DIR}.partial"));
+        let partial = m.to_home.join(format!("{}.partial", dir_for(env)));
         let _ = fs::remove_dir_all(&partial);
         let copied = copy_tree(&m.from, &partial).and_then(|bytes| {
             let (want, got) = (tree_stats(&m.from)?, tree_stats(&partial)?);

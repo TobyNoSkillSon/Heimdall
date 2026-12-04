@@ -281,7 +281,7 @@ impl Tracker {
             },
             Some("tool_execution_start") => {
                 if r.mark(Stage::Tool).is_none() {
-                    r.first_tool = v["toolName"].as_str().map(|n| n.trim_start_matches("mcp__heimdall__").to_owned());
+                    r.first_tool = v["toolName"].as_str().map(|n| heimdall_emergency::mcp::strip_prefix(n).unwrap_or(n).to_owned());
                 }
                 r.set(Stage::Tool, now);
             }
@@ -493,7 +493,7 @@ mod tests {
         t.agent_event(&json!({"type":"message_start","message":{"role":"assistant"}}), end + 3000 * MS);
         t.agent_event(&json!({"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"h"}}), end + 3100 * MS);
         t.agent_event(&json!({"type":"message_update","assistantMessageEvent":{"type":"toolcall_start"}}), end + 8000 * MS);
-        t.agent_event(&json!({"type":"tool_execution_start","toolName":"mcp__heimdall__speak"}), end + 9000 * MS);
+        t.agent_event(&json!({"type":"tool_execution_start","toolName":format!("{}speak", heimdall_emergency::mcp::PREFIX)}), end + 9000 * MS);
         t.speak_queued(end + 9010 * MS);
         t.agent_event(&json!({"type":"turn_start"}), end + 9050 * MS);
         t.agent_event(&json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"x"}}), end + 12000 * MS);

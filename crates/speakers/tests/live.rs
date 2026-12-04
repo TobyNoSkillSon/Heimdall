@@ -5,7 +5,7 @@ fn nemotron_stream_preserves_geometry_tail_and_chunk_partition() {
     let models = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../models/speakers");
     let wav = models.join("ami-480.wav");
     if !wav.is_file() {
-        eprintln!("skipped: ignored corpus missing");
+        eprintln!("skipped: speaker test data missing; fetch it with `python3 crates/speakers/scripts/fetch_models.py --test-data`");
         return;
     }
     let mut r = hound::WavReader::open(wav).unwrap();

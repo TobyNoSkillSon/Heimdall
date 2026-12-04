@@ -168,6 +168,40 @@ mod tests {
         }
     }
 
+    /// The app's word check on the Drama 3 delivery-tag takes (`lab/drama3-tags/listen.py render`): each sentence's kept
+    /// take, plain and tagged, heard by the same CPU recognizer and judged against the clean sentence, as live. Writes
+    /// `<DIR>/word-check.json`. Opt-in (a model test, never in check.sh):
+    /// `DRAMA3_TAGS_TAKES=<out dir> cargo test -p app drama3_tag_takes -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "model test: needs takes from lab/drama3-tags and models/parakeet-ultra"]
+    fn drama3_tag_takes_word_check() {
+        use listen::Recognizer;
+        let dir = std::path::PathBuf::from(std::env::var("DRAMA3_TAGS_TAKES").expect("DRAMA3_TAGS_TAKES=<out dir>"));
+        let models = std::env::var("HEIMDALL_MODELS").map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models"));
+        let mut asr = super::decoder(&models.join("parakeet-ultra")).unwrap();
+        let meta: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("generation.json")).unwrap()).unwrap();
+        let mut out = Vec::new();
+        for row in meta["rows"].as_array().unwrap() {
+            let id = row["id"].as_str().unwrap();
+            // The clean sentences exactly as the app splits them (tags stripped first, as `Service::stream` does).
+            let parts = speak::drama3::sentences(&speak::drama3::normalize(row["plain"].as_str().unwrap()));
+            for side in ["plain", "tagged"] {
+                for (k, part) in parts.iter().enumerate() {
+                    let path = dir.join(format!("{id}-{side}-s{k}.wav"));
+                    let mut reader = hound::WavReader::open(&path).unwrap();
+                    let rate = reader.spec().sample_rate;
+                    let pcm: Vec<f32> = reader.samples::<i16>().map(|s| s.unwrap() as f32 / 32768.).collect();
+                    let samples = heimdall_archive::audio::mono_16k(&pcm, rate, 1).unwrap();
+                    let evidence = hear(part, &samples, |w| Ok((asr.transcribe(&w, 0)?.text, 0., 0.))).unwrap();
+                    eprintln!("{id:14} {side:6} s{k} accepted={} {:?}", evidence["accepted"], evidence["heard"]);
+                    out.push(serde_json::json!({"id": id, "side": side, "sentence": k, "text": part, "evidence": evidence}));
+                }
+            }
+        }
+        std::fs::write(dir.join("word-check.json"), serde_json::to_string_pretty(&out).unwrap()).unwrap();
+    }
+
     #[test]
     fn other_verifier_failures_stay_failures() {
         for reason in ["verification worker stopped", "live recognizer unavailable", "verification queue full: retry", ""] {

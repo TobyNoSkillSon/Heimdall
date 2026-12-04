@@ -45,6 +45,9 @@ pub const EMERGENCY_BACK: &str = "emergency-back-";
 /// Input that arrived while emergency mode was ending: nobody answered it, so it wakes the agent and is never held.
 /// Id-safe like `EMERGENCY_BACK` (night audit: the outbox hashes it today, but nothing should depend on that).
 pub const EMERGENCY_LATE: &str = "emergency-late-";
+/// ---- relay turns (bug note 2026-11-21T20-24-03) ---- Text of the relay's last turn that was not said: context for its
+/// next turn, never a wake (`app::emergency::unsaid_note`).
+pub const RELAY_UNSAID: &str = "relay-unsaid";
 /// A notice whose text repeats one already delivered within this window is dropped (E6.4).
 pub const REPEAT_WINDOW_MS: u64 = 24 * 60 * 60_000;
 /// The user's request (a voice wake or typed text) queued at most this long before a start — while a reload waited for
@@ -165,6 +168,7 @@ impl NoticeKind {
             || id.starts_with("unheard-speech")
             // An instant acknowledgement that played after its wake had gone (app pipeline/ack.rs `late_ack`).
             || id.starts_with("ack-said:")
+            || id.starts_with(RELAY_UNSAID)
             || id.starts_with("t3-connect")
             || id.starts_with("t3-offline")
             // A task moved to another Claude account after a usage limit (crates/t3 failover.rs): said, never a wake.

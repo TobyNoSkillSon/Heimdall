@@ -1,0 +1,42 @@
+[package]
+name = "heimdall-journal"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Heimdall T3's conversation journal: one append-only JSONL file per day, never compressed, never pruned."
+
+# Independent of the app, the archive and the T3 client: the app hands it a T3 reader and an image sink (traits below),
+# so readers in other lanes and the salvage tool build it alone.
+# ---- t3native ---- The crate is Heimdall T3's whole and builds the same either way; the feature exists so the app's
+# `t3native` names every crate the edition reaches (the hooks stay no-ops until Heimdall T3 installs the journal).
+[features]
+t3native = ["relay-only"]
+# (a) The relay-only agent: the journal is its conversation record (docs/editions.md, "The parts of t3native").
+relay-only = []
+
+[lib]
+name = "heimdall_journal"
+path = "src/lib.rs"
+
+[[bin]]
+name = "heimdall-journal"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+libc = "0.2"
+# Images the archive does not take (GIF, BMP, ICO) are converted to PNG for it (`images::Layered`).
+image = { version = "0.25", default-features = false, features = ["png", "gif", "bmp", "ico"] }
+# The salvage tool's read-only view of a T3 database copy (T3 keeps exit codes and start/end times the MCP text drops).
+rusqlite = { version = "0.39", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "macros"] }

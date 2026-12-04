@@ -187,6 +187,12 @@ pub struct Settings {
     pub task_models: Vec<(BackgroundTask, String, String)>,
     /// Background Tasks' toggles: the tasks the user turned off (none by default).
     pub background_off: Vec<BackgroundTask>,
+    // ---- night1130 accounts-routing ----
+    /// Background Tasks ▸ All Background Tasks is off.
+    pub background_all_off: bool,
+    /// Agent ▸ Allowed Accounts: the accounts Heimdall may use (empty: every one).
+    pub allowed_accounts: Vec<String>,
+    // ---- end night1130 accounts-routing ----
     /// Show Islands, and ⌃⌘,: every floating island on screen (true) or all hidden at once (`SetIslandsShown`).
     pub islands_shown: bool,
     /// Show Islands on Streams: every island (the notch island, drawing mode, pointing and the floating islands)
@@ -213,6 +219,31 @@ pub struct Settings {
     pub relay_added: bool,
     /// The menu's sections the user folded to their headers, kept across launches (`MenuSection`).
     pub collapsed: Vec<MenuSection>,
+    // ---- Camera and gaze (personal edition, night 1120) ----
+    /// Camera ▸ Camera (its own menu below Recording since 20 Nov): the camera records (with where the user looks)
+    /// while Seeing is on (`SetCamera`). Off after install until they say "camera on"; Seeing off always cuts it.
+    pub camera: bool,
+    /// Camera ▸ the camera they picked (AVFoundation's unique id); `None` is the Mac's built-in camera, the default
+    /// (bug notes 2026-11-20T13-33-42, 13-35-29).
+    pub camera_device: Option<String>,
+    /// Camera ▸ Show Gaze: a small live marker where the gaze estimate is, with its 9-in-10 circle (bug note
+    /// 2026-11-20T13-34-01). Drawing only: tracking and recording are the same either way. Off by default.
+    pub show_gaze: bool,
+    /// Camera ▸ Eye Tracking (22 Nov): gaze is computed from the camera only while it is on; off, the
+    /// camera only records. Show Gaze and the calibration items are dimmed while it is off. Off by default.
+    pub eye_tracking: bool,
+    // ---- hands (n1122/gestures) ----
+    /// Camera ▸ Hand Bar (Heimdall T3): hand gestures on the running camera. Off by default.
+    pub hand_bar: bool,
+    // ---- end hands ----
+    // ---- Loki, Heimdall's private mode (personal edition) ----
+    /// Agent ▸ Loki ▸ Model: Loki's T3 model; `None`: the same as Heimdall's.
+    pub private_agent_model: Option<String>,
+    /// Loki is on air: the Agent section's row reads "Back to Heimdall", else "Talk to Loki".
+    pub loki_on_air: bool,
+    /// Loki is on in the settings (`private_agent`): off, the menu has no "Talk to Loki" row (a "Back to Heimdall" one
+    /// stays while he is still on air).
+    pub loki_enabled: bool,
 }
 
 /// A section of the menu that folds to its header: a click on the header shows or hides its rows
@@ -228,7 +259,11 @@ pub enum MenuSection {
 }
 
 impl MenuSection {
+    #[cfg(not(feature = "relay-only"))]
     pub const ALL: [MenuSection; 5] = [MenuSection::Agent, MenuSection::Engine, MenuSection::Decider, MenuSection::Personalisation, MenuSection::Background];
+    // ---- t3native ---- No Engine section: Heimdall T3 has no local engine.
+    #[cfg(feature = "relay-only")]
+    pub const ALL: [MenuSection; 4] = [MenuSection::Agent, MenuSection::Decider, MenuSection::Personalisation, MenuSection::Background];
     /// The header's title.
     pub fn title(self) -> &'static str {
         match self {
@@ -390,6 +425,30 @@ pub fn t3_instance(provider: &str) -> Option<&str> {
     Some(if rest.is_empty() { T3_DEFAULT_INSTANCE } else { rest })
 }
 
+// ---- pub1204 picker: the Custom provider's hook ----
+/// The OpenCode provider id a Custom endpoint is written under ("the Custom provider is redirected
+/// through OpenCode in T3 Code"). Whoever registers a user's OpenAI-compatible endpoint writes it into OpenCode's config
+/// as this provider, so T3 lists its models on the OpenCode instance as `"heimdall-custom/<model>"`, each labelled with
+/// the name the user typed. Agent and Model and Background Tasks ▸ Model then show them as their own Custom group (a
+/// generic mark), routed through that OpenCode instance: a choice carries `"t3:<opencode instance>"` and the full id.
+pub const CUSTOM_OPENCODE_PROVIDER: &str = "heimdall-custom";
+/// The Custom group's title in the pickers.
+pub const CUSTOM_TITLE: &str = "Custom";
+
+/// Whether a model T3 lists is a Custom endpoint's: on an OpenCode instance, its id under `CUSTOM_OPENCODE_PROVIDER`.
+pub fn is_custom_model(driver: &str, model_id: &str) -> bool {
+    driver.eq_ignore_ascii_case("opencode")
+        && model_id.strip_prefix(CUSTOM_OPENCODE_PROVIDER).is_some_and(|rest| rest.len() > 1 && rest.starts_with('/'))
+}
+
+/// A Custom model's name as its row shows it: the label the user typed, else its id without the provider
+/// (`"heimdall-custom/llama-4-70b"` → `"llama-4-70b"`).
+pub fn custom_model_name(id: &str, label: &str) -> String {
+    let bare = id.strip_prefix(CUSTOM_OPENCODE_PROVIDER).and_then(|r| r.strip_prefix('/')).unwrap_or(id);
+    if label.is_empty() || label == id { bare.to_owned() } else { label.to_owned() }
+}
+// ---- end pub1204 picker ----
+
 /// A harness instance T3 runs (its live `orchestrator_capabilities`), for Background Tasks ▸ Model.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct T3Instance {
@@ -457,7 +516,9 @@ impl Default for Settings {
     fn default() -> Self {
         Settings { speak_replies: true, launch_at_login: false, voice_speed_percent: DEFAULT_VOICE_SPEED_PERCENT, engine_thinking: "low".into(), wake_sound: true,
             engine_context: None, background_model: (BACKGROUND_DEFAULT.0.into(), BACKGROUND_DEFAULT.1.into()), background_efforts: vec![], task_models: vec![], background_off: vec![], islands_shown: true,
-            islands_on_streams: false, computer_control: false, islands_display: None, agent_relay: false, agent_relay_model: None, agent_relay_account: None, engine_added: false, relay_added: false, collapsed: vec![] }
+            islands_on_streams: false, computer_control: false, islands_display: None, agent_relay: false, agent_relay_model: None, agent_relay_account: None, engine_added: false, relay_added: false, collapsed: vec![], camera: false, camera_device: None, show_gaze: false, eye_tracking: false, hand_bar: false,
+            private_agent_model: None, loki_on_air: false, loki_enabled: true,
+            background_all_off: false, allowed_accounts: vec![] } // night1130 accounts-routing
     }
 }
 
@@ -556,6 +617,98 @@ impl Microphones {
         MicrophoneMenu { primary, extras, caption }
     }
 }
+
+// ---- Camera menu (personal edition; bug notes 2026-11-20T13-35-29, 13-34-01) ----
+/// A camera for the Camera menu. Listing one never opens it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CameraChoice {
+    /// AVFoundation's unique id.
+    pub id: String,
+    pub name: String,
+    pub built_in: bool,
+}
+/// What the app tells the Camera menu: the cameras connected now and a grey line about the gaze (how calibrated it
+/// is, or why the camera cannot run), and whether Calibrate Gaze… can start (the camera runs).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Cameras {
+    pub devices: Vec<CameraChoice>,
+    pub caption: Option<String>,
+    /// Camera ▸ Calibrate Gaze… is enabled: the camera runs (bug note 2026-11-20T17-12-13).
+    pub can_calibrate: bool,
+}
+/// One radio row of the Camera menu: `id` `None` is the built-in camera's row when the Mac reports none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CameraRow {
+    pub id: String,
+    pub title: String,
+    pub on: bool,
+    pub enabled: bool,
+}
+impl Cameras {
+    /// The Camera menu's radio rows, built-in first: the picked camera checked, else the built-in one. A pick that is
+    /// not connected stays listed and checked, "Not Connected", and the built-in one is marked "In Use" (the camera
+    /// falls back to it, never to another phone or external camera).
+    pub fn rows(&self, picked: Option<&str>) -> Vec<CameraRow> {
+        let mut ordered: Vec<&CameraChoice> = self.devices.iter().filter(|c| c.built_in).collect();
+        ordered.extend(self.devices.iter().filter(|c| !c.built_in));
+        let present = |id: &str| self.devices.iter().any(|c| c.id == id);
+        let missing = picked.filter(|id| !present(id));
+        let chosen = |c: &CameraChoice| match picked {
+            Some(id) if present(id) => c.id == id,
+            Some(_) => false,
+            None => c.built_in,
+        };
+        let mut rows: Vec<CameraRow> = ordered
+            .iter()
+            .map(|c| {
+                let title = if missing.is_some() && c.built_in { format!("{} — In Use", c.name) } else { c.name.clone() };
+                CameraRow { id: c.id.clone(), title, on: chosen(c), enabled: true }
+            })
+            .collect();
+        if let Some(id) = missing {
+            rows.push(CameraRow { id: id.to_string(), title: "Chosen Camera — Not Connected".into(), on: true, enabled: false });
+        }
+        rows
+    }
+}
+/// Where the live gaze marker goes: the estimate in global screen points (top-left origin of the main display, as
+/// CoreGraphics gives displays) and the radius of the circle that holds his gaze 9 times in 10, in points. Whole
+/// points: the marker cannot be placed finer than the estimate is good, and the update queue drops repeats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GazeMark {
+    pub x: i32,
+    pub y: i32,
+    pub radius: i32,
+}
+/// One dot of the guided gaze calibration (bug note 2026-11-20T17-12-13): the display it covers and the dot, in whole
+/// global screen points (top-left origin of the main display), which dot of the run, the points held on the display,
+/// how long it stays up, and the running held-out accuracy (22 Nov: "see in real time like how close are we").
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CalibrationDot {
+    pub frame: [i32; 4],
+    pub x: i32,
+    pub y: i32,
+    pub index: usize,
+    pub count: usize,
+    pub dwell_ms: u64,
+    /// The mean held-out miss of the last dots, tenths of a degree (`None` until a dot was measured).
+    pub figure_tenths: Option<u32>,
+    /// The dot before was skipped (he was not looking at it; it comes again later): where it was, global points. The
+    /// overlay marks the place faintly as this dot appears.
+    pub skipped: Option<[i32; 2]>,
+    /// Each sector's held-out error, tenths of a degree, 3×3 row by row from the top left (`None`: none measured), and
+    /// the target the run works each sector down to (1-2 Dec: "we keep improving until we're correct in this sector").
+    pub sectors: [Option<u32>; CALIBRATION_SECTORS],
+    pub target_tenths: u32,
+    /// The calibration's correction for where he sits now (1-2 Dec: "see the grid stretching out, the mask"): where
+    /// the gaze model's own top-left, top-right and bottom-left of this display land, whole global points. `None`: no
+    /// correction to draw (no gaze model, or no map yet); the grid lies straight.
+    pub warp: Option<[[i32; 2]; 3]>,
+}
+/// The calibration overlay's sectors: 3 × 3 (`gaze::guided::REGIONS`).
+pub const CALIBRATION_SECTOR_COLUMNS: usize = 3;
+pub const CALIBRATION_SECTORS: usize = 9;
+// ---- end camera menu ----
 
 /// An app for the App Audio menu: one that is playing or played sound, or one the user chose to record.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1397,6 +1550,10 @@ pub enum UiUpdate {
     },
     /// Independent recoverable status, cleared only by its owning component.
     ComponentStatus { component: String, message: Option<String> },
+    // ---- t3native ----
+    /// Another Heimdall edition is listening on this Mac (`Some(its name)`, e.g. "Heimdall"): the status line says so
+    /// in grey and this one stays quiet. `None` clears it. Every edition handles it; only Heimdall T3's app sends it.
+    OtherListener(Option<String>),
     Sources(Vec<Source>),
     Agent(AgentState),
     /// Insert, or replace by `id`.
@@ -1417,6 +1574,22 @@ pub enum UiUpdate {
     /// The connect panel's answer (sign-in or key): closes on success, shows the reason otherwise.
     ProviderConnected { provider: String, result: Result<(), String> },
     Microphones(Microphones),
+    /// Camera ▸ the cameras connected now and the grey gaze line (personal edition).
+    Cameras(Cameras),
+    /// The live gaze marker's place (`None`: no point to show now). Sent only while Show Gaze is on; drawn only then.
+    GazeMark(Option<GazeMark>),
+    /// The guided calibration's overlay: a dot to show, or `None` to take it down (finished, cancelled, camera off).
+    GazeCalibration(Option<CalibrationDot>),
+    /// His gaze on the calibration overlay by the fit so far, whole global points (`None`: none placed now). Drawn only
+    /// while the overlay is up.
+    GazeCalibrationLook(Option<[i32; 2]>),
+    // ---- hands (g1122/hand-motions) ----
+    /// Whether his left hand has the hands armed (the newest wins), a motion's result, and what his gaze and pinch
+    /// picked to click (`None`: nothing drawn).
+    HandBar(crate::island::hand_bar::HandBar),
+    HandAction(crate::island::hand_bar::HandAction),
+    HandTarget(Option<crate::island::hand_bar::HandTarget>),
+    // ---- end hands ----
     /// App Audio ▸ the apps to list and which of them are recorded.
     AppAudio(AppAudio),
     AgentSession(AgentSession),
@@ -1460,6 +1633,9 @@ pub enum UiUpdate {
     /// it under the notch beside the voice's waveform. `None` when a stream stops, is interrupted or fails; the words
     /// go with the speaking pill after its short grace.
     SpokenText(Option<String>),
+    /// Sent before each `SpokenText(Some)`: whether that sentence is the live persona's own line (his disc and name
+    /// over it) or Heimdall's.
+    SpokenByPersona(bool),
     /// The full text of Heimdall's last reply, as the agent wrote it (line breaks and list markers kept): the turn's
     /// final reply, or its `speak` lines when it ended silent after speaking. Sent once per reply that has one; the
     /// island's pull-down shows it ("we should be also able to pull the dynamic island down and that
@@ -1471,6 +1647,9 @@ pub enum UiUpdate {
     /// The conversation the pulled-down notch shows above and below the last turn, oldest first:
     /// The user's words to Heimdall, the replies, compact actions and notices. Sent whole when it changes.
     Chat(Vec<crate::chat::ChatEntry>),
+    /// Persona mode (`island::persona`): the persona the user is talking with, their conversation and whether it is preparing
+    /// an answer, sent whole on every change; `None` when the mode ends and Heimdall's own conversation returns.
+    Persona(Option<crate::persona::PersonaView>),
     /// Night 1022: a floating island newly needs the user (its `attention` set, or a plan's new waiting item): the notch
     /// plays one small nudge (an orange bell, or a blue question mark for a question), also when the side dock is off
     /// screen. Bursts coalesce; while the notch shows anything else (pulled down, speaking…) one waits up to 30 s.
@@ -1501,6 +1680,10 @@ pub enum UiUpdate {
     ShowSetup,
     /// Setup opens at this step (the home step at a public first launch, or from the menu's Home Folder…).
     ShowSetupAt(SetupStep),
+    /// ---- public-t3 ---- Setup opens on Connect T3 Code alone (no Back, no dots; Done closes it): the first launch of
+    /// the relay-only public edition over a profile whose Setup was finished (an alpha.2 update), until T3 Code is
+    /// connected (app `setup_wizard::update_setup_due`).
+    ShowSetupUpdate,
     /// Setup's last step was said (the app heard "…, show me what you can do": app `pipeline::setup_phrase`): Setup
     /// closes as Start would.
     SetupHeard,
@@ -1551,6 +1734,10 @@ pub enum UiAction {
     /// The user sent the open pull-down's composer with what he dropped onto it while writing (30 Oct 03:00): his typed
     /// `text` (trimmed, possibly empty) with the drop, as one message (`crates/app/src/pipeline/drops.rs`).
     TypedWithDrop { text: String, dropped: crate::island::drop::Dropped },
+    /// Persona mode's Back in the pulled-down panel: the mode ends and Heimdall's own conversation returns.
+    PersonaEnd,
+    /// The user sent the composer in persona mode: their typed words go to the persona, not to Heimdall's agent.
+    PersonaTyped(String),
     /// Night 1022: the user pulled the last turn out of the pulled-down notch (dragged down past the threshold, or its
     /// pin): the app keeps it as a floating document island. `text` is the reply as written (markdown), empty when
     /// the turn had none; `notes` the ids of the notices to keep with it (`island_notice` with a detail: text, table,
@@ -1596,6 +1783,14 @@ pub enum UiAction {
     DeleteEngineModel { id: String, quant: String },
     /// Agent ▸ Model ▸ Claude Code subscription ▸ a model, confirmed: the relay runs that T3 Claude model.
     SelectRelayModel(String),
+    /// Agent ▸ Talk to Loki / Back to Heimdall (personal edition): the mode switch, as the voice phrases.
+    ToggleLoki,
+    /// Loki on or off (settings tool `private_agent`): off, no phrase or menu row switches to him.
+    SetLokiEnabled(bool),
+    /// Agent ▸ Loki ▸ a model (`None`: the same as Heimdall's): Loki's next turn runs there, on a new thread.
+    SelectLokiModel(Option<String>),
+    /// Loki's voice (settings tool `private_agent_voice`): a quoted voice's folder name; `None`: the default.
+    SelectLokiVoice(Option<String>),
     /// Agent ▸ Model ▸ Claude Code subscription ▸ an account, confirmed: the relay on that T3 Claude instance (`None`: Automatic).
     SelectRelayAccount(Option<String>),
     /// Relay mode on this account and (a Claude account's) model in one settings change: the user stays on the account that
@@ -1623,6 +1818,14 @@ pub enum UiAction {
     SetTaskModel { task: BackgroundTask, provider: String, id: String },
     /// Background Tasks ▸ a task's toggle.
     SetBackgroundTask { task: BackgroundTask, on: bool },
+    // ---- night1130 accounts-routing ----
+    /// Background Tasks ▸ All Background Tasks: every recurring background job on or off at once (each keeps its own
+    /// switch for when they are on again).
+    SetBackgroundAll(bool),
+    /// The T3 provider instances (accounts) Heimdall may use by itself; empty: every account (Agent ▸ Allowed Accounts,
+    /// the settings tool's `allowed_accounts`).
+    SetAllowedAccounts(Vec<String>),
+    // ---- end night1130 accounts-routing ----
     /// The background fallback may end on the Anthropic API key, which is paid (`Settings::background_fallback_paid`;
     /// no menu row: the agent's `settings` tool sends it); persisted, off by default.
     SetBackgroundFallbackPaid(bool),
@@ -1687,6 +1890,14 @@ pub enum UiAction {
     /// Setup ▸ T3 Code ▸ Connect: the user allows Heimdall to connect to T3 Code (saved; the only way it connects
     /// in the public edition).
     ConnectT3,
+    // ---- t3native ----
+    /// Setup ▸ Connect T3 Code: write Heimdall's MCP entry into this harness's config (`HarnessMcpRow::id`: "claude",
+    /// "codex", "grok"). The app answers with a fresh `UiUpdate::T3Setup` whose row says `written`.
+    WriteHarnessMcp(String),
+    /// ---- t3native ---- Agent ▸ Debug Agent in Heimdall T3: its agent is the relay's T3 thread, so the app brings
+    /// T3 Code forward (Pi's Agent window has nothing to show there). Every edition has the variant; only Heimdall T3's
+    /// menu sends it.
+    OpenRelayThread,
     /// Setup ▸ T3 Code ▸ Install: download, verify and install the newest public T3 Code into ~/Applications.
     InstallT3,
     /// Setup ▸ Vella ▸ Install: `brew install --cask tobynoskillson/tap/vella`, only on this click.
@@ -1752,6 +1963,28 @@ pub enum UiAction {
     Identity(crate::identity::IdentityAction),
     /// Seeing: false stops screen capture and recording entirely; persisted.
     SetSeeing(bool),
+    /// Camera ▸ Camera (personal edition, night 1120; its own menu since 20 Nov): the camera sense on or off; persisted. It records
+    /// only while Seeing is on.
+    SetCamera(bool),
+    /// Camera ▸ a camera's row: `None` is the built-in camera (personal edition; persisted).
+    SelectCamera(Option<String>),
+    /// Camera ▸ Show Gaze: draw the live gaze marker or not; tracking is unaffected (personal edition; persisted).
+    SetShowGaze(bool),
+    // ---- hands (g1122/hand-motions) ----
+    /// Camera ▸ Hand Gestures (Heimdall T3, key `hand_bar`): persisted. It never turns the camera on.
+    SetHandBar(bool),
+    /// Camera ▸ Eye Tracking (key `eye_tracking`): persisted; gaze runs on the camera only while it is on.
+    SetEyeTracking(bool),
+    /// Hand gestures act (`hand_bar_actions`, this session only), or are watch-only (every launch). No menu row: the
+    /// `settings` tool, on his words.
+    SetHandBarActions(bool),
+    // ---- end hands ----
+    /// Camera ▸ Calibrate Gaze…: the guided dot sequence on the display he is on (personal edition).
+    CalibrateGaze,
+    /// Esc on the calibration overlay: the run stops and what it took in is saved.
+    StopGazeCalibration,
+    /// Camera ▸ Reset Gaze Calibration: every stored calibration point goes.
+    ResetGazeCalibration,
     /// Agent On is `SetDryRun(false)`: prompts go to the harness. Persisted.
     SetDryRun(bool),
     /// Seeing ▸ Recording: resolution or frame rate.
@@ -1877,6 +2110,30 @@ impl SetupStep {
         SetupStep::Customise,
         SetupStep::Models,
     ];
+    // ---- t3native ----
+    /// Heimdall T3's built-in steps, in order: no Providers (T3 Code runs the agent), and Connect T3 Code third and
+    /// required.
+    pub const T3NATIVE: [SetupStep; 13] = [
+        SetupStep::Welcome,
+        SetupStep::Name,
+        SetupStep::T3,
+        SetupStep::Decider,
+        SetupStep::Voice,
+        SetupStep::Permissions,
+        SetupStep::Microphone,
+        SetupStep::Home,
+        SetupStep::Harnesses,
+        SetupStep::Vella,
+        SetupStep::Arsenal,
+        SetupStep::Customise,
+        SetupStep::Models,
+    ];
+    /// This edition's built-in steps, in order: `ALL`, or Heimdall T3's own (`T3NATIVE`). Which of them a flow shows
+    /// (Coding Agents, Arsenal and Getting ready are the public edition's) is Setup's own choice.
+    pub fn steps() -> &'static [SetupStep] {
+        if crate::RELAY_ONLY { &SetupStep::T3NATIVE } else { &SetupStep::ALL }
+    }
+    // ---- end t3native ----
     /// Its name in settings files: "welcome", "models"…
     pub fn key(self) -> String {
         format!("{self:?}").to_lowercase()
@@ -1895,6 +2152,8 @@ impl SetupStep {
             SetupStep::Permissions => format!("Allow {name}"),
             SetupStep::Microphone => "Can you hear me?".into(),
             SetupStep::Home => "Where should I keep my files?".into(),
+            // ---- t3native ---- Heimdall T3: the step that connects the agent.
+            SetupStep::T3 if crate::RELAY_ONLY => "Connect T3 Code".into(),
             SetupStep::T3 => "Setting up T3 Code".into(),
             SetupStep::Harnesses => "Let coding agents work without asking?".into(),
             SetupStep::Vella => "Do you want dictation with Vella?".into(),
@@ -2033,12 +2292,67 @@ pub struct T3Setup {
     /// Heimdall may connect to T3 Code (the saved Connect, or the personal edition).
     pub connect_allowed: bool,
     pub install: T3Install,
+    // ---- t3native ----
+    /// Heimdall's harness choice: the coding agents T3 Code finds on this Mac whose MCP config Heimdall can write its
+    /// entry into (of Claude Code, Codex, Grok, Antigravity and OpenCode, in that order). Empty in the other editions
+    /// (the page shows no harness card then).
+    pub harness_mcp: Vec<HarnessMcpRow>,
+    /// The harness the relay will run on (`HarnessMcpRow::id`: the picked relay account's, else the first in relay
+    /// order); Continue needs Heimdall's entry there (review 20 Nov, F10). None: any written harness will do.
+    pub relay_harness: Option<String>,
+    /// Connected, but T3 Code has not answered yet (no catalog from the pairing): Continue waits (F11).
+    pub unanswered: bool,
+    /// One line under the harness card: why Continue waits, or what a Write failed on (F15).
+    pub note: Option<String>,
+    /// ---- public-t3 ---- The relay-only public edition: T3 Code answered and has no agent that can run (no account
+    /// signed in). The line naming what to sign in to; Setup may go on (never a dead app). Never set in Heimdall T3.
+    pub no_account: Option<String>,
+}
+
+// ---- t3native ----
+/// One agent harness on Setup ▸ Connect T3 Code (Heimdall T3): whether Heimdall's MCP entry is in its config, and the
+/// command that adds it by hand.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HarnessMcpRow {
+    /// "claude", "codex" or "grok": what `UiAction::WriteHarnessMcp` names.
+    pub id: String,
+    /// "Claude Code", "Codex", "Grok".
+    pub label: String,
+    /// Heimdall's entry is in the harness's MCP config.
+    pub written: bool,
+    /// The by-hand command, shown in a selectable monospace field when this harness is picked.
+    pub command: String,
 }
 
 impl T3Setup {
     /// Found and new enough: the step offers Connect; otherwise Install.
     pub fn ready(&self) -> bool {
         self.found.as_ref().is_some_and(|a| a.supports_v2)
+    }
+    // ---- t3native ----
+    /// Connected: found, new enough and Connect given.
+    pub fn connected(&self) -> bool {
+        self.ready() && self.connect_allowed
+    }
+    /// Heimdall T3's Continue on Connect T3 Code: T3 Code connected and answering, and Heimdall's entry in the harness
+    /// the relay will use (`relay_harness`; without one, in any harness).
+    pub fn t3native_continue(&self) -> bool {
+        let written = match self.relay_harness.as_deref().filter(|id| self.harness_mcp.iter().any(|h| h.id == *id)) {
+            Some(id) => self.harness_mcp.iter().any(|h| h.id == id && h.written),
+            None => self.harness_mcp.iter().any(|h| h.written),
+        };
+        self.connected() && !self.unanswered && written
+    }
+    /// ---- public-t3 ---- Whether Connect T3 Code lets Setup go on: connected as `t3native_continue` says; in the public
+    /// edition always, except while T3 Code installs. A download that fails, T3 Code closed, a pairing that does not
+    /// work or no account must never keep a user out of listening (the button then says it goes on without an agent).
+    pub fn may_continue(&self) -> bool {
+        self.t3native_continue() || (cfg!(feature = "public") && !matches!(self.install, T3Install::Working(_)))
+    }
+    /// ---- public-t3 ---- T3 Code is connected but silent (closed, or not answering yet): Open T3 Code is offered.
+    /// Public only.
+    pub fn silent(&self) -> bool {
+        cfg!(feature = "public") && self.connected() && self.unanswered
     }
 }
 
@@ -2259,7 +2573,11 @@ pub enum Tile {
 }
 
 impl Tile {
+    #[cfg(not(feature = "relay-only"))]
     pub const ALL: [Tile; 5] = [Tile::Listening, Tile::Seeing, Tile::Speaking, Tile::Agent, Tile::Engine];
+    // ---- t3native ---- No Engine tile: Heimdall T3 has no local engine (two tiles a row).
+    #[cfg(feature = "relay-only")]
+    pub const ALL: [Tile; 4] = [Tile::Listening, Tile::Seeing, Tile::Speaking, Tile::Agent];
     pub fn title(self) -> &'static str {
         match self {
             Tile::Listening => "Listening",
@@ -2313,18 +2631,21 @@ impl Tile {
     }
 }
 
-/// Once-only request ledger. The native adapter persists `asked` before invoking TCC.
+/// Request ledger: what Setup's Allow All asked (it tells a refusal from a question never put). The native adapter
+/// persists `asked` before invoking TCC.
 #[derive(Default, Debug)]
 pub struct PermissionRequests {
     pub asked: [bool; 4],
     pub in_flight: bool,
 }
 impl PermissionRequests {
+    /// The permissions a click on Allow All asks macOS for: every one not granted, asked before or not (bug note
+    /// 2026-11-21T19-24-49: the once-only rule skipped every permission an earlier build's Setup had asked, so Heimdall
+    /// T3 raised no prompt, macOS never listed it, and the user had to add it with '+'). The user's click is the consent.
     pub fn begin(&mut self, states: &[(Permission, PermissionState)]) -> Option<Vec<Permission>> {
         if self.in_flight { return None; }
-        let pending: Vec<_> = Permission::ALL.into_iter().enumerate().filter_map(|(i, p)| {
-            let granted = states.iter().any(|(q,s)| *q == p && *s == PermissionState::Granted);
-            (!self.asked[i] && !granted).then_some(p)
+        let pending: Vec<_> = Permission::ALL.into_iter().filter(|p| {
+            !states.iter().any(|(q,s)| q == p && *s == PermissionState::Granted)
         }).collect();
         if pending.is_empty() { return None; }
         for p in &pending { self.asked[Permission::ALL.iter().position(|q| q == p).unwrap()] = true; }
@@ -2341,19 +2662,53 @@ impl PermissionRequests {
 #[cfg(test)]
 mod permission_tests {
     use super::*;
+    /// Bug note 2026-11-21T19-24-49: a click on Allow All asks again for everything not granted, even what an earlier
+    /// build asked; granted ones are never asked; one request at a time; the ledger still tells a refusal apart.
     #[test]
-    fn requests_are_once_only_and_denial_survives_relaunch() {
+    fn each_click_asks_for_what_is_not_granted_and_denial_survives_relaunch() {
         let states = Permission::ALL.map(|p| (p, PermissionState::NotDetermined));
         let mut ledger = PermissionRequests::default();
         assert_eq!(ledger.begin(&states).unwrap(), Permission::ALL);
-        assert!(ledger.begin(&states).is_none());
+        assert!(ledger.begin(&states).is_none(), "one request in flight");
         ledger.finish();
-        assert!(ledger.begin(&states).is_none());
+        let mut later = states;
+        later[0].1 = PermissionState::Granted;
+        assert_eq!(ledger.begin(&later).unwrap(), &Permission::ALL[1..], "asked before, still not granted: asked again");
+        ledger.finish();
+        let mut migrated = PermissionRequests { asked: [true; 4], ..Default::default() };
+        assert_eq!(migrated.begin(&states).unwrap(), Permission::ALL, "an earlier build's ledger skips nothing");
+        let all = Permission::ALL.map(|p| (p, PermissionState::Granted));
+        ledger.finish();
+        assert!(ledger.begin(&all).is_none(), "everything granted: nothing asked");
         let restored = PermissionRequests { asked: ledger.asked, ..Default::default() };
         for p in Permission::ALL {
             assert_eq!(restored.observed(p, false), PermissionState::Denied);
             assert_eq!(restored.observed(p, true), PermissionState::Granted);
         }
+    }
+}
+
+// ---- t3native ----
+#[cfg(test)]
+mod t3setup_tests {
+    use super::*;
+    fn row(id: &str, written: bool) -> HarnessMcpRow { HarnessMcpRow { id: id.into(), label: id.into(), written, command: String::new() } }
+
+    /// Review 20 Nov (F10, F11): Continue needs the entry in the relay's harness and a T3 Code that answered.
+    #[test]
+    fn continue_needs_the_relays_harness_and_an_answering_t3() {
+        let app = T3App { path: "/Applications/T3 Code.app".into(), name: "T3 Code".into(), version: "0.1.3".into(), supports_v2: true };
+        let mut t3 = T3Setup { found: Some(app), connect_allowed: true, harness_mcp: vec![row("claude", false), row("codex", true), row("grok", false)], ..Default::default() };
+        assert!(t3.t3native_continue(), "no relay harness known: any written one");
+        t3.relay_harness = Some("claude".into());
+        assert!(!t3.t3native_continue(), "the relay starts on Claude Code, whose entry is missing");
+        t3.harness_mcp[0].written = true;
+        assert!(t3.t3native_continue());
+        t3.unanswered = true;
+        assert!(!t3.t3native_continue(), "connected but T3 Code never answered");
+        t3.unanswered = false;
+        t3.relay_harness = Some("opencode".into());
+        assert!(t3.t3native_continue(), "a harness Setup has no row for: any written one");
     }
 }
 
@@ -2490,9 +2845,19 @@ mod tile_tests {
         let runtime = RuntimeSettings { dry_run: false, ..Default::default() };
         let settings = Settings::default();
         let titles: Vec<_> = Tile::ALL.iter().map(|t| t.title()).collect();
-        assert_eq!(titles, ["Listening", "Seeing", "Speaking", "Agent", "Engine"]);
-        let rows: Vec<_> = Tile::ALL.iter().map(|t| t.row()).collect();
-        assert_eq!(rows, [0, 0, 1, 1, 1], "passive on top, active below");
+        #[cfg(not(feature = "relay-only"))]
+        {
+            assert_eq!(titles, ["Listening", "Seeing", "Speaking", "Agent", "Engine"]);
+            let rows: Vec<_> = Tile::ALL.iter().map(|t| t.row()).collect();
+            assert_eq!(rows, [0, 0, 1, 1, 1], "passive on top, active below");
+        }
+        // ---- t3native ----
+        #[cfg(feature = "relay-only")]
+        {
+            assert_eq!(titles, ["Listening", "Seeing", "Speaking", "Agent"]);
+            let rows: Vec<_> = Tile::ALL.iter().map(|t| t.row()).collect();
+            assert_eq!(rows, [0, 0, 1, 1], "passive on top, active below");
+        }
         let engine = EngineState::Ready;
         for tile in Tile::ALL {
             assert!(tile.is_on(&ListenState::Listening, &runtime, &settings, &engine), "{tile:?}");
@@ -2536,6 +2901,13 @@ mod tile_tests {
         assert_eq!(Tile::Engine.toggle(on), UiAction::SetEngine(false), "a click on a failed tile turns it off");
         let off = Tile::Engine.is_on(&ListenState::Paused, &RuntimeSettings::default(), &Settings::default(), &EngineState::Off);
         assert_eq!(Tile::Engine.toggle(off), UiAction::SetEngine(true));
+    }
+    // ---- t3native ----
+    #[test]
+    fn t3native_has_no_engine_tile_or_section() {
+        assert_eq!(Tile::ALL.contains(&Tile::Engine), !crate::RELAY_ONLY);
+        assert_eq!(MenuSection::ALL.contains(&MenuSection::Engine), !crate::RELAY_ONLY);
+        assert_eq!(MenuSection::from_key("engine").is_some(), !crate::RELAY_ONLY);
     }
     #[test]
     fn menu_sections_round_trip_their_keys() {
@@ -2850,5 +3222,42 @@ mod menu_lane_tests {
         assert_eq!(context_steps(262_144), vec![128_000, 195_072, 262_144]);
         assert_eq!(context_steps(100_000), vec![100_000]);
         assert_eq!(context_steps(1_000_000).len(), 8);
+    }
+}
+
+#[cfg(test)]
+mod camera_menu_tests {
+    use super::*;
+
+    fn cameras() -> Cameras {
+        let c = |id: &str, name: &str, built_in| CameraChoice { id: id.into(), name: name.into(), built_in };
+        // The phone listed first, as macOS does when it is its default: the menu still puts the built-in one first.
+        Cameras { devices: vec![c("iphone", "Alex’s iPhone Camera", false), c("facetime", "MacBook Pro Camera", true)], caption: None, can_calibrate: false }
+    }
+
+    /// Bug note 2026-11-20T13-35-29: a Camera menu like Microphone's, built-in first and the default.
+    #[test]
+    fn the_camera_menu_ticks_the_built_in_camera_by_default_and_his_pick_after() {
+        let rows = cameras().rows(None);
+        assert_eq!(rows.iter().map(|r| (r.id.as_str(), r.on)).collect::<Vec<_>>(), [("facetime", true), ("iphone", false)]);
+        let rows = cameras().rows(Some("iphone"));
+        assert_eq!(rows.iter().map(|r| (r.id.as_str(), r.on)).collect::<Vec<_>>(), [("facetime", false), ("iphone", true)]);
+    }
+
+    #[test]
+    fn a_picked_camera_that_left_stays_ticked_and_the_built_in_one_stands_in() {
+        let rows = cameras().rows(Some("usb-gone"));
+        assert_eq!(rows[0].title, "MacBook Pro Camera — In Use");
+        assert!(!rows[0].on && !rows[1].on);
+        let gone = rows.last().unwrap();
+        assert!(gone.on && !gone.enabled && gone.title.contains("Not Connected"), "{gone:?}");
+    }
+
+    /// The pick and Show Gaze are kept across restarts by the app's settings; the UI's defaults are the built-in
+    /// camera and no marker.
+    #[test]
+    fn the_defaults_are_the_built_in_camera_and_no_marker() {
+        let s = Settings::default();
+        assert_eq!((s.camera, s.camera_device.as_deref(), s.show_gaze), (false, None, false));
     }
 }

@@ -74,6 +74,35 @@ fn problem(why: &str, fix: Option<ui::ReadyFix>) -> ui::ReadyState {
     ui::ReadyState::Problem { why: why.into(), fix }
 }
 
+/// ---- t3native ---- Heimdall T3's agent row: its agent is the thread T3 Code runs, so the row is green once that relay
+/// acts (no model is asked a first question: Heimdall T3 has no model of its own); before, it waits for T3 Code's answer
+/// or for the thread (integration review 21 Nov, F11).
+pub(crate) fn t3native_agent_row(covering: bool, t3_answered: bool) -> ui::ReadyRow {
+    let state = if covering { ui::ReadyState::Ready }
+        else if t3_answered { working("Starting its thread in T3 Code\u{2026}") }
+        else { problem("T3 Code isn\u{2019}t connected yet", Some(ui::ReadyFix::Step { title: "Connect\u{2026}".into(), step: ui::SetupStep::T3 })) };
+    row("agent", "Agent", Some("T3 Code".into()), "sparkles", state)
+}
+/// ---- public-t3 (t3pub/edition, 28 Nov) ---- The relay-only public edition's agent row: optional until it is ready, so
+/// Getting ready's Start never waits on T3 Code, its pairing, an account or a thread (never a dead app). Why stays in
+/// the row, and its fix goes back to Connect T3 Code. `no_account`: T3 Code answered and has no agent account.
+pub(crate) fn public_t3_agent_row(row: ui::ReadyRow, no_account: bool) -> ui::ReadyRow {
+    let connect = || Some(ui::ReadyFix::Step { title: "Connect\u{2026}".into(), step: ui::SetupStep::T3 });
+    let (why, fix) = match row.state.clone() {
+        ui::ReadyState::Ready | ui::ReadyState::Optional { .. } => return row,
+        ui::ReadyState::Problem { why, fix } if why.contains("pairing") || why.contains("Keychain") => (why, fix),
+        _ if no_account => ("No agent signed in to T3 Code".into(), Some(ui::ReadyFix::Step { title: "Sign In\u{2026}".into(), step: ui::SetupStep::T3 })),
+        ui::ReadyState::Problem { why, fix } => (why, fix.or_else(connect)),
+        ui::ReadyState::Working { words, .. } | ui::ReadyState::Blocked { words } => (words, connect()),
+    };
+    ui::ReadyRow { state: ui::ReadyState::Optional { why, fix }, ..row }
+}
+/// ---- t3native ---- Heimdall T3's voice row: Drama 3 ships its voice, nothing to learn; only Speaking off is a problem.
+pub(crate) fn t3native_voice_row(speaking: bool) -> ui::ReadyRow {
+    let state = if speaking { ui::ReadyState::Ready } else { problem("Speaking is off", Some(ui::ReadyFix::Action { title: "Turn On".into(), action: Box::new(ui::UiAction::SetSpeakReplies(true)) })) };
+    row("voice", "Voice", Some("Drama 3".into()), "speaker.wave.2.fill", state)
+}
+
 /// The agent's row from the check and the target.
 pub(crate) fn agent_row(target: Option<Result<(String, String, BackgroundModel), String>>, check: &AgentCheck, engine_waits: bool) -> ui::ReadyRow {
     let choose = || Some(ui::ReadyFix::Step { title: "Choose\u{2026}".into(), step: ui::SetupStep::Providers });
@@ -322,7 +351,7 @@ impl Pipeline {
         let mic = microphone_access(microphone_row(inputs.len(), name, hearing, self.capture_since.map(|t| t.elapsed()), start), self.mic_denied);
         let mic_ready = mic.state == ui::ReadyState::Ready;
         rows.push(mic);
-        rows.push(voice_row(self.settings.speak_replies, preset.as_deref(), learnt, learning, waits));
+        rows.push(if crate::edition::RELAY_ONLY && !crate::edition::PUBLIC { t3native_voice_row(self.settings.speak_replies) } else { voice_row(self.settings.speak_replies, preset.as_deref(), learnt, learning, waits) });
         let worker = self.live_worker.as_ref().is_some_and(|w| w.is_ready() && !w.is_finished());
         rows.push(listening_row(self.listen_models_ready(), self.settings.setup_requested, self.settings.paused, worker, mic_ready));
         let download = crate::model_store::global().and_then(|d| d.rows().into_iter().find(|r| r.id == crate::model_store::decider_group(self.settings.decider_precision)));
@@ -340,17 +369,28 @@ impl Pipeline {
             engine_waits = r.state != ui::ReadyState::Ready;
             rows.push(r);
         }
-        let agent = agent_row(agent_target(&self.settings, &self.tools.relay_catalog.lists()), &self.agent_check, engine_waits);
+        let agent = if crate::edition::RELAY_ONLY {
+            t3native_agent_row(self.tools.emergency.covering_thread().is_some(), !self.tools.relay_catalog.lists().1.is_empty())
+        } else {
+            agent_row(agent_target(&self.settings, &self.tools.relay_catalog.lists()), &self.agent_check, engine_waits)
+        };
         let key = agent_secret(&self.settings).and_then(|service| keychain::store().problem(service));
-        rows.push(agent_key_problem(agent, key, self.settings.agent_relay));
+        let agent = agent_key_problem(agent, key, self.settings.agent_relay);
+        // ---- public-t3 ---- optional until ready in the relay-only public edition (the other editions' row unchanged).
+        rows.push(if crate::edition::PUBLIC && crate::edition::RELAY_ONLY {
+            let none = !self.tools.relay_catalog.lists().1.iter().any(|a| crate::relay_catalog::supported(&a.id));
+            public_t3_agent_row(agent, self.tools.relay_catalog.answered() && none)
+        } else { agent });
         ui::SetupReadiness { rows }
     }
 
     /// The settings tick: the agent checked when it changed (or became reachable), the rows sent when they changed,
     /// and the status file kept current.
     pub(crate) fn setup_ready_tick(&mut self) {
-        // The public edition's Setup only (review 5 Nov: in both editions it checked the agent on every launch).
-        if !crate::edition::PUBLIC { return; }
+        // The public edition's Setup only (review 5 Nov: in both editions it checked the agent on every launch), and
+        // ---- t3native ---- Heimdall T3's, whose install guide drives Setup from the terminal (`Heimdall setup --check`,
+        // `--wait`, `--finish`; integration review 21 Nov, F11). Heimdall T3 loads no Phonon S and asks no model.
+        if !crate::edition::PUBLIC && !crate::edition::RELAY_ONLY { return; }
         let unfinished = crate::setup_wizard::setup_unfinished(&self.settings);
         // Claude Code chosen by `Heimdall setup` while T3 Code installed: connected once it is here.
         if self.t3_connect_after_install && crate::setup_wizard::current_t3(ui::T3Install::Idle).ready() {
@@ -359,7 +399,7 @@ impl Pipeline {
         }
         // The chosen voice is learnt from Phonon S, which must be in memory; after a relaunch nothing else loads it.
         // Once per launch (a load that fails is not tried every tick; the voice row's Retry tries again).
-        if unfinished && self.settings.speak_replies && !self.phonon_tried && !self.tools.speech_voices.phonon_loaded() {
+        if crate::edition::PUBLIC && unfinished && self.settings.speak_replies && !self.phonon_tried && !self.tools.speech_voices.phonon_loaded() {
             self.phonon_tried = true;
             let voices = self.tools.speech_voices.clone();
             let back = self.internal.0.clone();
@@ -376,7 +416,7 @@ impl Pipeline {
         if let Some(Ok((key, _, model))) = &target {
             let fresh = !matches!(&self.agent_check, AgentCheck::Running(k) | AgentCheck::Passed(k) | AgentCheck::Failed(k, _) if k == key);
             // Only while the first Setup is not done: afterwards the agent is the agent's business, not Setup's.
-            if fresh && !local_waits && unfinished { self.start_agent_check(key.clone(), model.clone()); }
+            if fresh && !local_waits && unfinished && !crate::edition::RELAY_ONLY { self.start_agent_check(key.clone(), model.clone()); }
         }
         let readiness = self.setup_readiness();
         let changed = self.readiness_seen.as_ref() != Some(&readiness);

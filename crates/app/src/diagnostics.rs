@@ -223,7 +223,27 @@ pub(crate) fn runtime_record(
         record(journal, "invariant_violation", "heimdall", payload);
     }
 }
+// ---- t3native: journal (shown: an island line or page, whole) ----
+/// An agent notice as the journal's `shown` record (other updates are not shown words).
+#[cfg(feature = "relay-only")]
+pub(crate) fn journal_shown(update: &ui::UiUpdate) {
+    if let ui::UiUpdate::AgentNotice(n) = update {
+        use ui::agent_notice::Detail;
+        let detail = match &n.detail {
+            None => Value::Null,
+            Some(Detail::Text(t)) => json!({"text": t}),
+            Some(Detail::Table { headers, rows }) => json!({"table": {"headers": headers, "rows": rows}}),
+            Some(Detail::Svg(svg)) => json!({"svg": svg}),
+            Some(Detail::Image { archive_id }) => json!({"image": archive_id}),
+        };
+        heimdall_journal::hook::shown(&n.id, n.kind.name(), &n.text, detail);
+    }
+}
+// ---- end t3native ----
 pub(crate) fn ui_record(journal: &Writer, update: &ui::UiUpdate, attached: bool) {
+    // ---- t3native: journal ----
+    #[cfg(feature = "relay-only")]
+    journal_shown(update);
     match update {
         ui::UiUpdate::Command(cue) => record(
             journal,

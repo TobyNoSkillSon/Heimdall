@@ -276,24 +276,29 @@ fn the_ask_tool_describes_the_one_adaptive_card() {
 /// exact paths or login items, which the island draws in full under the option (4 Nov evening); only his own pointer's
 /// pick of that option grants it, and such a card takes only a click.
 #[test]
+#[cfg_attr(feature = "t3-identity", ignore = "depends on Heimdall's home folder: the personal profile's ~/Vault on this Mac, ~ for a fresh Heimdall T3, where a direct child of home is too broad to grant")]
 fn an_option_grants_only_what_the_card_names() {
     let card = |grant: Value, description: &str| json!({"questions": [{"question": "Delete the old T3 Code copies (1.6 GB)?", "options": [
         {"label": "Delete nightly", "description": description, "grant": grant}, "Keep them"]}]});
     let ok = card(json!({"delete": ["~/Backups/T3 Code (Nightly).app", "~/.t3-backup-before-nightly-20261005"]}), "~/Backups/T3 Code (Nightly).app, ~/.t3-backup-before-nightly-20261005");
-    // The schema offers a grant in the personal edition (grants on), not the public one; the handler checks it either way.
-    assert_eq!(heimdall_emergency::grants::ENABLED, !cfg!(feature = "public"));
-    assert_eq!(validate_tool("ask", &ok).is_ok(), heimdall_emergency::grants::ENABLED);
+    // The schema offers a grant in every edition since 4 Dec (grants on); the handler checks it either way.
+    assert_eq!(heimdall_emergency::grants::status(), "grants: on");
+    let checked = validate_tool("ask", &ok);
+    assert_eq!(checked.is_ok(), heimdall_emergency::grants::ENABLED, "{checked:?}");
     // The card draws each grant itself, so the text need not repeat a path (it used to have to, when the island cut it).
     let long = "~/Library/Application Support/t3code-nightly/sessions/2026-10-05 before the nightly migration/state.sqlite";
     let drawn = parse_ask(&card(json!({"delete": [long]}), "Frees 1.6 GB")).unwrap();
     assert_eq!(drawn[0].options[0].grant.as_ref().unwrap().delete, vec![long.to_string()]);
-    // Review 4 Nov evening: a question's grants must fit the window (8 lines of 56 characters), else the card could
-    // hide part of what a click approves.
+    // Review 4 Nov evening: a question's grants must fit the window (18 lines of 56 characters; a delete list scrolls
+    // in a window of 12 since 17 Nov), else the card could hide part of what a click approves.
     let eight: Vec<String> = (0..8).map(|k| format!("~/Backups/old-copy-{k}.app")).collect();
     assert!(parse_ask(&card(json!({"delete": eight}), "x")).is_ok());
     let tall: Vec<String> = (0..5).map(|k| format!("~/Backups/{}-{k}", "a".repeat(60))).collect();
-    let e = parse_ask(&card(json!({"delete": tall}), "x")).unwrap_err().to_string();
-    assert!(e.starts_with("ASK_BAD_GRANT") && e.contains("at most 8 lines"), "{e}");
+    assert!(parse_ask(&card(json!({"delete": tall.clone()}), "x")).is_ok(), "a long list scrolls in its well");
+    let two_lists = json!({"questions": [{"question": "Delete both?", "options": [
+        {"label": "These", "grant": {"delete": tall}}, {"label": "Those", "grant": {"delete": (0..5).map(|k| format!("~/Other/{}-{k}", "b".repeat(60))).collect::<Vec<_>>()}}]}]});
+    let e = parse_ask(&two_lists).unwrap_err().to_string();
+    assert!(e.starts_with("ASK_BAD_GRANT") && e.contains("at most 18 lines") && e.contains("one batch"), "{e}");
     let items = parse_ask(&ok).unwrap();
     assert_eq!(items[0].options[0].grant.as_ref().unwrap().delete.len(), 2);
     assert_eq!(items[0].options[1].grant, None);
@@ -311,6 +316,10 @@ fn an_option_grants_only_what_the_card_names() {
         let e = parse_ask(&card(grant.clone(), description)).unwrap_err().to_string();
         assert!(e.starts_with("ASK_BAD_GRANT"), "{why}: {grant} -> {e}");
     }
+    // Bug note 2026-11-10T16-13-07: a launch agent's plist is refused before the card is shown, in plain words, rather
+    // than offering a click the deny list cannot honour.
+    let e = parse_ask(&card(json!({"delete": ["~/.friend-gateway", "~/Library/LaunchAgents/com.owner.friend-gateway.caddy.plist"]}), "x")).unwrap_err().to_string();
+    assert!(e.starts_with("ASK_BAD_GRANT") && e.contains("is a launch agent") && e.contains("cannot be granted"), "{e}");
     let login = parse_ask(&card(json!({"loginItems": ["swiftpm-testing-helper"]}), "removes swiftpm-testing-helper")).unwrap();
     assert_eq!(login[0].options[0].grant.as_ref().unwrap().login_items, vec!["swiftpm-testing-helper".to_string()]);
 
@@ -347,7 +356,7 @@ fn the_grant_field_says_how_to_use_it_and_the_short_form_points_to_it() {
     let grant = &ask["inputSchema"]["properties"]["questions"]["items"]["properties"]["options"]["items"]["oneOf"][1]["properties"]["grant"];
     if heimdall_emergency::grants::ENABLED {
         let d = grant["description"].as_str().expect("grant describes its use");
-        for part in [&format!("only {}'s own click", agent::identity::user()) as &str, "questions form", "plain rm of its absolute path", "30 minutes", "grants nothing", "delete login item"] {
+        for part in [&format!("only {}'s own click", agent::identity::user()) as &str, "questions form", "plain rm of absolute paths", "30 minutes", "up to 64 as a batch", "grants nothing", "delete login item"] {
             assert!(d.contains(part), "{part} missing from {d}");
         }
     } else {
@@ -398,7 +407,7 @@ fn an_option_grants_one_new_keychain_file_only() {
     let _ = std::fs::remove_dir_all(&scratch);
 
     let long = format!("~/Library/Keychains/{}.keychain-db", "a".repeat(1100));
-    let tall = format!("~/Library/Keychains/{}.keychain-db", "a".repeat(460));
+    let tall = format!("~/Library/Keychains/{}.keychain-db", "a".repeat(990));
     for (grant, why) in [
         (json!({"keychain": "~/Library/Keychains/login.keychain-db"}), "the login keychain"),
         (json!({"keychain": "/Users/t/Library/Keychains/LOGIN.keychain-db"}), "the login keychain in other case"),
@@ -409,7 +418,7 @@ fn an_option_grants_one_new_keychain_file_only() {
         (json!({"keychain": "~/Library/Keychains/x\u{202E}bd-niahcyek.keychain-db"}), "a direction mark"),
         (json!({"keychain": "~/Library/Keychains/x\t.keychain-db"}), "a tab"),
         (json!({"keychain": long}), "too long for the hook"),
-        (json!({"keychain": tall}), "too long to draw in 8 lines"),
+        (json!({"keychain": tall}), "too long to draw in 18 lines"),
         (json!({"keychain": ["~/Library/Keychains/a.keychain-db"]}), "a list"),
         (json!({"keychain": ""}), "empty"),
         (json!({"keychain": "~/Library/Keychains/$NAME.keychain-db"}), "a variable"),
@@ -435,4 +444,132 @@ fn a_length_error_names_the_limit() {
     let long = "Q".repeat(121);
     let e = validate_tool("ask", &json!({"question": long, "options": ["Yes", "No"]})).unwrap_err().to_string();
     assert_eq!(e, "arguments.question: 121 characters; the limit is 1 to 120");
+}
+
+/// Bug note 2026-11-17T12-10-53 (the user, clearing the model cache: "There should be more than four."): a reviewed batch
+/// of one folder's children is one card. Up to 64 paths, each exact and right inside one narrow folder; never a home,
+/// top-level or protected folder, a path outside it or a wildcard; the grant covers exactly those paths.
+#[test]
+fn a_reviewed_batch_of_forty_cache_folders_is_one_card() {
+    let hub = "~/.cache/huggingface/hub";
+    let names: Vec<String> = (0..40).map(|k| format!("models--mlx-community--Qwen3-Coder-30B-A3B-Instruct-{k}bit-DWQ-lr5e-6")).collect();
+    let card = |grant: Value| json!({"questions": [{"question": "Delete these 40 cached models?", "options": [
+        {"label": "Delete all 40", "grant": grant}, "Keep them"]}]});
+    // As names inside the folder, and as the same exact paths in full: one card either way.
+    let by_name = card(json!({"folder": hub, "delete": names}));
+    let full: Vec<String> = names.iter().map(|n| format!("{hub}/{n}")).collect();
+    assert!(full[0].chars().count() > 90, "each path as long as the bug note's");
+    assert_eq!(validate_tool("ask", &by_name).is_ok(), heimdall_emergency::grants::ENABLED);
+    let items = parse_ask(&by_name).unwrap();
+    let grant = items[0].options[0].grant.clone().unwrap();
+    assert_eq!(grant.delete, full, "exactly the 40 paths, nothing else");
+    assert_eq!(grant.folder.as_deref(), Some(hub));
+    assert_eq!(parse_ask(&card(json!({"delete": full.clone()}))).unwrap()[0].options[0].grant.as_ref().unwrap().delete, full);
+    let picked = [answer("q1", &["Delete all 40"], None)];
+    let granted = card_grants(&items, &picked, &picked);
+    assert_eq!(granted.len(), 1, "one click");
+    assert_eq!(granted[0].2.delete.len(), 40);
+    assert!(!granted[0].2.delete.iter().any(|p| p == hub), "never the folder itself");
+    // Up to 64; a 65th is refused.
+    let many = |n: usize| card(json!({"folder": hub, "delete": (0..n).map(|k| format!("models--x--m{k}")).collect::<Vec<_>>()}));
+    assert!(parse_ask(&many(64)).is_ok());
+    assert!(parse_ask(&many(65)).unwrap_err().to_string().starts_with("ASK_BAD_GRANT"));
+    for (grant, why) in [
+        (json!({"folder": hub, "delete": ["models--a", "~/.cache/other/models--b"]}), "a path outside the folder"),
+        (json!({"folder": hub, "delete": ["models--a", "~/.cache/huggingface/hub/models--b/blobs"]}), "a path below a child"),
+        (json!({"folder": hub, "delete": ["models--a", "../models--b"]}), "a dot-dot name"),
+        (json!({"folder": hub, "delete": ["models--a", "sub/models--b"]}), "a name with a slash"),
+        (json!({"folder": hub, "delete": ["models--*"]}), "a wildcard name"),
+        (json!({"folder": hub, "delete": ["models--a", "models--a"]}), "a name twice"),
+        (json!({"folder": "~/.cache/huggingface/*", "delete": ["models--a"]}), "a wildcard folder"),
+        (json!({"folder": "~", "delete": ["old-a", "old-b"]}), "the home folder"),
+        (json!({"folder": "~/", "delete": ["old-a", "old-b"]}), "the home folder with a slash"),
+        (json!({"folder": "/Users", "delete": ["someone"]}), "a folder of homes"),
+        (json!({"folder": "/Applications", "delete": ["Old.app", "Older.app"]}), "a top-level folder"),
+        (json!({"folder": "/", "delete": ["tmp"]}), "the root"),
+        (json!({"folder": "~/Library", "delete": ["Caches", "Logs"]}), "a folder of protected folders"),
+        (json!({"folder": "$HOME/.cache", "delete": ["x"]}), "a variable folder"),
+        (json!({"folder": hub, "delete": []}), "a folder with nothing in it"),
+        (json!({"folder": hub}), "a folder alone"),
+    ] {
+        let e = parse_ask(&card(grant.clone())).unwrap_err().to_string();
+        assert!(e.starts_with("ASK_BAD_GRANT"), "{why}: {grant} -> {e}");
+    }
+    // Without a batch folder, at most 8 paths stand alone (each drawn whole).
+    let loose: Vec<String> = (0..9).map(|k| format!("~/Backups-{k}/old.app")).collect();
+    let e = parse_ask(&card(json!({"delete": loose}))).unwrap_err().to_string();
+    assert!(e.starts_with("ASK_BAD_GRANT") && e.contains("outside a batch"), "{e}");
+    // Review 18 Nov: only one folder's names scroll, its folder and the loose paths beside it always drawn. Several
+    // batch folders are drawn whole, so their list must fit the window of 12 lines.
+    let two = |n: usize| (0..n).map(|k| format!("~/.cache/a/m{k}")).chain((0..n).map(|k| format!("~/.cache/b/m{k}"))).collect::<Vec<_>>();
+    assert!(parse_ask(&card(json!({"delete": two(3)}))).is_ok(), "two small batches fit");
+    let e = parse_ask(&card(json!({"delete": two(6)}))).unwrap_err().to_string();
+    assert!(e.starts_with("ASK_BAD_GRANT") && e.contains("only one folder's names may scroll"), "{e}");
+    let mut one: Vec<String> = (0..30).map(|k| format!("{hub}/models--x--m{k}")).collect();
+    one.extend(["~/Backups/T3 Code (Nightly).app".to_string(), "/Volumes/Archive/old-renders/2026-10".to_string()]);
+    assert!(parse_ask(&card(json!({"delete": one}))).is_ok(), "one batch scrolls beside loose paths");
+}
+
+// ---- night1126 mic-neon-cards ----
+/// Bug note 2026-11-23T21-16-48 ("I had no idea that you even asked me that"): both call forms take
+/// one line of context for the card, under the question; its spaces and breaks fold to one line, blank is none, and
+/// more than a line's worth is refused with the limit named.
+#[test]
+fn a_question_takes_one_line_of_context_in_both_forms() {
+    let legacy = json!({"question": "Send your ACME GYM application answers?", "context": "Your three answers go to\n their recruiter  by email.", "options": ["Send them", "Don't send"]});
+    validate_tool("ask", &legacy).unwrap();
+    let items = parse_ask(&legacy).unwrap();
+    assert_eq!(items[0].context.as_deref(), Some("Your three answers go to their recruiter by email."));
+    let form = json!({"questions": [{"question": "Push the branch?", "context": "The worker's three commits reach GitHub.", "options": ["Push", "Keep local"]}]});
+    validate_tool("ask", &form).unwrap();
+    assert_eq!(parse_ask(&form).unwrap()[0].context.as_deref(), Some("The worker's three commits reach GitHub."));
+    assert_eq!(parse_ask(&json!({"question": "Install?", "context": "  ", "options": ["Yes", "No"]})).unwrap()[0].context, None);
+    assert_eq!(parse_ask(&json!({"question": "Install?", "options": ["Yes", "No"]})).unwrap()[0].context, None, "none asked, none drawn");
+    let long = "x".repeat(101);
+    let e = parse_ask(&json!({"questions": [{"question": "Install?", "context": long, "options": ["Yes", "No"]}]})).unwrap_err();
+    assert!(format!("{e:#}").contains("questions[1].context: one line of up to 100 characters"), "{e:#}");
+    // An older receipt without the field still reads.
+    let old: AskItem = serde_json::from_value(json!({"id": "q1", "question": "Install?", "options": [{"label": "Yes"}, {"label": "No"}]})).unwrap();
+    assert_eq!(old.context, None);
+}
+// ---- end night1126 mic-neon-cards ----
+
+/// Bug note 2026-11-30T15-01-46 (night1201 system): an option can name one of the user's own launch agents, by label
+/// and plist, so his one click removes it fully; a plist under `delete` still points to it, and a launch daemon or a
+/// system-wide agent is refused before the card is shown. Bug note 2026-11-30T13-19-30: the transcript prune is one
+/// option, "once" or "daily".
+#[test]
+fn an_option_names_a_launch_agent_or_the_transcript_prune() {
+    let card = |grant: Value| json!({"questions": [{"question": "Remove Agon's idle Ghidra launch agent?", "options": [
+        {"label": "Remove it", "grant": grant}, "Keep it"]}]});
+    let home = std::env::var("HOME").unwrap();
+    let ok = card(json!({"launchAgent": {"label": "local.gamerust.ghidra-mcp", "plist": "~/Library/LaunchAgents/local.gamerust.ghidra-mcp.plist", "thread": "thread-agon"}}));
+    assert_eq!(validate_tool("ask", &ok).is_ok(), heimdall_emergency::grants::ENABLED, "the schema offers it with the grant");
+    let items = parse_ask(&ok).unwrap();
+    let a = items[0].options[0].grant.as_ref().unwrap().launch_agent.clone().unwrap();
+    assert_eq!((a.label.as_str(), a.plist.clone(), a.thread.as_deref()), ("local.gamerust.ghidra-mcp", format!("{home}/Library/LaunchAgents/local.gamerust.ghidra-mcp.plist"), Some("thread-agon")));
+    let picked = [answer("q1", &["Remove it"], None)];
+    assert!(card_grants(&items, &picked, &picked)[0].2.launch_agent.is_some(), "the writer gets it");
+    assert!(card_grants(&items, &picked, &[]).is_empty(), "never without his own click");
+    // Under delete it is still refused, and the refusal names the launch-agent grant.
+    let e = parse_ask(&card(json!({"delete": ["~/Library/LaunchAgents/local.gamerust.ghidra-mcp.plist"]}))).unwrap_err().to_string();
+    assert!(e.starts_with("ASK_BAD_GRANT") && e.contains("grant.launchAgent"), "{e}");
+    for (bad, why) in [
+        (json!({"launchAgent": {"label": "com.x", "plist": "/Library/LaunchDaemons/com.x.plist"}}), "a launch daemon"),
+        (json!({"launchAgent": {"label": "com.x", "plist": "/Library/LaunchAgents/com.x.plist"}}), "a system-wide agent"),
+        (json!({"launchAgent": {"label": "com.x; rm -rf ~", "plist": "~/Library/LaunchAgents/com.x.plist"}}), "a label that is not one"),
+        (json!({"launchAgent": {"label": "com.x"}}), "no plist"),
+        (json!({"launchAgent": {"label": "com.x", "plist": "~/Library/LaunchAgents/com.x.plist", "load": true}}), "an unknown key"),
+        (json!({"pruneTranscripts": "weekly"}), "an unknown prune"),
+        (json!({"pruneTranscripts": true}), "not text"),
+    ] {
+        let e = parse_ask(&card(bad.clone())).unwrap_err().to_string();
+        assert!(e.starts_with("ASK_BAD_GRANT"), "{why}: {bad} -> {e}");
+    }
+    for mode in ["once", "daily"] {
+        let prune = card(json!({"pruneTranscripts": mode}));
+        // The transcript prune's grant is the personal edition's: the public schema does not offer it (4 Dec).
+        assert_eq!(validate_tool("ask", &prune).is_ok(), heimdall_emergency::grants::ENABLED && !cfg!(feature = "public"));
+        assert_eq!(parse_ask(&prune).unwrap()[0].options[0].grant.as_ref().unwrap().prune_transcripts.as_deref(), Some(mode));
+    }
 }

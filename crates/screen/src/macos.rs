@@ -18,7 +18,7 @@ use std::{
     collections::BTreeMap,
     ffi::c_void,
     ptr::NonNull,
-    sync::{mpsc, Arc, Mutex, atomic::{AtomicBool, Ordering}},
+    sync::{mpsc, Arc, Mutex, atomic::{AtomicBool, AtomicUsize, Ordering}},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -44,6 +44,12 @@ pub struct ScreenCapture {
     pub events: crossbeam_channel::Receiver<ScreenEvent>,
     control: mpsc::Sender<Control>,
     owner: Option<JoinHandle<()>>,
+    /// Seeing's input journal (pointer, clicks, scrolls, active window): only while the screen is recorded, and only
+    /// in the personal edition (review 19 Nov, S3).
+    #[cfg(not(feature = "public"))]
+    input: Option<crate::InputJournal>,
+    /// The personal edition's camera, attached by the app while the screen records; dropped first (`set_companion`).
+    companion: crate::Companion,
 }
 #[derive(Clone)]
 enum Control {
@@ -58,9 +64,22 @@ impl ScreenCapture {
         Self::start_with(config, buffer)
     }
     pub fn start_recording(config: ScreenConfig, session: std::path::PathBuf, guard: Arc<dyn Fn(usize)->bool+Send+Sync>) -> Result<Self> {
-        let mut buffer = ScreenBuffer::recording(config.clone(), session)?;
+        let mut buffer = ScreenBuffer::recording(config.clone(), session.clone())?;
         buffer.set_write_guard(guard);
-        Self::start_with(config, buffer)
+        #[cfg_attr(feature = "public", allow(unused_mut))]
+        let mut capture = Self::start_with(config, buffer)?;
+        // The recording goes on without it when it cannot start (its archive writer did not open).
+        #[cfg(not(feature = "public"))]
+        {
+            capture.input = match crate::InputJournal::start(&session) {
+                Ok(journal) => Some(journal),
+                Err(e) => {
+                    eprintln!("Input journal did not start: {e:#}");
+                    None
+                }
+            };
+        }
+        Ok(capture)
     }
     fn start_with(mut config: ScreenConfig, buffer: ScreenBuffer) -> Result<Self> {
         config.validate()?;
@@ -171,6 +190,8 @@ impl ScreenCapture {
                                 drop(session.take()); retry=None; attempts=0; continue;
                             }
                             paused = None;
+                            // Review 1203 #4: a filter made before the gaze marker's window existed takes it in now.
+                            if let Some(s) = session.as_mut() { objc2::rc::autoreleasepool(|_| s.refilter_gaze()); }
                             // Exhausted retries wait for an OS refresh, not the 30-second maintenance tick.
                             if recovery_allowed(session.is_some(), retry.is_some(), attempts) { retry=Some(Instant::now()); }
                             if retry.is_some_and(|at| Instant::now() >= at) {
@@ -214,6 +235,9 @@ impl ScreenCapture {
                 events,
                 control: tx,
                 owner: Some(owner),
+                #[cfg(not(feature = "public"))]
+                input: None,
+                companion: crate::Companion::default(),
             }),
             result => {
                 let _ = tx.send(Control::Stop);
@@ -231,8 +255,27 @@ impl ScreenCapture {
         self.control.send(Control::Configure(config)).context("screen owner stopped")
     }
 }
+impl ScreenCapture {
+    /// Attaches what must live only while Seeing records (the personal edition's camera) and hands back the previous
+    /// one. The capture drops it first when it stops, so Seeing off always cuts the camera.
+    pub fn set_companion(&mut self, next: Option<Box<dyn std::any::Any + Send>>) -> Option<Box<dyn std::any::Any + Send>> {
+        self.companion.replace(next)
+    }
+    /// Reads the attached companion (the app downcasts it to its camera).
+    pub fn with_companion<R>(&self, f: impl FnOnce(Option<&(dyn std::any::Any + Send)>) -> R) -> R {
+        self.companion.with(f)
+    }
+    pub fn has_companion(&self) -> bool {
+        self.companion.is_some()
+    }
+}
 impl Drop for ScreenCapture {
     fn drop(&mut self) {
+        // Seeing off: the camera stops first (its gap says why), then the input journal, so nothing more is recorded.
+        self.companion.stop();
+        // The input journal stops before anything else of the screen, so nothing more is journaled.
+        #[cfg(not(feature = "public"))]
+        drop(self.input.take());
         let _ = self.control.send(Control::Stop);
         if let Some(owner) = self.owner.take() {
             let _ = owner.join();
@@ -330,8 +373,9 @@ fn content() -> Result<Retained<SCShareableContent>> {
         .map_err(|s| anyhow!(s))?
         .0)
 }
-/// Heimdall's island, drawing overlay and pointer (see `EXCLUDED_WINDOW_TITLES`); each window exists from UI launch, ordered out,
-/// and the content query includes off-screen windows, so it is found even while hidden.
+/// Heimdall's island, drawing overlay and pointer (see `EXCLUDED_WINDOW_TITLES`); each window that draws exists from UI launch, ordered out,
+/// and the content query includes off-screen windows, so it is found even while hidden. The drop target's empty catcher is
+/// newer than a running stream's filter: nothing of it to record.
 fn excluded_windows(content: &SCShareableContent) -> Retained<NSArray<SCWindow>> {
     let own = std::process::id() as i32;
     let windows: Vec<Retained<SCWindow>> = unsafe { content.windows() }
@@ -344,11 +388,80 @@ fn excluded_windows(content: &SCShareableContent) -> Retained<NSArray<SCWindow>>
         .collect();
     NSArray::from_retained_slice(&windows)
 }
+// ---- night1203 review-fixes (review 1203 #4) ----
+/// Live recording sessions whose filter does not hold the gaze marker's window: it did not exist yet when the session
+/// read the shareable windows (the live loop can start the capture before the UI makes its windows). The marker is
+/// shared read-only with other apps' captures, so in such a session it would be recorded into the archive. While any
+/// is live the marker stays unshared (`gaze_window_excluded`, read by `ui`'s gaze marker), and the owner's next pass
+/// (at most 30 s) rebuilds that session's filter once the window exists (`Session::refilter_gaze`).
+static GAZE_UNEXCLUDED: AtomicUsize = AtomicUsize::new(0);
+/// Whether every running Heimdall recording leaves the gaze marker's window out, so the marker may show in other apps'
+/// captures (his streams) without reaching Heimdall's own.
+pub fn gaze_window_excluded() -> bool {
+    GAZE_UNEXCLUDED.load(Ordering::Acquire) == 0
+}
+/// One recording session counted in `GAZE_UNEXCLUDED` while it lives.
+struct Unexcluded(());
+impl Unexcluded {
+    fn new() -> Self {
+        GAZE_UNEXCLUDED.fetch_add(1, Ordering::AcqRel);
+        Self(())
+    }
+}
+impl Drop for Unexcluded {
+    fn drop(&mut self) {
+        GAZE_UNEXCLUDED.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+/// Whether an excluded-window list (`excluded_windows`: this process's own) holds the gaze marker's window.
+fn holds_gaze(windows: &NSArray<SCWindow>) -> bool {
+    windows.iter().any(|w| unsafe { w.title() }.is_some_and(|t| t.to_string() == crate::GAZE_WINDOW_TITLE))
+}
+#[cfg(test)]
+mod gaze_capture_tests {
+    /// Review 1203 #4: the marker may be shared only while no recording session lacks its window.
+    #[test]
+    fn the_gaze_marker_is_shared_only_while_no_recording_lacks_its_window() {
+        assert!(super::gaze_window_excluded(), "no recording: nothing to leak into");
+        let early = super::Unexcluded::new();
+        let late = super::Unexcluded::new();
+        assert!(!super::gaze_window_excluded());
+        drop(early);
+        assert!(!super::gaze_window_excluded(), "one still lacks it");
+        drop(late);
+        assert!(super::gaze_window_excluded(), "rebuilt or ended");
+    }
+}
+// ---- end night1203 review-fixes ----
 struct Session {
     active: Arc<AtomicBool>,
     generation: u64,
     buffer: Arc<Mutex<ScreenBuffer>>,
     streams: BTreeMap<u32, StreamOwner>,
+    /// Its filter lacks the gaze marker's window: counted in `GAZE_UNEXCLUDED` while held (review 1203 #4).
+    gaze_missing: Option<Unexcluded>,
+}
+impl Session {
+    /// Review 1203 #4: a filter built before the gaze marker's window existed is rebuilt once it exists, on every
+    /// stream; then the session leaves `GAZE_UNEXCLUDED`. A display gone or an update refused waits for the next pass.
+    fn refilter_gaze(&mut self) {
+        if self.gaze_missing.is_none() { return; }
+        let Ok(content) = content() else { return };
+        let excluded = excluded_windows(&content);
+        if !holds_gaze(&excluded) { return; }
+        let displays = unsafe { content.displays() };
+        for (id, owner) in &self.streams {
+            let Some(display) = displays.iter().find(|d| unsafe { d.displayID() } == *id) else { return };
+            let filter = unsafe { SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &display, &excluded) };
+            let (tx, rx) = mpsc::sync_channel(1);
+            let block = RcBlock::new(move |error: *mut NSError| {
+                let _ = tx.send(unsafe { error.as_ref() }.is_none());
+            });
+            unsafe { owner.stream.updateContentFilter_completionHandler(&filter, Some(&block)) };
+            if !rx.recv_timeout(Duration::from_secs(5)).unwrap_or(false) { return; }
+        }
+        self.gaze_missing = None;
+    }
 }
 impl Drop for Session {
     fn drop(&mut self) {
@@ -431,13 +544,17 @@ impl Session {
             generation,
             buffer: buffer.clone(),
             streams: BTreeMap::new(),
+            gaze_missing: None,
         };
+        // One list for every display's filter, so the gaze check below is about the filters it built.
+        let excluded = excluded_windows(&content);
+        if !holds_gaze(&excluded) { session.gaze_missing = Some(Unexcluded::new()); }
         for (display, info) in displays.iter().zip(infos) {
             unsafe {
                 let filter = SCContentFilter::initWithDisplay_excludingWindows(
                     SCContentFilter::alloc(),
                     &display,
-                    &excluded_windows(&content),
+                    &excluded,
                 );
                 let (width,height)=config.size(info.width,info.height);
                 let configuration = SCStreamConfiguration::new();
@@ -826,6 +943,11 @@ fn session_unlocked()->bool {
         console && login && !locked
     }
 }
+// ---- hands (n1122/gestures) ----
+/// Whether his session is in use: on the console, unlocked and a display awake (the hand bar neither opens nor looks
+/// otherwise). Read-only.
+pub fn session_is_usable()->bool {capture_pause_reason().is_none()}
+// ---- end hands ----
 fn display_allowed(id:u32)->bool {
     crate::CaptureGate{seeing:true,awake:!CGDisplayIsAsleep(id),unlocked:session_unlocked(),brightness:display_brightness(id)}.allows()
 }
@@ -859,6 +981,19 @@ pub fn capture_blocker()->Option<String> {
         other=>other.into(),
     })
 }
+// ---- night1203 islands (bug note 2026-12-02T01-59-42) ----
+/// Why nothing Heimdall draws can be seen right now, in the user's words, or `None` when a display is awake and lit and the
+/// session unlocked. The same displays `look` refuses to capture (2 Dec 02:02: islands_list said "open on screen" while
+/// look answered "the display is asleep or dark"). Screen Recording permission plays no part. Read-only.
+pub fn displays_dark()->Option<String> {
+    capture_pause_reason().map(|r| match r {
+        "session locked or inactive"=>"the Mac is locked or at the login window".into(),
+        "all displays asleep or dark"|"no online display"=>"the display is asleep or dark".into(),
+        // An enumeration failure says nothing about the displays: nothing is claimed dark.
+        _=>String::new(),
+    }).filter(|s| !s.is_empty())
+}
+// ---- end night1203 islands ----
 fn capture_pause_reason()->Option<&'static str> {
     if !session_unlocked(){return Some("session locked or inactive")}
     let mut count=0;

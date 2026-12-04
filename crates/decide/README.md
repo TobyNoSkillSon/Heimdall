@@ -18,7 +18,7 @@ Code: `crates/decide/src/`, `crates/decide/questions/`, `crates/decide/engine-v5
 | `src/send_v3.rs` | the wake question (`questions/dispatch-v5.json`), its fit (`fit_v5`) and parse (`parse_v5`), `Generation` |
 | `src/suggest.rs` | the suggest question (`questions/suggest-v5.json`) |
 | `src/command.rs` | `CommandCandidate`, `CommandIntent`, `CommandSelection`, `command_chain_at`, `COMMAND_POLICY` |
-| `src/precision.rs` | `DeciderModel` (V6 default, V5), `Precision` (16-bit, 8-bit, 4-bit default), `Pick`, `resolve` (missing-folder fallback) |
+| `src/precision.rs` | `DeciderModel` (V8 default since 4 Dec 2026, 4-bit only; V7 the rollback, V6 and V5 older), `Precision` (16-bit, 8-bit, 4-bit default), `Pick` (V8 4-bit default), `resolve` (missing-folder fallback) |
 | `src/names.rs` | the configured assistant and user names in the context header and the wake spotter |
 | `src/archive.rs` | `TrainingArchive`, `ArchiveSink`: the append-only decision archive |
 | `src/bin/heimdall-send-replay.rs` | replays the production send path on a JSONL export (arguments `LIBRARY MODEL PROJECTOR 2000`); opens no profile |

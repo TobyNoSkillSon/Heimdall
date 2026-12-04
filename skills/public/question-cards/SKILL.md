@@ -14,7 +14,10 @@ they may pick several. Every card has an Other row, on by default (`allowOther`)
 Options are numbered 1 to 4: they click, hold Option and a digit, say the number ("2", "one and three", "both") or type.
 They can dismiss a card with its x or Esc; that comes back to you as "dismissed". Their
 answer comes back per question, keyed by question id; a click comes back at once. While the card is up, their talk
-leaves it open; call `ask_close` when their words answer it. If they pick none, work out what they mean from their
+leaves it open; call `ask_close` when their words answer it.
+Words answer a card only when they name its subject or an option; a bare "fine", "okay" or "yes" answers none:
+ask it again in one line. When a spoken yes that does not name the choice would close a card's outward choice (send, apply, buy), read
+the choice back first. If they pick none, work out what they mean from their
 words. If the question needs more than one sentence and they are not talking with other people, `speak` it and act on
 their spoken answer. When they choose among several items (takes, voices,
 images), each gets its own choice named for it (`Take 1`, `Take 2`).

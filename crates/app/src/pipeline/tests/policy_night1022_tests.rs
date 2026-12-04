@@ -100,7 +100,8 @@ fn a_near_tie_outside_a_call_sends() {
 
 /// (the VM's background chat "Did you catch the game last night?" woke the agent, d1 send 0.86):
 /// until the user's voice is known, d1 alone never wakes the agent, only the wake name does ("Hindor" too, as the
-/// ASR hears Heimdall); once it is known (Setup's phrase), d1's send wakes again.
+/// ASR hears Heimdall); once it is known (Setup's phrase, and since pub1204 the first line it verifies: the user, 4 Dec
+/// 10:35, "yes until your voice is identified"), d1's send wakes again.
 #[test]
 fn without_a_known_user_voice_only_the_wake_name_wakes() {
     let (_t, mut a, mic) = rig(false);
@@ -109,7 +110,9 @@ fn without_a_known_user_voice_only_the_wake_name_wakes() {
     turn(&mut a, &mic, 5 * S, "Did you catch the game last night?", Detect::Final, 0, None, 3 * S, |_| {});
     turn(&mut a, &mic, 20 * S, "Hindor, what time is it?", Detect::Final, 0, Some(0.), 3 * S, |_| {});
     let e = speakers::embedding::Embedding::new(vec![1.; speakers::embedding::DIMENSION]).unwrap();
-    a.heimdall_voice.user.enrol(e, 1);
+    a.heimdall_voice.user.enrol(e.clone(), 1);
+    assert!(!a.user_voice_known(), "Setup's print has not verified a line yet");
+    a.hooks.mic_heard.push_back(e);
     a.hooks.send_choices.push_back(decide::send::Choice::Send);
     turn(&mut a, &mic, 300 * S, "Can you open the build log?", Detect::Final, 0, None, 3 * S, |_| {});
     let all: Vec<_> = decisions(&a).iter().map(outcome).collect();
@@ -137,13 +140,12 @@ fn in_a_call_his_name_mid_sentence_that_d1_sends_may_be_answered_aloud() {
     a.tools.speech_policy.test_hold_settle();
     turn(&mut a, &mic, t0 + 10 * S, "Which is going to be uh oh, I closed it. Can you Heimdall, can you open the skillful Tony comparison?", Detect::Final, 0, None, 3 * S, |_| {});
     let addressed = a.tools.speech_policy.addressed_now();
-    let held = a.tools.speech_policy.speech_held(capture::host_now_ns());
     let d = decisions(&a).last().cloned().unwrap();
     assert_eq!(outcome(&d), ("send".into(), Some("name".into()), None), "{d:#}");
     let now = capture::host_now_ns();
     assert!(a.tools.speech_policy.in_conversation(now), "the call is live");
     // The address holds for the whole run: the answer may be said.
-    assert!(addressed && !held, "his address by name lets the answer be said");
+    assert!(addressed, "his address by name woke the run (night 1127: a call holds no answer anyway)");
 
     // The run settles; a mention of the name wakes at once (night 1115: no wait for d1 in a call), and as his words
     // woke the run, its answer may be said.
@@ -173,7 +175,7 @@ fn in_a_call_his_line_d1_sends_wakes_and_the_answer_may_be_said() {
     assert_eq!(outcome(decisions(&a).last().unwrap()).0, "send");
     assert!(a.dispatched_through > 0, "d1's send woke the agent");
     let now = capture::host_now_ns();
-    assert!(a.tools.speech_policy.in_conversation(now) && !a.tools.speech_policy.speech_held(now), "the answer may be said in the call");
+    assert!(a.tools.speech_policy.in_conversation(now), "the call is live; its answer is said (night 1127: a call holds nothing)");
     a.tools.speech_policy.test_release_settle();
 }
 
@@ -194,7 +196,7 @@ fn a_stream_in_discord_holds_neither_his_lines_nor_the_answers() {
     turn(&mut a, &mic, t0 + 15 * S, "Gangdal, hello.", Detect::Final, 0, Some(0.), 3 * S, |_| {});
     let d = decisions(&a).last().cloned().unwrap();
     assert_eq!(outcome(&d), ("send".into(), Some("name".into()), None), "{d:#}");
-    assert!(a.tools.speech_policy.addressed_now() && !a.tools.speech_policy.speech_held(capture::host_now_ns()), "answered aloud");
+    assert!(a.tools.speech_policy.addressed_now(), "answered aloud");
     a.tools.speech_policy.test_release_settle();
     a.tools.speech_policy.run_settled();
     a.hooks.send_probs.push_back((0.9, 0.05, 0.05));

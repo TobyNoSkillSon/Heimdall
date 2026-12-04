@@ -31,9 +31,13 @@ pub const REFRESH: Duration = Duration::from_secs(2);
 /// Green waits this long after the last line ends: the next line of a reply follows within it, and Arsenal is not
 /// stopped and started again between sentences.
 pub const LINGER: Duration = Duration::from_millis(750);
-/// The longest one red may last however often it is refreshed (a stuck raise must not starve Arsenal for good).
-/// Arsenal enforces the same cap from `since`.
+/// The longest one red counts from its `since` (a stuck raise must not starve Arsenal for good); Arsenal enforces the
+/// same cap. Heimdall moves `since` to the present at every refresh while speech still comes (`STALL`), so a long
+/// reply is covered to its last sentence (bug notes 2026-11-26T03-25-30, 2026-11-26T03-25-53).
 pub const MAX_RED: Duration = Duration::from_secs(180);
+/// Red is lowered (green, "Jarvis stalled") when no audio has been made for this long while it is up: the cap that
+/// renews while sentences still come. The next audio raises it again (a new `seq`).
+pub const STALL: Duration = Duration::from_secs(60);
 
 /// What Heimdall lets go when a job asks for room, and what it never lets go.
 pub const YIELDS: [&str; 2] = ["Jarvis (Drama 3)", "embeddings (memory search indexing)"];
@@ -55,8 +59,12 @@ pub struct FlagFile {
     pub holder: String,
     pub pid: u32,
     pub reason: String,
-    /// When this red went up (unix seconds); for green, when green was written.
+    /// Where the `MAX_RED` cap counts from (unix seconds): when red went up, moved to the present at each refresh
+    /// while speech still comes; for green, when green was written.
     pub since: f64,
+    /// When this red went up, never moved (unix seconds; absent in files from before 27 Nov). Readers ignore it.
+    #[serde(default)]
+    pub started: f64,
     /// Red counts until then (unix seconds); refreshed while red is up.
     pub expires: f64,
 }
@@ -102,20 +110,37 @@ pub struct Timing {
     pub ttl: Duration,
     pub refresh: Duration,
     pub linger: Duration,
+    pub stall: Duration,
 }
 
 impl Default for Timing {
     fn default() -> Self {
-        Self { ttl: TTL, refresh: REFRESH, linger: LINGER }
+        Self { ttl: TTL, refresh: REFRESH, linger: LINGER, stall: STALL }
     }
+}
+
+/// The red on disk now.
+#[derive(Clone, Copy)]
+struct Up {
+    seq: u64,
+    /// When it went up.
+    started: SystemTime,
+    /// The cap's window start written as `since`.
+    since: SystemTime,
+    /// When the file was last written.
+    written: Instant,
 }
 
 #[derive(Default)]
 struct Inner {
     /// Raises alive now.
     raised: usize,
-    /// Red is on disk: its seq, since, and when it was last written.
-    red: Option<(u64, SystemTime, Instant)>,
+    /// Red is on disk.
+    red: Option<Up>,
+    /// The last audio made while raised (`progress`), or the raise.
+    progress: Option<Instant>,
+    /// Lowered for a stall while still raised: the next `progress` raises it again.
+    stalled: bool,
     seq: u64,
     /// The last raise ended at.
     lowered: Option<Instant>,
@@ -135,6 +160,13 @@ pub struct Flag {
 
 /// Red is up while this lives.
 pub struct Red(Arc<Flag>);
+
+impl Red {
+    /// Speech still comes (`Flag::progress`).
+    pub fn progress(&self) {
+        self.0.progress();
+    }
+}
 
 impl Drop for Red {
     fn drop(&mut self) {
@@ -166,17 +198,39 @@ impl Flag {
         let mut inner = self.inner.lock().unwrap();
         inner.raised += 1;
         inner.lowered = None;
+        inner.progress = Some(Instant::now());
+        inner.stalled = false;
         if inner.red.is_none() {
-            inner.seq += 1;
-            let (seq, since) = (inner.seq, SystemTime::now());
             inner.reason = reason.to_owned();
-            inner.red = Some((seq, since, Instant::now()));
-            let ok = self.write(State::Red, seq, since, reason);
-            self.note(&mut inner, ok);
+            self.go_red(&mut inner);
         }
         drop(inner);
         self.wake.notify_all();
         Red(self.clone())
+    }
+    /// Speech still comes (an audio packet was made or taken by playback): the cap renews at the next refresh, and a
+    /// red lowered for a stall goes up again.
+    pub fn progress(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.raised == 0 {
+            return;
+        }
+        inner.progress = Some(Instant::now());
+        if inner.stalled && inner.red.is_none() {
+            inner.stalled = false;
+            self.go_red(&mut inner);
+            drop(inner);
+            self.wake.notify_all();
+        }
+    }
+    fn go_red(&self, inner: &mut Inner) {
+        inner.seq += 1;
+        let now = SystemTime::now();
+        let up = Up { seq: inner.seq, started: now, since: now, written: Instant::now() };
+        inner.red = Some(up);
+        let reason = inner.reason.clone();
+        let ok = self.write_red(&up, &reason);
+        self.note(inner, ok);
     }
     /// Red is up (on disk) now.
     #[cfg(test)]
@@ -191,7 +245,7 @@ impl Flag {
             if inner.stop {
                 return;
             }
-            let Some((seq, since, written)) = inner.red else {
+            let Some(up) = inner.red else {
                 inner = self.wake.wait(inner).unwrap();
                 continue;
             };
@@ -200,7 +254,7 @@ impl Flag {
                 let lowered = inner.lowered.unwrap_or(now);
                 if now.duration_since(lowered) >= self.timing.linger {
                     inner.red = None;
-                    let ok = self.write(State::Green, seq, SystemTime::now(), "Jarvis finished");
+                    let ok = self.write(State::Green, up.seq, SystemTime::now(), "Jarvis finished");
                     self.note(&mut inner, ok);
                     continue;
                 }
@@ -208,14 +262,25 @@ impl Flag {
                 inner = self.wake.wait_timeout(inner, wait.min(self.timing.refresh)).unwrap().0;
                 continue;
             }
-            if now.duration_since(written) >= self.timing.refresh {
-                let reason = inner.reason.clone();
-                inner.red = Some((seq, since, now));
-                let ok = self.write(State::Red, seq, since, &reason);
+            // Raised, and no audio for `stall`: a hung voice must not hold Arsenal for the whole cap.
+            let quiet = now.duration_since(inner.progress.unwrap_or(up.written));
+            if quiet >= self.timing.stall {
+                inner.red = None;
+                inner.stalled = true;
+                let ok = self.write(State::Green, up.seq, SystemTime::now(), "Jarvis stalled");
                 self.note(&mut inner, ok);
                 continue;
             }
-            let wait = self.timing.refresh - now.duration_since(written);
+            if now.duration_since(up.written) >= self.timing.refresh {
+                // Speech still comes (within `stall`): the cap's window starts again now.
+                let up = Up { since: SystemTime::now(), written: now, ..up };
+                inner.red = Some(up);
+                let reason = inner.reason.clone();
+                let ok = self.write_red(&up, &reason);
+                self.note(&mut inner, ok);
+                continue;
+            }
+            let wait = (self.timing.refresh - now.duration_since(up.written)).min(self.timing.stall - quiet);
             inner = self.wake.wait_timeout(inner, wait).unwrap().0;
         }
     }
@@ -225,12 +290,19 @@ impl Flag {
         }
         inner.failing = !ok;
     }
+    fn write_red(&self, up: &Up, reason: &str) -> bool {
+        self.write_file(State::Red, up.seq, up.since, up.started, reason)
+    }
     fn write(&self, state: State, seq: u64, since: SystemTime, reason: &str) -> bool {
+        self.write_file(state, seq, since, since, reason)
+    }
+    fn write_file(&self, state: State, seq: u64, since: SystemTime, started: SystemTime, reason: &str) -> bool {
         let now = SystemTime::now();
         let expires = match state {
             State::Red => unix(now) + self.timing.ttl.as_secs_f64(),
             State::Green => unix(now),
         };
+        let (since, started) = if state == State::Red { (unix(since), unix(started)) } else { (unix(now), unix(now)) };
         let file = FlagFile {
             version: VERSION,
             state,
@@ -238,7 +310,8 @@ impl Flag {
             holder: "heimdall".into(),
             pid: std::process::id(),
             reason: reason.into(),
-            since: if state == State::Red { unix(since) } else { unix(now) },
+            since,
+            started,
             expires,
         };
         write_atomic(&self.path, &file).is_ok()
@@ -265,6 +338,11 @@ pub fn install(flag: Arc<Flag>) {
 /// Red up for Jarvis's generation, when the app installed the flag.
 pub fn raise(reason: &str) -> Option<Red> {
     GLOBAL.get().map(|flag| flag.raise(reason))
+}
+
+/// The app's flag, when installed.
+pub fn installed() -> Option<Arc<Flag>> {
+    GLOBAL.get().cloned()
 }
 
 // ---------------------------------------------------------------------------------------------------------------

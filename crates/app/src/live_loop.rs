@@ -23,6 +23,13 @@ impl CaptureRun {
     /// `app.capture_starting` and `adopt` makes the run. One start at a time.
     pub(super) fn begin(app: &mut pipeline::Pipeline, permissions: LivePermissions) -> Result<()> {
         if app.capture_starting.is_some() { return Ok(()); }
+        // ---- t3native ---- another Heimdall listening: Heimdall T3 opens no microphone (`listener_guard`); the settings
+        // tick starts it once the other stops.
+        if crate::edition::COEXIST {
+            let other = crate::listener_guard::recheck();
+            crate::listener_guard::set(app.ui.as_ref(), other);
+            if other.is_some() { return Ok(()); }
+        }
         let (config, consent, archive) = (mic_config(app, app.session.clone()), permissions.consent(), app.raw_archive()?);
         app.capture_starting = Some(off_loop("heimdall-capture-start", move || capture::Capture::start_with_archive(config, consent, archive)));
         Ok(())
@@ -193,7 +200,8 @@ pub(super) fn playing_reports() -> &'static PlayingReports {
     REPORTS.get_or_init(unbounded)
 }
 pub(super) fn mic_config(app: &pipeline::Pipeline, archive_dir: PathBuf) -> capture::CaptureConfig {
-    let (microphone, extra_microphones) = app.settings.microphone_uids();
+    // A fallback from a mic that delivered nothing opens in its place (bug note 2026-11-24T13-33-01).
+    let (microphone, extra_microphones) = app.microphones_in_force();
     capture::CaptureConfig {
         archive_dir,
         microphone,
@@ -258,7 +266,7 @@ pub(super) fn recording_playing(app: &pipeline::Pipeline, playing: &[capture::Ap
     playing.iter().any(|a| keys.contains(&a.key))
 }
 pub(super) fn apply_microphones(app: &pipeline::Pipeline, capture: &Option<CaptureRun>, discovering: &Option<capture::Capture>) {
-    let (primary, extras) = app.settings.microphone_uids();
+    let (primary, extras) = app.microphones_in_force();
     for c in capture.as_ref().and_then(|c| c.capture.as_ref()).into_iter().chain(discovering.as_ref()) {
         c.set_microphones(primary.clone(), extras.clone());
     }
@@ -380,10 +388,16 @@ pub(super) fn live(
         let cue = app.health.problem(key, part, label, action, ui::HealthControl::OpenSettings(permission));
         app.health_cue(cue);
     }
-    if launch.request_mic || launch.request_screen {
-        crate::diagnostics::line("permissions", &format!("asking again at launch: microphone {}, screen recording {}", launch.request_mic, launch.request_screen));
-        let (mic, screen) = (launch.request_mic, launch.request_screen);
-        u.on_main(move || ui::permissions::request_at_launch(mic, screen));
+    // n1122/misc (bug note 2026-11-21T19-24-49): macOS's own prompts for what this build was never asked, so it is listed.
+    // (Heimdall T3 only: the other editions ask as before.)
+    let prompts = if installed && crate::edition::T3_EDITION {
+        crate::launch_permissions::launch_prompts(app.settings.setup_requested, !app.settings.screen_off, &states, &ui::permissions::prompted())
+    } else { Default::default() };
+    let screen = crate::launch_permissions::asks_for_screen(crate::edition::T3_EDITION, &launch, &prompts);
+    if launch.request_mic || screen || prompts.accessibility {
+        let (mic, accessibility) = (launch.request_mic, prompts.accessibility);
+        crate::diagnostics::line("permissions", &format!("asking at launch: microphone {mic}, screen recording {screen}, accessibility {accessibility}"));
+        u.on_main(move || ui::permissions::request_at_launch(mic, screen, accessibility));
     }
     if wants_listen {
         app.listening_starting();
@@ -448,17 +462,54 @@ pub(super) fn live(
                 // The watchdog's heartbeat: this tick is handled whatever else happens, idle or busy.
                 beats.live_beat();
                 if let Err(e) = adopt_screen(&mut app, &mut screens, Duration::ZERO) { app.fail(&format!("Screen: {e:#}")); }
+                // Camera and gaze (personal edition, night 1120): started, stopped and reported with Seeing.
+                #[cfg(all(feature = "camera", not(feature = "public")))]
+                crate::camera::tick(&mut app, &mut screens);
                 app.health_tick(last_tick.elapsed(), &listen_tx);
                 last_tick = Instant::now();
                 // Queued heartbeats first: `select!` picks among ready channels at random (vella.rs).
                 drain_vella(&mut app, &vella_rx);
                 app.vella_tick();
                 app.catch_up_tick();
+                app.phone_wins_tick(); // night 1128 lane E: the phone mic wins; `mic_source` (pipeline/phone_wins.rs)
                 // Health and Jarvis's residency also without capture events (Listening off).
                 app.component_tick();
+                // ---- t3native ---- one Heimdall listening at a time (`listener_guard`): Heimdall T3 stops when another
+                // edition starts listening (also while its own capture is still starting), starts when it stops, and
+                // ends the wait when Listening goes off. The tick reads the background check's last answer instead of
+                // asking Core Audio each time; only a start (`begin`, `adopt_capture`) asks again (review 20 Nov, F18-F20).
+                if crate::edition::COEXIST {
+                    use crate::listener_guard::{self as guard, Step};
+                    let wanted = wants_listen && app.settings.setup_requested;
+                    let running = capture.is_some() || app.capture_starting.is_some();
+                    // Quiet follows the other edition whatever Heimdall T3's own Listening says (review 21 Nov, F07).
+                    guard::follow_quiet(guard::last());
+                    let other = if wanted { guard::last() } else { None };
+                    match guard::step(wanted, other, running, guard::held()) {
+                        Step::Yield(name) => {
+                            guard::set(app.ui.as_ref(), Some(name));
+                            if let Some(c) = capture.take() { c.retire(false); }
+                            drop_starting_capture(&mut app);
+                        }
+                        Step::Resume => {
+                            guard::set(app.ui.as_ref(), None);
+                            if let Err(e) = CaptureRun::begin(&mut app, permissions) { app.fail(&format!("Capture: {e:#}")); }
+                        }
+                        Step::Clear => { guard::set(app.ui.as_ref(), None); }
+                        Step::Stay => {}
+                    }
+                }
+                // A failed capture start is tried again while Listening is on (bug note 2026-11-24T13-33-01: one failed
+                // restart left "input: none open" until the user toggled Listening).
+                if app.capture_retry_due(wants_listen && app.settings.setup_requested, capture.is_some() || app.capture_starting.is_some(), Instant::now()) {
+                    crate::diagnostics::line("capture", "Starting capture again after a failed start");
+                    if let Err(e) = CaptureRun::begin(&mut app, permissions) { app.fail(&format!("Capture: {e:#}")); }
+                }
                 // `Heimdall setup`'s requests (setup_cli.rs), then Getting ready's rows and the status file.
                 app.setup_requests_tick();
                 app.setup_ready_tick();
+                // `Heimdall --forget-range --via-app`'s requests (forget.rs): run on a thread of their own.
+                crate::forget::serve_requests(&app.data, &app.session);
                 // Listening's models landed (or went): listening follows, no relaunch.
                 if app.models_tick() {
                     let now = app.settings.setup_requested && !app.settings.paused && app.listen_models_ready();
@@ -481,6 +532,7 @@ pub(super) fn live(
                     }
                 }
                 if old.paused != app.settings.paused || old.setup_requested != app.settings.setup_requested {
+                    app.listening_toggled();
                     wants_listen = app.settings.setup_requested && !app.settings.paused && app.listen_models_ready();
                     reconcile_listening(&mut app,wants_listen,&mut capture,&mut screens,&mut discovering,&events,&listen_events,&tx,&listen_tx,&mut worker_started,permissions,u)?;
                     if !wants_listen && app.settings.setup_requested { if let Err(e)=app.ensure_agent(){app.fail(&format!("Agent: {e:#}"));} }
@@ -492,6 +544,11 @@ pub(super) fn live(
                 match event {
                     Ok(event) => app.screen_event(event),
                     Err(_) => {
+                        // ---- hands (n1122/gestures, review N11) ---- (Heimdall T3 only): the camera's join and the mute's wait run
+                        // in the screen lane, as they do for Seeing off, never on the live loop.
+                        #[cfg(feature = "t3native")]
+                        if let Some(s) = screens.take() { screen_lane(&mut app, move || drop(s)); }
+                        // ---- end hands ----
                         screens.take(); *app.tools.buffer.lock().unwrap() = None;
                         app.screen_event(screen::ScreenEvent::Error("screen stream owner ended".into()));
                         if screen_ladder.climb(Instant::now()) == health::Rung::Part {
@@ -523,11 +580,15 @@ pub(super) fn live(
                 },
                 ui::UiAction::SelectMicrophone{id}=>{
                     app.settings.choose_microphone(&id,&seen_microphones);app.save_or_note();
+                    // Bug note 2026-11-24T13-33-01: a pick with no capture to take it (a restart, a failed start) is
+                    // kept, said, and starts capture now; the next capture opens it.
+                    picked_microphone(&mut app,&capture,wants_listen,permissions);
                     apply_microphones(&app,&capture,&discovering);
                     u.send(ui::UiUpdate::Microphones(app.menu_microphones(&seen_microphones)));
                 },
                 ui::UiAction::SetMicrophoneOn{id,on}=>{
                     app.settings.set_microphone_on(&id,on,&seen_microphones);app.save_or_note();
+                    picked_microphone(&mut app,&capture,wants_listen,permissions);
                     apply_microphones(&app,&capture,&discovering);
                     u.send(ui::UiUpdate::Microphones(app.menu_microphones(&seen_microphones)));
                 },
@@ -587,6 +648,7 @@ pub(super) fn live(
                 ui::UiAction::SetListening(_)=>{
                     // The latch already holds the intent; a failed save is retried by the settings tick.
                     if let Err(e)=app.heimdall_intent_processed(){app.note_save_failure(&e);}
+                    app.listening_toggled(); // his saved microphone opens, not a fallback (bug note 2026-11-24T13-33-01)
                     wants_listen=!app.settings.paused&&app.settings.setup_requested&&app.listen_models_ready();
                     reconcile_listening(&mut app,wants_listen,&mut capture,&mut screens,&mut discovering,&events,&listen_events,&tx,&listen_tx,&mut worker_started,permissions,u)?;
                     if !app.settings.paused&&!app.settings.setup_requested{u.send(ui::UiUpdate::ShowSetup);}
@@ -594,6 +656,32 @@ pub(super) fn live(
                 ui::UiAction::SetSeeing(on)=>{
                     if let Err(e)=app.set_seeing(on){screen_setting_rejected(&mut app,"Seeing",&e);continue;}
                     let setup=app.settings.setup_requested;reconcile_screen(&mut app,&mut screens,setup,permissions);
+                },
+                // Camera and gaze (personal edition, night 1120): kept by the pipeline, then started or stopped at once.
+                ui::UiAction::SetCamera(on)=>{
+                    if let Err(e)=app.action(ui::UiAction::SetCamera(on)){screen_setting_rejected(&mut app,"Camera",&e);continue;}
+                    app.save_or_note();
+                    app.runtime_settings_ui();
+                    #[cfg(all(feature = "camera", not(feature = "public")))]
+                    crate::camera::tick(&mut app, &mut screens);
+                },
+                // Camera ▸ a camera picked, Show Gaze (bug notes 2026-11-20T13-35-29, 13-34-01): kept, then the camera
+                // moves to the new device and the marker follows the switch at once.
+                a@(ui::UiAction::SelectCamera(_)|ui::UiAction::SetShowGaze(_)|ui::UiAction::SetEyeTracking(_)|ui::UiAction::SetHandBar(_)|ui::UiAction::SetHandBarActions(_))=>{
+                    if let Err(e)=app.action(a){screen_setting_rejected(&mut app,"Camera",&e);continue;}
+                    app.save_or_note();
+                    app.runtime_settings_ui();
+                    #[cfg(all(feature = "camera", not(feature = "public")))]
+                    crate::camera::tick(&mut app, &mut screens);
+                },
+                // Camera ▸ Calibrate Gaze…, Esc on its overlay (stops and saves) and Camera ▸ Reset Gaze Calibration (bug
+                // note 2026-11-20T17-12-13; 22 Nov): passed to the running camera at once.
+                _a@(ui::UiAction::CalibrateGaze|ui::UiAction::StopGazeCalibration|ui::UiAction::ResetGazeCalibration)=>{
+                    #[cfg(all(feature = "camera", not(feature = "public")))]
+                    {
+                        crate::camera::request(match _a{ui::UiAction::CalibrateGaze=>crate::camera::Calibration::Start,ui::UiAction::ResetGazeCalibration=>crate::camera::Calibration::Reset,_=>crate::camera::Calibration::Stop});
+                        crate::camera::tick(&mut app, &mut screens);
+                    }
                 },
                 ui::UiAction::SetScreenRecording(choice)=>{
                     let mut next=app.settings.clone();next.screen=settings::ScreenSettings::from_ui(choice);
@@ -639,6 +727,12 @@ pub(super) fn live(
     heimdall_archive::compact::preempt_all();
     // Floating islands (night 1022): the bundled helper quits with Heimdall.
     crate::islands::live::shutdown();
+    // Persona agents (personal edition): a persona session's running claude -p goes with Heimdall.
+    #[cfg(not(feature = "public"))]
+    crate::persona::shutdown();
+    // Loki's private mode: an open span closes (`ended_by: quit`) before the writers stop.
+    #[cfg(not(feature = "public"))]
+    crate::loki::shutdown();
     app.night_admission(false);
     crate::phone_mic::set_input(None); // the phone's source ends (archived) before the capture stops
     beats.quit_step("stopping capture");
@@ -689,6 +783,8 @@ pub(super) fn recover(
         health::Recovery::RestartCapture(why) => {
             if !wants_listen { return Ok(()); }
             app.note_line(&format!("Restarting capture: {why}"));
+            // A picked mic that never delivered is not opened again by the restart (bug note 2026-11-24T13-33-01).
+            app.fall_back_from_silent_mic("no audio arrived");
             if let Some(c) = capture.take() { c.retire(true); }
             app.capture_restarting();
             while let Ok(e) = events.try_recv() { if let Err(e) = app.capture_event(e) { eprintln!("Capture drain failed; restarting anyway: {e:#}"); } }
@@ -707,6 +803,7 @@ pub(super) fn recover(
         health::Recovery::RestartPipeline(why) => {
             if !wants_listen { return Ok(()); }
             app.note_line(&format!("Restarting listening: {why}"));
+            app.fall_back_from_silent_mic("no audio arrived");
             reconcile_listening(app, false, capture, screens, discovering, events, listen_events, tx, listen_tx, worker_started, permissions, u)?;
             reconcile_listening(app, true, capture, screens, discovering, events, listen_events, tx, listen_tx, worker_started, permissions, u)?;
             // Off cleared the live conditions; this one stays until audio flows again.
@@ -777,7 +874,8 @@ pub(super) fn reload_settings(app: &mut pipeline::Pipeline, watch: &mut settings
         app.health_cue(cue);
     };
     let applied = match watch.read_changed(&app.data.join("settings.json")) {
-        Ok(Some(next)) => {
+        Ok(Some(mut next)) => {
+            next.hand_bar_actions = app.settings.hand_bar_actions; // hands (re-review R2): the file never holds it
             let applied = if next == app.settings && !app.stop_settings_fresh(&next) { Ok(None) } else {
                 let old = app.settings.clone();
                 app.apply_settings(next).map(|()| Some(old))
@@ -861,6 +959,8 @@ pub(super) fn reconcile_listening(
     } else {
         if let Some(c)=capture.take() { c.retire(false); }
         drop_starting_capture(app);
+        // ---- t3native ---- Listening off ends the wait for the other edition: its menu line and island cue go (F19).
+        if crate::edition::COEXIST { crate::listener_guard::set(app.ui.as_ref(), None); }
         while let Ok(e)=events.try_recv(){if let Err(e)=app.capture_event(e){app.errors+=1;eprintln!("Capture drain failed; continuing pause: {e:#}");}}
         app.stop_listening(listen_events)?;
         u.send(ui::UiUpdate::Listen(ui::ListenState::Paused));
@@ -955,9 +1055,15 @@ pub(super) fn start_screen(
 /// loop.
 pub(super) fn adopt_capture(app: &mut pipeline::Pipeline, capture: &mut Option<CaptureRun>, tx: &crossbeam_channel::Sender<capture::CaptureEvent>, started: Result<(capture::Capture, capture::CaptureReceiver)>, wanted: bool) {
     app.capture_starting = None;
+    // ---- t3native ---- the other edition may have begun listening while this capture started (review 20 Nov, F18):
+    // asked again now, and the start is not taken while it listens; the settings tick starts again once it stops.
+    // `recheck` is `None` outside Heimdall T3, so the other editions adopt exactly as before.
+    let other = if wanted && capture.is_none() && started.is_ok() { crate::listener_guard::recheck() } else { None };
+    if other.is_some() { crate::listener_guard::set(app.ui.as_ref(), other); }
     match started {
-        Ok((c, rx)) if wanted && capture.is_none() => {
+        Ok((c, rx)) if crate::listener_guard::may_adopt(wanted, capture.is_some(), other) => {
             app.capture_started();
+            app.capture_start_succeeded();
             *capture = Some(CaptureRun::adopt(app, tx.clone(), c, rx));
             // It started with the settings of 10-30 s ago: a microphone or app chosen meanwhile (saved, with no capture
             // to tell) applies now (review 5 Nov: a USB mic picked during the start was lost).
@@ -965,7 +1071,21 @@ pub(super) fn adopt_capture(app: &mut pipeline::Pipeline, capture: &mut Option<C
             apply_recorded_apps(app, capture, &None);
         }
         Ok(unwanted) => { std::thread::spawn(move || drop(unwanted)); }
-        Err(e) => app.fail(&format!("Capture: {e:#}")),
+        Err(e) => {
+            // Bug note 2026-11-24T13-33-01: tried again (from the last working mic when the pick never delivered).
+            if wanted { app.capture_start_failed(&e, Instant::now()); }
+            app.fail(&format!("Capture: {e:#}"));
+        }
+    }
+}
+/// Microphone ▸ a pick or an extra switched: the fallback ends, so the pick is what opens. With Listening on and no
+/// capture running or starting (a restart, a failed start), it is said and capture starts at once with it.
+fn picked_microphone(app: &mut pipeline::Pipeline, capture: &Option<CaptureRun>, wants_listen: bool, permissions: LivePermissions) {
+    let wanted = wants_listen && app.settings.setup_requested;
+    let running = capture.is_some() || app.capture_starting.is_some();
+    app.microphone_picked(running || !wanted);
+    if wanted && !running {
+        if let Err(e) = CaptureRun::begin(app, permissions) { app.fail(&format!("Capture: {e:#}")); }
     }
 }
 

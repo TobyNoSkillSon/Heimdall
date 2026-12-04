@@ -160,10 +160,18 @@ pub fn run(host: std::sync::Arc<super::Host>, stop: std::sync::Arc<Stop>) {
         match super::proposals::sweep(&host.root, now) {
             Ok(moved) => for (list, w) in moved {
                 for t in &w.archived { eprintln!("islands: proposal '{t}' in {list} archived after two days unanswered") }
-                for t in &w.stale { eprintln!("islands: proposal '{t}' in {list} left: it no longer fits (its goal finished or gone, or the work is there or removed)") }
+                for t in &w.stale {
+                    if list == "goals" { eprintln!("islands: old Goals proposal '{t}' retired into the record (Goals take no proposals)") }
+                    else { eprintln!("islands: proposal '{t}' in {list} left: it no longer fits (its time passed, or it is there or removed)") }
+                }
                 if let Some(p) = &w.shown { host.deliver(super::Class::Context, &super::proposals::notice(list, p)) }
             },
             Err(e) => eprintln!("islands: proposal sweep: {}", super::short_error(&e)),
+        }
+        // Bug note 2026-11-17T17-24-39: a promise whose work was delivered (a shipped Settled row) is kept, not missed.
+        match super::kept_promises::settle(&host.root, now) {
+            Ok(kept) => for (t, r) in kept { eprintln!("islands: promise '{t}' kept by '{r}'; it left Scheduled") },
+            Err(e) => eprintln!("islands: kept promises not settled: {}", super::short_error(&e)),
         }
         if let Err(e) = write(&host.root, now) { eprintln!("islands: guarantee not written: {}", super::short_error(&e)) }
         if stop.wait(PERIOD) { return }

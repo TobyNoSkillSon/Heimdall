@@ -1,0 +1,41 @@
+//! The hooks' process-wide journal (one install per test binary, so all hook checks are in this one test).
+use heimdall_journal::{hook, images::NoImages, JournalRead, Kind, MemJournal, Query};
+use serde_json::json;
+use std::sync::Arc;
+use std::time::Duration;
+
+#[test]
+fn hooks_write_on_their_own_thread_once_per_notice_and_mask_tool_secrets() {
+    let mem = Arc::new(MemJournal::default());
+    assert!(hook::install(mem.clone(), Arc::new(NoImages)));
+    assert!(!hook::install(mem.clone(), Arc::new(NoImages)));
+    // Neon S6: the outbox and the bridge recorded the same notice twice under two keys; a task result's kind was
+    // judged on the bridge's hashed key.
+    hook::notice("t3:th:run:done", "outbox", "Worker finished.");
+    hook::notice("t3:th:run:done", "bridge", "Worker finished.");
+    hook::notice("crew:Ada:reply", "bridge", "Done, boss.");
+    let mut call = heimdall_journal::Record::now(Kind::ToolCall, "agent", "curl -H 'Authorization: Bearer abcDEF123456.xyz' x");
+    call.data = json!({"input": {"password": "hunter22"}});
+    hook::record(call);
+    // Relay mode: input handed to the relay is a `sent` record and the relay threads are read now.
+    hook::follow("relay-thread", "agent");
+    hook::schedule().lock().unwrap().done("relay-thread", 0, Some(&Default::default()), 0);
+    hook::relayed("d1", "wake", "User: ship it");
+    // Drama 3's delivery tags (21 Nov): the spoken record reads clean, the tagged line the voice got sits in its data.
+    hook::spoken_voiced("v1", "Fine. I'll rebuild it tonight.", "Fine. [sighs] I'll rebuild it <whisper>tonight</whisper>.", "en", "mac");
+    hook::spoken("v2", "Plain.", "en", "phone");
+    assert!(hook::flush(Duration::from_secs(5)));
+    let spoken = |key: &str| mem.query(&Query::default()).unwrap().into_iter().find(|r| r.key == key).unwrap();
+    assert_eq!(spoken("hd:spoken:v1").text, "Fine. I'll rebuild it tonight.");
+    assert_eq!(spoken("hd:spoken:v1").data["voiced"], "Fine. [sighs] I'll rebuild it <whisper>tonight</whisper>.");
+    assert!(spoken("hd:spoken:v2").data.get("voiced").is_none());
+    let all = mem.query(&Query::default()).unwrap();
+    let notices: Vec<_> = all.iter().filter(|r| r.key == "hd:notice:t3:th:run:done").collect();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].kind, Kind::TaskResult);
+    assert_eq!(all.iter().find(|r| r.key == "hd:notice:crew:Ada:reply").unwrap().kind, Kind::CrewReply);
+    let tool = all.iter().find(|r| r.kind == Kind::ToolCall).unwrap();
+    assert!(!tool.text.contains("abcDEF123456") && tool.data["input"]["password"] == "[redacted]", "{tool:?}");
+    assert_eq!(all.iter().find(|r| r.key == "hd:sent:d1").unwrap().data["to"], "relay");
+    assert_eq!(hook::schedule().lock().unwrap().due(1).len(), 1);
+}

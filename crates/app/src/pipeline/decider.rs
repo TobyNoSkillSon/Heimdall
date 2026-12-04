@@ -1,6 +1,6 @@
 //! The Decider section's state (`ui::DeciderStatus`) and the decider hot-swap on the live loop (`decider_swap` is the
 //! owner-thread half). A precision change (the menu, Setup, the settings file or the `settings` tool) or a version
-//! change (`decider_model`, v6 or v5: the settings file or the `settings` tool) comes through `apply_menu_settings`;
+//! change (`decider_model`, v8, v7, v6 or v5: the settings file or the `settings` tool) comes through `apply_menu_settings`;
 //! this starts the swap and answers its outcome.
 use super::*;
 use decide::precision::{self, Pick, Precision};

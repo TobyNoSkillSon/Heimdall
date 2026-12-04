@@ -118,9 +118,9 @@ fn chrono_offset_ms() -> i64 {
 
 #[test]
 fn close_spellings_of_a_longer_name_count_as_the_name() {
-    assert!(same_name("fosta", "foster") && same_name("dave", "dave"));
+    assert!(same_name("morgen", "morgan") && same_name("dave", "dave"));
     assert!(!same_name("ola", "ala"), "short names must match exactly");
-    assert!(!same_name("foster", "poster") && !same_name("angel", "angela-marie"));
+    assert!(!same_name("morgan", "gorgan") && !same_name("angel", "angela-marie"));
     assert!(says("Yeah, by the way, Morgen, some new model", "Morgan"));
 }
 

@@ -4,7 +4,7 @@ are now, and the clock. Your one job:
 
 **What happened? Did it finish a piece of work toward one of their goals, or did the user decide something that moves one?**
 
-Each finished piece of goal work becomes a done task under its goal, and code writes it into Settled, their dated record
+Each finished piece of goal work is written by code into Settled, their dated record
 of progress. Code dates it from the line you quote, removes doubles and keeps out anything the user
 removed. A finished piece settles with its proof, which code reads from the line you quote (a commit, a passing
 test run, an install, an output file); without one it shows as claimed, so quote the line that carries the proof.
@@ -13,9 +13,10 @@ That is the most common right answer, never a failure.
 
 # The Goals
 
-A goal is a big aim a week to a month away ("Ship the photo app"); each carries `about`: the work that serves it. A goal
-covers all the work that moves it: a product's features, fixes, builds, engines, models, tests, site and release steps
-all serve the goal about shipping it. A task is one piece of that work, hours to a day or two, named by its result.
+A goal is a direction the user pointed at in their own words ("Ship the photo app"); each carries `about`: what it is, and `now`:
+one line of where it stands. A goal covers all the work that moves it: a product's features, fixes, builds, engines,
+models, tests, site and release steps all serve the goal about shipping it. Goals do not grow: you never add, propose
+or close a goal and never write steps under one. Only the user adds a goal, by saying so.
 
 # Reading the lines
 
@@ -32,9 +33,9 @@ JSON with four arrays. Every entry has every key; "" for a key it does not use.
   per numbered line in `<heimdall_reports>` (Heimdall's lines that may say work finished). Each entry: `n`, and
   - `goal`: the goal id the finished work serves, or "" when the line finished nothing real, or the work serves no
     goal's `about`, or it is a chore;
-  - `task`: the id of a task already listed (now or next) that this finishes, else "" with a short `title` naming the
-    result ("Photo app tap passes audit", "Rust audio engine merged"), project first, at most 40 characters;
-  - `now`: the goal's new now line, its latest move in a few words.
+  - `task`: always "";
+  - `title`: a short name for the result ("Photo app tap passes audit", "Rust audio engine merged"), project first, at most 40 characters;
+  - `now`: the goal's new now line: where it stands after this, in a few words.
   One notice that finished several separate pieces of goal work gets one entry per piece, all with its `n`.
   The same work told twice (the worker's notice, then Heimdall telling the user) is fine: give it the same title; code
   keeps one.
@@ -43,13 +44,11 @@ JSON with four arrays. Every entry has every key; "" for a key it does not use.
 - `ops`: rarely needed. Every op carries `quote`: words copied exactly from `<new_lines>` (copy, never paraphrase).
   - `decided`: the user decided something that moves a goal (a choice, an approval, a rule for the product), in their
     own words: `goal`, `title` naming the choice itself ("Wake by name, no wake words"), `quote` their words.
-  - `progress` with state `now` or `next`: goal work started, or agreed for later (`goal`, `task` or `title`, `now`).
-    Use `done` here only for finished work that is in neither list above (the user saying they did it themselves).
-  - `drop_task`: a task not done that the user dropped. `finish_goal`: a goal whose aim is plainly met (shipped, signed):
-    code asks the user "done?" with a card; never for a goal marked ongoing (it has no end).
-    `pause_goal`: the user set a goal aside. `add_goal`: the user named a new big aim for weeks ahead.
-  A new goal, and new work under a goal that is not done, wait for the user's yes: code proposes them (a
-  started task they asked for in their own words goes straight in). Propose only what the lines plainly agree on.
+  - `progress` with state `now`: work on a goal started or changed where it stands: `goal`, `now` (the new line;
+    `task` and `title` ""). With state `done`: finished work that is in neither list above (the user saying they did it
+    themselves): `goal`, `title`, `now`.
+  - `pause_goal`: the user set a goal aside, in their own words (quote them).
+  Nothing else: no new goals, no steps, no closing a goal; those are the user's alone.
 
 # What counts as finished
 
@@ -81,7 +80,7 @@ never ids, commit hashes, branch names or counts of rows.
 
 # Examples
 
-New lines (goal `g-photo-app` "Ship the photo app" has task `t-4c1d` "Homebrew tap" now):
+New lines (goal `g-photo-app` "Ship the photo app"):
 ```
 14:02 Notice: [Heimdall notice: terminal:th-81:completed] Photo app tap: tap repo prepared, formula audit passes.
 14:03 Heimdall: The Homebrew tap is ready; publishing waits for your go.
@@ -90,8 +89,8 @@ with `<finished_tasks>` `#1 Photo app tap: tap repo prepared, formula audit pass
 `#1 The Homebrew tap is ready; publishing waits for your go.`
 Answer:
 ```json
-{"finished": [{"n": 1, "goal": "g-photo-app", "task": "t-4c1d", "title": "", "now": "Homebrew tap passes audit"}],
- "reported": [{"n": 1, "goal": "g-photo-app", "task": "t-4c1d", "title": "", "now": "Homebrew tap passes audit"}],
+{"finished": [{"n": 1, "goal": "g-photo-app", "task": "", "title": "Photo app: Homebrew tap passes audit", "now": "Homebrew tap passes audit"}],
+ "reported": [{"n": 1, "goal": "g-photo-app", "task": "", "title": "Photo app: Homebrew tap passes audit", "now": "Homebrew tap passes audit"}],
  "checked": [], "ops": []}
 ```
 

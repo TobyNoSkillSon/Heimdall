@@ -12,23 +12,15 @@ Parakeet speech recognition weights, CC-BY-4.0. Parakeet Ultra by Moondream (moo
 
 Nemotron 3 Diarization weights, OpenMDW-1.1. Copyright NVIDIA Corporation (nvidia/Nemotron-3-Diarization, https://huggingface.co/nvidia/Nemotron-3-Diarization). Licence: licenses/OpenMDW-1.1.txt.
 
-Decider V6 (heimdall-d1-v6, https://huggingface.co/Toby-NoSkillSon/heimdall-d1-v6), a fine-tune of LiquidAI/d1-2B, LFM Open License v1.0. Base model Copyright Liquid AI, Inc. Downloaded at build time; not in this repository. Licence: licenses/LFM-Open-License-1.0.txt. Commercial use is licensed only where the licensee has annual revenue under USD 10,000,000.
+Decider V8 (heimdall-d1-v8, https://huggingface.co/Toby-NoSkillSon/heimdall-d1-v8), the default 4-bit decider, and Decider V6 (heimdall-d1-v6, https://huggingface.co/Toby-NoSkillSon/heimdall-d1-v6), the 8-bit and 16-bit ones; fine-tunes of LiquidAI/d1-2B, LFM Open License v1.0. Base model Copyright Liquid AI, Inc. Downloaded at Setup; not in this repository or the app. Licence: licenses/LFM-Open-License-1.0.txt. Commercial use is licensed only where the licensee has annual revenue under USD 10,000,000.
 
 EmbeddingGemma 2 memory-search embedding model, Apache-2.0. Google (google/embeddinggemma-2). Licence: licenses/EmbeddingGemma-Apache-2.0.txt. The model card asks deployments to adhere to Google's Gemma Prohibited Use Policy: https://ai.google.dev/gemma/prohibited_use_policy
 
 Qwen3-Reranker-0.6B memory-search reranker, Apache-2.0. Copyright 2024 Alibaba Cloud (Qwen/Qwen3-Reranker-0.6B, https://huggingface.co/Qwen/Qwen3-Reranker-0.6B). Downloaded at first run; not in this repository. Licence: licenses/Qwen3-Reranker-Apache-2.0.txt.
 
-Qwen3.8 27B (unsloth/Qwen3.8-27B-GGUF, quantised from Qwen/Qwen3.8-27B), Apache-2.0, Copyright 2026 Alibaba Cloud. Downloaded by the Splash engine when used; not bundled. Licence: licenses/Qwen3.8-Apache-2.0.txt.
-
 Phonon 31m English model and voice presets, Apache-2.0, Gradium (gradium/phonon-31m-en and gradium/phonon-voices). Licence: licenses/Apache-2.0.txt.
 
 MossFormer2 speech separation (ONNX export ipsilondev/MossFormer2-SS-16K-ONNX), Apache-2.0; the upstream code is MIT, copyright alibabasglab. Licences: licenses/Apache-2.0.txt and licenses/MossFormer2-MIT.txt.
-
-Splash native inference engine 1.4.1 (the splash engine binary and splash.metallib only; Heimdall replaces Splash's Python server with its own Rust code), Apache-2.0 (incoai/splash). Its notices, including llama.cpp/ggml, are in licenses/Splash-THIRD_PARTY_NOTICES.txt; the app also carries them in Contents/Resources/licenses/splash-*. Licence: licenses/Apache-2.0.txt.
-
-Node.js 26.8.1, Copyright Node.js contributors, with the notices of the components Node bundles. Licence: licenses/Node.js-LICENSE.txt.
-
-Pi agent packages 1.4.0 (@earendil-works/pi-coding-agent, pi-agent-core, pi-ai, pi-codemode, pi-mcp, pi-telemetry, pi-tui), MIT, Copyright (c) 2025 Mario Zechner. Licence: licenses/Pi-MIT.txt. The 121 npm packages they depend on are listed in THIRD_PARTY_NOTICES.md.
 
 NeMo-Speech.cpp, Apache-2.0, Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. Its diarization code is compiled into the speaker worker. Licence: licenses/NeMo-Speech-NVIDIA-Apache-2.0.txt. Its NOTICE file is reproduced below.
 
@@ -60,11 +52,11 @@ ptts, MIT OR Apache-2.0, Gradium. Licences: licenses/ptts-MIT.txt and licenses/A
 
 cfg_aliases, MIT. Its notice is in licenses/cfg_aliases-NOTICES.txt.
 
-Rust crates from crates.io (658 locked registry crates) and npm packages are credited by licence type in THIRD_PARTY_NOTICES.md.
+Rust crates from crates.io (658 locked registry crates) are credited by licence type in THIRD_PARTY_NOTICES.md.
 
 Notices of Apache-2.0 components
 
-The following NOTICE files come from Apache-2.0 components that ship, and are reproduced unchanged. No other shipped Apache-2.0 component has a NOTICE file. Checked: all 121 npm tarballs, the other Swift packages, the Rust crates in the local cargo cache, and the Qwen and EmbeddingGemma model repositories.
+The following NOTICE files come from Apache-2.0 components that ship, and are reproduced unchanged. No other shipped Apache-2.0 component has a NOTICE file. Checked: the Swift packages, the Rust crates in the local cargo cache, and the Qwen and EmbeddingGemma model repositories.
 
 NeMo-Speech.cpp NOTICE (crates/speakers/vendor/nemo-speech/NOTICE):
 

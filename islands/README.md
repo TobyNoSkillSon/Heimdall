@@ -96,6 +96,7 @@ What Heimdall does with plan-list responses: [one-system.md](../docs/one-system.
   "origin": {"from": "notch"},      // grow out of the notch; the helper drops the key
   "sent": "Promote the models",     // job island: what it was sent to do
   "goal": "g-website",              // job island: the goal it works for
+  "provider": "claudeAgent", "model": "claude-opus-5-5",   // job island: who runs it (the mark, the meta row)
   "width": 300, "icon": "SF.Symbol.name", "chosen": "action-id"
 }
 ```
@@ -109,7 +110,10 @@ What Heimdall does with plan-list responses: [one-system.md](../docs/one-system.
 
 - `goals`, `scheduled` and `settled` dock left in that order, each `preset: "todo"` with `list` naming it and the list
   name as its id (`PlanList::ALL`). The Day Timeline island (`preset: "note"`, a `timeline` part) docks after them at
-  `order` 3. There is no To do list: a `todo.json`, or a file whose `list` is `todo`, is not drawn.
+  `order` 3, and the Crew island (`crew.json`, `preset: "note"`, a `crew` part: Heimdall's crewmates with their role,
+  state and next schedule; [crew.md](../docs/crew.md)) at `order` 4. There is no To do list: a `todo.json`, or a file
+  whose `list` is `todo`, is not drawn.
+- Closing the Crew island hides it like a plan list (`PlanList::closed`); Heimdall keeps it hidden until shown.
 - Closing a plan list (its X, right-click › Close) hides it: the helper writes `hidden: true` and `expanded: false` and
   a `closed` response, keeping every item. `islands show <id>` or Heimdall brings it back. Any other island's file is
   removed on close.
@@ -165,7 +169,20 @@ islands responses [--consume] [--json] · islands quit · islands dir
   island is taller than its display: longer content scrolls inside it.
 - A click on a pill opens it; a click on an open island's title row minimises it (also right-click › Minimise, Esc on
   a viewer, `islands close`). The X (24 pt target) or right-click › Close closes it for good (`closed` response). The
-  pointer passing over an island does nothing, and nothing closes on a timer.
+  pointer passing over an island does nothing.
+- The right column tidies itself (`model/tidy.rs`; bug notes 2026-11-30T09-45-54 and 09-46-45, the user: "allocation that
+  is automatic without mine or yours intervention"):
+  - Pills hug their content, right-aligned, and the column packs from its top: an island once thrown high there
+    leaves no gap (`tidy::pin`; "all of them look the same and there is like empty space on the
+    right"). A job card is one line: its provider badge (`JOB_BADGE`, 26 pt), its title and one word ("Failed",
+    "Stopped", its stage or share); what it is doing, or why it failed, opens with the card. Reports wear the green
+    check, viewers their file's symbol.
+  - Ageing: a closed finished or failed job leaves once its file is untouched (no rewrite, no open or close) for
+    `DONE_IDLE` 30 min or `FAILED_IDLE` 2 h, with a `closed` response whose action is `aged`. Documents (viewers and
+    report islands) never age: they go only when the user closes them or tells Heimdall to ("I don't
+    want them to just vanish"). Running or waiting work, an open island, one asking for attention or one placed by
+    hand stays.
+  - Every island always shows; nothing folds ("I want all of the islands to be always shown").
 - Answers ask first: a button, a proposal's action or a viewer's action turns its row into `Sure?  Confirm  Cancel`;
   Confirm within 4 s (`confirm::WINDOW`) sends it. "Later" goes in one click.
 - Drag anywhere to carry an island. Released at 500 pt/s or faster (velocity over the last 80 ms), it is thrown: the
@@ -196,6 +213,8 @@ Nothing here drives the user's pointer or keyboard. The harness flags need `--fe
   of each animation; no window shown.
 - `islands/lab/one_system.sh [out]`: every one-system state offscreen; reports any layer not at rest.
 - `islands/lab/lane_islands.sh <out>`: the confirm row offscreen.
+- `lab/crew-island/render.sh [out]`: the Crew island offscreen in every state (`FLOATING_ISLANDS_RENDER_BACKDROP=light`
+  draws a light desktop behind).
 - Viewer checks: [viewer.md](../docs/viewer.md).
 
 ## See also

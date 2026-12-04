@@ -40,6 +40,11 @@ pub(crate) static OPENCODE_KEY: Mutex<()> = Mutex::new(());
 #[cfg(test)]
 pub(crate) static ANTHROPIC_KEY: Mutex<()> = Mutex::new(());
 
+/// ---- t3native ---- Whether this edition's app starts the hub's network work on its own: key checks, the ChatGPT token
+/// keeper and model catalog fetches (OpenCode Go's public list among them). Heimdall T3 starts none: T3 owns models and
+/// accounts (review 20 Nov, F21). The start (`Pipeline::initial_ui`) and the menu opening ask this.
+pub(crate) const fn starts_providers() -> bool { !crate::edition::RELAY_ONLY }
+
 /// A failed catalog load is retried on the next menu open; a good one is refreshed after this long.
 const CATALOG_FRESH: Duration = Duration::from_secs(6 * 3600);
 /// models.dev's whole-catalog file (≈6 MB) is reused from disk for a day.
@@ -233,6 +238,7 @@ impl Hub {
 
     /// Check every saved key or sign-in again (the agent saw a credential failure).
     pub fn recheck(self: &Arc<Self>) {
+        if !starts_providers() { return; } // ---- t3native ---- (F21)
         for p in provider::PROVIDERS {
             let hub = self.clone();
             spawn(move || hub.check_saved_key(p));
@@ -482,6 +488,7 @@ impl Hub {
     /// [providers] Keeps a ChatGPT sign-in's token fresh with the app's 20-second budget (10 minutes ahead), so Pi's
     /// per-request command, with its 5 seconds, almost never has to rotate it. Ends with the hub.
     pub fn keep_chatgpt_fresh(self: &Arc<Self>) {
+        if !starts_providers() { return; } // ---- t3native ---- (F21)
         if self.keeper.swap(true, std::sync::atomic::Ordering::AcqRel) { return; }
         let hub = Arc::downgrade(self);
         spawn(move || loop {

@@ -49,16 +49,65 @@ fn ms(text: &Value) -> u64 {
 /// The titles of Heimdall's own relay threads (docs/claude-relay.md): the relay acting as his agent is never a thread
 /// he follows, so its runs and approvals are never notices to him (bug note 2026-10-27T19-59-18: "the emergency cover
 /// thread itself waits for an approval").
-pub const RELAY_TITLES: &[&str] = &["Heimdall emergency cover", "Heimdall relay"];
+#[cfg(not(feature = "t3-identity"))]
+pub const RELAY_TITLES: &[&str] = PERSONAL_RELAY_TITLES;
+/// ---- t3native ---- Heimdall T3's own relay titles: the installed Heimdall's observer, journal and task hook tell its
+/// relays apart by these prefixes, so Heimdall T3's must never start with one of them, nor the other way round
+/// (edition review 20 Nov: with the same titles each app took the other's relay and its tasks for its own).
+#[cfg(feature = "t3-identity")]
+pub const RELAY_TITLES: &[&str] = T3_RELAY_TITLES;
+/// The personal and public editions' relay titles (unchanged).
+pub const PERSONAL_RELAY_TITLES: &[&str] = &["Heimdall emergency cover", "Heimdall relay"];
+/// ---- t3native ---- Heimdall T3's (same order: the emergency cover, then the relay).
+pub const T3_RELAY_TITLES: &[&str] = &["Heimdall T3 emergency cover", "Heimdall T3 relay"];
 /// The title prefix of a background job's one-call thread (`app::background_call::t3`): never followed either, so a
 /// tool prompt the call stops at once is no notice to Heimdall.
 pub const BACKGROUND_TITLE: &str = heimdall_emergency::approvals::BACKGROUND_PREFIX;
+/// The throwaway thread that checks whether an account works (the app's `emergency`): never followed (bug note
+/// 2026-11-29T07-16-27: several run at once in an outage, and each would be a notice).
+pub const ACCOUNT_CHECK_TITLE: &str = "Heimdall account check";
 fn relay_thread(row: &Value) -> bool {
-    row["title"].as_str().is_some_and(|t| RELAY_TITLES.iter().any(|r| t.starts_with(r)) || t.starts_with(BACKGROUND_TITLE))
+    row["title"].as_str().is_some_and(|t| RELAY_TITLES.iter().any(|r| t.starts_with(r)) || t.starts_with(BACKGROUND_TITLE) || t.starts_with(ACCOUNT_CHECK_TITLE) || other_editions_relay(t) || private_title(t) || t.starts_with(PERSONA_TITLE))
 }
-/// One of Heimdall's relay threads by its title (not a background call's thread).
+// ---- night1130 persona-threads ----
+/// The title prefix of a persona's own thread (the app's `persona::thread`, bug note 2026-11-30T12-36-49): his turns are
+/// The user's conversation with him, read by persona mode itself, so the observer never follows it and no turn of his wakes
+/// Heimdall's agent.
+pub const PERSONA_TITLE: &str = "Persona · ";
+// ---- end night1130 persona-threads ----
+/// Loki's thread (Heimdall's private mode, docs/personal/loki.md): never followed by the observer, the journal's
+/// capture or the relay rules, so nothing of it reaches Heimdall as a task notice. Only Loki's own lane reads it.
+pub const PRIVATE_TITLES: &[&str] = &["Loki (Heimdall private)"];
+/// Whether `title` is Loki's thread's.
+pub fn private_title(title: &str) -> bool {
+    PRIVATE_TITLES.iter().any(|p| title.starts_with(p))
+}
+/// ---- t3native ---- The installed Heimdall's relay threads are never ones Heimdall T3 follows either: their waits and
+/// ends are that Heimdall's to tell, so Heimdall T3 neither wakes its agent nor speaks for them (integration review
+/// 21 Nov, F08). Only following is affected; which relay is its own still goes by its own titles (`relay_title`).
+fn other_editions_relay(title: &str) -> bool {
+    cfg!(feature = "t3-coexist") && PERSONAL_RELAY_TITLES.iter().any(|r| title.starts_with(r))
+}
+/// One of Heimdall's relay threads by its title (not a background call's thread). ---- t3native ---- after a switchover
+/// (`heimdall_emergency::takeover`) the installed Heimdall's titles are Heimdall T3's own too: it continues that relay.
 pub(crate) fn relay_title(title: &str) -> bool {
-    RELAY_TITLES.iter().any(|r| title.starts_with(r))
+    RELAY_TITLES.iter().any(|r| title.starts_with(r)) || (stands_in() && PERSONAL_RELAY_TITLES.iter().any(|r| title.starts_with(r)))
+}
+/// ---- t3native ---- Whether Heimdall T3 stands in for the installed Heimdall (a switchover's marker).
+fn stands_in() -> bool {
+    cfg!(feature = "t3-coexist") && heimdall_emergency::takeover::active()
+}
+/// The titles a new relay thread gets now (the emergency cover's, then the relay's): Heimdall T3's own, or after a
+/// switchover the installed Heimdall's, so T3's thread list reads as it did ("I don't want anything to
+/// change").
+pub fn relay_titles() -> &'static [&'static str] {
+    if stands_in() { PERSONAL_RELAY_TITLES } else { RELAY_TITLES }
+}
+/// Every title of a relay that is this app's own now (the journal's salvage and readers look for them).
+pub fn own_relay_titles() -> Vec<&'static str> {
+    let mut v: Vec<&'static str> = RELAY_TITLES.to_vec();
+    if stands_in() { for t in PERSONAL_RELAY_TITLES { if !v.contains(t) { v.push(t); } } }
+    v
 }
 /// A sub-agent thread T3's own `delegate_task` made (id `thread:delegated-task:…`, created over MCP), not one of a
 /// provider's native sub-agents (Claude's Agent tool: `creationSource` "provider").
@@ -308,7 +357,9 @@ impl Workers {
             // The same rule as the labels (`threads::asks`, bug note 2026-11-01T00-15-42): T3's "waiting", or a
             // question or approval counted while the run is live. Only active threads are here, so a finished
             // thread's leftover count never wakes.
-            if crate::threads::asks(row) {
+            // A list row has no count: one T3 called "waiting" (settled to "running", bug note 2026-11-21T20-08-01) is
+            // still checked, since a background sub-agent can ask; only a question or card found there wakes.
+            if crate::threads::asks(row) || row["t3Status"] == "waiting" {
                 permit.check()?;
                 // One thread's failed read is retried next pass; it never costs the pass, whose finished lines are
                 // already recorded as reported (review 2 Nov).
@@ -343,7 +394,9 @@ impl Workers {
                 };
                 let key = format!("attention:{}:{reqs}", run.unwrap_or("idle"));
                 if seen.as_ref().and_then(|s| s.notified.as_deref()) != Some(key.as_str()) {
-                    if !first {
+                    // ---- t3native ---- while Heimdall T3 stays quiet for the installed Heimdall, that one is the
+                    // voice: the wait is marked seen and wakes no one here (`crate::quiet`, one voice).
+                    if !first && !crate::quiet::on() {
                         lines.push(Line {
                             id: format!("t3:{thread}:{}:attention:{reqs}", run.unwrap_or("idle")),
                             thread: thread.clone(),
@@ -422,14 +475,18 @@ impl Workers {
     /// threads is his to work in, and the hook would decline his own prompts there (fresh review, 2 Nov).
     fn record_own_threads(&self, rows: &[Value]) -> Result<()> {
         let mut own = vec![];
+        let is_relay = |row: &Value| row["creationSource"] == "mcp" && relay_title(row["title"].as_str().unwrap_or(""));
         for row in rows.iter().filter(|r| ACTIVE.contains(&r["status"].as_str().unwrap_or(""))) {
             let Some(thread) = row["threadId"].as_str() else { continue };
-            let relay = row["creationSource"] == "mcp" && relay_title(row["title"].as_str().unwrap_or(""));
-            if relay || (row["relationshipToParent"] != "subagent" && self.owns_task(thread)?) {
+            if is_relay(row) || (row["relationshipToParent"] != "subagent" && self.owns_task(thread)?) {
                 own.push(thread);
             }
         }
         self.client.record_threads(&own);
+        // The relay apart too, idle or working (review 1203 #1): one more record of threads the swap guard never pauses
+        // (bug note 2026-12-02T03-17-44). The guard pauses only crew and task threads, so this list only narrows it.
+        let relays: Vec<&str> = rows.iter().filter(|r| is_relay(r)).filter_map(|r| r["threadId"].as_str()).collect();
+        self.client.record_relays(&relays);
         Ok(())
     }
     /// Whether a thread (a T3 list row or read shell) is a T3 `delegate_task` child of one of Heimdall's relay threads.
@@ -593,8 +650,7 @@ impl Workers {
             text.push_str(&format!("\n- and {} more; see t3_thread_list", pending.len() - WAKE_LINES));
         }
         let pending: Vec<(String, String)> = if deferred { pending.into_iter().take(take).collect() } else { pending };
-        text.push('\n');
-        text.push_str(&crate::text::silence_rule());
+        // Bug note 2026-11-21T20-25-31: no closing "Tell the user only…NO_REPLY" line; the prompt says it once.
         // Deterministic from the lines it carries, so a retry of the same batch is one outbox row. A batch that
         // carries a question or approval says so in its id: the agent harness classifies notices by id
         // (agent::notice::NoticeKind::classify), and a question waits for the user after a start where a finished run
@@ -605,9 +661,8 @@ impl Workers {
         // If the agent still rejects the batch as too long (its limit shrank since the lines were queued), each line's
         // first line goes instead, with where to read the rest.
         let short = format!(
-            "T3 update:\n{}\nThe replies were too long for one message; read them with t3_thread_read.\n{}",
+            "T3 update:\n{}\nThe replies were too long for one message; read them with t3_thread_read.",
             pending.iter().map(|(_, l)| l.lines().next().unwrap_or("").trim_end_matches(" Final reply:").trim_end_matches(" Last reply:")).collect::<Vec<_>>().join("\n"),
-            crate::text::silence_rule()
         );
         self.actions.enqueue_with_short(&id, &text, Some(&short), permit)?;
         {
@@ -625,10 +680,46 @@ impl Workers {
 #[cfg(test)]
 mod relay_tests {
     #[test]
+    fn heimdall_t3s_relay_titles_and_the_installed_editions_never_match_each_other() {
+        // Edition review 20 Nov: both apps titled their relay "Heimdall relay"; matching is by prefix.
+        for t3 in super::T3_RELAY_TITLES {
+            for personal in super::PERSONAL_RELAY_TITLES {
+                assert!(!t3.starts_with(personal) && !personal.starts_with(t3), "{t3:?} and {personal:?}");
+                assert!(!format!("{t3} 20 Nov").starts_with(personal));
+            }
+        }
+        assert_eq!(super::T3_RELAY_TITLES.len(), super::PERSONAL_RELAY_TITLES.len(), "the same order: cover, then relay");
+        #[cfg(feature = "t3-identity")]
+        assert_eq!(super::RELAY_TITLES, super::T3_RELAY_TITLES);
+        #[cfg(not(feature = "t3-identity"))]
+        assert_eq!(super::RELAY_TITLES, super::PERSONAL_RELAY_TITLES);
+    }
+
+    #[test]
+    fn heimdall_t3_follows_neither_its_own_relay_nor_the_installed_heimdalls() {
+        // Integration review 21 Nov (F08); the personal and public editions are unchanged.
+        let personal = serde_json::json!({"title": "Heimdall relay 21 Nov"});
+        assert_eq!(super::relay_thread(&personal), true, "skipped in every edition: its own in the personal one, the other's in Heimdall T3");
+        let t3 = serde_json::json!({"title": "Heimdall T3 relay 21 Nov"});
+        assert_eq!(super::relay_thread(&t3), cfg!(feature = "t3-identity"), "the personal edition's observer is as on main");
+        assert_eq!(super::relay_title("Heimdall relay 21 Nov"), !cfg!(feature = "t3-identity"), "ownership by its own titles only");
+        // After a switchover Heimdall T3 continues the installed Heimdall's relay and names new ones as it did.
+        heimdall_emergency::takeover::scoped(true, || {
+            assert!(super::relay_title("Heimdall relay 21 Nov"));
+            assert_eq!(super::relay_titles()[1], if cfg!(feature = "t3-coexist") { "Heimdall relay" } else { super::RELAY_TITLES[1] });
+            assert!(super::own_relay_titles().contains(&"Heimdall relay"));
+        });
+    }
+
+    #[test]
     fn heimdall_s_own_relay_threads_are_never_followed() {
         for t in super::RELAY_TITLES { assert!(super::relay_thread(&serde_json::json!({"title":t}))); }
-        assert!(super::relay_thread(&serde_json::json!({"title":"Heimdall emergency cover (lab drill)"})));
+        assert!(super::relay_thread(&serde_json::json!({"title":format!("{} (lab drill)", super::RELAY_TITLES[0])})));
         assert!(!super::relay_thread(&serde_json::json!({"title":"Heimdall: fix the menu"})));
+        assert!(super::relay_thread(&serde_json::json!({"title":super::PRIVATE_TITLES[0]})), "Loki's thread is never followed as a task");
+        for t in super::RELAY_TITLES { assert!(!t.starts_with("Loki") && !super::private_title(t), "Loki's title is no relay title"); }
         assert!(super::relay_thread(&serde_json::json!({"title":"[heimdall-bg] plan refresher"})), "a background call's thread");
+        assert!(super::relay_thread(&serde_json::json!({"title":super::ACCOUNT_CHECK_TITLE})), "an account check");
+        assert!(super::relay_thread(&serde_json::json!({"title":format!("{}Alex Hormozi", super::PERSONA_TITLE)})), "a persona's thread (night1130)");
     }
 }

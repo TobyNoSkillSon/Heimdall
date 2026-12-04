@@ -10,7 +10,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "agent"
-version = "0.1.0-alpha.2"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -20,6 +20,7 @@ dependencies = [
  "fs2",
  "heimdall-emergency",
  "heimdall-home",
+ "heimdall-journal",
  "http-body",
  "hyper",
  "hyper-util",
@@ -104,7 +105,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "app"
-version = "0.1.0-alpha.2"
+version = "0.2.0"
 dependencies = [
  "agent",
  "anyhow",
@@ -121,6 +122,7 @@ dependencies = [
  "heimdall-computer",
  "heimdall-emergency",
  "heimdall-home",
+ "heimdall-journal",
  "heimdall-night",
  "heimdall-update",
  "hound",
@@ -388,7 +390,7 @@ checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
 name = "capture"
-version = "0.1.0-alpha.2"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "block2",
@@ -405,6 +407,7 @@ dependencies = [
  "objc2-foundation",
  "rubato",
  "rusqlite",
+ "rustfft",
  "serde",
  "serde_json",
  "tempfile",
@@ -1007,7 +1010,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1387,7 +1390,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "heimdall-archive"
-version = "0.1.0-alpha.2"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "block2",
@@ -1408,6 +1411,7 @@ dependencies = [
  "objc2-core-video",
  "objc2-foundation",
  "objc2-video-toolbox",
+ "objc2-vision",
  "rubato",
  "rusqlite",
  "serde",
@@ -1419,7 +1423,7 @@ dependencies = [
 
 [[package]]
 name = "heimdall-computer"
-version = "0.1.0-alpha.2"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "objc2",
@@ -1430,7 +1434,7 @@ dependencies = [
 
 [[package]]
 name = "heimdall-emergency"
-version = "0.1.0-alpha.2"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "heimdall-home",
@@ -1441,7 +1445,7 @@ dependencies = [
 
 [[package]]
 name = "heimdall-eval"
-version = "0.1.0-alpha.2"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "hound",
@@ -1455,7 +1459,7 @@ dependencies = [
 
 [[package]]
 name = "heimdall-home"
-version = "0.1.0-alpha.2"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1463,8 +1467,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "heimdall-journal"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "image",
+ "libc",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "heimdall-night"
-version = "0.1.0-alpha.2"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "heimdall-archive",
@@ -1483,7 +1506,7 @@ dependencies = [
 
 [[package]]
 name = "heimdall-update"
-version = "0.1.0-alpha.2"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -1816,7 +1839,7 @@ checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
 
 [[package]]
 name = "islands"
-version = "0.1.0-alpha.2"
+version = "0.2.0"
 dependencies = [
  "block2",
  "libc",
@@ -1939,7 +1962,7 @@ dependencies = [
 
 [[package]]
 name = "keychain"
-version = "0.1.0-alpha.2"
+version = "0.2.0"
 dependencies = [
  "security-framework",
  "tempfile",
@@ -1992,7 +2015,7 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "listen"
-version = "0.1.0-alpha.2"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "dispatch2",
@@ -2830,6 +2853,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-vision"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bfc194758a2d5d7540b1ad283bfb9ca318ec608991892326e95b428230b2689b"
+dependencies = [
+ "block2",
+ "objc2",
+ "objc2-av-foundation",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-core-image",
+ "objc2-core-media",
+ "objc2-core-ml",
+ "objc2-core-video",
+ "objc2-foundation",
+ "objc2-image-io",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3199,7 +3241,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3529,7 +3571,7 @@ dependencies = [
 
 [[package]]
 name = "rsvp"
-version = "0.1.0-alpha.2"
+version = "0.2.0"
 
 [[package]]
 name = "rubato"
@@ -3597,7 +3639,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3684,7 +3726,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "screen"
-version = "0.1.0-alpha.2"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "block2",
@@ -3915,7 +3957,7 @@ dependencies = [
 
 [[package]]
 name = "speak"
-version = "0.1.0-alpha.2"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3933,13 +3975,14 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "unicode-normalization",
 ]
 
 [[package]]
 name = "speakers"
-version = "0.1.0-alpha.2"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "cmake",
@@ -3956,7 +3999,7 @@ dependencies = [
 
 [[package]]
 name = "splash"
-version = "0.1.0-alpha.2"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -4123,7 +4166,7 @@ dependencies = [
 
 [[package]]
 name = "t3"
-version = "0.1.0-alpha.2"
+version = "0.2.0"
 dependencies = [
  "agent",
  "anyhow",
@@ -4132,6 +4175,7 @@ dependencies = [
  "chrono",
  "futures-util",
  "heimdall-emergency",
+ "heimdall-journal",
  "keychain",
  "reqwest",
  "rusqlite",
@@ -4151,10 +4195,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4569,7 +4613,7 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "ui"
-version = "0.1.0-alpha.2"
+version = "0.2.0"
 dependencies = [
  "block2",
  "dispatch2",
@@ -4729,7 +4773,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "voicebank"
-version = "0.1.0-alpha.2"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "heimdall-archive",
@@ -4917,7 +4961,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

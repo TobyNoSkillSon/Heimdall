@@ -66,7 +66,9 @@ pub struct Goal {
     pub title: String,
     pub icon: Option<String>,
     pub state: GoalState,
-    /// The latest move, one line, present tense.
+    /// What the goal is, one line (drawn under its name since 15 Nov).
+    pub about: Option<String>,
+    /// Where it stands, one line (Heimdall keeps it current).
     pub now: Option<String>,
     /// Epoch s of the latest move.
     pub moved: Option<f64>,
@@ -192,6 +194,7 @@ impl Goals {
                 title: title.to_owned(),
                 icon: j::nonempty(o.get("icon")).map(str::to_owned),
                 state: GoalState::parse(j::str(o.get("state"))),
+                about: j::nonempty(o.get("about")).map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|s| !s.is_empty()),
                 now: j::nonempty(o.get("now")).map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|s| !s.is_empty()),
                 moved: Due::seconds(o.get("moved")),
                 tasks,

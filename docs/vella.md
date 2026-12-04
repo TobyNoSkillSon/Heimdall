@@ -75,6 +75,7 @@ never answer for each other.
 |---|---|---|
 | personal | `dev.heimdall.app` | `Library/Application Support/Heimdall/asr.sock` in the user's home (after a home move, the link left there) |
 | public | `com.tobynoskillson.heimdall` | `Library/Application Support/com.tobynoskillson.heimdall/asr.sock` in the user's home, beside `home.json` |
+| Heimdall (t3 edition) | `dev.heimdall.t3app` | `Library/Application Support/dev.heimdall.t3app/asr.sock` in the user's home, beside its `home.json` (Vella: branch `vella/heimdall-t3`) |
 
 - A run on its own `--data` folder keeps the socket in that folder, so a lab run never takes the installed app's
   socket.

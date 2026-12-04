@@ -30,45 +30,77 @@ pub struct Output {
     pub separation_seconds: f64,
     pub total_seconds: f64,
 }
-/// One request: separate the region into two tracks, then identify each. The models load for this request and
-/// unload before it returns.
+/// One request with models loaded for it alone and dropped before it returns. The helper keeps a `Models` instead.
 pub fn run(models: &Path, input: &Input) -> Result<Output> {
-    ensure!(
-        input.region.speakers == 2
-            && input.region.end_ns > input.region.start_ns
-            && input.region.end_ns - input.region.start_ns <= 6_000_000_000,
-        "unsupported correction region"
-    );
-    let cpu = cpu_seconds();
-    let start = Instant::now();
-    let mut separator =
-        crate::separator::Separator::load(&models.join("night/model.int8.onnx"))?;
-    let separating = Instant::now();
-    let tracks = separator.separate(&input.samples)?;
-    let separation_seconds = separating.elapsed().as_secs_f64();
-    drop(separator);
-    release_cpu_pages();
-    // Model arenas/weights must not coexist: the parent already owns live
-    // Parakeet. Reloading these smaller CPU models trades latency for bounded RSS.
-    let mut encoder =
-        speakers::embedding::ReDimNet::load(&models.join("speakers/ReDimNet2B6.onnx"))?;
-    let mut output = vec![];
-    for samples in tracks {
-        let identity = if samples.len() >= 32000 {
-            serde_json::to_value(input.enrollments.identify(&encoder.embed(&samples)?))?
-        } else {
-            serde_json::json!({"Unknown":{"reason":"short_context_uncalibrated"}})
-        };
-        output.push(Track { samples, identity });
+    Models::default().run(models, input)
+}
+/// The helper's separator and voice encoder, loaded on its first request and kept until the helper exits.
+///
+/// Bug notes 2026-12-01T19-19-42 and 2026-12-01T19-20-47 (energy audit, 1 Dec 19:00-19:15: the helper was 39% of
+/// the Mac's energy at 117% CPU). The parent sends a call's regions back to back, and loading both models for each
+/// one was waste: on a lab replay of ten recorded overlaps (2 Dec, M5 Max) keeping them cut the helper's kernel energy
+/// estimate from 158 J to 132 J and its wall time from 222 s to 188 s, peak footprint 1.11 -> 1.30 GiB. Heimdall
+/// already ends the helper as soon as nothing is pending, during a call, or when a call ends, so the models live only
+/// through one burst. Both stay on the CPU provider with arenas and memory patterns off, so a kept session runs the
+/// same kernels on the same inputs as a fresh one (outputs bit-identical, `kept_models_match_fresh_ones`), and its
+/// activation memory is still freed after every run; only the two weight sets (91 MB and 51 MB on disk) now coexist,
+/// well inside the helper's own 3 GiB cap.
+#[derive(Default)]
+pub struct Models {
+    separator: Option<crate::separator::Separator>,
+    encoder: Option<speakers::embedding::ReDimNet>,
+    loads: usize,
+}
+impl Models {
+    /// How many model loads this owner has done (two per helper life when it is working as intended).
+    pub fn loads(&self) -> usize {
+        self.loads
     }
-    drop(encoder);
-    release_cpu_pages();
-    Ok(Output {
-        tracks: output,
-        cpu_seconds: cpu_seconds() - cpu,
-        separation_seconds,
-        total_seconds: start.elapsed().as_secs_f64(),
-    })
+    /// Separate the region into two tracks, then identify each.
+    pub fn run(&mut self, models: &Path, input: &Input) -> Result<Output> {
+        ensure!(
+            input.region.speakers == 2
+                && input.region.end_ns > input.region.start_ns
+                && input.region.end_ns - input.region.start_ns <= 6_000_000_000,
+            "unsupported correction region"
+        );
+        let cpu = cpu_seconds();
+        let start = Instant::now();
+        let separator = loaded(&mut self.separator, &mut self.loads, || {
+            crate::separator::Separator::load(&models.join("night/model.int8.onnx"))
+        })?;
+        let separating = Instant::now();
+        let tracks = separator.separate(&input.samples)?;
+        let separation_seconds = separating.elapsed().as_secs_f64();
+        release_cpu_pages();
+        let encoder = loaded(&mut self.encoder, &mut self.loads, || {
+            speakers::embedding::ReDimNet::load(&models.join("speakers/ReDimNet2B6.onnx"))
+        })?;
+        let mut output = vec![];
+        for samples in tracks {
+            let identity = if samples.len() >= 32000 {
+                serde_json::to_value(input.enrollments.identify(&encoder.embed(&samples)?))?
+            } else {
+                serde_json::json!({"Unknown":{"reason":"short_context_uncalibrated"}})
+            };
+            output.push(Track { samples, identity });
+        }
+        release_cpu_pages();
+        Ok(Output {
+            tracks: output,
+            cpu_seconds: cpu_seconds() - cpu,
+            separation_seconds,
+            total_seconds: start.elapsed().as_secs_f64(),
+        })
+    }
+}
+/// The model in `slot`, loading it first if this owner has none yet.
+fn loaded<'a, T>(slot: &'a mut Option<T>, loads: &mut usize, load: impl FnOnce() -> Result<T>) -> Result<&'a mut T> {
+    if slot.is_none() {
+        *slot = Some(load()?);
+        *loads += 1;
+    }
+    Ok(slot.as_mut().unwrap())
 }
 fn release_cpu_pages() {
     #[cfg(target_os = "macos")]
@@ -220,6 +252,7 @@ pub fn helper(models: PathBuf) -> Result<()> {
     });
     let mut input = std::io::BufReader::new(std::io::stdin());
     let mut output = std::io::stdout().lock();
+    let mut loaded = Models::default();
     loop {
         let mut line = String::new();
         use std::io::Read;
@@ -235,7 +268,7 @@ pub fn helper(models: PathBuf) -> Result<()> {
         );
         *busy.lock().unwrap() = Some(Instant::now());
         let result =
-            (|| -> Result<Output> { run(&models, &serde_json::from_str::<Input>(&line)?) })();
+            (|| -> Result<Output> { loaded.run(&models, &serde_json::from_str::<Input>(&line)?) })();
         let value = match result {
             Ok(result) => serde_json::json!({"ok":result}),
             Err(error) => serde_json::json!({"error":format!("{error:#}")}),
@@ -421,6 +454,64 @@ mod tests {
     }
     use super::*;
     const GIB_KIB: u64 = 1024 * 1024;
+    /// Bug note 2026-12-01T19-20-47: the helper loads each model once per life, not once per region; a failed load
+    /// leaves nothing behind and the next request tries again.
+    #[test]
+    fn a_model_loads_once_and_a_failed_load_is_retried() {
+        let (mut slot, mut loads, mut calls) = (None::<u32>, 0, 0);
+        assert!(loaded(&mut slot, &mut loads, || { calls += 1; anyhow::bail!("weights unreadable") }).is_err());
+        assert!(slot.is_none() && loads == 0);
+        for _ in 0..5 {
+            *loaded(&mut slot, &mut loads, || { calls += 1; Ok(7) }).unwrap() += 1;
+        }
+        assert_eq!((calls, loads, slot), (2, 1, Some(12)), "one failed and one real load for five requests");
+    }
+    /// The recorded AMI meeting excerpt the night lab uses (public data; opt-in because it runs both models).
+    fn recorded_overlaps() -> Option<(PathBuf, Vec<Input>)> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+        let wav = root.join("speakers/ES2004a.Array1-01.wav");
+        if !wav.exists() || !root.join("night/model.int8.onnx").exists() { return None; }
+        let mut reader = hound::WavReader::open(&wav).unwrap();
+        let audio: Vec<f32> = reader.samples::<i16>().map(|s| s.unwrap() as f32 / 32768.0).collect();
+        // Two enrolled voices (solo turns FEE013 117.6-120.6 s, MEO015 63.8-66.3 s) so identities carry cosines.
+        let mut enrollments = speakers::identity::EnrollmentStore::uncalibrated();
+        let mut encoder = speakers::embedding::ReDimNet::load(&root.join("speakers/ReDimNet2B6.onnx")).unwrap();
+        for (name, a, b) in [("FEE013", 117.62, 120.62), ("MEO015", 63.81, 66.33)] {
+            use speakers::embedding::VoiceEncoder;
+            let pcm = &audio[(a * 16000.0) as usize..(b * 16000.0) as usize];
+            enrollments.enroll(name, encoder.embed(pcm).unwrap()).unwrap();
+        }
+        drop(encoder);
+        // Two-speaker overlaps in ES2004a.rttm (seconds): 25.18-25.60, 29.86-30.48, 80.50-81.66, plus context.
+        let inputs = [(25.18, 25.60), (29.86, 30.48), (80.50, 81.66)].iter().map(|&(a, b): &(f64, f64)| {
+            let (a, b) = ((a * 1e9) as u64, (b * 1e9) as u64);
+            let from = a - 1_000_000_000;
+            Input {
+                region: crate::dataset::Region { session: "lab".into(), source: "lab".into(), start_ns: a, end_ns: b, speakers: 2, utterance_ids: vec![], audio: vec![] },
+                start_ns: from,
+                samples: audio[(from / 62_500) as usize..((b + 1_000_000_000) / 62_500) as usize].to_vec(),
+                enrollments: enrollments.clone(),
+            }
+        }).collect();
+        Some((root, inputs))
+    }
+    /// Kept models give bit-identical tracks and identities to models loaded fresh for each request, and load twice
+    /// in all. Run with `--ignored` (model inference).
+    #[test]
+    #[ignore]
+    fn kept_models_match_fresh_ones() {
+        let Some((models, inputs)) = recorded_overlaps() else { eprintln!("models or recording missing: models/night/model.int8.onnx, and the AMI meeting from `python3 crates/speakers/scripts/fetch_models.py --test-data`"); return; };
+        let mut kept = Models::default();
+        for input in &inputs {
+            let fresh = run(&models, input).unwrap();
+            let again = kept.run(&models, input).unwrap();
+            for (f, k) in fresh.tracks.iter().zip(&again.tracks) {
+                assert!(f.samples.len() == k.samples.len() && f.samples.iter().zip(&k.samples).all(|(a, b)| a.to_bits() == b.to_bits()));
+                assert_eq!(f.identity, k.identity);
+            }
+        }
+        assert_eq!(kept.loads(), 2);
+    }
     #[test]
     fn guard_ignores_the_parents_memory_and_names_each_cause() {
         // 20 Oct: Heimdall held 2.6, later 4.7 GiB; the helper peaks at 1.7 GiB. The old

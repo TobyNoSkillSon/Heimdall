@@ -123,6 +123,10 @@ pub(crate) struct UserVoice {
     /// Sets of his voice on other microphones, by the microphone's name.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub(crate) devices: std::collections::BTreeMap<String, DeviceVoice>,
+    /// When the print first verified a line as the user's (unix ms; 0: not yet, so the print has no authority yet:
+    /// `identified`). None only in a file from before 4 Dec, which `load` settles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) identified_ms: Option<u64>,
 }
 /// His voice on one microphone his print does not fit (`UserVoice`).
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -174,7 +178,8 @@ pub(crate) const USER_DEVICES: usize = 4;
 /// the support.
 pub(crate) fn personal_device(label: &str) -> bool {
     let l = label.to_lowercase();
-    ["airpods", "beats", "iphone"].iter().any(|k| l.contains(k))
+    // EarPods (pub1204): Morgan's call on 3 Dec was on his "EarPods Microphone", a headset of his own like AirPods.
+    ["airpods", "earpods", "beats", "iphone"].iter().any(|k| l.contains(k))
 }
 fn fits(set: &[Embedding], e: &Embedding) -> bool {
     2 * set.iter().filter(|k| k.cosine(e) >= USER_JOIN).count() >= set.len()
@@ -195,6 +200,16 @@ impl UserVoice {
             // at 0.60 or more).
             v.anchors = v.embeddings[..USER_MIN_SAMPLES].to_vec();
         }
+        if v.identified_ms.is_none() {
+            // A file from before 4 Dec. Setup's phrase alone (one sample, copied) has not shown it matches yet. In the
+            // public edition no print has ever had authority before (alpha.2 let unverified lines wake; the VM update
+            // test of 4 Dec, run-b-1204: after alpha.2 → 0.2.0 the enrolled tester's "Heimdall, what time is it?" no
+            // longer woke, while a fresh 0.2.0 did), so it starts unidentified and the new build's first verified line
+            // identifies the user. The owner's own print, learned from wakes and verifying him since 30 Nov, keeps it.
+            let setup_only = v.embeddings.iter().all(|e| v.embeddings.first().is_some_and(|f| f.cosine(e) >= 0.9999)) && v.devices.is_empty();
+            let learned = v.ready() && !setup_only && !cfg!(feature = "public");
+            v.identified_ms = Some(if learned { v.updated_ms.max(1) } else { 0 });
+        }
         v
     }
     pub(crate) fn save(&self, path: &std::path::Path) -> Result<()> {
@@ -206,6 +221,21 @@ impl UserVoice {
     pub(crate) fn ready(&self) -> bool {
         self.embeddings.len() >= USER_MIN_SAMPLES
     }
+    /// The print has identified the user's voice: it is ready and has verified at least one of their lines (the user,
+    /// 4 Dec 10:35: "brand new user, first of all it should be yes until your voice is identified"). Until then every
+    /// voice on their microphone is theirs, as before any print (mic_voice.rs `voice_identity_on`): Morgan's print from
+    /// Setup never matched his voice on his EarPods on 3 Dec, so it called him Unknown and nothing he said woke Kuzya.
+    pub(crate) fn identified(&self) -> bool {
+        self.ready() && self.identified_ms.is_some_and(|t| t > 0)
+    }
+    /// A line was verified as the user's (a `the user` verdict): the print has identified them. True the first time.
+    pub(crate) fn identify(&mut self, now_ms: u64) -> bool {
+        if !self.ready() || self.identified() {
+            return false;
+        }
+        self.identified_ms = Some(now_ms.max(1));
+        true
+    }
     /// Setup's phrase as the user's whole profile: ready at once, refined by later samples (`add`).
     /// It is his own confirmation, so it starts everything again, other microphones' sets included.
     pub(crate) fn enrol(&mut self, e: Embedding, now_ms: u64) {
@@ -215,6 +245,8 @@ impl UserVoice {
         self.anchors = vec![e.clone()];
         self.embeddings = vec![e; USER_MIN_SAMPLES];
         self.updated_ms = now_ms;
+        // Not yet shown to match the user on the microphone they use (Morgan, 3 Dec): their first verified line is.
+        self.identified_ms = Some(0);
     }
     /// His score on his print alone (the barge-in, and any microphone without a set of its own).
     #[cfg(test)]
@@ -293,12 +325,17 @@ impl UserVoice {
     /// `USER_RESTART` (any other microphone) supported misfits, each at least `USER_HELD_FLOOR` against his first
     /// samples and none older than `USER_HELD_FOR_MS`, all agree with each other, they become that microphone's set.
     /// His print is never touched.
+    ///
+    /// Until the print has identified the user (`identified`), its first samples are no measure of them (Setup's phrase,
+    /// perhaps on another microphone): no floor, and `USER_DEVICE_START` agreeing supported wakes start the set. Every
+    /// voice may wake then anyway, so this widens nothing (pub1204, Morgan's EarPods).
     fn start_device(&mut self, device: &str, e: Embedding, now_ms: u64) -> bool {
-        if !self.anchors.is_empty() && !self.anchors.iter().any(|a| a.cosine(&e) >= USER_HELD_FLOOR) {
+        let identified = self.identified();
+        if identified && !self.anchors.is_empty() && !self.anchors.iter().any(|a| a.cosine(&e) >= USER_HELD_FLOOR) {
             // Too far from his first samples to be his voice on another microphone (a guest, playback).
             return false;
         }
-        let need = if personal_device(device) { USER_DEVICE_START } else { USER_RESTART };
+        let need = if personal_device(device) || !identified { USER_DEVICE_START } else { USER_RESTART };
         if !self.devices.contains_key(device) && self.devices.len() >= USER_DEVICES {
             // The microphone heard least recently gives its place.
             if let Some(old) = self.devices.iter().min_by_key(|(_, d)| d.updated_ms).map(|(k, _)| k.clone()) {
@@ -338,6 +375,9 @@ impl UserVoice {
 pub(crate) struct Scores {
     pub(crate) user: Option<f32>,
     pub(crate) heimdall: Option<(String, f32)>,
+    /// ---- room voices (night 1128): the closest person the user listens to (`listen_to`) and its cosine, best over their
+    /// samples, when at least one is listened to (`RoomPrints`). ----
+    pub(crate) room: Option<(String, f32)>,
 }
 /// Who one window is, for the barge-in: `User` stops Heimdall; nothing else ever does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -376,6 +416,52 @@ pub(crate) fn user_verdict_at(s: &Scores, user_min: f32) -> Who {
         },
     }
 }
+
+// ---- room voices (night 1128, bug note 2026-11-28T05-39-06 item 2: someone in the room heard through the mic, whom
+// the user asks Heimdall to listen to, is listened to exactly like the user and can interrupt Heimdall) ----
+/// The voice prints of the people the user listens to (`Enrollment::listening` in `speakers.json`), for the barge-in on
+/// the user's microphone: a window that is one of them stops Heimdall as the user's own voice does (`barge_verdict_at`). Refreshed
+/// whenever the Speakers list is rebuilt from the file (`Pipeline::send_speakers`).
+#[derive(Default)]
+pub(crate) struct RoomPrints {
+    /// (name, samples) of each listened person.
+    pub(crate) people: Vec<(String, Vec<Embedding>)>,
+    /// The people's calibrated cutoff (`EnrollmentStore::calibration`); none: no room voice is ever matched.
+    pub(crate) min: Option<f32>,
+}
+impl RoomPrints {
+    pub(crate) fn of(store: &speakers::identity::EnrollmentStore) -> Self {
+        let listened = store.listened();
+        Self {
+            people: store.names.iter().filter(|(n, _)| listened.contains(*n)).map(|(n, e)| (n.clone(), e.embeddings.clone())).collect(),
+            min: store.calibration.as_ref().filter(|c| c.validate().is_ok()).map(|c| c.threshold),
+        }
+    }
+    /// The closest listened person to `query` (no threshold: `barge_verdict_at` applies it).
+    pub(crate) fn closest(&self, query: &Embedding) -> Option<(String, f32)> {
+        self.people.iter()
+            .filter_map(|(n, v)| v.iter().map(|e| e.cosine(query)).max_by(f32::total_cmp).map(|c| (n.clone(), c)))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+    }
+}
+/// The barge-in's verdict on one window (pipeline/barge_in.rs): `user_verdict_at`, and a window that is a person the
+/// user listens to (their score at the people's cutoff `room_min` or more, not Heimdall's own voice, and beating
+/// Heimdall's score by `USER_MARGIN`) counts as the user's: it stops Heimdall and skips a waiting line the same way.
+pub(crate) fn barge_verdict_at(s: &Scores, user_min: f32, room_min: Option<f32>) -> Who {
+    let who = user_verdict_at(s, user_min);
+    if matches!(who, Who::User | Who::Heimdall) {
+        return who;
+    }
+    if room_listened(s, room_min).is_some() { Who::User } else { who }
+}
+/// The listened person window or line `s` is, if any (`barge_verdict_at`'s rule).
+pub(crate) fn room_listened(s: &Scores, room_min: Option<f32>) -> Option<&str> {
+    let (name, room) = s.room.as_ref().filter(|(_, c)| c.is_finite())?;
+    let heimdall = s.heimdall.as_ref().map(|(_, c)| *c).filter(|c| c.is_finite());
+    let ok = room_min.is_some_and(|m| *room >= m) && heimdall.is_none_or(|h| judge(h) != Speaker::Heimdall && room - h >= USER_MARGIN);
+    ok.then_some(name.as_str())
+}
+// ---- end room voices ----
 
 /// Who said one whole utterance on the user's microphone: "the mic should label speech as the user
 /// only when it actually matches my voice signature", and Heimdall's own voice "shouldn't be sent to you".
@@ -729,17 +815,19 @@ pub(crate) struct State {
     pub(crate) retry: std::collections::HashMap<String, Instant>,
     /// The last voice's key (an Own Engine voice's key reads the Keychain: once per voice, not per barge-in).
     key: std::sync::Mutex<Option<(crate::speech_voice::Route, String)>>,
+    /// The people the user listens to, for the barge-in on his microphone (room voices, night 1128).
+    pub(crate) room: std::sync::Mutex<RoomPrints>,
 }
 impl State {
     pub(crate) fn new(profiles: std::collections::BTreeMap<String, HeimdallVoice>, encoder: Option<Arc<Encoder>>, user_path: Option<PathBuf>) -> Self {
         let user = user_path.as_deref().map(UserVoice::load).unwrap_or_default();
-        Self { profiles, user, user_path, user_pending: false, encoder, enrolling: None, retry: Default::default(), key: Default::default() }
+        Self { profiles, user, user_path, user_pending: false, encoder, enrolling: None, retry: Default::default(), key: Default::default(), room: Default::default() }
     }
     /// A window's or a line's scores against the user's profile and Heimdall's voices, for a line heard on microphone
     /// `device` (`UserVoice::similarity_on`).
     #[cfg_attr(test, allow(dead_code))] // the live path only; tests take a hook instead
     pub(crate) fn scores_on(&self, query: &Embedding, device: &str) -> Scores {
-        Scores { user: self.user.similarity_on(query, device), heimdall: self.similarity(query) }
+        Scores { user: self.user.similarity_on(query, device), heimdall: self.similarity(query), room: self.room.lock().unwrap().closest(query) }
     }
     /// `route`'s profile key, remembered for the last voice asked about.
     pub(crate) fn key(&self, tools: &crate::bridge::Tools, route: &crate::speech_voice::Route) -> String {
@@ -795,13 +883,15 @@ impl super::Pipeline {
                 Some(c) => Some(c),
                 None => self.hooks.user_fn.as_mut().map(|f| f(&samples)),
             };
+            // Room voices (night 1128): the listened person's cosine for this window, if a test gives one.
+            let room = self.hooks.room_voice.pop_front().flatten();
             if heimdall.is_none() && user.is_none() {
                 return false;
             }
             let result = if heimdall == Some(None) || user == Some(None) {
                 Err("injected encoder failure".to_string())
             } else {
-                Ok(Scores { user: user.flatten(), heimdall: heimdall.flatten().map(|c| (String::from("test"), c)) })
+                Ok(Scores { user: user.flatten(), heimdall: heimdall.flatten().map(|c| (String::from("test"), c)), room })
             };
             if self.hooks.lose_voice_answers > 0 {
                 self.hooks.lose_voice_answers -= 1;
@@ -823,12 +913,26 @@ impl super::Pipeline {
             }))
         }
     }
-    /// Whether the user's voice is known (`UserVoice::ready`): until it is, only the wake name wakes the agent
-    /// (send_worker.rs). The test rigs assume it unless a test says otherwise (`Hooks::no_user_voice`).
+    /// Whether the user's voice is known (`UserVoice::identified`: a print that has verified one of their lines): until
+    /// it is, only the wake name wakes the agent (send_worker.rs). The test rigs assume it unless a test says otherwise
+    /// (`Hooks::no_user_voice`, `Hooks::use_print`).
     pub(crate) fn user_voice_known(&self) -> bool {
         #[cfg(test)]
-        if !self.hooks.no_user_voice { return true; }
-        self.heimdall_voice.user.ready()
+        if !self.hooks.no_user_voice && !self.hooks.use_print { return true; }
+        self.heimdall_voice.user.identified()
+    }
+    /// A line of the user's was verified by their print (a `the user` verdict, mic_voice.rs): the first time, the print has
+    /// identified them and has its authority from now on (`UserVoice::identified`), saved with it.
+    pub(super) fn user_voice_verified(&mut self) {
+        if !self.heimdall_voice.user.identify(unix_ms()) {
+            return;
+        }
+        eprintln!("voice check: the user's voice print identified them; only their identified voice has their authority now");
+        if let Some(path) = &self.heimdall_voice.user_path {
+            if let Err(e) = self.heimdall_voice.user.save(path) {
+                eprintln!("voice check: the user's voice was not saved: {e:#}");
+            }
+        }
     }
     /// Setup's phrase, said by the user: their voice's profile from it (`UserVoice::enrol`), embedded off this thread.
     pub(crate) fn user_voice_enrol(&mut self, samples: &[f32]) {

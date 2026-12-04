@@ -37,3 +37,5 @@ objc2 = { workspace = true }
 objc2-foundation = { workspace = true }
 objc2-av-foundation = { workspace = true, features = ["objc2-core-media", "objc2-core-video", "block2"] }
 objc2-core-audio-types = "0.3"
+# Incoming images' OCR (image_text.rs): Apple Vision text recognition, on-device.
+objc2-vision = "0.3"

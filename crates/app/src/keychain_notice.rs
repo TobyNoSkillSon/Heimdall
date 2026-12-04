@@ -31,6 +31,8 @@ pub fn feature(service: &str) -> String {
     }
     named("Heimdall API provider: ")
         .or_else(|| named("Heimdall Alpha API provider: "))
+        .or_else(|| named("Heimdall T3 API provider: "))
+        .or_else(|| named("Heimdall T3 voice provider: ").map(|v| format!("{v} voice")))
         .or_else(|| named("Heimdall voice provider: ").map(|v| format!("{v} voice")))
         .or_else(|| named("Heimdall Alpha voice provider: ").map(|v| format!("{v} voice")))
         .unwrap_or_else(|| if service.contains("friends") { "Friends".into() } else { service.into() })

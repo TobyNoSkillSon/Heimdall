@@ -849,7 +849,7 @@ pub(crate) fn render_recovery_countdown(dir: &Path) -> Vec<String> {
     const WALL0: f64 = 1_792_780_000_000.0;
     let options = ["Claude Opus · account 2", "Codex · gpt-6", "Local model · Qwen3.8 27B", "Wait for Claude account 1"];
     let card = |countdown: bool, at: f64| {
-        let q = AskQuestion { id: "q1".into(), header: None, text: "Claude account 1 is out of quota. Continue with".into(), multi_select: false, allow_other: false, field: None, options: options.iter().map(|l| AskOption::label(l)).collect() };
+        let q = AskQuestion { id: "q1".into(), header: None, text: "Claude account 1 is out of quota. Continue with".into(), multi_select: false, allow_other: false, context: None, field: None, options: options.iter().map(|l| AskOption::label(l)).collect() };
         let expires_ms = (WALL0 + (at + 60.0) * 1000.0) as u64;
         AgentNotice { action: Some(NoticeAction::Ask { request_id: "emergency:recover".into(), questions: vec![q], expires_ms, countdown }), ..AgentNotice::line("emergency:recover", "Claude account 1 is out of quota", NoticeKind::Warning) }
     };

@@ -451,7 +451,11 @@ fn shot_with(dir: &Path, name: &str, dark: bool, open: Option<&[(&str, bool)]>, 
     let mtm = MainThreadMarker::new().unwrap();
     let path = dir.join(format!("{name}.png"));
     let ok = now(|s| {
-        let rows = match scope { picker::Scope::Shared => &s.background_rows, picker::Scope::Task(t) => &s.task_pickers.iter().find(|p| p.task == t).expect("the task's picker").rows };
+        let rows = match scope {
+            picker::Scope::Shared => &s.background_rows,
+            picker::Scope::Task(t) => &s.task_pickers.iter().find(|p| p.task == t).expect("the task's picker").rows,
+            picker::Scope::Agent => &s.agent_rows,
+        };
         let mut live: BTreeMap<String, bool> = rows.providers.iter().map(|p| (p.id.clone(), p.disclosure.state() == NSControlStateValueOn)).collect();
         for (id, on) in open.unwrap_or_default() { live.insert(id.to_string(), *on); }
         let (menu, _) = picker::build(&s.api, &s.engine, &s.t3_instances, &s.settings_value, &live, scope, None, mtm);

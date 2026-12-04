@@ -18,9 +18,9 @@
 //! Claude Haiku 5.5 through T3 by default, selectable apart from the shared model; the user 03:37).
 //!
 //! When: the binding sends every bound island's signals after each pass (`Snapshot`); a call is due on a stage change
-//! (of the compact history's stage: Reading to Building is not one), a run end, a new picture, a finished helper, a new
-//! eval, or training loss with `LOSS_POINTS` new points (at most one such call per `LOSS_EVERY`), and a heartbeat every
-//! `HEARTBEAT` when anything changed. Per island at least `MIN_GAP` between calls and `COALESCE` after the first
+//! (of the compact history's stage: Reading to Building is not one), a run end, a new picture, any helper's state
+//! changing, a new eval, the status file, something new the agent said, or training loss with `LOSS_POINTS` new points
+//! (at most one such call per `LOSS_EVERY`), and a heartbeat every `HEARTBEAT` while the job works (never at rest). Per island at least `MIN_GAP` between calls and `COALESCE` after the first
 //! reason, so a burst of changes is one call; one call in flight across islands. Nothing while emergency mode pauses
 //! background work, while Background Tasks ▸ Islands is off, or without a credential.
 
@@ -46,7 +46,12 @@ pub const JOB: &str = "island agent";
 pub const EFFORT: &str = "medium";
 pub const MIN_GAP: f64 = 120.0;
 pub const COALESCE: f64 = 90.0;
-pub const HEARTBEAT: f64 = 30.0 * 60.0;
+/// While the job works, a call at least this often (islands audit, 17 Nov: 137 gaps over 30 minutes while the work
+/// went on); nothing while it rests.
+pub const HEARTBEAT: f64 = 10.0 * 60.0;
+/// Heartbeats in a row with no change in the thread, after which they stop until the thread moves (review 18 Nov: a
+/// background command left open kept a quiet job drawn every ten minutes).
+pub const QUIET_BEATS: u32 = 3;
 pub const LOSS_EVERY: f64 = 10.0 * 60.0;
 pub const LOSS_POINTS: usize = 5;
 /// Without a credential (or while Islands is off) a due island is looked at again after this long.
@@ -60,7 +65,8 @@ pub const SUMMARY_CHARS: usize = 44;
 /// lines, 2 Nov), tighter than `islands_put`'s 110.
 pub const SENT_CHARS: usize = 90;
 pub const PARTS_CAP: usize = 2;
-pub const HELPERS_CAP: usize = 4;
+/// Short helper names an answer may give (the band draws four rows; the names are kept for every helper shown).
+pub const HELPERS_CAP: usize = 12;
 pub const LIST_CAP: usize = 6;
 pub const BARS_CAP: usize = 6;
 pub const LINE_POINTS: usize = 40;
@@ -106,24 +112,42 @@ pub struct Snapshot {
 impl Snapshot {
     /// What a call looks at, for its triggers.
     fn seen(&self) -> Seen {
-        use std::hash::{Hash, Hasher};
         let s = &self.signals;
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        (&s.stage, &s.say, s.files, s.commits, s.passed, s.subs_done, s.subs_total, s.background_open, &self.state, &self.image).hash(&mut h);
+        let helpers = helpers_of(self);
+        let run = self.raw.read["thread"]["status"].as_str().unwrap_or("");
         Seen {
             status: s.status.as_deref().and_then(status_stamp),
             key_stage: key_stage(&s.stage).to_owned(),
             ended: matches!(self.state.as_str(), "done" | "failed"),
             picture: self.image.clone(),
-            helpers_done: s.subs_done,
+            helpers: crate::islands::helpers::key(&helpers),
+            said: s.say.clone(),
+            // The job works: its turn runs, a helper works, or a background command it started is open. Not a job at
+            // rest (its turn over, nothing known to run) nor a helper waiting on the user (review 18 Nov): no heartbeat then.
+            working: self.state == "running" && (matches!(run, "preparing" | "queued" | "starting" | "running")
+                || helpers.iter().any(|h| h.state == crate::islands::helpers::State::Working) || s.background_open > 0),
+            thread: thread_key(&self.raw),
             evals: s.train.as_ref().map_or(0, |t| t.evals.len()),
             loss_n: s.train.as_ref().map_or(0, |t| t.loss_n),
-            hash: h.finish(),
         }
     }
 }
 
 use stages::key_stage;
+
+/// A key that changes when the thread or its helpers move, never with the clock: its status, questions and items (how
+/// many, and the newest one's last change), each sub-agent thread's, and each native sub-agent item's.
+fn thread_key(raw: &digest::ThreadRaw) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let t = &raw.read["thread"];
+    let items = raw.read["items"].as_array();
+    (t["status"].as_str(), t["pendingRequestCount"].as_u64(), t["itemCount"].as_u64(), items.map(Vec::len),
+        items.and_then(|i| i.last()).map(|i| i["updatedAt"].to_string())).hash(&mut h);
+    for k in &raw.children { (k["threadId"].as_str(), k["status"].as_str(), k["itemCount"].as_u64(), k["updatedAt"].as_str()).hash(&mut h) }
+    for n in &raw.native { (n["itemId"].as_str(), n["status"].as_str(), n["updatedAt"].as_str()).hash(&mut h) }
+    h.finish()
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Seen {
@@ -132,17 +156,23 @@ struct Seen {
     key_stage: String,
     ended: bool,
     picture: Option<String>,
-    helpers_done: u32,
+    /// Every helper's state (`helpers::key`): any change is news.
+    helpers: u64,
+    /// The agent's latest sentence: something new said is news (islands audit, 17 Nov: the same now line stood
+    /// through 204 new replies in a week).
+    said: Option<String>,
+    working: bool,
+    /// What moves when the thread does (`thread_key`): heartbeats stop after `QUIET_BEATS` without it moving.
+    thread: u64,
     evals: usize,
     loss_n: usize,
-    hash: u64,
 }
 
 // ---------------------------------------------------------------------------------------------------------
 // When to call (pure; the clock is the caller's, in seconds).
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Reason { Stage, End, Picture, Helper, Eval, Loss, Status, Heartbeat }
+pub enum Reason { Stage, End, Picture, Helper, Eval, Loss, Status, Said, Heartbeat }
 
 impl Reason {
     pub fn says(self) -> &'static str {
@@ -150,11 +180,12 @@ impl Reason {
             Reason::Stage => "the stage changed",
             Reason::End => "the run ended",
             Reason::Picture => "a new picture",
-            Reason::Helper => "a helper finished",
+            Reason::Helper => "a helper's state changed",
             Reason::Eval => "a new eval",
             Reason::Loss => "new training loss points",
             Reason::Status => "the task's status file changed",
-            Reason::Heartbeat => "the heartbeat (something changed)",
+            Reason::Said => "the agent said something new",
+            Reason::Heartbeat => "the heartbeat (the job works)",
         }
     }
 }
@@ -162,14 +193,17 @@ impl Reason {
 #[derive(Clone, Debug, Default)]
 struct Island {
     latest: Option<Snapshot>,
-    /// What the island agent drew last for this job (`previous_island`).
+    /// What the island agent drew last for this job (`previous_island`), and when that call ran.
     previous: Option<Value>,
+    previous_at: Option<f64>,
     /// What the last call saw, and when it ran.
     sent: Option<Seen>,
     last_call: Option<f64>,
     loss_call: Option<f64>,
     /// The first reason since the last call, and when it came.
     due: Option<(f64, Reason)>,
+    /// Heartbeat calls in a row that found the thread as the call before saw it (`QUIET_BEATS`).
+    quiet: u32,
 }
 
 /// Per island: what the last call saw, what is due, and when.
@@ -194,11 +228,14 @@ impl Triggers {
             Some(s) if seen.ended && !s.ended => Some(Reason::End),
             Some(s) if seen.key_stage != s.key_stage && !seen.ended => Some(Reason::Stage),
             Some(s) if seen.picture.is_some() && seen.picture != s.picture => Some(Reason::Picture),
-            Some(s) if seen.helpers_done > s.helpers_done => Some(Reason::Helper),
+            Some(s) if seen.helpers != s.helpers && !seen.ended => Some(Reason::Helper),
             Some(s) if seen.evals > s.evals => Some(Reason::Eval),
             Some(s) if seen.status.is_some() && seen.status != s.status && !seen.ended => Some(Reason::Status),
+            Some(s) if seen.said.is_some() && seen.said != s.said && !seen.ended => Some(Reason::Said),
             Some(s) if seen.loss_n >= s.loss_n + LOSS_POINTS && i.loss_call.is_none_or(|t| now - t >= LOSS_EVERY) => Some(Reason::Loss),
-            Some(s) if seen.hash != s.hash && i.last_call.is_some_and(|t| now - t >= HEARTBEAT) => Some(Reason::Heartbeat),
+            // While the job works, every `HEARTBEAT`; never at rest, and not after `QUIET_BEATS` in a row with the
+            // thread unmoved until it moves.
+            Some(s) if seen.working && i.last_call.is_some_and(|t| now - t >= HEARTBEAT) && (i.quiet < QUIET_BEATS || seen.thread != s.thread) => Some(Reason::Heartbeat),
             Some(_) => None,
         };
         // A run end outranks what was waiting; anything else keeps the first reason's clock.
@@ -238,6 +275,10 @@ impl Triggers {
         let snap = i.latest.clone()?;
         let seen = snap.seen();
         if i.due.is_some_and(|(_, r)| r == Reason::Loss) || i.sent.as_ref().is_none_or(|s| seen.loss_n >= s.loss_n + LOSS_POINTS) { i.loss_call = Some(now) }
+        // The thread moved since the last call: the count starts again; a heartbeat on an unmoved thread adds one.
+        let moved = i.sent.as_ref().is_none_or(|s| s.thread != seen.thread);
+        let beat = i.due.is_some_and(|(_, r)| r == Reason::Heartbeat);
+        i.quiet = if moved { 0 } else if beat { i.quiet + 1 } else { i.quiet };
         i.sent = Some(seen);
         i.last_call = Some(now);
         i.due = None;
@@ -245,7 +286,9 @@ impl Triggers {
     }
 
     /// The island the last call drew, for the next call's `previous_island`.
-    pub fn drew(&mut self, island: &str, v: Value) { if let Some(i) = self.islands.get_mut(island) { i.previous = Some(v) } }
+    pub fn drew(&mut self, island: &str, v: Value) { if let Some(i) = self.islands.get_mut(island) { i.previous = Some(v); i.previous_at = i.last_call } }
+    /// When the call that drew `previous` ran.
+    pub fn previous_at(&self, island: &str) -> Option<f64> { self.islands.get(island)?.previous_at }
     pub fn previous(&self, island: &str) -> Option<&Value> { self.islands.get(island)?.previous.as_ref() }
 
     /// Not called now (no key, Islands off): looked at again after `DEFER`.
@@ -259,7 +302,8 @@ impl Triggers {
 // ---------------------------------------------------------------------------------------------------------
 // The call.
 
-/// The answer's JSON schema: the prompt's output contract (only title, icon, state, stage and summary required).
+/// The answer's JSON schema: the prompt's output contract (only title, icon and summary required; the model writes
+/// words, code every state).
 pub fn schema() -> Value {
     let item = json!({"type": "object", "properties": {
         "id": {"type": "string"}, "title": {"type": "string"}, "label": {"type": "string"},
@@ -269,7 +313,8 @@ pub fn schema() -> Value {
         "properties": {
             "title": {"type": "string"},
             "icon": {"type": "string"},
-            "state": {"type": "string", "enum": ["running", "waiting", "done", "failed"]},
+            // Code's: accepted and ignored (an older habit of the model must not fail the shape check).
+            "state": {"type": "string"},
             "stage": {"type": "string"},
             "summary": {"type": "string"},
             "parts": {"type": "array", "items": {"type": "object", "properties": {
@@ -280,7 +325,8 @@ pub fn schema() -> Value {
                 "items": {"type": "array", "items": item},
                 "path": {"type": "string"}, "open": {"type": "string"}, "label": {"type": "string"}, "action": {"type": "string"}},
                 "required": ["type"], "additionalProperties": false}},
-            "helpers": {"type": "array", "items": {"type": "object", "properties": {"title": {"type": "string"}, "state": {"type": "string", "enum": ["now", "done"]}}, "required": ["title", "state"], "additionalProperties": false}},
+            // Short names by helper id; a `state` is accepted and ignored (code reads every helper's state).
+            "helpers": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "string"}, "title": {"type": "string"}, "state": {"type": "string"}}, "required": ["id", "title"], "additionalProperties": false}},
             "open": {"type": "string"},
             // Night 8 Nov log sweep, finding 2: "only when the signals give a count" reads as null to the model, and a
             // null rejected the whole answer; code owns progress, so null is accepted as absent.
@@ -288,7 +334,7 @@ pub fn schema() -> Value {
             "html": {"type": "string"},
             "sent": {"type": "string"}
         },
-        "required": ["title", "icon", "state", "stage", "summary"],
+        "required": ["title", "icon", "summary"],
         "additionalProperties": false
     })
 }
@@ -308,6 +354,7 @@ pub fn signals(snap: &Snapshot, island: &Map<String, Value>, previous: Option<&V
     let task = snap.raw.read["thread"]["title"].as_str().map(digest::without_tag).map(str::to_owned)
         .or_else(|| island.get("title").and_then(Value::as_str).map(str::to_owned)).unwrap_or_default();
     let picture_min_ago = snap.image.as_ref().and(s.picture_at).map(|t| ((s.now - t) / 60.0).round().max(0.0));
+    let helpers = helpers_of(snap);
     let mut v = json!({
         "task": task,
         // The island's name now. The island agent names the thing and corrects it when the work changes (bug note
@@ -323,9 +370,12 @@ pub fn signals(snap: &Snapshot, island: &Map<String, Value>, previous: Option<&V
             .unwrap_or(if shown == stages::Shown::Asking { "Your answer" } else if s.stage == "Starting" { "Reading" } else { s.stage.as_str() }),
         "history": s.history_minutes(shown, &snap.state),
         "recent": s.recent.iter().map(|(t, l)| format!("{} {l}", hhmm(*t))).collect::<Vec<_>>(),
-        "subagents": subagents(snap),
+        "subagents": crate::islands::helpers::for_writer(&helpers, s.now),
         "counters": counters(snap, picture_min_ago),
     });
+    // Counted in code, so no number on the island is the model's own count.
+    if !helpers.is_empty() { v["helper_counts"] = crate::islands::helpers::counts(&helpers) }
+    v["job"] = job_of(snap, &helpers);
     if let Some(q) = &snap.question {
         let first = q.items.first();
         v["question"] = json!({"kind": "question", "prompt": first.map(|i| i.text.clone()).unwrap_or_default(),
@@ -352,35 +402,43 @@ pub fn signals(snap: &Snapshot, island: &Map<String, Value>, previous: Option<&V
 // brief's goal, a compact window of the agent's recent lines and signals, each sub-agent's state, and the previous
 // island as the carried history ("this was happening"); no running notes beside it.
 
-/// The goal the island serves: the brief's opening, at most `GOAL_CHARS`, on one line.
-pub const GOAL_CHARS: usize = 600;
-/// The most sub-agents the input names (working first, then the newest finished).
-pub const SUBAGENTS_CAP: usize = 8;
-
+/// The goal the island serves: the brief itself (never Heimdall's task preamble, `stages::brief_of`), its opening at
+/// most `GOAL_CHARS`, on one line.
+pub const GOAL_CHARS: usize = 1000;
 fn goal(brief: &str) -> String { digest::clip(&digest::one_line(brief), GOAL_CHARS) }
 
-/// Each sub-agent as the island should show it: its name, its model when it is not the parent's kind (a judge on
-/// GPT), whether it works now, finished or failed, and how long ago it last moved. From the pass's thread list, so no
-/// extra T3 read; the helper names the reducer saw stand in when the list is not there.
-pub fn subagents(snap: &Snapshot) -> Vec<Value> {
-    let now = chrono::Utc::now();
-    let s = &snap.signals;
-    let mut out: Vec<(u8, f64, Value)> = snap.raw.children.iter().map(|k| {
-        let name = digest::without_tag(k["title"].as_str().unwrap_or("sub-agent")).to_owned();
-        let status = k["status"].as_str().unwrap_or("");
-        let state = if binding::child_working(k, now) { "working" } else if matches!(status, "failed" | "cancelled" | "interrupted" | "rolled_back") { "failed" } else { "done" };
-        let min = k["updatedAt"].as_str().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-            .map(|t| ((now - t.with_timezone(&chrono::Utc)).num_seconds().max(0) as f64 / 60.0).round()).unwrap_or(0.0);
-        let mut v = json!({"name": name, "state": state, "min_ago": min});
-        if let Some(m) = k["model"].as_str().filter(|m| !m.is_empty()) { v["model"] = json!(m) }
-        (if state == "working" { 0 } else { 1 }, min, v)
-    }).collect();
-    if out.is_empty() {
-        out = s.subs_names.iter().map(|n| (if s.subs_open.contains(n) { 0 } else { 1 }, 0.0,
-            json!({"name": n, "state": if s.subs_open.contains(n) { "working" } else { "done" }}))).collect();
-    }
-    out.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
-    out.into_iter().take(SUBAGENTS_CAP).map(|x| x.2).collect()
+/// Every helper of the job, as code read it from the thread (`islands::helpers`): its id (the answer names helpers by
+/// it), its name, its state (`working`, `waiting`, `finished`, `failed`, `stopped`, `replaced`, `unknown`), its model
+/// when given, and minutes since its state changed. All of them: the old cap of eight turned eleven lanes into "of 8"
+/// (islands audit, 17 Nov). A stopped helper is told as stopped, never failed (it drew a red cross for hours).
+pub fn helpers_of(snap: &Snapshot) -> Vec<crate::islands::helpers::Helper> {
+    let hs = crate::islands::helpers::read(&snap.raw.native, &snap.raw.children);
+    if hs.is_empty() { crate::islands::helpers::from_names(&snap.signals.subs_open, &snap.signals.subs_names) } else { hs }
+}
+
+/// The whole job's state as code reads it from the thread (islands audit, 17 Nov): `working` while T3 runs its turn, a
+/// helper works or a background command it started has not reported back; `waiting` on a question; `finished`,
+/// `failed` or `stopped` once over; `unknown` when nothing says (its turn ended, no helper or command is known to run,
+/// and the binding has not settled it: a delegated helper idle between turns looks like this). With T3's run status,
+/// and the helpers and background commands at work when there are any.
+pub fn job_of(snap: &Snapshot, helpers: &[crate::islands::helpers::Helper]) -> Value {
+    let run = snap.raw.read["thread"]["status"].as_str().unwrap_or("");
+    let active = matches!(run, "preparing" | "queued" | "starting" | "running");
+    let open = helpers.iter().filter(|h| h.state.open()).count();
+    let background = snap.signals.background_open;
+    let state = match snap.state.as_str() {
+        "waiting" => "waiting",
+        "done" => "finished",
+        "failed" if matches!(run, "interrupted" | "cancelled") => "stopped",
+        "failed" => "failed",
+        _ if active || open > 0 || background > 0 => "working",
+        _ => "unknown",
+    };
+    let mut v = json!({"state": state});
+    if !run.is_empty() { v["run"] = json!(run) }
+    if open > 0 { v["helpers_at_work"] = json!(open) }
+    if background > 0 { v["background_commands"] = json!(background) }
+    v
 }
 
 /// The counters that say something: only those that are there (no zeros, no empty lists).
@@ -394,6 +452,18 @@ fn counters(snap: &Snapshot, picture_min_ago: Option<f64>) -> Value {
         if let Some(a) = picture_min_ago { m.insert("picture_min_ago".into(), json!(a)); }
     }
     Value::Object(m)
+}
+
+/// A now line older than this is old: the writer sees it marked, the island draws it dimmed with its age.
+pub const OLD_LINE_MIN: f64 = 10.0;
+
+/// Marks the previous island with its age in minutes, and `old` once its now line is `OLD_LINE_MIN` old: what was
+/// shown, not what is true now (islands audit, 17 Nov: one now line repeated five times while the agent moved on).
+pub fn age_previous(signals: &mut Value, secs: f64) {
+    let Some(p) = signals.get_mut("previous_island").filter(|p| p.is_object()) else { return };
+    let min = (secs / 60.0).round().max(0.0);
+    p["age_min"] = json!(min);
+    if min >= OLD_LINE_MIN { p["old"] = json!(true) }
 }
 
 /// The previous island as the history it carries: what it said and drew, without the fallback parts and helper rows
@@ -515,7 +585,7 @@ fn implied_counts(signals: &Value) -> Vec<f64> {
     }
     let mut out = vec![];
     walk(signals, &mut out);
-    for state in ["working", "done", "failed"] {
+    for state in crate::islands::helpers::State::ALL.map(|s| s.word()) {
         let n = signals["subagents"].as_array().into_iter().flatten().filter(|a| a["state"] == state).count();
         if n > 0 { out.push(n as f64) }
     }
@@ -553,8 +623,6 @@ fn banned(p: &Value) -> Option<String> {
 pub struct Checked {
     pub title: Option<String>,
     pub icon: Option<String>,
-    /// Only `failed` or `waiting` over a run code reads as done (the agent read a stop or an ask in the words).
-    pub state: Option<String>,
     pub summary: Option<String>,
     pub parts: Vec<Value>,
     pub helpers: Option<Vec<Value>>,
@@ -589,9 +657,8 @@ pub fn check(answer: &str, signals: &Value, snap: &Snapshot) -> Checked {
     else if !title.is_empty() && crate::islands::tools::style_problem(&snap.island, json!({"title": title}).as_object().unwrap(), false).is_none() { c.title = Some(title) }
     let stage = s("stage");
     if stage.split_whitespace().count() > STAGE_WORDS { c.failures.push(format!("stage \"{stage}\" over {STAGE_WORDS} words")) }
-    let state = s("state");
-    if !["running", "waiting", "done", "failed"].contains(&state.as_str()) { c.failures.push(format!("state \"{state}\"")) }
-    else if snap.state == "done" && (state == "failed" || state == "waiting") { c.state = Some(state.clone()) }
+    // The state is code's (islands audit, 17 Nov: the model's "failed" over a stopped helper was a red island); an
+    // answer's `state` is read and ignored.
     let summary = digest::one_line(&s("summary"));
     let n = summary.chars().count();
     let invented: Vec<f64> = numbers(&summary).into_iter().filter(|x| !grounded(*x, &known)).collect();
@@ -658,10 +725,14 @@ pub fn check(answer: &str, signals: &Value, snap: &Snapshot) -> Checked {
         c.parts.push(part);
     }
     if let Some(h) = o.get("helpers").and_then(Value::as_array) {
+        // Short names only, each for a helper the signals name by id (the band puts it on that helper's row; the
+        // mark is always code's, islands audit 17 Nov).
+        let ids: Vec<&str> = signals["subagents"].as_array().into_iter().flatten().filter_map(|a| a["id"].as_str()).collect();
         let rows: Vec<Value> = h.iter().filter_map(|x| {
+            let id = x["id"].as_str()?.trim();
             let t = digest::one_line(x["title"].as_str()?);
-            let ok = !t.is_empty() && t.split_whitespace().count() <= 4;
-            ok.then(|| json!({"title": t, "state": if x["state"] == "now" { "now" } else { "done" }}))
+            let ok = ids.contains(&id) && !t.is_empty() && t.split_whitespace().count() <= 4;
+            ok.then(|| json!({"id": id, "title": t}))
         }).take(HELPERS_CAP).collect();
         c.helpers = Some(rows);
     }
@@ -688,6 +759,17 @@ pub fn check(answer: &str, signals: &Value, snap: &Snapshot) -> Checked {
             Err(why) => c.failures.push(why),
         }
     }
+    // A wait for an app to quit is said only while the newest activity shows it live (`quit_wait_live`).
+    if !quit_wait_live(signals) {
+        if c.summary.as_deref().is_some_and(says_quit_wait) {
+            c.summary = None;
+            c.failures.push(QUIT_WAIT_FAILURE.into());
+        }
+        if c.html.as_deref().is_some_and(says_quit_wait) {
+            c.html = None;
+            c.failures.push(format!("the graphic: {QUIT_WAIT_FAILURE}"));
+        }
+    }
     let open = s("open");
     if !open.is_empty() {
         // A page the work served, or a file the island viewer shows or a folder (revealed in Finder): absolute or `~/`
@@ -696,6 +778,32 @@ pub fn check(answer: &str, signals: &Value, snap: &Snapshot) -> Checked {
         if real { c.open = Some(open) } else { c.failures.push(format!("open target {open} does not exist")) }
     }
     c
+}
+
+// Bug note 2026-11-22T23-51-34, back on 24 Nov 01:54 ("100% · Waiting for Heimdall T3 to quit" with no waiter running).
+// The "Heimdall app" crewmate lives in one thread for days (152 runs by then); its `task` (the thread title), `sent`
+// and `goal` (the thread's first brief, carried into every later run and read again after each restart) all still
+// describe the 22 Nov errand: "install the staged build ... a waiter swaps it in when Heimdall T3 quits". On a run with
+// little of its own to say (a notification, a heartbeat) the model drew progress toward that goal: "Tests ✓ · Signature
+// ✓ · Swap in · waiter armed · Installed" and "Waiting for T3 to quit to swap in", again and again on 23-24 Nov, long
+// after the install (the 01:52:51 call answered a run that was only a "commands finished" notice). So a wait on an app quitting needs a live signal: the run's newest lines say it.
+
+/// How many of the newest `recent` lines can show a live quit wait.
+pub const QUIT_WAIT_RECENT: usize = 4;
+const QUIT_WAIT_FAILURE: &str = "it says the job waits for an app to quit, but the newest lines in `recent` show no such wait: say what they show";
+
+/// Whether `text` claims the job waits on an app quitting (a quit waiter, "once T3 quits", "waiting for ... to quit").
+pub fn says_quit_wait(text: &str) -> bool {
+    let t = text.to_lowercase();
+    t.contains("quit") || t.contains("waiter")
+}
+
+/// Whether the run's newest activity shows a quit wait live: one of the newest `QUIT_WAIT_RECENT` lines of `recent` (the
+/// agent's own lines and its commands) names it. The goal, the sent line, the title, Heimdall's message and the previous
+/// island never do: they describe the errand or what was shown, not what runs now.
+pub fn quit_wait_live(signals: &Value) -> bool {
+    let recent: Vec<&str> = signals["recent"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    recent.iter().rev().take(QUIT_WAIT_RECENT).any(|l| says_quit_wait(l))
 }
 
 /// The model's HTML against the gate and the signals: it must pass the app's sanitizer untouched (nothing stripped);
@@ -731,6 +839,12 @@ pub fn check_html(html: &str, signals: &Value, known: &[f64], snap: &Snapshot) -
         }
     }
     if let Some(why) = banned(&json!({"label": text})) { return Err(why) }
+    // A failure mark only where the signals say failed: a stopped or replaced helper is not failed (islands audit, 17
+    // Nov: 54 updates in a week drew a red cross where nothing had failed).
+    let failed = signals["state_hint"] == "failed" || signals["subagents"].as_array().into_iter().flatten().any(|a| a["state"] == "failed");
+    if !failed && (html.contains('\u{2717}') || html.contains('\u{2718}') || html.contains("class=\"bad")) {
+        return Err("the html marks a failure (\u{2717}) where nothing failed: stopped or replaced is not failed".into());
+    }
     let invented: Vec<f64> = numbers(&shown).into_iter().filter(|x| !grounded(*x, &known) && *x != 100.0 && *x != 0.0).collect();
     if let Some(x) = invented.first() { return Err(format!("the html's {} is not in the signals", number(*x))) }
     Ok(())
@@ -782,7 +896,7 @@ fn number(v: f64) -> String {
 /// plan refresher's old ones), before every other writer's (the question text, the band last); an answer without parts
 /// clears its graphic (each moment's graphic is drawn anew). The now line marks the run as the agent's
 /// (`summaryRun`, `summaryStage`: code's first-sentence fallback steps back while the moment lasts). Title, icon, helpers' names and the open target are
-/// written as checked; state only `failed` or `waiting` over a done run. Returns whether anything changed.
+/// written as checked; the state never (it is code's). Returns whether anything changed.
 pub fn apply(root: &Root, island: &str, run: &str, moment: &str, task: &str, c: &Checked) -> Result<bool> {
     let named = std::cell::RefCell::new(None);
     let out = root.locked(|| {
@@ -798,6 +912,8 @@ pub fn apply(root: &Root, island: &str, run: &str, moment: &str, task: &str, c: 
         };
         patch.insert("parts".into(), Value::Array(own.into_iter().chain(others).collect()));
         if let Some(s) = &c.summary {
+            // When this line was first written: an old line is drawn dimmed with its age (islands audit, 17 Nov).
+            if o.get("summary").and_then(Value::as_str) != Some(s.as_str()) { patch.insert("summaryAt".into(), json!(now_s().round())); }
             patch.insert("summary".into(), json!(s));
             patch.insert("summaryRun".into(), json!(run));
             patch.insert("summaryStage".into(), json!(moment));
@@ -817,7 +933,6 @@ pub fn apply(root: &Root, island: &str, run: &str, moment: &str, task: &str, c: 
         if let Some(t) = &c.open { patch.insert("open".into(), json!(t)); }
         // Written once: an island that has its errand keeps it, whatever a later answer says.
         if let Some(t) = c.sent.as_ref().filter(|_| o.get("sent").and_then(Value::as_str).is_none_or(|x| x.trim().is_empty())) { patch.insert("sent".into(), json!(t)); }
-        if let Some(st) = &c.state { if o.get("state").and_then(Value::as_str) == Some("done") { patch.insert("state".into(), json!(st)); } }
         patch.retain(|k, v| o.get(k).unwrap_or(&Value::Null) != v);
         if patch.is_empty() { return Ok(false) }
         crate::islands::files::merge(&mut o, &patch);
@@ -912,7 +1027,8 @@ pub async fn run_one(cfg: &Config, triggers: &mut Triggers, island: &str, reason
     let Some(snap) = triggers.begin(island, now) else { return Ok(None) };
     // Lane R: a job island that became its report island is no longer the agent's to draw.
     let Some(on_disk) = cfg.root.read(island).filter(|o| !crate::islands::kept_report::is_report(o)) else { triggers.forget(island); return Ok(None) };
-    let sig = signals(&snap, &on_disk, triggers.previous(island));
+    let mut sig = signals(&snap, &on_disk, triggers.previous(island));
+    if let Some(at) = triggers.previous_at(island) { age_previous(&mut sig, now - at) }
     let msg = message(&sig);
     // Bug note 2026-11-08T02-03-51: a call that meets a spent account goes once more where the task routes now.
     let (answer, endpoint) = crate::background_fallback::once_more(endpoint, cfg.endpoint.clone(), |e| {

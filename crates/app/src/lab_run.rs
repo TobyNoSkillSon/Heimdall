@@ -191,7 +191,7 @@ fn updates(op: &Value, health: &mut crate::bridge::LabAgentHealth) -> Result<Vec
         "ask" => {
             let options = op["options"].as_array().map(|a| a.iter().filter_map(|o| o.as_str().map(|label| ui::agent_notice::AskOption { label: label.to_owned(), description: None, grant: vec![] })).collect()).unwrap_or_default();
             let mut n = AgentNotice::line(s("id"), s("text"), NoticeKind::Info);
-            let questions = vec![ui::agent_notice::AskQuestion { id: "q1".into(), header: None, text: s("text"), multi_select: false, allow_other: true, field: None, options }];
+            let questions = vec![ui::agent_notice::AskQuestion { id: "q1".into(), header: None, text: s("text"), multi_select: false, allow_other: true, context: None, field: None, options }];
             n.action = Some(NoticeAction::Ask { request_id: s("id"), questions, expires_ms: u64::MAX / 4, countdown: false });
             vec![U::AgentNotice(n)]
         }

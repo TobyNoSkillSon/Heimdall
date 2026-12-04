@@ -153,23 +153,18 @@ pub fn watched(thread: &str, title: Option<&str>, state: &str, reply: Option<&st
 }
 fn ended(who: &str, read: &str, state: &str, reply: Option<&str>, budget: usize, still: Option<&str>) -> String {
     let still = still.map(|s| format!(" {s}")).unwrap_or_default();
-    let notice = match reply.map(str::trim).filter(|r| !r.is_empty()) {
+    match reply.map(str::trim).filter(|r| !r.is_empty()) {
         None => format!("{who} {state} with no reply text.{still}"),
         Some(r) if r.len() > notice_reply_budget(budget) => format!(
             "{who} {state}.{still} Its reply is {} KB, too long for a notice; read it with {read}.",
             r.len().div_ceil(1024)
         ),
         Some(r) => format!("{who} {state}.{still} {}:\n\n{r}", if state == "completed" { "Final reply" } else { "Last reply" }),
-    };
-    format!("{notice}\n\n{}", silence_rule())
-}
-/// Lane S (night 10–11 Nov): a notice with one more line after its reply, before its closing rule.
-pub fn with_line(notice: &str, line: &str) -> String {
-    let rule = format!("\n\n{}", silence_rule());
-    match notice.strip_suffix(&rule) {
-        Some(body) => format!("{body}\n\n{line}{rule}"),
-        None => format!("{notice}\n\n{line}"),
     }
+}
+/// Lane S (night 10–11 Nov): a notice with one more line after its reply.
+pub fn with_line(notice: &str, line: &str) -> String {
+    format!("{notice}\n\n{line}")
 }
 /// Bug note 2026-11-12T00-19-55: the line of a finished task kept open because tasks it started with T3's own
 /// `delegate_task` still run: T3 wakes it with their results, so it is neither archived nor cancelled meanwhile.
@@ -177,6 +172,10 @@ pub fn waits_on_delegated(titles: &[String]) -> String {
     let names: Vec<String> = titles.iter().map(|t| format!("'{}'", t.replace(['\'', '\n'], " ").trim())).collect();
     let (what, rest) = if names.len() == 1 { ("task", "runs, and it closes itself once that is done: T3 wakes it with the result") } else { ("tasks", "run, and it closes itself once they are done: T3 wakes it with their results") };
     format!("It stays open while its delegated {what} {} still {rest}, so no task_cancel.", names.join(", "))
+}
+/// Review 22 Nov S5: a finished turn whose thread T3 still holds for its own work (`threads::holds_work`).
+pub fn waits_on_held(work: &str) -> String {
+    format!("It stays open ({work}) and closes itself once that is done, so no task_cancel.")
 }
 /// What a result delivered at its hold limit still waits on: sub-agents still working (or waiting on a question) and
 /// background work left running. None when nothing is left.
@@ -200,12 +199,33 @@ pub fn still_with(agents: &[String], background: &[String], unchecked: &[String]
     }
     (!parts.is_empty()).then(|| parts.join(" "))
 }
+/// Bug note 2026-11-18T15-03-35: background commands Claude stopped before they finished (their output ends
+/// "[killed]"). A session restart kills them (a move to another account or model, T3 restarting the provider), and
+/// T3 then starts no turn for them, so the task that waited on them is never woken.
+pub fn killed(labels: &[String]) -> String {
+    let one = labels.len() == 1;
+    format!(
+        "Its background {} killed before {} finished, so nothing will wake the task for {}: {}. Moving a task to another account or model, or T3 restarting it, ends its session and kills its background work; send it a message to run it again.",
+        if one { "command was" } else { "commands were" },
+        if one { "it" } else { "they" },
+        if one { "it" } else { "them" },
+        labels.join("; ")
+    )
+}
 /// Bug note 2026-10-24T23-34-21: a turn's last words when it failed on its provider's sign-in (Claude's "Failed to
 /// authenticate: OAuth session expired and could not be refreshed", an expired or revoked token, a 401): that text
 /// in one line, at most 160 characters. Anything else, including a spent quota, is None.
 pub fn auth_failure(reply: &str) -> Option<String> {
-    const SIGNS: [&str; 8] = [
+    // ---- night1201 network ---- a sign-in that failed because the network dropped is the network's (bug note
+    // 2026-11-30T16-06-00).
+    if agent::net::is_network_drop(reply) { return None; }
+    const SIGNS: [&str; 11] = [
         "failed to authenticate",
+        // Bug note 2026-11-29T07-16-27: T3's own wording for Claude ("Claude could not authenticate. For subscription
+        // login, run `claude auth login` ..."), and a revoked login.
+        "claude could not authenticate",
+        "login reached its time limit",
+        "oauth token revoked",
         "oauth session expired",
         "could not be refreshed",
         "oauth token has expired",
@@ -221,11 +241,57 @@ pub fn auth_failure(reply: &str) -> Option<String> {
     let line = reply.lines().map(str::trim).find(|l| SIGNS.iter().any(|s| l.to_lowercase().contains(s))).unwrap_or(reply.trim());
     Some(crate::client::bounded_text(line, 160))
 }
-/// The last line of a notice whose news may need nothing from the user (a worker finished, a T3 update).
-/// The configured user's name in it (`agent::identity::user`), as the notice is written.
-pub fn silence_rule() -> String {
-    format!("Tell {} only what they need to know; if nothing here needs them, your whole reply is NO_REPLY.", agent::identity::user())
+/// Why a failed run's account cannot serve at all, so continuing it there is a wasted turn (bug note
+/// 2026-11-29T07-16-27).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Down { Quota, SignIn, Ended, CannotStart, Failing,
+    // ---- night1130 relay-switch ---- bug note 2026-11-30T07-24-00 item 1: a payment past due ("Claude Code can't use
+    // your Claude subscription, usually because a payment is past due"), read as `Failing` on 30 Nov 06:44, so the dead
+    // account was tried again for 24 s and the user heard only "did not answer". Last, so older saved states still read.
+    Billing,
+    // ---- night1201 network ---- bug note 2026-11-30T16-06-00: the network dropped ("Can't reach the API server
+    // (ENOTFOUND)"), not the account. Never gone, never a reason to check accounts, switch, or retry into a dead network:
+    // the relay waits for the host to answer (`agent::net`). Last, so older saved states still read.
+    Network,
 }
+// ---- night1130 relay-switch ----
+impl Down {
+    /// The account cannot serve at all (`agent::accounts::GoneReason`): no retry there, no check of it to resume on; the
+    /// switch card comes at once with the real reason. "quotas get to zero or the authentication
+    /// disappears, then you detect it and Heimdall as a program proposes me: okay, what do you want me to switch to?"
+    pub fn gone(self) -> bool { matches!(self, Down::Quota | Down::SignIn | Down::Ended | Down::Billing) }
+}
+// ---- end night1130 relay-switch ----
+/// `Down` by a failed run's (or check's) own text; never for a working reply. `Failing`: none of the certain ones.
+pub fn down(text: &str) -> Down {
+    // ---- night1201 network ---- a drop first: its text is never an account's (`agent::accounts::gone_reason`).
+    if agent::net::is_network_drop(text) { return Down::Network; }
+    let low = text.to_lowercase().replace('\u{2019}', "'");
+    let any = |words: &[&str]| words.iter().any(|w| low.contains(w));
+    if any(&["subscription has ended", "subscription ended", "subscription has expired", "subscription expired", "subscription is not active",
+             "subscription is inactive", "subscription was cancelled", "subscription was canceled", "no active subscription", "does not have access to claude"]) { return Down::Ended; }
+    // ---- night1130 relay-switch ---- one classifier for every dead account (`agent::accounts::gone_reason`).
+    if agent::accounts::gone_reason(text) == Some(agent::accounts::GoneReason::Billing) { return Down::Billing; }
+    if text.lines().any(|l| crate::harness::usage_limit(l).is_some()) || agent::limits::parse(text, 0).is_some() { return Down::Quota; }
+    if auth_failure(text).is_some()
+        || any(&["oauth token has been revoked", "not logged in", "not signed in", "sign in again", "log in again", "please log in", "please sign in",
+                 "refresh token was revoked", "refresh token was already used", "refresh token has expired", "token_expired", "login expired", "login has expired"]) { return Down::SignIn; }
+    if any(&["before it started", "exited with code 127", "executable not found"]) { return Down::CannotStart; }
+    // ---- night1130 relay-switch ---- what the shared classifier knows beyond the lists above.
+    match agent::accounts::gone_reason(text) {
+        Some(agent::accounts::GoneReason::Quota) => return Down::Quota,
+        Some(agent::accounts::GoneReason::SignIn) => return Down::SignIn,
+        _ => {}
+    }
+    Down::Failing
+}
+// Bug note 2026-11-21T20-25-31: notices no longer end with "Tell the user only what they need to know; if nothing here
+// needs them, your whole reply is NO_REPLY." (65 of 230 relay messages on 21 Nov carried it). Heimdall's prompt says it
+// once (prompt/heimdall.md, "## Each message").
+/// The line of a finished task that does not close itself because its reply waits on the user (closing is the rule and
+/// goes unsaid; staying open is said).
+pub fn waits_open() -> String { format!("It stays open: its reply waits on {}.", agent::identity::user()) }
 /// The reply bytes a notice of `notice_budget` bytes (`Actions::notice_budget`, from the live agent message limit)
 /// may paste: the budget less room for the notice's own lines. A larger reply is pointed to instead: Heimdall's
 /// harness rejects a message above half its context window in bytes (64 KB at the smallest context setting,
@@ -385,20 +451,37 @@ pub fn approval_call(card_id: &str) -> Option<String> {
 
 /// Whether a thread whose T3 count holds `counted` approvals (its `pendingRequestCount` less its listed questions)
 /// really waits on one, and the first waiting card whose tool call has not run (its item id), if one is in `items`.
-/// A wait: a waiting card whose call has not run, more approvals counted than cards the hook already answered (bug
+/// A wait: a waiting card whose call has not run, or more approvals counted than cards the hook already answered (bug
 /// note 2026-11-04T18-30-26: one answered card in view must not hide a second prompt, say a sub-agent's, whose card is
-/// not in this thread's activity), or no waiting card in view at all (nothing to tell it apart by).
+/// not in this thread's activity). No waiting card at all is no wait (bug notes 2026-11-17T10-49-51, 18-55-03, and
+/// 16 Nov 21:52: three phantom approval notices on full-access threads, each at the end of a turn whose last item was
+/// its checkpoint). T3's count is every pending runtime request, not only approvals (dynamic tool calls, input and
+/// sign-in requests too), and T3 marks a finished turn's run "waiting" while it finalises it, before "completed"
+/// (`writeFinalRunEvents`); a real approval always has its `approval_request` card.
 pub fn approval_wait(items: &[serde_json::Value], counted: u64) -> (bool, Option<String>) {
+    let (open, answered) = waiting_cards(items);
+    let card = open.first().and_then(|i| i["itemId"].as_str()).map(str::to_owned);
+    let any = !open.is_empty() || !answered.is_empty();
+    (!open.is_empty() || (any && counted > answered.len() as u64), card)
+}
+
+/// The approval cards still waiting in `items`: those whose call has not run, and those already answered.
+fn waiting_cards(items: &[serde_json::Value]) -> (Vec<&serde_json::Value>, Vec<&serde_json::Value>) {
     let ran = |call: &str| items.iter().any(|i| {
         i["type"] != "approval_request"
             && i["itemId"].as_str().is_some_and(|id| id.ends_with(&format!("native-item:{call}")))
             && matches!(i["status"].as_str(), Some("completed" | "failed"))
     });
-    let waiting: Vec<&serde_json::Value> = items.iter().filter(|i| i["type"] == "approval_request" && i["status"] == "waiting").collect();
-    let (open, answered): (Vec<&&serde_json::Value>, Vec<&&serde_json::Value>) =
-        waiting.iter().partition(|i| i["itemId"].as_str().and_then(approval_call).is_none_or(|c| !ran(&c)));
-    let card = open.first().and_then(|i| i["itemId"].as_str()).map(str::to_owned);
-    (waiting.is_empty() || !open.is_empty() || counted > answered.len() as u64, card)
+    items.iter().filter(|i| i["type"] == "approval_request" && i["status"] == "waiting")
+        .partition(|i| i["itemId"].as_str().and_then(approval_call).is_none_or(|c| !ran(&c)))
+}
+
+/// Whether all `counted` requests are leftovers: answered cards in `items` account for each, and none is open
+/// (re-review R1). No notice follows from a false here: a request with no card (`auth_refresh`, a dynamic tool call,
+/// a card older than the items read) is no approval (`approval_wait`), yet it is no leftover either.
+pub fn count_stale(items: &[serde_json::Value], counted: u64) -> bool {
+    let (open, answered) = waiting_cards(items);
+    open.is_empty() && answered.len() as u64 >= counted
 }
 
 /// An approval card's text (the command and the reason Claude asks) as one bounded line.
@@ -435,10 +518,77 @@ pub fn waits_on_user(reply: &str) -> bool {
         || sentences(&low).iter().any(|s| s.contains("staged") && ["build", "install", " app", "candidate", "release"].iter().any(|w| s.contains(w)))
 }
 // ---- end review 1111 S1 ----
+// ---- bug note 2026-11-15T22-53-59: a crewmate's interim turn wakes nobody ----
+/// The longest reply that can still be an interim waiting line (`interim`); the logged ones were 21 to 104 characters.
+pub const INTERIM_MAX: usize = 240;
+/// Whether a reply is only an interim waiting line ("Still waiting on the crew island branch; nothing else to act on.",
+/// "Nothing has changed."): short, at most two lines, no question, and it says it waits or that nothing moved. A
+/// report, a question or a staged build is never interim, nor a reply that mentions a failure or a block, or reports
+/// something finished (`NEWS`, review of night 1117: "The compaction branch failed its check. Still waiting on the
+/// crew island." is news).
+pub fn interim(reply: &str) -> bool {
+    const WAITS: [&str; 16] = [
+        "still waiting", "waiting on", "waiting for", "still running", "still building", "still in progress", "still working",
+        "nothing new", "nothing has changed", "nothing changed", "no change", "nothing else to act on", "nothing to report",
+        "nothing to act on", "will report when", "report when",
+    ];
+    let t = reply.trim();
+    let low = t.to_lowercase().replace('\u{2019}', "'");
+    !t.is_empty() && t.chars().count() <= INTERIM_MAX && t.lines().filter(|l| !l.trim().is_empty()).count() <= 2 && !t.contains('?')
+        && WAITS.iter().any(|w| low.contains(w)) && !news(&low) && !waits_on_user(t)
+}
+/// Word stems that make a reply news, never an interim line: a failure or a block, or something finished. Matched at
+/// the start of a word, case-insensitively ("failed", "Errors", "BLOCKED"; "done" but not "abandoned").
+const NEWS: [&str; 15] = [
+    "fail", "error", "broke", "block", "crash", "stuck", "refus", "rolled back", "merged", "install", "done", "finish", "passed",
+    "publish", "ready",
+];
+/// Whether lowercased `low` mentions a `NEWS` stem at a word start.
+fn news(low: &str) -> bool {
+    NEWS.iter().any(|stem| low.match_indices(stem).any(|(i, _)| !low[..i].chars().next_back().is_some_and(char::is_alphanumeric)))
+}
+// ---- end bug note 2026-11-15T22-53-59 ----
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    /// Bug note 2026-11-15T22-53-59: the crewmate's logged interim replies are interim; reports, questions and a
+    /// staged build are not.
+    #[test]
+    fn an_interim_waiting_line_is_told_from_a_report() {
+        for r in [
+            "Still waiting on the compaction check and the crew island.",
+            "The crew island worker is waiting on its render and test run. The compaction worker is still building.",
+            "Nothing has changed.",
+            "Still waiting on the crew island branch; nothing else to act on.",
+            "Still waiting on the crew island. Abandoned nothing.",
+        ] {
+            assert!(interim(r), "{r}");
+        }
+        for r in [
+            "Waiting on the workers; I'll report when the build is ready for GO INSTALL.",
+            "All four branches are merged and the full check passed.",
+            "Still waiting on the build. Should I cancel it?",
+            "The signed build is staged at ~/Applications/.Heimdall.app.stage; still waiting on nothing.",
+            "",
+            // Review of night 1117: a failure or a finished step is news, whatever else the line says.
+            "The compaction branch failed its check. Still waiting on the crew island.",
+            "All merged and installed; nothing else to act on.",
+            "Nothing new: the compaction branch\u{2019}s check had already passed, and it\u{2019}s merged. Still waiting on the crew island.",
+            "Still waiting on the build: the render is STUCK.",
+            "No change; the test run hit an Error.",
+            "Waiting on the review; the push was refused.",
+            "Still waiting on the workers; the last one crashed.",
+            "Nothing new since the rollback: it was rolled back at 22:40, still waiting on the fix.",
+            "The check is done; still waiting on the render.",
+            "Still waiting on the crew island; the build is ready.",
+            "Blocked on the signing key, still waiting on it.",
+        ] {
+            assert!(!interim(r), "{r}");
+        }
+        assert!(!interim(&format!("Still waiting on the render. {}", "Merged the arrival delay and the Goals rework. ".repeat(6))));
+        assert!(!interim("Merged three branches.\nResolved two conflicts.\nStill waiting on the crew island."));
+    }
     /// Review 1111 S1: the three shapes that wait on the user, and plain done replies that do not.
     #[test]
     fn a_reply_that_waits_on_owner_is_seen() {
@@ -493,20 +643,19 @@ mod tests {
     }
     #[test]
     fn finished_notice_carries_the_whole_reply() {
-        let rule = silence_rule();
         let reply = format!("{}\n\nSecond paragraph: zażółć 😀.\n\n{}", "Line of a long report. ".repeat(1500), "Last paragraph.");
         let n = finished("mcp:w", Some("Haiku reply test [heimdall:ff]"), "completed", Some(&reply), 64 * 1024);
         assert!(n.starts_with("Task 'Haiku reply test' (mcp:w) completed. Final reply:\n\n"), "{}", &n[..80]);
-        assert!(n.ends_with(&format!("{}\n\n{rule}", reply.trim())));
-        assert_eq!(finished("w", None, "failed", None, 64 * 1024), format!("Task w failed with no reply text.\n\n{rule}"));
-        assert_eq!(finished("w", None, "interrupted", Some("half"), 64 * 1024), format!("Task w interrupted. Last reply:\n\nhalf\n\n{rule}"));
+        assert!(n.ends_with(reply.trim()), "nothing after the reply (bug note 2026-11-21T20-25-31)");
+        assert_eq!(finished("w", None, "failed", None, 64 * 1024), "Task w failed with no reply text.");
+        assert_eq!(finished("w", None, "interrupted", Some("half"), 64 * 1024), "Task w interrupted. Last reply:\n\nhalf");
         assert_eq!(
             finished_with("w", None, "completed", Some("Serving at :4321."), 64 * 1024, still(&[], &["npm run dev".into()]).as_deref()),
-            format!("Task w completed. It still has background work running: npm run dev. Final reply:\n\nServing at :4321.\n\n{rule}")
+            "Task w completed. It still has background work running: npm run dev. Final reply:\n\nServing at :4321."
         );
         assert_eq!(
             watched("t-qwen", Some("Compare Qwen 27B"), "completed", Some("DFlash2 wins on all three."), 64 * 1024, None),
-            format!("Thread 'Compare Qwen 27B' (t-qwen), which you sent a message, completed. Final reply:\n\nDFlash2 wins on all three.\n\n{rule}")
+            "Thread 'Compare Qwen 27B' (t-qwen), which you sent a message, completed. Final reply:\n\nDFlash2 wins on all three."
         );
         assert!(watched("t", None, "completed", Some("x"), 0, None).contains("read it with t3_thread_read {threadId: \"t\", last: 1}"));
         // A result delivered at the hold limit names what it still waits on.
@@ -516,7 +665,6 @@ mod tests {
             still(&["A".into(), "B's check".into()], &["npm run dev".into()]).unwrap(),
             "It is still waiting on sub-agents 'A', 'B s check'; a later result may follow. It still has background work running: npm run dev."
         );
-        assert!(rule.contains(agent::reply::SILENT), "the harness's silent token");
         // The live budget decides (`Actions::notice_budget`): every notice fits its budget, a longer reply is pointed to.
         for limit in [64 * 1024, 100 * 1024, 200 * 1024] {
             let budget = limit - limit / 8;
@@ -569,7 +717,33 @@ mod tests {
         let b = [command("toolu_A", "completed"), card("toolu_A", "waiting"), card("toolu_B", "waiting")];
         let (waits, card_id) = approval_wait(&b, 2);
         assert!(waits && card_id.as_deref().and_then(approval_call).as_deref() == Some("toolu_B"), "{card_id:?}");
-        assert_eq!(approval_wait(&[], 0).0, true, "nothing in view: cannot tell");
+        assert_eq!(approval_wait(&[], 0), (false, None), "no card: no approval");
+        assert_eq!(approval_wait(&[card("toolu_A", "completed")], 1), (false, None), "only an answered, closed card");
         assert_eq!(approval_text("rm -f $S/x\n\nDangerous rm   operation"), "rm -f $S/x Dangerous rm operation");
+    }
+
+    /// Bug note 2026-11-17T18-55-03 (sub-agent 'Opus: launcher rig + first absurd impact Short', run 4, 18:54): the
+    /// turn's last items, as T3 listed them, while it finalised the finished turn ("waiting", no request listed, a
+    /// background render running). Counted once by the "waiting" rule, or once by a dynamic tool call T3 counts: no
+    /// card, so no approval.
+    #[test]
+    fn a_turn_ending_on_its_checkpoint_is_no_approval() {
+        let item = |kind: &str, id: &str| serde_json::json!({"type":kind,"status":"completed","itemId":format!("turn-item:provider:claudeAgent:native-item:{id}")});
+        let items = [
+            item("dynamic_tool", "toolu_01AcxjZfANGEDsLgVzT45NBv"),
+            item("reasoning", "msg_011Ch8vqoKRG5D6bUTY9jnrk%3Athinking%3A0"),
+            item("assistant_message", "6317a095-3d67-4814-a7ec-2c01a511e285"),
+            item("command_execution", "toolu_01YTrq4k3pF1VCKpzraGoy3v"),
+            item("assistant_message", "9da8d54c-8c75-426f-b484-8f55832240cc"),
+            item("checkpoint", "checkpoint%3Acheckpoint%3Ascope%3Acheckpoint-scope"),
+        ];
+        assert_eq!(approval_wait(&items, 1), (false, None));
+        assert_eq!(approval_wait(&items, 2), (false, None));
+        assert!(!count_stale(&items, 1), "re-review R1: no approval, and no leftover either");
+        // The same turn with a real prompt: its card makes it a wait, named by its call.
+        let mut asked = items.to_vec();
+        asked.push(serde_json::json!({"type":"approval_request","status":"waiting","itemId":"turn-item:runtime-request:runtime-request%3Anative-request%3Atoolu_X%3Ae1"}));
+        assert_eq!(approval_wait(&asked, 1).0, true);
+        assert_eq!(approval_wait(&asked, 1).1.as_deref().and_then(approval_call).as_deref(), Some("toolu_X"));
     }
 }

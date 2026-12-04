@@ -230,6 +230,23 @@ yet checked live.
 - `echo_cancellation()` reads `EchoCancel::{Off, Starting, Active, Refused, Failed}`; `echo_control()` gives a
   `Clone + Send + Sync` handle for another thread, inert after drop.
 
+## Hearing the Mac's own output (shipping)
+
+Separate from the echo guard above and needing no device: `playback_match::judge` (`crates/capture/src/playback_match.rs`)
+says whether a microphone's audio is the output of the taps it is given, on 16 kHz mono on the host clock. The app
+calls it at each Mac microphone line and barge-in window with every process tap it holds (recorded apps and
+Heimdall's own output): [speakers.md](speakers.md), "The user's voice on the microphone".
+
+- 24 mel bands of 10 ms frames. The delay (0 to 400 ms) is the best correlation of log broadband energy; under
+  `HEARD_MIN` (0.35) the microphone does not hear the output (headphones).
+- Per band the echo path is a low quantile of microphone over played level where the output sounds directly; the played
+  level is held with a reverberation tail. A frame is near-end when its energy above 6× the predicted echo and twice
+  the noise floor is half of it or more; runs of 50 ms count, and `NEAR_MIN_MS` (120 ms) of near-end keeps audio its
+  speaker's.
+- `Playback`: 80 % of voiced frames explained and no near-end run. `Match::certain`: 95 % and no near-end frame at all,
+  correlation 0.5 or more. Errors lean to `Mixed` or `Near` (a line stays the user's).
+- About 6 ms for a line with 10 s of context on an M5 Max (mean of 525 archived lines, 14 ms at most).
+
 ## Keep permissions across rebuilds
 
 TCC grants follow the app's designated requirement. `scripts/bundle.sh` signs with the identity in

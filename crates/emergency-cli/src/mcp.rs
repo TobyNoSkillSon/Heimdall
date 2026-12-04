@@ -13,20 +13,135 @@ use std::{
 };
 
 /// The server's name in Claude's settings: tools appear as `mcp__heimdall__<tool>`, Pi's names.
-pub const NAME: &str = "heimdall";
+/// ---- t3native ---- Heimdall T3's server is `heimdall_t3` (tools `mcp__heimdall_t3__<tool>`), so its entry never
+/// overwrites the installed Heimdall's `heimdall` entry in a harness config (docs/editions.md).
+pub const NAME: &str = if cfg!(feature = "t3-identity") { "heimdall_t3" } else { "heimdall" };
+/// The prefix every tool of this server has in a Claude-style harness: `mcp__<NAME>__`.
+pub const PREFIX: &str = if cfg!(feature = "t3-identity") { "mcp__heimdall_t3__" } else { "mcp__heimdall__" };
+/// ---- t3native ---- The server's name in the harnesses now: Heimdall T3's own `heimdall_t3`, or the installed
+/// Heimdall's `heimdall` once a switchover made Heimdall T3 the daily Heimdall (`takeover::active`). Other editions:
+/// always [`NAME`].
+pub fn name() -> &'static str {
+    if cfg!(feature = "t3-coexist") && crate::takeover::active() { crate::takeover::INSTALLED_NAME } else { NAME }
+}
+/// The prefix of [`name`]'s tools in a Claude-style harness: `mcp__<name>__`.
+pub fn prefix() -> &'static str {
+    if cfg!(feature = "t3-coexist") && crate::takeover::active() { "mcp__heimdall__" } else { PREFIX }
+}
+/// Strips this build's prefix from a tool name (review 20 Nov, F25: only its own, so the personal and public editions
+/// read tool names exactly as before, and neither takes the other's calls for its own). Heimdall T3 after a switchover
+/// takes the installed Heimdall's prefix as its own ([`prefix`]), and still reads its own.
+pub fn strip_prefix(name: &str) -> Option<&str> {
+    name.strip_prefix(prefix()).or_else(|| name.strip_prefix(PREFIX))
+}
+/// Prompt text written with the installed Heimdall's tool names (`mcp__heimdall__`), in this process's names.
+pub fn worded(text: &str) -> String {
+    if prefix() == "mcp__heimdall__" { text.to_owned() } else { text.replace("mcp__heimdall__", prefix()) }
+}
 /// T3's id for the thread a Claude session runs in, in the environment of every process it starts.
 pub const THREAD_ENV: &str = "T3CODE_THREAD_ID";
 /// The grant's thread before T3 has answered the launch with the thread's id (`Emergency::issue("pending")`).
 pub const PENDING: &str = "pending";
 /// The rule for every session that has the server, sent as the server's instructions (Claude puts them in the system
 /// prompt) and written into Heimdall's task rules (`prompt/worker.md`) and the relay prompt (`prompt/relay.md`).
-pub const RULE: &str = "Heimdall's own tools (mcp__heimdall__*) belong to the T3 thread acting as Heimdall's agent (the relay). \
+pub const RULE: &str = "This server's tools belong to the one T3 thread Heimdall runs as its agent (the relay). \
 In any other thread or sub-agent, leave them alone even when they are listed: use one only when the user directly asks \
 you to act through Heimdall, or when your thread's first message is Heimdall's relay prompt, in which case you must use \
 them for everything Heimdall does. Calls from any thread but the relay's are refused.";
+// ---- MCP rebuild (night 19–20 Nov): instructions, the guide, every tool loaded, the client recorded ----
+/// The server's instructions after the access rule (review 20 Nov: the rule goes first, whole within the 512 characters
+/// Codex keeps): a short gist; Claude Code puts both in the system prompt of every session that has the server. No tool
+/// index: tool descriptions carry that (research.md rule 21).
+pub const INSTRUCTIONS: &str = concat!(
+    "Heimdall is the body on this Mac that its agent drives: speech, the screen, islands and pages, question cards, ",
+    "scheduled wakes, T3 tasks and other apps. Start with the resource heimdall://guide. Notices (the user's words, ",
+    "card answers, task results, wakes) start your turns: never poll. Results over 8,000 characters end with a more ",
+    "cursor. ",
+);
+/// The binding step's heading, the same in Heimdall T3 and the public edition since the rename of 4 Dec.
+#[cfg(feature = "relay-only")]
+macro_rules! guide_binding_heading { () => { "\n## A relay moved to Codex or Grok\n\n" } }
+/// The getting-started guide for an outside agent, served as `heimdall://guide` (docs/agent-guide.md).
+#[cfg(not(feature = "relay-only"))]
+pub const GUIDE: &str = include_str!("../../../docs/agent-guide.md");
+/// Heimdall T3 (harness lane): the guide plus the binding step, which only this build serves (review 20 Nov: the
+/// personal and public guides must not name a tool they lack).
+#[cfg(feature = "relay-only")]
+pub const GUIDE: &str = concat!(include_str!("../../../docs/agent-guide.md"), guide_binding_heading!(),
+    "Their sessions carry no T3 thread id. Heimdall's message in the thread gives a one-time token: call `bind_session {token}` ",
+    "once, then `islands_list`. Every other session is refused. If Heimdall's tools refuse you later (your session restarted), ",
+    "Heimdall sends a new token into the thread shortly.\n");
+pub const GUIDE_URI: &str = "heimdall://guide";
+/// Which client a session's proxy serves (MCP `initialize` clientInfo), kept for the record of the thread that holds
+/// the grant (`<data>/emergency/client.json`, read by `emergency_status`).
+static CLIENT: std::sync::Mutex<Option<Value>> = std::sync::Mutex::new(None);
+pub const CLIENT_FILE: &str = "emergency/client.json";
+/// How stale the record's last answered call may get before a call rewrites it (Heimdall T3 only).
+pub const CLIENT_FRESH_MS: u64 = 5_000;
+/// The connected-client record (`{thread, name, version, protocol, at_ms}`; Heimdall T3 adds `last_ms`, `session` and
+/// `session_ms`), when one was written.
+pub fn client_record(data: &Path) -> Option<Value> {
+    serde_json::from_str(&std::fs::read_to_string(data.join(CLIENT_FILE)).ok()?).ok()
+}
+/// Records the connected client for `thread` once it holds the grant (first answered call), so Heimdall knows which
+/// harness its agent runs on. Best effort: a failure to write never fails the call.
+#[cfg(not(feature = "relay-only"))]
+fn record_client(data: &Path, thread: &str) {
+    let Some(info) = CLIENT.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return };
+    let file = data.join(CLIENT_FILE);
+    let same = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .is_some_and(|v| v["thread"] == thread && v["name"] == info["name"] && v["version"] == info["version"]);
+    if same { return }
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    let record = json!({"thread":thread,"name":info["name"],"version":info["version"],"protocol":info["protocol"],"at_ms":at});
+    let _ = crate::approvals::rewrite_json(&file, |_| record.clone());
+}
+/// Heimdall T3: the record also says when the last call was answered and which proxy session (and since when) made it,
+/// for the check after a harness switch (`t3::harness`): it needs a call answered after the switch by a session that
+/// started after it. The time is refreshed at most every `CLIENT_FRESH_MS` for the same session; another session (a
+/// new proxy, even with the same client name and version) always rewrites it (review 20 Nov: a same-version account
+/// switch within five seconds of the old account's call was never recorded).
+#[cfg(feature = "relay-only")]
+fn record_client(data: &Path, thread: &str) {
+    let Some(info) = CLIENT.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return };
+    let file = data.join(CLIENT_FILE);
+    let at = now_ms();
+    let (me, since) = session_started();
+    let old = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
+    let same = old.as_ref().is_some_and(|v| v["thread"] == thread && v["name"] == info["name"] && v["version"] == info["version"] && v["session"] == me);
+    let fresh = old.as_ref().and_then(|v| v["last_ms"].as_u64().or(v["at_ms"].as_u64())).is_some_and(|l| at.saturating_sub(l) < CLIENT_FRESH_MS);
+    if same && fresh { return }
+    let first = old.as_ref().filter(|_| same).and_then(|v| v["at_ms"].as_u64()).unwrap_or(at);
+    let record = json!({"thread":thread,"name":info["name"],"version":info["version"],"protocol":info["protocol"],"at_ms":first,"last_ms":at,
+        "session":me,"session_ms":since});
+    let _ = crate::approvals::rewrite_json(&file, |_| record.clone());
+}
+// ---- night1130 relay-switch (bug note 2026-11-30T07-24-00 item 2) ----
+/// The relay's last call answered through the CLI (`heimdall-emergency call`) from its own thread: `{thread, at_ms}`.
+/// A file of its own, so the MCP client record (`emergency_status`'s line) keeps naming the harness.
+pub const CLI_FILE: &str = "emergency/cli-call.json";
+/// The client name a CLI check-in is read back as (`t3::harness::answers_for`).
+pub const CLI_CLIENT: &str = "heimdall-cli";
+/// Records a call answered through the CLI for the relay's `thread`. Best effort, as `record_client`.
+#[cfg(feature = "relay-only")]
+pub fn record_cli(data: &Path, thread: &str) {
+    let record = json!({"thread":thread,"at_ms":now_ms()});
+    let _ = crate::approvals::rewrite_json(&data.join(CLI_FILE), |_| record.clone());
+}
+/// The CLI's last answered call for the relay, when one was recorded.
+pub fn cli_record(data: &Path) -> Option<Value> {
+    serde_json::from_str(&std::fs::read_to_string(data.join(CLI_FILE)).ok()?).ok()
+}
+// ---- end night1130 relay-switch ----
+/// The connected client in one line for `emergency_status`, when one was recorded.
+pub fn client_line(data: &Path) -> Option<String> {
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(data.join(CLIENT_FILE)).ok()?).ok()?;
+    Some(format!("Connected client: {} {} (MCP {}) in thread {}.", v["name"].as_str()?, v["version"].as_str().unwrap_or("?"), v["protocol"].as_str().unwrap_or("?"), v["thread"].as_str().unwrap_or("?")))
+}
+// ---- end MCP rebuild ----
 /// Why a call was refused: not the relay's thread.
 pub const NOT_RELAY: &str = "Refused: Heimdall's tools are only for the T3 thread acting as Heimdall's agent (the relay), and this is another thread.";
-const PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+const PROTOCOLS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 /// How long a call waits for the grant to settle: T3 naming a launched thread (`pending`), or a new token replacing the
 /// old one (the file is briefly gone, the old server refuses or is gone).
@@ -40,8 +155,17 @@ fn holds(data: &Path, caller: Option<&str>, wait: Duration) -> Result<Connection
     let began = std::time::Instant::now();
     loop {
         let settling = began.elapsed() < wait;
-        match (connection(data), caller) {
+        match (crate::connection_for(data, caller), caller) {
             (Err(off), None) => return Err(off),
+            // ---- t3native (harness lane): a session Heimdall bound to the relay's thread after moving it ----
+            #[cfg(feature = "relay-only")]
+            (Ok(c), None) if crate::binding::holds(data, &c.thread, session()) => return Ok(c),
+            // A session of the harness the relay was moved to, refused: its session may have restarted; Heimdall
+            // issues a fresh binding when nobody live holds the current one (`binding::health`).
+            #[cfg(feature = "relay-only")]
+            (Ok(c), None) => { crate::binding::want(data, &c.thread, client_name().as_deref(), now_ms()); return Err(NOT_RELAY.into()) }
+            // ---- end t3native ----
+            #[cfg(not(feature = "relay-only"))]
             (Ok(_), None) => return Err(NOT_RELAY.into()),
             (Err(_), Some(_)) if began.elapsed() < wait.min(GAP) => {}
             (Err(off), Some(_)) => return Err(off),
@@ -68,7 +192,9 @@ pub fn call_tool(data: &Path, caller: Option<&str>, params: &Value, wait: Durati
     loop {
         let c = match holds(data, caller, wait.saturating_sub(began.elapsed())) { Ok(c) => c, Err(why) => return refused(why) };
         match rpc(&c, "tools/call", params.clone()) {
-            Ok(result) => return result,
+            // The connection's thread: the caller's own, or the relay's for a session bound to it (relay-only).
+            // Loki's calls leave the relay's client record alone (his grant is a second one).
+            Ok(result) => { if connection(data).is_ok_and(|r| r.thread == c.thread) { record_client(data, &c.thread); } return result }
             Err((2, _)) if began.elapsed() < wait.min(GAP) => std::thread::sleep(Duration::from_millis(200)),
             Err((_, why)) => return refused(why),
         }
@@ -77,12 +203,58 @@ pub fn call_tool(data: &Path, caller: Option<&str>, params: &Value, wait: Durati
 
 /// Whether `caller`'s session should list the tools now: it is the grant's thread, or one is being launched.
 fn listable(data: &Path, caller: Option<&str>) -> Option<Connection> {
-    connection(data).ok().filter(|c| caller.is_some() && (c.thread == PENDING || caller == Some(c.thread.as_str())))
+    crate::connection_for(data, caller).ok().filter(|c| (caller.is_some() && (c.thread == PENDING || caller == Some(c.thread.as_str()))) || bindable(data, caller, c).is_some())
 }
+// ---- t3native (harness lane, 20 Nov): sessions with no T3 thread id (Codex, Grok) and the one-time binding ----
+/// This proxy's session id (one process per MCP session) and when it began (its `initialize`, or its first use).
+#[cfg(feature = "relay-only")]
+fn session_started() -> (&'static str, u64) {
+    static SESSION: std::sync::OnceLock<(String, u64)> = std::sync::OnceLock::new();
+    let (id, at) = SESSION.get_or_init(|| (crate::binding::new_session(), now_ms()));
+    (id.as_str(), *at)
+}
+#[cfg(feature = "relay-only")]
+fn session() -> &'static str { session_started().0 }
+/// The client this session's `initialize` named.
+#[cfg(feature = "relay-only")]
+fn client_name() -> Option<String> { CLIENT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|i| i["name"].as_str().map(str::to_owned)) }
+#[cfg(feature = "relay-only")]
+fn now_ms() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0) }
+/// For a session without a thread id: `Some(true)` when it holds the binding, `Some(false)` while a binding waits for
+/// its session (it lists the tools and `bind_session`; calls are refused until it binds), `None` otherwise. Always
+/// `None` outside Heimdall T3.
+fn bindable(data: &Path, caller: Option<&str>, c: &Connection) -> Option<bool> {
+    #[cfg(feature = "relay-only")]
+    if caller.is_none() {
+        if crate::binding::holds(data, &c.thread, session()) { return Some(true); }
+        // Only a session of the harness the relay moved to sees the waiting binding (review 20 Nov: every session
+        // without a thread id, Claude Code outside T3 included, was listed every tool for ten minutes).
+        let fits = |b: &Value| crate::binding::client_fits(b["harness"].as_str().unwrap_or_default(), client_name().as_deref());
+        if crate::binding::pending(data, &c.thread, now_ms()).is_some_and(|b| fits(&b)) { return Some(false); }
+    }
+    let _ = (data, caller, c);
+    None
+}
+/// `bind_session` from this session: only one without a T3 thread id, only with the token Heimdall sent the relay.
+#[cfg(feature = "relay-only")]
+fn bind(data: &Path, caller: Option<&str>, params: &Value) -> Value {
+    let answer = |text: String, error: bool| json!({"content":[{"type":"text","text":text}],"isError":error});
+    let c = match connection(data) { Ok(c) => c, Err(off) => return answer(off, true) };
+    // Bug note 2026-11-21T19-03-30: the relay's own thread needs no binding; it is told so instead of refused.
+    if caller == Some(c.thread.as_str()) { return answer(crate::BOUND_BY_THREAD.into(), false); }
+    if caller.is_some() { return answer("Refused: this session belongs to a T3 thread of its own; bindings are only for a relay moved to Codex or Grok.".into(), true); }
+    let client = client_name();
+    let token = params["arguments"]["token"].as_str().unwrap_or_default();
+    match crate::binding::consume(data, &c.thread, token, session(), client.as_deref(), std::process::id() as u64, now_ms()) {
+        Ok(_) => answer("Bound: this session now acts for Heimdall's relay thread, and Heimdall's tools answer it. Call islands_list once now to confirm.".into(), false),
+        Err(why) => answer(why, true),
+    }
+}
+// ---- end t3native ----
 /// What the session's list depends on: whether it is listed, and the token (a new grant may serve other tools, as the
 /// end-only one after a stand-down does).
 fn list_state(data: &Path, caller: Option<&str>) -> Option<String> {
-    listable(data, caller).map(|c| c.token_digest())
+    listable(data, caller).map(|c| match bindable(data, caller, &c) { Some(b) => format!("{}:{b}", c.token_digest()), None => c.token_digest() })
 }
 
 /// A digest of the tool definitions Heimdall serves this session now (`None` when it lists none or cannot be asked).
@@ -131,9 +303,12 @@ pub const ALWAYS_LOADED: &[&str] = &[
     "t3_thread_send", "delegate_task", "task_cancel", "taste_note", "t3_thread_read", "ask", "bug_note",
     "islands_view", "plan_edit", "task_status", "settings", "schedule_wake",
 ];
+/// MCP rebuild (20 Nov): every Heimdall tool is loaded up front for the relay; it still searched for Heimdall tools
+/// about 63 times in the week after this list shipped (audit (a)). Only the relay's session lists any tools, so this
+/// costs other sessions nothing. `ALWAYS_LOADED` stays as the ranking of the most-used ones (docs).
 fn eager(mut tools: Value) -> Value {
     for t in tools.as_array_mut().into_iter().flatten() {
-        if t["name"].as_str().is_some_and(|n| ALWAYS_LOADED.contains(&n)) {
+        if t["name"].is_string() {
             if !t["_meta"].is_object() {
                 t["_meta"] = json!({});
             }
@@ -144,6 +319,11 @@ fn eager(mut tools: Value) -> Value {
 }
 // ---- end lane S ----
 
+/// What `initialize` and `server/discover` answer: the server, its capabilities and its instructions.
+fn server_info(version: &str) -> Value {
+    json!({"protocolVersion":version,"capabilities":{"tools":{"listChanged":true},"resources":{}},
+        "serverInfo":{"name":name(),"title":"Heimdall","version":env!("CARGO_PKG_VERSION")},"instructions":format!("{RULE} {INSTRUCTIONS}")})
+}
 /// One JSON-RPC message from Claude: the answer, or `None` for a notification.
 pub fn handle(msg: &Value, data: &Path, caller: Option<&str>) -> Option<Value> {
     let id = msg.get("id")?.clone();
@@ -152,17 +332,41 @@ pub fn handle(msg: &Value, data: &Path, caller: Option<&str>) -> Option<Value> {
         "initialize" => {
             let asked = msg["params"]["protocolVersion"].as_str().unwrap_or_default();
             let version = PROTOCOLS.iter().find(|p| **p == asked).copied().unwrap_or(PROTOCOLS[0]);
-            ok(json!({"protocolVersion":version,"capabilities":{"tools":{"listChanged":true}},
-                "serverInfo":{"name":NAME,"version":env!("CARGO_PKG_VERSION")},"instructions":RULE}))
+            let info = &msg["params"]["clientInfo"];
+            if info["name"].is_string() {
+                *CLIENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(json!({"name":info["name"],"version":info["version"],"protocol":version}));
+            }
+            // relay-only: the session begins here (`session_started`), for the check after a harness switch.
+            #[cfg(feature = "relay-only")]
+            let _ = session_started();
+            ok(server_info(version))
+        }
+        // The 2026-07-28 revision's discovery call, for a client that skips initialize (research.md rule 1).
+        "server/discover" => {
+            let mut info = server_info(PROTOCOLS[0]);
+            info["supportedVersions"] = json!(PROTOCOLS);
+            ok(info)
         }
         "ping" => ok(json!({})),
         // Only the grant's thread (or the one being launched) lists them: every other session pays nothing for them.
         "tools/list" => {
-            let tools = listable(data, caller).and_then(|c| rpc(&c, "tools/list", json!({})).ok()).map_or(json!([]), |r| r["tools"].clone());
+            let listed = listable(data, caller);
+            #[allow(unused_mut)]
+            let mut tools = listed.as_ref().and_then(|c| rpc(c, "tools/list", json!({})).ok()).map_or(json!([]), |r| r["tools"].clone());
+            // relay-only: a session that may still bind also sees `bind_session`.
+            #[cfg(feature = "relay-only")]
+            if let (Some(c), Some(list)) = (&listed, tools.as_array_mut()) {
+                if bindable(data, caller, c) == Some(false) { list.push(crate::binding::tool()); }
+            }
             ok(json!({"tools":eager(tools)}))
         }
+        #[cfg(feature = "relay-only")]
+        "tools/call" if msg["params"]["name"] == crate::binding::BIND_TOOL => ok(bind(data, caller, &msg["params"])),
         "tools/call" => ok(call_tool(data, caller, &msg["params"], SETTLE)),
-        "resources/list" => ok(json!({"resources":[]})),
+        "resources/list" => ok(json!({"resources":[{"uri":GUIDE_URI,"name":"guide","title":"Heimdall for agents: get started","description":"What Heimdall is, the six things an agent does most, how the tools behave, installing and connecting a harness.","mimeType":"text/markdown","size":GUIDE.len()}]})),
+        "resources/read" if msg["params"]["uri"] == GUIDE_URI => ok(json!({"contents":[{"uri":GUIDE_URI,"mimeType":"text/markdown","text":GUIDE}]})),
+        "resources/read" => Some(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":format!("no resource {}; resources/list names {GUIDE_URI}", msg["params"]["uri"])}})),
+        "resources/templates/list" => ok(json!({"resourceTemplates":[]})),
         "prompts/list" => ok(json!({"prompts":[]})),
         other => Some(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":format!("{other} is not served")}})),
     }
@@ -233,7 +437,9 @@ pub fn with_server(mut config: Value, entry: Option<&Value>) -> Value {
     if !config.is_object() { config = json!({}); }
     if !config["mcpServers"].is_object() { config["mcpServers"] = json!({}); }
     let servers = config["mcpServers"].as_object_mut().unwrap();
-    match entry { Some(e) => { servers.insert(NAME.into(), e.clone()); } None => { servers.remove(NAME); } }
+    match entry { Some(e) => { servers.insert(name().into(), e.clone()); } None => { servers.remove(name()); } }
+    // ---- t3native ---- standing in for the installed Heimdall, its own `heimdall_t3` entry goes: one server, not two.
+    if name() != NAME { servers.remove(NAME); }
     config
 }
 /// `mcp install` / `mcp uninstall` over every config file; one line per file.
@@ -252,6 +458,10 @@ mod tests {
     use super::*;
     use crate::OFF;
     use std::{io::Read, net::TcpListener};
+    /// Tests that set the process-wide `CLIENT` (an `initialize`) run one at a time (review 20 Nov: two of them raced
+    /// under the threaded test runner).
+    static CLIENT_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    fn client_test() -> std::sync::MutexGuard<'static, ()> { CLIENT_TESTS.lock().unwrap_or_else(|e| e.into_inner()) }
 
     fn grant(dir: &Path, url: &str, thread: &str) {
         std::fs::create_dir_all(dir.join("emergency")).unwrap();
@@ -279,7 +489,10 @@ mod tests {
         let a = handle(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}), d.path(), None).unwrap();
         assert_eq!(a["result"]["protocolVersion"], "2025-03-26");
         assert_eq!(a["result"]["serverInfo"]["name"], NAME);
-        assert_eq!(a["result"]["instructions"], RULE);
+        // Review 20 Nov: the access rule first, so a client that keeps only the first 512 characters keeps all of it.
+        assert_eq!(a["result"]["instructions"], format!("{RULE} {INSTRUCTIONS}"));
+        assert!(RULE.len() <= 512);
+        assert!(INSTRUCTIONS.len() <= 512, "the gist fits Codex's first 512 characters");
         assert!(handle(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}), d.path(), None).is_none());
         assert_eq!(handle(&json!({"jsonrpc":"2.0","id":2,"method":"nope"}), d.path(), None).unwrap()["error"]["code"], -32601);
     }
@@ -320,16 +533,16 @@ mod tests {
         assert_eq!((r["id"].clone(), r["result"].clone()), (json!(7), answer));
         let req = seen.join().unwrap();
         for h in ["Authorization: Bearer tok-1", "\"name\":\"look\"", "heimdallActionId", "\"text\":\"hi\""] { assert!(req.contains(h), "{h} in {req}"); }
-        // Listing forwards the main server's list as it is.
+        // Listing forwards the main server's list, each tool marked to load up front (MCP rebuild, 20 Nov).
         let tools = json!({"tools":[{"name":"speak","inputSchema":{"type":"object"}}]});
         let (url, _seen) = server(tools.clone());
         grant(d.path(), &url, "t-relay");
-        assert_eq!(handle(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}), d.path(), Some("t-relay")).unwrap()["result"], tools);
+        assert_eq!(handle(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}), d.path(), Some("t-relay")).unwrap()["result"], json!({"tools":[{"name":"speak","inputSchema":{"type":"object"},"_meta":{"anthropic/alwaysLoad":true}}]}));
         // Lane S: the most-used tools carry Claude Code's always-load marker; the others stay deferred.
         let (url, _seen) = server(json!({"tools":[{"name":"speak","inputSchema":{"type":"object"}},{"name":"t3_thread_send","inputSchema":{"type":"object"},"_meta":{"x":1}}]}));
         grant(d.path(), &url, "t-relay");
         let listed = handle(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}), d.path(), Some("t-relay")).unwrap()["result"]["tools"].clone();
-        assert!(listed[0].get("_meta").is_none(), "{listed}");
+        assert_eq!(listed[0]["_meta"], json!({"anthropic/alwaysLoad":true}), "{listed}");
         assert_eq!(listed[1]["_meta"], json!({"x":1,"anthropic/alwaysLoad":true}));
     }
 
@@ -415,6 +628,121 @@ mod tests {
         assert!((0..TOOLS_EVERY + 1).all(|_| !other.step(d.path(), Some("t-worker"))));
     }
 
+    /// MCP rebuild (20 Nov): the guide is a resource every session can read; discovery answers like initialize; the
+    /// client that holds the grant is recorded once its first call is answered, never for another thread.
+    #[test]
+    fn the_guide_is_served_and_the_relay_s_client_is_recorded() {
+        let _one = client_test();
+        let d = tempfile::tempdir().unwrap();
+        let list = handle(&json!({"jsonrpc":"2.0","id":1,"method":"resources/list"}), d.path(), Some("t-worker")).unwrap();
+        assert_eq!(list["result"]["resources"][0]["uri"], GUIDE_URI);
+        let read = handle(&json!({"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":GUIDE_URI}}), d.path(), None).unwrap();
+        assert!(read["result"]["contents"][0]["text"].as_str().unwrap().starts_with("# Heimdall for agents"));
+        assert_eq!(handle(&json!({"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"heimdall://x"}}), d.path(), None).unwrap()["error"]["code"], -32602);
+        let disc = handle(&json!({"jsonrpc":"2.0","id":4,"method":"server/discover"}), d.path(), None).unwrap();
+        assert_eq!((disc["result"]["serverInfo"]["name"].clone(), disc["result"]["supportedVersions"][0].clone()), (json!(NAME), json!("2025-11-25")));
+        handle(&json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"codex-mcp-client","version":"0.167.0"}}}), d.path(), Some("t-relay")).unwrap();
+        // Another thread's refused call records nothing.
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        grant(d.path(), &format!("http://{}/mcp", silent.local_addr().unwrap()), "t-relay");
+        handle(&call("speak"), d.path(), Some("t-worker")).unwrap();
+        assert!(client_line(d.path()).is_none());
+        drop(silent);
+        let (url, _seen) = server(json!({"content":[{"type":"text","text":"Speech queued: 1."}]}));
+        grant(d.path(), &url, "t-relay");
+        handle(&call("speak"), d.path(), Some("t-relay")).unwrap();
+        assert_eq!(client_line(d.path()).as_deref(), Some("Connected client: codex-mcp-client 0.167.0 (MCP 2025-06-18) in thread t-relay."));
+    }
+
+    /// Heimdall T3 (harness lane): a relay moved to Codex binds its session once with the token from its thread; no
+    /// other session (another thread, another Codex session, a session that lost the race) gets Heimdall's tools.
+    #[cfg(feature = "relay-only")]
+    #[test]
+    fn a_codex_session_binds_once_and_the_binding_cannot_be_reused() {
+        let _one = client_test();
+        let d = tempfile::tempdir().unwrap();
+        let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
+        grant(d.path(), "http://127.0.0.1:9/mcp", "t-relay");
+        handle(&json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"codex-mcp-client","version":"0.170.0"}}}), d.path(), None).unwrap();
+        // No binding: a session without a thread id lists nothing and is refused, as before.
+        assert_eq!(handle(&list, d.path(), None).unwrap()["result"]["tools"], json!([]));
+        assert_eq!(handle(&call("speak"), d.path(), None).unwrap()["result"]["content"][0]["text"], NOT_RELAY);
+        let token = crate::binding::issue(d.path(), "t-relay", "codex", now_ms()).unwrap();
+        // While the binding waits: the tools and bind_session are listed, calls still refused until it binds.
+        let (url, _) = server(json!({"tools":[{"name":"islands_list","inputSchema":{"type":"object"}}]}));
+        grant(d.path(), &url, "t-relay");
+        let names: Vec<String> = handle(&list, d.path(), None).unwrap()["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(names, ["islands_list", crate::binding::BIND_TOOL]);
+        assert_eq!(handle(&call("islands_list"), d.path(), None).unwrap()["result"]["content"][0]["text"], NOT_RELAY);
+        // A thread of its own cannot bind, and a wrong token binds nothing.
+        let bind = |t: &str, caller: Option<&str>| handle(&json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":crate::binding::BIND_TOOL,"arguments":{"token":t}}}), d.path(), caller).unwrap()["result"].clone();
+        assert_eq!(bind(&token, Some("t-worker"))["isError"], true);
+        assert_eq!(bind("hb-wrong", None)["isError"], true);
+        let ok = bind(&token, None);
+        assert_eq!(ok["isError"], false, "{ok}");
+        // Bound: its calls reach Heimdall and the client is recorded for the relay's thread.
+        let (url, seen) = server(json!({"content":[{"type":"text","text":"No islands."}]}));
+        grant(d.path(), &url, "t-relay");
+        assert_eq!(handle(&call("islands_list"), d.path(), None).unwrap()["result"]["content"][0]["text"], "No islands.");
+        assert!(seen.join().unwrap().contains("\"name\":\"islands_list\""));
+        let rec = client_record(d.path()).unwrap();
+        assert_eq!((rec["thread"].as_str(), rec["name"].as_str()), (Some("t-relay"), Some("codex-mcp-client")));
+        // Another thread still refused.
+        assert_eq!(handle(&call("islands_list"), d.path(), Some("t-worker")).unwrap()["result"]["content"][0]["text"], NOT_RELAY);
+        // A new binding that another session won first: this one is out, and the spent token binds nothing.
+        let fresh = crate::binding::issue(d.path(), "t-relay", "codex", now_ms()).unwrap();
+        crate::binding::consume(d.path(), "t-relay", &fresh, "another-session", Some("codex-mcp-client"), 1, now_ms()).unwrap();
+        assert_eq!(handle(&list, d.path(), None).unwrap()["result"]["tools"], json!([]));
+        assert_eq!(handle(&call("islands_list"), d.path(), None).unwrap()["result"]["content"][0]["text"], NOT_RELAY);
+        assert_eq!(bind(&fresh, None)["content"][0]["text"], crate::binding::SPENT);
+        assert_eq!(bind(&token, None)["isError"], true);
+    }
+
+    /// Review 20 Nov: while a Codex binding waits, a session of another client (Claude Code outside T3) is listed
+    /// nothing; a refused Codex session leaves the want marker; a grant re-issued for the same thread keeps the
+    /// binding; and the client record names the proxy session, so a new session always rewrites it.
+    #[cfg(feature = "relay-only")]
+    #[test]
+    fn only_the_bound_harness_sees_a_waiting_binding_and_a_new_grant_keeps_it() {
+        let _one = client_test();
+        let d = tempfile::tempdir().unwrap();
+        let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
+        let (url, _) = server(json!({"tools":[{"name":"islands_list","inputSchema":{"type":"object"}}]}));
+        grant(d.path(), &url, "t-relay");
+        let token = crate::binding::issue(d.path(), "t-relay", "codex", now_ms()).unwrap();
+        handle(&json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"claude-code","version":"2.1.323"}}}), d.path(), None).unwrap();
+        assert_eq!(handle(&list, d.path(), None).unwrap()["result"]["tools"], json!([]));
+        handle(&json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"codex-mcp-client","version":"0.170.0"}}}), d.path(), None).unwrap();
+        assert_eq!(handle(&list, d.path(), None).unwrap()["result"]["tools"].as_array().unwrap().len(), 2);
+        // A refused call from the Codex session: the want marker.
+        assert_eq!(handle(&call("islands_list"), d.path(), None).unwrap()["result"]["content"][0]["text"], NOT_RELAY);
+        assert!(d.path().join(crate::binding::WANTED).exists());
+        let bind = json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":crate::binding::BIND_TOOL,"arguments":{"token":token}}});
+        assert_eq!(handle(&bind, d.path(), None).unwrap()["result"]["isError"], false);
+        // Heimdall restarts and re-issues the same thread's grant (a new token): the bound session keeps its tools.
+        let (url, _seen) = server(json!({"content":[{"type":"text","text":"No islands."}]}));
+        std::fs::write(d.path().join("emergency/connection.json"), json!({"url":url,"token":"tok-2","thread":"t-relay"}).to_string()).unwrap();
+        assert_eq!(handle(&call("islands_list"), d.path(), None).unwrap()["result"]["content"][0]["text"], "No islands.");
+        let rec = client_record(d.path()).unwrap();
+        assert_eq!(rec["session"].as_str(), Some(session()));
+        assert!(rec["session_ms"].as_u64().is_some_and(|s| s <= rec["last_ms"].as_u64().unwrap()));
+        // A record by another session with the same client, just now: this session's call still rewrites it.
+        let mut other = rec.clone();
+        other["session"] = json!("an-earlier-proxy");
+        other["last_ms"] = json!(now_ms());
+        std::fs::write(d.path().join(CLIENT_FILE), other.to_string()).unwrap();
+        let (url, _seen) = server(json!({"content":[{"type":"text","text":"No islands."}]}));
+        grant(d.path(), &url, "t-relay");
+        handle(&call("islands_list"), d.path(), None).unwrap();
+        assert_eq!(client_record(d.path()).unwrap()["session"].as_str(), Some(session()));
+    }
+
+    /// Review 20 Nov: the personal and public guides do not name `bind_session`; Heimdall T3's does.
+    #[test]
+    fn only_heimdall_t3_s_guide_names_the_binding() {
+        assert_eq!(GUIDE.contains("bind_session"), cfg!(feature = "relay-only"));
+    }
+
     #[test]
     fn install_puts_one_entry_in_every_claude_config_and_keeps_the_rest() {
         let d = tempfile::tempdir().unwrap();
@@ -429,10 +757,43 @@ mod tests {
         assert_eq!(e["args"], json!(["--data-dir", "/D", "mcp"]));
         assert_eq!(install(&files, Some(&e)).0, 0);
         let main: Value = serde_json::from_slice(&std::fs::read(home.join(".claude.json")).unwrap()).unwrap();
-        assert_eq!((main["mcpServers"]["heimdall"].clone(), main["mcpServers"]["vault"]["command"].clone(), main["numStartups"].clone()), (e.clone(), json!("v"), json!(3)));
+        assert_eq!((main["mcpServers"][NAME].clone(), main["mcpServers"]["vault"]["command"].clone(), main["numStartups"].clone()), (e.clone(), json!("v"), json!(3)));
         assert!(install(&files, Some(&e)).1.lines().all(|l| l.ends_with("unchanged")));
         assert_eq!(install(&files, None).0, 0);
         let second: Value = serde_json::from_slice(&std::fs::read(home.join(".claude-account2/.claude.json")).unwrap()).unwrap();
         assert!(second["mcpServers"].get(NAME).is_none());
+    }
+}
+
+#[cfg(test)]
+mod prefix_tests {
+    /// Loki (the app's docs/personal/loki.md): his thread holds his own grant; the relay keeps its; a session with no
+    /// thread id never gets his.
+    #[test]
+    fn lokis_thread_gets_his_grant_and_no_other_session_does() {
+        use super::holds;
+        use serde_json::json;
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("emergency")).unwrap();
+        std::fs::write(dir.path().join("emergency/connection.json"), json!({"url":"http://127.0.0.1:9/mcp","token":"tok-1","thread":"t-relay"}).to_string()).unwrap();
+        std::fs::create_dir_all(dir.path().join("private/relay")).unwrap();
+        std::fs::write(dir.path().join(crate::PRIVATE_CONNECTION), json!({"url":"http://127.0.0.1:8/mcp","token":"loki-token","thread":"t-loki","scope":"private"}).to_string()).unwrap();
+        let c = crate::connection_for(dir.path(), Some("t-loki")).unwrap();
+        assert_eq!((c.thread.as_str(), c.token_digest() == crate::connection_for(dir.path(), Some("t-relay")).unwrap().token_digest()), ("t-loki", false));
+        assert_eq!(crate::connection_for(dir.path(), Some("t-relay")).unwrap().thread, "t-relay", "the relay keeps its own grant");
+        assert_eq!(crate::connection_for(dir.path(), None).unwrap().thread, "t-relay", "no thread id: never Loki's grant");
+        assert_eq!(crate::connection_for(dir.path(), Some("t-other")).unwrap().thread, "t-relay");
+        // Another thread is refused as before; Loki's thread holds his own grant.
+        assert!(holds(dir.path(), Some("t-other"), Duration::ZERO).is_err());
+        assert_eq!(holds(dir.path(), Some("t-loki"), Duration::ZERO).unwrap().thread, "t-loki");
+    }
+
+    /// Review 20 Nov, F25: each edition strips only its own server's prefix.
+    #[test]
+    fn each_edition_strips_only_its_own_prefix() {
+        assert_eq!(super::strip_prefix(&format!("{}speak", super::PREFIX)), Some("speak"));
+        let other = if cfg!(feature = "t3-identity") { "mcp__heimdall__speak" } else { "mcp__heimdall_t3__speak" };
+        assert_eq!(super::strip_prefix(other), None);
     }
 }

@@ -1,21 +1,27 @@
-//! Proposals (`docs/one-system.md`): nothing enters Goals or Scheduled without his yes, by voice or one
-//! click. Whatever Heimdall, the Goals job or the plan refresher wants there is drafted as a proposal, already placed
+//! Proposals (`docs/one-system.md`): nothing enters Scheduled without his yes, by voice or one click.
+//! A promise with a time that Heimdall or the plan refresher wants there is drafted as a proposal, already placed
 //! where it would live; the user says yes (`plan_edit accept`) or clicks Yes, and it fills in where it sits (it keeps its
 //! id). At most one shows per list (the front); the rest queue as "+N". One nobody answers is archived 48 h after the user
 //! first saw it ("unanswered should be archived after two days and no they dont come back"): `front` is when it became
 //! the one on screen, `shown` when the islands app first drew it to him, open and visible (its `seen` response, review
 //! 2 Nov: a list left closed for two days must not lose a proposal he never saw); out of the list, into
 //! the record (`<root>/record/proposals.jsonl`), never proposed again, no badge or count.
+//!
+//! Goals take no proposals (after clicking away eleven in a row: "you don't propose it, you just
+//! actually just add it when I say something"): a goal is added from his own words (`plan_edit` add with his quote),
+//! and nothing else drafts one. A Goals queue left from before is retired into the record by the sweep, once.
 
 use super::files::Root;
 use crate::goals::ops::{self, current, write_list};
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, Result};
 use serde_json::{json, Map, Value};
 
 /// An unanswered proposal is archived this long after it first showed.
 pub const EXPIRE_S: i64 = 48 * 3600;
-/// The lists that take proposals.
-pub const LISTS: [&str; 2] = ["goals", "scheduled"];
+/// The lists that take proposals: Scheduled only (Goals: none since 15 Nov).
+pub const LISTS: [&str; 1] = ["scheduled"];
+/// Why a Goals draft is refused (every writer that drafted one: the agent, the Goals job, the clean slate).
+pub const NO_GOALS: &str = "Goals take no proposals: a goal is added only when the user points at one, from their own words (plan_edit add, list goals, item, quote)";
 /// Proposals queued per list at most (older ones beyond are archived at once: nobody reads a long queue).
 pub const QUEUE: usize = 12;
 pub const TITLE_CHARS: usize = 64;
@@ -26,9 +32,9 @@ fn s<'a>(o: &'a Map<String, Value>, k: &str) -> &'a str { o.get(k).and_then(Valu
 /// A drafted item, before it is placed.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Draft {
-    /// `goals` or `scheduled`.
+    /// `scheduled` (any other list is refused).
     pub list: String,
-    /// Goals: `goal` (a new goal) or `step` (a next step under `goal`). Scheduled: "".
+    /// Unused since Goals stopped taking proposals (15 Nov); kept so old callers and records read the same.
     pub kind: String,
     pub title: String,
     /// The goal a step or a promise serves (a goal id), or "".
@@ -108,39 +114,12 @@ fn short_id(prefix: &str) -> String { format!("{prefix}-{}", &uuid::Uuid::new_v4
 /// Why this draft is refused against the list as it is, or None: it is already there (an item, a goal, a task or a
 /// queued proposal of the same words), it was archived or declined before, or it is malformed.
 fn refuse(o: &Map<String, Value>, d: &Draft, recorded: &[String], now: i64) -> Option<String> {
+    if d.list == "goals" { return Some(NO_GOALS.into()) }
     if d.title.trim().is_empty() { return Some("no title".into()) }
-    // "done?" cards all read "<goal> looks done: close it?", so the fuzzy title match would take one goal's card for
-    // another's (night review, 6 Nov): they are told apart by goal id (below) and by their exact title in the record.
-    let complete = d.list == "goals" && d.kind == "complete";
-    if complete {
-        if recorded.iter().any(|r| r.trim() == d.title.trim()) { return Some("asked before and not taken (it stays in the record)".into()) }
-    } else {
-        if recorded.iter().any(|r| same(r, &d.title)) { return Some("proposed before and not taken (it stays in the record)".into()) }
-        if removed_here(o, &d.list, &d.title, now) { return Some(format!("{} removed it from this list; it does not come back", crate::islands::files::user_cap())) }
-        if queue(o).iter().any(|p| s(p, "kind") != "complete" && same(s(p, "title"), &d.title)) { return Some("already proposed".into()) }
-    }
+    if recorded.iter().any(|r| same(r, &d.title)) { return Some("proposed before and not taken (it stays in the record)".into()) }
+    if removed_here(o, &d.list, &d.title, now) { return Some(format!("{} removed it from this list; it does not come back", crate::islands::files::user_cap())) }
+    if queue(o).iter().any(|p| same(s(p, "title"), &d.title)) { return Some("already proposed".into()) }
     match d.list.as_str() {
-        "goals" => {
-            let goals: Vec<&Map<String, Value>> = o.get("goals").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_object).collect();
-            match d.kind.as_str() {
-                "goal" => if goals.iter().any(|g| same(s(g, "title"), &d.title)) { return Some("a goal of that title exists".into()) },
-                "step" => {
-                    let Some(g) = goals.iter().find(|g| s(g, "id") == d.goal) else { return Some(format!("no goal {:?} (show list goals for the ids)", d.goal)) };
-                    if ops::goal_state(g) == "done" { return Some("that goal is finished".into()) }
-                    if g.get("tasks").and_then(Value::as_array).into_iter().flatten().any(|t| t["title"].as_str().is_some_and(|x| same(x, &d.title))) {
-                        return Some("that step is already under the goal".into());
-                    }
-                }
-                // A "done?" card (bug note 2026-11-06T11-42-43): only for an active goal with an end state.
-                "complete" => {
-                    let Some(g) = goals.iter().find(|g| s(g, "id") == d.goal) else { return Some(format!("no goal {:?} (show list goals for the ids)", d.goal)) };
-                    if ops::goal_state(g) == "done" { return Some("that goal is finished".into()) }
-                    if ops::ongoing(g) { return Some("an ongoing goal has no end".into()) }
-                    if queue(o).iter().any(|p| s(p, "kind") == "complete" && s(p, "goal") == d.goal) { return Some("already asked".into()) }
-                }
-                k => return Some(format!("kind {k:?} is not goal, step or complete")),
-            }
-        }
         "scheduled" => {
             let Some(due) = d.due else { return Some("no time, no promise: a Scheduled proposal needs due".into()) };
             if due <= now { return Some("its time is already past".into()) }
@@ -174,19 +153,12 @@ pub fn push(root: &Root, o: &mut Map<String, Value>, d: &Draft, now: i64) -> Res
 /// its evidence). The queue is trimmed by the next sweep.
 pub fn push_in(o: &mut Map<String, Value>, d: &Draft, recorded: &[String], now: i64) -> Result<(String, bool)> {
     if let Some(why) = refuse(o, d, recorded, now) { bail!("{why}") }
-    let id = match (d.list.as_str(), d.kind.as_str()) {
-        ("goals", "goal") => unique_goal_id(o, &d.title),
-        ("goals", _) => short_id("t"),
-        _ => short_id("s"),
-    };
+    let id = short_id("s");
     let mut p = json!({"id": id, "title": ops::cap(&d.title, TITLE_CHARS), "by": if d.by.is_empty() { "heimdall" } else { d.by.as_str() }, "proposed": now});
     if !d.why.trim().is_empty() { p["why"] = json!(ops::cap(&d.why, WHY_CHARS)) }
-    if d.list == "goals" { p["kind"] = json!(d.kind) }
     if !d.goal.is_empty() { p["goal"] = json!(d.goal) }
     if let Some(due) = d.due { p["due"] = json!(due) }
     if let Some(i) = ops::symbol(&d.icon) { p["icon"] = json!(i) }
-    if !d.about.trim().is_empty() { p["about"] = json!(ops::cap(&d.about, ops::ABOUT_CHARS)) }
-    if d.ongoing && d.kind == "goal" { p["ongoing"] = json!(true) }
     let shown_now = front(o, now).0.is_none();
     if shown_now { p["front"] = json!(now) }
     arr(o, "proposals").push(p);
@@ -204,16 +176,6 @@ fn trim(root: &Root, o: &mut Map<String, Value>, list: &str, now: i64) -> bool {
         any = true;
     }
     any
-}
-
-fn unique_goal_id(o: &Map<String, Value>, title: &str) -> String {
-    let slug: String = title.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
-    let mut slug = slug.split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-");
-    slug.truncate(32);
-    let base = format!("g-{}", slug.trim_end_matches('-'));
-    let taken = |id: &str| o.get("goals").and_then(Value::as_array).into_iter().flatten().any(|g| g["id"] == id)
-        || queue(o).iter().any(|p| s(p, "id") == id);
-    std::iter::once(base.clone()).chain((2..).map(|n| format!("{base}-{n}"))).find(|c| !taken(c)).unwrap()
 }
 
 /// How the user said yes.
@@ -244,8 +206,7 @@ pub fn find(root: &Root, list: Option<&str>, reference: &str) -> Option<(&'stati
     if hits.len() == 1 { hits.pop() } else { None }
 }
 
-/// The user's yes: the proposal fills in where it sits, same id. A goal joins the goals (active, no tasks), a step joins its
-/// goal's tasks as next, a promise joins Scheduled at its time (`due` replaces it when he named another: "move it to
+/// The user's yes: the proposal fills in where it sits, same id: a promise joins Scheduled at its time (`due` replaces it when he named another: "move it to
 /// Thursday"). Returns the title and the list.
 pub fn accept(root: &Root, list: Option<&str>, reference: &str, yes: Yes, due: Option<i64>, now: i64) -> Result<(String, &'static str, Option<Map<String, Value>>)> {
     let (l, _) = find(root, list, reference).ok_or_else(|| anyhow::anyhow!("no proposal {reference:?} (plan_edit show lists them)"))?;
@@ -259,38 +220,10 @@ pub fn accept(root: &Root, list: Option<&str>, reference: &str, yes: Yes, due: O
         let p = q.remove(k).as_object().cloned().unwrap_or_default();
         let title = s(&p, "title").to_owned();
         let yes = yes.to_value(now);
-        match (l, s(&p, "kind")) {
-            ("goals", "goal") => {
-                let active = o.get("goals").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_object).filter(|g| ops::goal_state(g) == "active").count();
-                ensure!(active < ops::MAX_ACTIVE, "{} active goals already: finish or pause one first", ops::MAX_ACTIVE);
-                let icon = ops::symbol(s(&p, "icon")).unwrap_or_else(|| ops::ICON.into());
-                let mut g = json!({"id": s(&p, "id"), "title": title, "icon": icon, "about": s(&p, "about"), "state": "active", "now": "", "moved": now,
-                               "tasks": [], "expanded": false, "yes": yes});
-                if p.get("ongoing").and_then(Value::as_bool) == Some(true) { g["ongoing"] = json!(true) }
-                arr(&mut o, "goals").push(g);
-            }
-            ("goals", "complete") => {
-                let gid = s(&p, "goal").to_owned();
-                let g = arr(&mut o, "goals").iter_mut().filter_map(Value::as_object_mut).find(|g| s(g, "id") == gid)
-                    .ok_or_else(|| anyhow::anyhow!("its goal {gid} is gone"))?;
-                ops::finish(g, yes, now).map_err(anyhow::Error::msg)?;
-                // Steps proposed under it no longer fit.
-                prune_stale_in(root, &mut o, l, now);
-            }
-            ("goals", _) => {
-                let gid = s(&p, "goal").to_owned();
-                let g = arr(&mut o, "goals").iter_mut().filter_map(Value::as_object_mut).find(|g| s(g, "id") == gid)
-                    .ok_or_else(|| anyhow::anyhow!("its goal {gid} is gone"))?;
-                arr(g, "tasks").push(json!({"id": s(&p, "id"), "title": title, "state": "next", "at": now, "yes": yes}));
-                g.insert("moved".into(), json!(now));
-            }
-            _ => {
-                let due = due.or_else(|| p.get("due").and_then(Value::as_i64)).ok_or_else(|| anyhow::anyhow!("no time"))?;
-                let mut item = json!({"id": s(&p, "id"), "title": title, "done": false, "due": due, "yes": yes});
-                for k in ["goal", "icon", "why"] { if let Some(v) = p.get(k) { item[k] = v.clone() } }
-                arr(&mut o, "items").push(item);
-            }
-        }
+        let due = due.or_else(|| p.get("due").and_then(Value::as_i64)).ok_or_else(|| anyhow::anyhow!("no time"))?;
+        let mut item = json!({"id": s(&p, "id"), "title": title, "done": false, "due": due, "yes": yes});
+        for k in ["goal", "icon", "why"] { if let Some(v) = p.get(k) { item[k] = v.clone() } }
+        arr(&mut o, "items").push(item);
         let next = stamp_front(&mut o, now).and_then(|_| front(&o, now).0);
         o.insert("updated".into(), json!(now));
         write_list(root, l, &o)?;
@@ -347,6 +280,8 @@ pub struct Swept { pub archived: Vec<String>, pub shown: Option<Map<String, Valu
 /// record, and the next one shows from now. Writes only what changed. Returns per list what moved.
 pub fn sweep(root: &Root, now: i64) -> Result<Vec<(&'static str, Swept)>> {
     let mut out = Vec::new();
+    let retired = retire_goals(root, now)?;
+    if !retired.is_empty() { out.push(("goals", Swept { stale: retired, ..Swept::default() })) }
     for l in LISTS {
         let r = root.locked(|| {
             let Some(mut o) = root.read(l) else { return Ok(Swept::default()) };
@@ -368,6 +303,20 @@ pub fn sweep(root: &Root, now: i64) -> Result<Vec<(&'static str, Swept)>> {
     Ok(out)
 }
 
+/// Goals take no proposals since 15 Nov: a queue left in `goals.json` (or its closed copy) goes to the record whole,
+/// outcome "retired", never shown or answered; the goals themselves are untouched. Returns the titles that left.
+pub fn retire_goals(root: &Root, now: i64) -> Result<Vec<String>> {
+    root.locked(|| {
+        let Some(mut o) = current(root, "goals") else { return Ok(Vec::new()) };
+        let q = queue(&o);
+        if q.is_empty() { return Ok(Vec::new()) }
+        for p in &q { record(root, "goals", p, "retired", now)? }
+        o.remove("proposals");
+        write_list(root, "goals", &o)?;
+        Ok(q.iter().map(|p| s(p, "title").to_owned()).collect())
+    })
+}
+
 // ---- stale proposals (bug note 2026-11-06T11-42-43, item 4) ----
 
 /// The proposal as the draft it came from.
@@ -377,8 +326,7 @@ fn draft_of(list: &str, p: &Map<String, Value>) -> Draft {
 }
 
 /// Proposals that no longer fit their list leave the queue for the record ("stale"), so no Yes shows for dropped
-/// work: one that would be refused if drafted now (its goal finished or gone, the step already under its goal or
-/// removed by the user, a goal of that title already there, a promise whose time has passed). The user's yes on one would
+/// work: one that would be refused if drafted now (a promise whose time has passed, or already in the list). The user's yes on one would
 /// fill in work nobody wants. Call holding the folder lock; the caller writes `o`. Returns the titles that left.
 pub fn prune_stale_in(root: &Root, o: &mut Map<String, Value>, list: &str, now: i64) -> Vec<String> {
     let q = queue(o);
@@ -406,13 +354,8 @@ pub fn prune_stale_in(root: &Root, o: &mut Map<String, Value>, list: &str, now: 
 /// The line Heimdall hears when a proposal comes on screen that it did not draft this turn: say it in one short line
 /// and take the user's answer.
 pub fn notice(list: &str, p: &Map<String, Value>) -> String {
-    let what = match (list, s(p, "kind")) {
-        ("goals", "goal") => "a new goal".to_owned(),
-        ("goals", "complete") => format!("closing the goal {} as done", s(p, "goal")),
-        ("goals", _) => format!("a next step for {}", s(p, "goal")),
-        _ => p.get("due").and_then(Value::as_i64).and_then(|d| chrono::DateTime::from_timestamp(d, 0))
-            .map_or("a promise".into(), |d| format!("a promise for {}", d.with_timezone(&chrono::Local).format("%a %d %b %H:%M"))),
-    };
+    let what: String = p.get("due").and_then(Value::as_i64).and_then(|d| chrono::DateTime::from_timestamp(d, 0))
+        .map_or("a promise".into(), |d| format!("a promise for {}", d.with_timezone(&chrono::Local).format("%a %d %b %H:%M")));
     let why = s(p, "why");
     format!("Proposed in {} ({what}): '{}' [{}]{}. It waits for {}'s yes: say it in one short line when it fits; their yes is plan_edit accept, their no plan_edit decline. Unanswered, it is archived in two days.",
         crate::islands::plan::list_title(list), s(p, "title"), s(p, "id"), if why.is_empty() { String::new() } else { format!(", from: {why}") }, crate::islands::files::user())
@@ -447,51 +390,50 @@ mod tests {
         r.ensure().unwrap();
         (d, r)
     }
-    /// Bug note 2026-11-06T11-42-43, item 4: proposals kept showing with a Yes for work the user had dropped. The sweep
-    /// takes out what would be refused now (its goal finished, the step there already or removed); the rest stay.
-    #[test]
-    fn the_sweep_takes_out_proposals_for_dropped_or_finished_work_and_keeps_the_rest() {
-        let (_d, r) = root();
-        let p = |id: &str, title: &str, goal: &str| json!({"id": id, "title": title, "kind": "step", "goal": goal, "proposed": 1, "front": 1, "shown": 100});
-        r.put("goals", json!({"preset": "todo", "list": "goals", "items": [], "removed": [{"title": "Describe-a-voice clone climb for Jarvis", "at": 1}],
-            "goals": [{"id": "g-done", "title": "Ship Arsenal", "state": "done", "tasks": []},
-                      {"id": "g-job", "title": "Get a job", "state": "active", "tasks": [{"id": "t1", "title": "Euro AGD CV sent", "state": "done"}]},
-                      {"id": "g-voice", "title": "Make Jarvis efficient", "state": "active", "tasks": []}],
-            "proposals": [p("a", "Arsenal 1.0.4 notes", "g-done"), p("b", "Euro AGD CV sent", "g-job"), p("c", "Describe-a-voice clone climb for Jarvis", "g-voice"),
-                          p("d", "Acme interview prep", "g-job"), p("e", "Step for a gone goal", "g-gone")]}).as_object().unwrap()).unwrap();
-        let out = sweep(&r, 200).unwrap();
-        let (_, w) = out.iter().find(|(l, _)| *l == "goals").unwrap();
-        assert_eq!(w.stale, ["Arsenal 1.0.4 notes", "Euro AGD CV sent", "Describe-a-voice clone climb for Jarvis", "Step for a gone goal"]);
-        assert!(w.archived.is_empty(), "none is past its two days");
-        let o = r.read("goals").unwrap();
-        let left: Vec<String> = queue(&o).iter().map(|p| s(p, "id").to_owned()).collect();
-        assert_eq!(left, ["d"]);
-        // Stale ones are in the record and never proposed again; a second sweep changes nothing.
-        assert!(recorded(&r, "goals").contains(&"Arsenal 1.0.4 notes".to_owned()));
-        assert!(sweep(&r, 201).unwrap().is_empty());
-    }
-
     fn goal(title: &str) -> Draft { Draft { list: "goals".into(), kind: "goal".into(), title: title.into(), icon: "briefcase".into(), by: "heimdall".into(), ..Draft::default() } }
     fn promise(title: &str, due: i64) -> Draft { Draft { list: "scheduled".into(), title: title.into(), due: Some(due), by: "heimdall".into(), ..Draft::default() } }
+
+    /// ("you don't propose it, you just actually just add it when I say something"): nobody can
+    /// draft a Goals proposal (a goal or a step, from the agent, the Goals job or the slate), and a queue left from
+    /// before is retired into the record by the sweep, once, the goals untouched.
+    #[test]
+    fn goals_take_no_proposals_and_an_old_queue_is_retired_into_the_record() {
+        let (_d, r) = root();
+        r.put("goals", json!({"preset": "todo", "list": "goals", "items": [],
+            "goals": [{"id": "g-job", "title": "Get a job", "state": "active", "tasks": [{"id": "t1", "title": "CV sent", "state": "done"}]}],
+            "proposals": [{"id": "t-1", "title": "Prepare CV drafts", "kind": "step", "goal": "g-job", "proposed": 1, "front": 1},
+                          {"id": "g-x", "title": "Learn to cook", "kind": "goal", "proposed": 2}]}).as_object().unwrap()).unwrap();
+        for d in [goal("Ship the website"), Draft { kind: "step".into(), goal: "g-job".into(), title: "Mock interview".into(), ..goal("") },
+                  Draft { kind: "complete".into(), goal: "g-job".into(), title: "Get a job looks done: close it?".into(), ..goal("") }] {
+            assert_eq!(propose(&r, &d, 10).unwrap_err().to_string(), NO_GOALS, "{d:?}");
+        }
+        let out = sweep(&r, 20).unwrap();
+        assert_eq!(out, [("goals", Swept { stale: vec!["Prepare CV drafts".into(), "Learn to cook".into()], ..Swept::default() })]);
+        let o = r.read("goals").unwrap();
+        assert!(queue(&o).is_empty() && o.get("proposals").is_none());
+        assert_eq!(o["goals"][0]["tasks"][0]["title"], "CV sent", "the goals and their history stay");
+        let rec = std::fs::read_to_string(record_file(&r)).unwrap();
+        assert_eq!(rec.lines().filter(|l| l.contains("\"retired\"")).count(), 2);
+        assert!(find(&r, None, "Prepare CV drafts").is_none(), "nothing to accept on Goals");
+        assert!(sweep(&r, 21).unwrap().is_empty(), "once");
+    }
 
     #[test]
     fn one_shows_the_rest_queue_and_a_yes_fills_it_in_with_the_same_id() {
         let (_d, r) = root();
-        let (a, shown_a) = propose(&r, &goal("Get a job"), 100).unwrap();
-        let (b, shown_b) = propose(&r, &goal("Ship Arsenal"), 101).unwrap();
+        let (a, shown_a) = propose(&r, &promise("Send the invoice", 10_000), 100).unwrap();
+        let (b, shown_b) = propose(&r, &promise("Call the bank", 10_000), 101).unwrap();
         assert!(shown_a && !shown_b);
-        let o = r.read("goals").unwrap();
+        let o = r.read("scheduled").unwrap();
         let (f, more) = front(&o, 200);
         assert_eq!(f.unwrap()["id"], a.as_str());
         assert_eq!(more, 1);
-        // Nothing entered Goals.
-        assert!(o.get("goals").and_then(Value::as_array).is_none_or(|g| g.is_empty()));
-        let (t, l, next) = accept(&r, None, "Get a job", Yes::Voice("yes".into()), None, 300).unwrap();
-        assert_eq!((t.as_str(), l, next.map(|n| n["id"].as_str().unwrap().to_owned())), ("Get a job", "goals", Some(b.clone())));
-        let o = r.read("goals").unwrap();
-        assert_eq!(o["goals"][0]["id"], a.as_str());
-        assert_eq!(o["goals"][0]["yes"]["by"], "voice");
-        // The next one shows from the yes.
+        assert!(plan_items_empty(&o), "nothing entered Scheduled");
+        let (t, l, next) = accept(&r, None, "Send the invoice", Yes::Voice("yes".into()), None, 300).unwrap();
+        assert_eq!((t.as_str(), l, next.map(|n| n["id"].as_str().unwrap().to_owned())), ("Send the invoice", "scheduled", Some(b.clone())));
+        let o = r.read("scheduled").unwrap();
+        assert_eq!(o["items"][0]["id"], a.as_str());
+        assert_eq!(o["items"][0]["yes"]["by"], "voice");
         let (f, more) = front(&o, 300);
         let f = f.unwrap();
         assert_eq!((f["id"].as_str(), f["front"].as_i64(), f.get("shown").is_none(), more), (Some(b.as_str()), Some(300), true, 0));
@@ -522,36 +464,23 @@ mod tests {
         assert!(sweep(&r, 5 * EXPIRE_S).unwrap().is_empty());
     }
 
-    /// Bug note 2026-11-01T12-48-26: eight asks the user removed ("remember I didn't want them") must never return. A
-    /// removal by plan_edit is remembered on its list, and no one (Heimdall, the Goals job, the refresher) proposes it
-    /// there again, in the same or other words; a different thing still goes through.
+    /// Bug note 2026-11-01T12-48-26: what the user removed from Scheduled is not proposed there again, in the same or
+    /// other words, for two weeks; a different thing still goes through.
     #[test]
     fn what_owner_removed_is_never_proposed_again() {
         let d = tempfile::tempdir().unwrap();
         let h = crate::islands::Host::new(Root(d.path().join("fi")), None);
         h.root.ensure().unwrap();
-        let mut g = ops::fresh();
-        g.insert("goals".into(), json!([{"id": "g-arsenal", "title": "Ship Arsenal", "state": "active", "tasks": []}]));
-        g.insert("items".into(), json!([{"id": "arsenal-pick-next-ideas", "title": "Arsenal: pick next ideas", "kind": "pick"}]));
-        write_list(&h.root, "goals", &g).unwrap();
         let mut sc = crate::islands::plan::fresh("scheduled");
         sc.insert("items".into(), json!([{"id": "s-1", "title": "Review the JobBoard challenge", "due": 9_000_000_000_i64}]));
         write_list(&h.root, "scheduled", &sc).unwrap();
-        crate::islands::tools::plan_edit(&h, &json!({"action": "remove", "item": "Arsenal: pick next ideas"})).unwrap();
         crate::islands::tools::plan_edit(&h, &json!({"action": "remove", "item": "Review the JobBoard challenge"})).unwrap();
-        let step = |t: &str| Draft { list: "goals".into(), kind: "step".into(), goal: "g-arsenal".into(), title: t.into(), by: "goals".into(), ..Draft::default() };
-        for t in ["Arsenal: pick next ideas", "Pick the next Arsenal ideas"] {
-            assert!(propose(&h.root, &step(t), 100).unwrap_err().to_string().contains("removed"), "{t}");
-        }
-        assert!(propose(&h.root, &goal("Pick next ideas for Arsenal"), 100).is_err());
         assert!(propose(&h.root, &promise("Review the JobBoard challenge", 9_000_000_000), 100).unwrap_err().to_string().contains("removed"));
-        // Something else is still proposed.
-        propose(&h.root, &step("Write the Arsenal release notes"), 100).unwrap();
-        assert_eq!(queue(&h.root.read("goals").unwrap()).len(), 1);
-        // Scheduled's memory lapses after two weeks (a promise may be made again; fresh review, 2 Nov); Goals' holds.
+        propose(&h.root, &promise("Write the Arsenal release notes", 9_000_000_000), 100).unwrap();
+        assert_eq!(queue(&h.root.read("scheduled").unwrap()).len(), 1);
+        // Scheduled's memory lapses after two weeks (a promise may be made again; fresh review, 2 Nov).
         let later = crate::islands::tools::now_s() as i64 + (crate::goals::settled::REMOVED_DAYS + 1) * 86_400;
         propose(&h.root, &promise("Review the JobBoard challenge", 9_000_000_000), later).unwrap();
-        assert!(propose(&h.root, &step("Pick the next Arsenal ideas"), later).unwrap_err().to_string().contains("removed"));
     }
 
     fn plan_items_empty(o: &Map<String, Value>) -> bool { crate::islands::plan::items(o).is_empty() }
@@ -569,24 +498,11 @@ mod tests {
     }
 
     #[test]
-    fn a_promise_moved_by_voice_takes_the_new_time_and_a_step_joins_its_goal_as_next() {
+    fn a_promise_moved_by_voice_takes_the_new_time() {
         let (_d, r) = root();
         propose(&r, &promise("Release: check model licences", 1000), 0).unwrap();
         accept(&r, Some("scheduled"), "licences", Yes::Voice("move it to Thursday".into()), Some(5000), 1).unwrap();
         let o = r.read("scheduled").unwrap();
         assert_eq!(o["items"][0]["due"], 5000);
-        propose(&r, &goal("Get a job"), 0).unwrap();
-        accept(&r, None, "Get a job", Yes::Click, None, 1).unwrap();
-        let gid = r.read("goals").unwrap()["goals"][0]["id"].as_str().unwrap().to_owned();
-        let step = Draft { list: "goals".into(), kind: "step".into(), title: "Prepare CV drafts".into(), goal: gid.clone(), ..Draft::default() };
-        assert!(propose(&r, &Draft { goal: "g-nope".into(), ..step.clone() }, 2).is_err());
-        let (id, _) = propose(&r, &step, 2).unwrap();
-        accept(&r, None, &id, Yes::Click, None, 3).unwrap();
-        let o = r.read("goals").unwrap();
-        assert_eq!(o["goals"][0]["tasks"][0]["id"], id.as_str());
-        assert_eq!(o["goals"][0]["tasks"][0]["state"], "next");
-        assert_eq!(o["goals"][0]["tasks"][0]["yes"]["by"], "click");
-        // The same step again is refused.
-        assert!(propose(&r, &step, 4).is_err());
     }
 }

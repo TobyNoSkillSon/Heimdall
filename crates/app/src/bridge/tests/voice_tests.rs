@@ -90,9 +90,37 @@ fn a_line_jarvis_cannot_take_reaches_the_island_before_the_lighter_voice() -> Re
     Ok(())
 }
 
+/// Review 23 Nov (item 6): a sentence of Loki's that his chosen voice cannot say goes to his stock voice (Hugh), never
+/// to the lighter voice or Jarvis, even with Jarvis loaded and chosen as Heimdall's voice; when his stock voice is the
+/// one that failed, the line fails (its words reach the island as an unsaid line's do).
+#[cfg(not(feature = "public"))]
+#[test]
+fn a_line_of_lokis_never_falls_back_to_jarvis() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let jarvis = service(&t.path().join("jarvis"), JARVIS)?;
+    jarvis.configure(true);
+    assert!(jarvis.wait_ready(std::time::Duration::from_secs(5), &|| false), "{:?}", jarvis.events());
+    let said = Arc::new(Mutex::new(vec![]));
+    let voices = Arc::new(crate::speech_voice::tests::fake_voices(said.clone(), Default::default()));
+    let mut synth = agent_voice(&jarvis, t.path(), 100);
+    synth.voices = Some(voices);
+    assert_eq!(synth.route(), crate::speech_voice::Route::Jarvis, "Heimdall speaks in Jarvis here");
+    let line = crate::speech_voice::with_route("Nobody", "Hello from Loki. Second one.");
+    speak::Synthesizer::stream_packets(&mut synth, &line, "en", &|| false, &mut |_| Ok(()))?;
+    assert_eq!(*said.lock().unwrap(), ["Hugh: Hello from Loki.", "Hugh: Second one."], "his stock voice said it");
+    // One sentence at a time (`synthesize`) too.
+    speak::Synthesizer::synthesize(&mut synth, &crate::speech_voice::with_route("Nobody", "Third."), "en", &|| false)?;
+    assert_eq!(said.lock().unwrap().last().map(String::as_str), Some("Hugh: Third."));
+    assert!(!t.path().join("jarvis/requests.log").exists() || std::fs::read_to_string(t.path().join("jarvis/requests.log"))?.is_empty(), "Jarvis said nothing of Loki's");
+    assert_eq!(crate::bridge::speech::loki_fallback(&crate::speech_voice::Route::Phonon("Hugh".into())), None, "the stock voice failing has no second voice");
+    jarvis.stop();
+    Ok(())
+}
+
 /// Speaking ▸ the voice (night 1022 menu): with Phonon S chosen, a reply goes sentence by sentence through it (the
 /// preset, the island's sentence labels, 44.1 kHz at the user's speed) and never through Jarvis or Supertonic (neither
 /// exists here, so either would fail the call).
+#[cfg_attr(feature = "public", ignore = "personal edition: Supertonic is not in public, so the choice falls back to Phonon")]
 #[test]
 fn a_phonon_choice_speaks_the_reply_through_phonon() -> Result<()> {
     let t = tempfile::tempdir()?;
@@ -148,4 +176,54 @@ fn edition_lighter_voice_is_phonon_in_public_and_supertonic_in_personal() -> Res
         assert!(said.lock().unwrap().is_empty());
     }
     Ok(())
+}
+
+/// Drama 3's delivery tags through the app's synthesizer: Jarvis's worker gets the tagged
+/// sentences (`voiced`) and the style as its cue; the island's sentences carry none, and a line queued on the Mac keeps
+/// the tags through the queue's own strip.
+#[test]
+fn delivery_tags_reach_jarvis_and_never_the_island() -> Result<()> {
+    const LOGGING: &str = r#"import sys,json,base64,os
+log=open(os.path.join(os.path.dirname(os.path.abspath(__file__)),'requests.jsonl'),'a')
+print(json.dumps({'event':'ready'}),flush=True)
+data=base64.b64encode(b'\xcd\xcc\x4c\x3e'*4096).decode()
+def out(**k): print(json.dumps(k),flush=True)
+for line in sys.stdin:
+ r=json.loads(line);i=r['id']
+ if r['op']!='speak': continue
+ log.write(json.dumps(r)+'\n');log.flush()
+ for k in range(len(r.get('voiced') or [0])):
+  out(event='pcm',id=i,rate=44100,pcm=data,sentence=k)
+  if k>0:
+   out(event='sentence_check',id=i,sentence=k,attempt=0)
+   assert json.loads(sys.stdin.readline())['accepted']
+  out(event='sentence_done',id=i,sentence=k)
+ out(event='done',id=i,synthesis_ms=10,direction=r.get('direction'))
+"#;
+    let line = "[dry, faintly amused] Fine. [sighs] I'll rebuild it <whisper>tonight</whisper>.";
+    let t = tempfile::tempdir()?;
+    let jarvis = service(&t.path().join("jarvis"), LOGGING)?;
+    jarvis.configure(true);
+    assert!(jarvis.wait_ready(std::time::Duration::from_secs(5), &|| false), "{:?}", jarvis.events());
+    let mut shown = vec![];
+    // As the Mac's speech queue hands it over (`Speech::speak`: other tags out, Jarvis's kept).
+    let queued = speak::drama3::strip_other_tags(line);
+    speak::Synthesizer::stream_packets(&mut agent_voice(&jarvis, t.path(), 100), &queued, "en", &|| false, &mut |packet| {
+        if let speak::SpeechPacket::Sentence(text) = packet { shown.push(text); }
+        Ok(())
+    })?;
+    assert_eq!(shown, ["Fine.", "I'll rebuild it tonight."], "the island never shows a tag");
+    let log = std::fs::read_to_string(t.path().join("jarvis/requests.jsonl"))?;
+    let request: Value = serde_json::from_str(log.lines().next().unwrap())?;
+    assert_eq!(request["voiced"], json!(["Fine.", "[sighs] I'll rebuild it <whisper>tonight</whisper>."]));
+    assert_eq!(request["direction"], "dry, faintly amused");
+    assert!(!jarvis.events().iter().any(|e| e["event"] == "voice_switch"));
+    jarvis.stop();
+    Ok(())
+}
+
+/// The agent's speakable filter keeps the scoped tags the voice knows: the two lists are one.
+#[test]
+fn the_agent_keeps_the_scoped_tags_the_voice_knows() {
+    assert_eq!(agent::speakable::DELIVERY_SCOPED_TAGS.as_slice(), speak::drama3::SCOPED_TAGS);
 }

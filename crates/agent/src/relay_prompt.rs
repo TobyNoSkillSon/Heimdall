@@ -151,6 +151,7 @@ mod tests {
         assert_eq!(text.matches(skill_index::START).count(), 1);
         assert!(text.contains(&format!("`{}`", crate::harness::memory_dir(data).display())), "the relay gets the memory folder's path");
         let pi = crate::harness::fill_prompt(crate::harness::PROMPT, exe, Some(&crate::tool_log::path(data)), Some(data));
+        // Heimdall T3 names its own server in the relay's first message (`emergency::Brief::text`), not in this text.
         assert!(text.contains(pi.trim_end()), "Heimdall's prompt with Pi's fills");
         // The private layer sits under Heimdall's prompt and above the skills index, with this profile's block.
         let (layer, index) = (text.find(crate::environment::HEADING).unwrap(), text.find(skill_index::START).unwrap());

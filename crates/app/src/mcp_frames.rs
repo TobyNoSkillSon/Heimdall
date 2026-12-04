@@ -75,7 +75,9 @@ fn extract(
         };
         (id, wall.saturating_sub(10_000_000_000), wall, false, !current && wall % 1_000_000_000 == 0)
     };
-    let query=|to:u64|->Result<Vec<_>>{Ok(db.prepare("SELECT id,session,geometry,format,start_ns,end_ns,wall_ns,fps,tier,closed FROM video_segments WHERE (?1 IS NULL OR session=?1) AND (?2 IS NULL OR display=?2) AND wall_ns<=?4 AND wall_ns+(end_ns-start_ns)>=?3 AND end_ns>start_ns ORDER BY wall_ns DESC,display,id DESC LIMIT 16")?.query_map(params![session_id,display,from as i64,to as i64],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,i64>(4)?,r.get::<_,i64>(5)?,r.get::<_,i64>(6)?,r.get::<_,i64>(7)?,r.get::<_,String>(8)?,r.get::<_,bool>(9)?)))?.collect::<rusqlite::Result<Vec<_>>>()?)};
+    // 4294967280 is the camera's epochs (`heimdall_archive::video::CAMERA_DISPLAY`, camera and gaze, night 1120):
+    // screen frames never come from the camera (`camera_epochs_are_never_screen_frames`).
+    let query=|to:u64|->Result<Vec<_>>{Ok(db.prepare("SELECT id,session,geometry,format,start_ns,end_ns,wall_ns,fps,tier,closed FROM video_segments WHERE (?1 IS NULL OR session=?1) AND (?2 IS NULL OR display=?2) AND display<>4294967280 AND wall_ns<=?4 AND wall_ns+(end_ns-start_ns)>=?3 AND end_ns>start_ns ORDER BY wall_ns DESC,display,id DESC LIMIT 16")?.query_map(params![session_id,display,from as i64,to as i64],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,i64>(4)?,r.get::<_,i64>(5)?,r.get::<_,i64>(6)?,r.get::<_,i64>(7)?,r.get::<_,String>(8)?,r.get::<_,bool>(9)?)))?.collect::<rusqlite::Result<Vec<_>>>()?)};
     // An archived time is exact: the frame at it (or the last one before it). `timeline_search` prints times cut to
     // whole seconds, so a time on the second with nothing at or before it means that second: its first frame, from a
     // segment that began 33 ms into it (bug note 2026-10-26T21-31, part 2). Never the second's last frame (review
@@ -340,5 +342,13 @@ mod tests {
         assert!(frames(&tools, json!({"at":utc(second + 20_000_000),"display_id":"7"}), &p).await.is_err());
         drop(journal);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod camera_display_tests {
+    #[test]
+    fn camera_epochs_are_never_screen_frames() {
+        assert_eq!(heimdall_archive::video::CAMERA_DISPLAY, 4294967280, "the literal in the frames query");
     }
 }

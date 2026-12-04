@@ -28,14 +28,14 @@ fn near(a: f64, b: f64) -> bool {
 fn zoom_stays_in_range_and_junk_is_one() {
     let r = Range::CONTENT;
     assert_eq!(r.clamp(0.1), 0.5);
-    assert_eq!(r.clamp(9.0), 4.0);
+    assert_eq!(r.clamp(9.0), 8.0);
     assert_eq!(r.clamp(1.3), 1.3);
     for junk in [f64::NAN, f64::INFINITY, 0.0, -2.0] {
         assert_eq!(r.clamp(junk), 1.0, "{junk}");
     }
     // A picture never goes below its fitted size.
     assert_eq!(Range::PICTURE.clamp(0.6), 1.0);
-    assert_eq!(Range::PICTURE.clamp(5.0), 4.0);
+    assert_eq!(Range::PICTURE.clamp(9.0), 8.0);
 }
 
 #[test]
@@ -65,7 +65,8 @@ fn steps_walk_like_a_browser() {
     // A pinch that landed a hair off a step still moves a whole step.
     assert_eq!(zoom::step_in(1.499, r), 1.75);
     // The ends hold.
-    assert_eq!(zoom::step_in(4.0, r), 4.0);
+    assert_eq!(zoom::step_in(4.0, r), 5.0);
+    assert_eq!(zoom::step_in(8.0, r), 8.0);
     assert_eq!(zoom::step_out(0.5, r), 0.5);
     // A picture stops at its fit going out.
     assert_eq!(zoom::step_out(1.1, Range::PICTURE), 1.0);
@@ -118,7 +119,7 @@ fn effective_and_user_zoom_round_trip() {
     assert!(near(zoom::effective(1.5, 1.2), 1.8));
     assert!(near(zoom::user_zoom(1.8, 1.2, r), 1.5));
     // A pinch past the range keeps the chosen zoom in it.
-    assert_eq!(zoom::user_zoom(10.0, 1.0, r), 4.0);
+    assert_eq!(zoom::user_zoom(10.0, 1.0, r), 8.0);
     // An unknown fit counts as 1.
     assert!(near(zoom::user_zoom(2.0, 0.0, r), 2.0));
 }
@@ -265,7 +266,7 @@ fn a_picture_that_fits_whole_fills_as_before() {
 #[test]
 fn a_tall_picture_zooms_out_to_the_whole_of_it() {
     let r = zoom::picture_range(0.29);
-    assert!(near(r.min, 0.29) && near(r.max, 4.0));
+    assert!(near(r.min, 0.29) && near(r.max, zoom::MAX));
     // ⌘− walks the steps below 1, then stops at the whole picture.
     assert_eq!(zoom::step_out(1.0, r), 0.9);
     assert_eq!(zoom::step_out(0.5, r), 0.29);
@@ -308,4 +309,116 @@ fn a_picture_loads_at_its_own_size_within_a_cap() {
     let side = zoom::picture_load_side(12000.0, 8400.0) as f64;
     assert!(side * side * 8400.0 / 12000.0 <= zoom::PICTURE_MAX_PIXELS * 1.001, "{side}");
     assert_eq!(zoom::picture_load_side(0.0, 10.0), 2400);
+}
+
+// A character sheet in the viewer was too small; zoom in like a browser.
+
+#[test]
+fn a_big_picture_zooms_to_sixteen_times_its_own_pixels() {
+    // A 2400 px sheet fitted 728 pt wide on a 2× screen: its 100 % is 1200 / 728 of the fit.
+    let native = zoom::picture_native(2400.0, 2.0, 728.0);
+    assert!(near(native, 1200.0 / 728.0));
+    let r = zoom::picture_range_native(1.0, native);
+    assert!(near(r.max, 16.0 * native), "{r:?}");
+    assert_eq!(r.min, 1.0);
+    // A small picture still zooms 16× its fit; a huge one stops at the ceiling.
+    assert_eq!(zoom::picture_range_native(1.0, 1.0).max, 16.0);
+    assert_eq!(zoom::picture_range_native(1.0, 0.5).max, 16.0);
+    assert_eq!(zoom::picture_range_native(1.0, 20.0).max, 320.0);
+    assert_eq!(zoom::picture_range_native(1.0, 40.0).max, zoom::PICTURE_CEIL);
+    // A tall picture still zooms out to the whole of it.
+    assert_eq!(zoom::picture_range_native(0.29, native).min, 0.29);
+    // Unknowns are 1 (no surprise range).
+    assert_eq!(zoom::picture_native(0.0, 2.0, 700.0), 1.0);
+    assert_eq!(zoom::picture_native(2400.0, f64::NAN, 700.0), 1.0);
+    assert_eq!(zoom::picture_range_native(1.0, f64::NAN).max, 16.0);
+    // A 1× display: its 100 % is twice the 2× one's.
+    assert!(near(zoom::picture_native(2400.0, 1.0, 728.0), 2.0 * native));
+}
+
+#[test]
+fn picture_keys_stop_at_its_hundred_percent_and_go_past_eight() {
+    let native = 1.648;
+    let steps = zoom::picture_steps(native);
+    assert!(steps.windows(2).all(|w| w[0] < w[1]), "{steps:?}");
+    // 1.5 and 1.75 are within 10 % of 1.648: the 100 % replaces them.
+    assert!(steps.contains(&native) && !steps.contains(&1.75) && !steps.contains(&1.5), "{steps:?}");
+    let r = zoom::picture_range_native(1.0, native);
+    assert_eq!(zoom::apply_on(&steps, 1.5, Key::In, r), native);
+    assert_eq!(zoom::apply_on(&steps, native, Key::In, r), 2.0);
+    assert_eq!(zoom::apply_on(&steps, native, Key::Out, r), 1.25);
+    assert_eq!(zoom::apply_on(&steps, 4.0, Key::In, r), 5.0);
+    assert_eq!(zoom::apply_on(&steps, 8.0, Key::In, r), 10.0);
+    assert_eq!(zoom::apply_on(&steps, 24.0, Key::In, r), r.max);
+    assert_eq!(zoom::apply_on(&steps, r.max, Key::In, r), r.max);
+    assert_eq!(zoom::apply_on(&steps, 1.0, Key::Out, r), 1.0);
+    assert_eq!(zoom::apply_on(&steps, 5.0, Key::Reset, r), 1.0);
+    // Content keeps the browser's steps.
+    assert_eq!(zoom::apply_on(&zoom::STEPS, 4.0, Key::In, Range::CONTENT), 5.0);
+    assert_eq!(zoom::apply_on(&zoom::STEPS, 8.0, Key::In, Range::CONTENT), 8.0);
+}
+
+#[test]
+fn double_click_goes_to_a_pictures_hundred_percent_and_back() {
+    assert_eq!(zoom::picture_double_click(1.0, 1.648), 1.648);
+    // A small picture, already near its pixels at the fit: 2×.
+    assert_eq!(zoom::picture_double_click(1.0, 1.0), 2.0);
+    assert_eq!(zoom::picture_double_click(1.0, 1.2), 2.0);
+    // Zoomed either way: back to the fit.
+    assert_eq!(zoom::picture_double_click(1.648, 1.648), 1.0);
+    assert_eq!(zoom::picture_double_click(0.4, 1.648), 1.0);
+}
+
+#[test]
+fn a_zoom_keeps_the_point_under_the_pointer() {
+    // Document point under the pointer before and after: origin + at / m.
+    let under = |o: (f64, f64), at: (f64, f64), m: f64| (o.0 + at.0 / m, o.1 + at.1 / m);
+    for (o, at, m0, m1) in [((0.0, 0.0), (200.0, 150.0), 1.0, 3.0), ((40.0, 900.0), (500.0, 20.0), 1.6, 0.8), ((10.0, 10.0), (0.0, 0.0), 1.0, 4.0)] {
+        let o1 = zoom::anchored_origin(o, at, m0, m1);
+        let (a, b) = (under(o, at, m0), under(o1, at, m1));
+        assert!(near(a.0, b.0) && near(a.1, b.1), "{o:?} {at:?} {m0} {m1}");
+    }
+    // Zooming in and back out about the same point comes home.
+    let o1 = zoom::anchored_origin((30.0, 60.0), (300.0, 200.0), 1.0, 2.5);
+    let o2 = zoom::anchored_origin(o1, (300.0, 200.0), 2.5, 1.0);
+    assert!(near(o2.0, 30.0) && near(o2.1, 60.0));
+    // Junk magnifications leave it where it was.
+    assert_eq!(zoom::anchored_origin((5.0, 5.0), (1.0, 1.0), 0.0, 2.0), (5.0, 5.0));
+}
+
+// "zoom in and zoom out by moving my fingers on the trackpad ... as much as I want".
+
+#[test]
+fn a_pinch_step_follows_the_fingers_within_the_range() {
+    let r = Range::CONTENT;
+    assert!(near(zoom::pinch_step(1.0, 0.05, r), 1.05));
+    assert!(near(zoom::pinch_step(2.0, -0.1, r), 1.8));
+    // Past the ends it holds there; a wild event never flips or zeroes it.
+    assert_eq!(zoom::pinch_step(7.9, 0.5, r), 8.0);
+    assert_eq!(zoom::pinch_step(0.6, -5.0, r), 0.5);
+    assert_eq!(zoom::pinch_step(1.5, f64::NAN, r), 1.5);
+    // Small steps compound smoothly from half to 8x: about 57 steps of 5 % each way, none held.
+    let mut z = 0.5;
+    let mut n = 0;
+    while z < 8.0 {
+        let next = zoom::pinch_step(z, 0.05, r);
+        assert!(next > z && next <= z * 1.0501, "{z} -> {next}");
+        z = next;
+        n += 1;
+    }
+    assert!((55..=60).contains(&n), "{n}");
+}
+
+#[test]
+fn a_page_pinch_keeps_the_point_under_the_fingers() {
+    // WebKit scrolls to (scroll − c) × ratio for the point c it is handed; the fingers' point at must stay put:
+    // (scroll + at) × ratio − at.
+    for (scroll, at, ratio) in [(0.0, 270.0, 1.05), (120.0, 40.0, 0.9), (300.0, 500.0, 2.0)] {
+        let (c, _) = zoom::webkit_center(at, at, ratio);
+        let webkit = (scroll - c) * ratio;
+        let wanted = (scroll + at) * ratio - at;
+        assert!(near(webkit, wanted), "{scroll} {at} {ratio}: {webkit} vs {wanted}");
+    }
+    assert_eq!(zoom::webkit_center(10.0, 10.0, 1.0), (0.0, 0.0));
+    assert_eq!(zoom::webkit_center(10.0, 10.0, f64::NAN), (0.0, 0.0));
 }

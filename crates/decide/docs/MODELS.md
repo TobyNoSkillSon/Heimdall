@@ -43,15 +43,24 @@ Sources:
 - https://huggingface.co/datasets/TCLResearchEurope/intelligent_wakeup
 - https://huggingface.co/openai/whisper-base
 
-## d1-2B (Decider V6, and V5 the rollback)
+## d1-2B (Decider V8, the default; V7 the rollback, V6 and V5 older ones)
 
-Current default: `d1/d1-2B-heimdall-v6`, a full fine-tune of the text trunk from V5
+Default since 4 Dec 2026: Decider V8 in 4-bit, `d1/d1-2B-heimdall-v8-4bit`. V8 is V7 fine-tuned further on more
+labelled moments (same architecture, tokenizer, questions and engine), published in 4-bit only (the same MLX affine
+group-64 quantization of the text-trunk linear layers as V5-V7's `-4bit` folders) at
+https://huggingface.co/Toby-NoSkillSon/heimdall-d1-v8. The app downloads it at Setup; the weights are not in the repo.
+
+V7, the rollback (`decider_model: "v7"`): V6 fine-tuned on real-use moments, published 4-bit only at
+https://huggingface.co/Toby-NoSkillSon/heimdall-d1-v7.
+
+V6 (`decider_model: "v6"`), the default from 4 November to 4 December: `d1/d1-2B-heimdall-v6`, a full fine-tune of the text trunk from V5
 (`runs/v5/final`), `training-material/d1/runs/v6/final` (step 1006, refitted default temperature 1.57), trained on
 `data/v6` (V5 replay plus Polish and eight more languages, corrected wait labels,
 names and hotkey lessons). Its six release gates pass
 (`runs/v6/report.json`); int8 scored identically to BF16 there and int4 within noise. Same architecture, tokenizer,
-questions and engine as V5; `-8bit` and `-4bit` from `runs/v6/quant/v6/int8` and `int4`. The app's version and precision are the settings `decider_model` and `decider_precision` (`src/precision.rs`). The
-weights are published at https://huggingface.co/Toby-NoSkillSon/heimdall-d1-v6 (int8 default) and are not in the repo.
+questions and engine as V5; `-8bit` and `-4bit` from `runs/v6/quant/v6/int8` and `int4`. The app's version and
+precision are the settings `decider_model` and `decider_precision` (`src/precision.rs`). V6's weights are published at
+https://huggingface.co/Toby-NoSkillSon/heimdall-d1-v6 and are not in the repo.
 
 V5, kept in the bundle as the rollback (`decider_model: "v5"`), live from 29 October to 4 November: `d1/d1-2B-heimdall-v5`, local fine-tune of `LiquidAI/d1-2B` at
 `cfe5760ff5d5998f91d9ac56bd4b2dbd96996d41`, `training-material/d1/runs/v5/final` (step 2000), trained on

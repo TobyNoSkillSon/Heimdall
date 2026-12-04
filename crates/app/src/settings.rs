@@ -77,6 +77,11 @@ pub struct AppChoice {
     pub path: String,
 }
 pub const DEFAULT_VOICE_SPEED_PERCENT: u16 = if cfg!(feature = "public") { 100 } else { 115 };
+/// `Settings::computer_clicks` when the file has none.
+pub const DEFAULT_COMPUTER_CLICKS: bool = !cfg!(feature = "public");
+fn is_default_clicks(b: &bool) -> bool {
+    *b == DEFAULT_COMPUTER_CLICKS
+}
 /// The acknowledgement's added quiet before it plays, and the island's arrow and dots with it (
 /// 2.5 s; 2 s, "2.5 seconds is way too long"; No added wait, so 0: the ack and
 /// the dots come as the wake goes), and the longest a file or the `settings` tool may set.
@@ -150,6 +155,16 @@ pub struct Settings {
     /// Setup ▸ T3 Code ▸ Connect was clicked: the public edition connects to T3 Code only after it.
     #[serde(skip_serializing_if = "is_false")]
     pub t3_connect_allowed: bool,
+    // ---- public-t3 (t3pub/edition, 28 Nov) ----
+    /// The relay-only public edition's Connect T3 Code was done (connected, a harness written, T3 answering): until then
+    /// a profile whose Setup was finished (an alpha.2 update) opens Setup on that page alone at launch. Written only when
+    /// true, so alpha.2 and Heimdall T3 never see it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub relay_setup_done: bool,
+    /// Setup ▸ Connect T3 Code ▸ Write was clicked: Heimdall may write its MCP entry for the agent the relay runs on
+    /// (`harness_autonomy::entries_allowed`). Public only, written only when true.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub relay_entries_allowed: bool,
     /// Setup ▸ Coding Agents (public edition): Some(true) after Set Up (every harness works without asking and is kept
     /// so at each start), Some(false) after Leave as Is (never touched), None before the step. The personal edition
     /// ignores it and always sets them (docs/harness-autonomy.md).
@@ -189,6 +204,37 @@ pub struct Settings {
     /// is off. Written only when true, so a default file stays readable by older builds.
     #[serde(skip_serializing_if = "is_false")]
     pub screen_off: bool,
+    // ---- Camera and gaze (personal edition only, night 1120) ----
+    /// Camera ▸ Camera: the camera records his whole view and where he looks, only while Seeing is on. Off after install
+    /// until he says "camera on" (his default of 19 Nov); written only when true. The public edition has no camera and
+    /// ignores it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub camera: bool,
+    /// Camera ▸ the camera he picked (AVFoundation's unique id); absent is the Mac's built-in camera, the default (bug
+    /// notes 2026-11-20T13-33-42, 13-35-29: macOS's default device was his iPhone). Kept across restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_device: Option<String>,
+    /// Camera ▸ Show Gaze: the live gaze marker drawn on screen (bug note 2026-11-20T13-34-01). Drawing only; off by
+    /// default, written only when true.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub show_gaze: bool,
+    /// Camera ▸ Eye Tracking ("I want to have camera so that it just records"): gaze is computed
+    /// from the camera's frames only while this is on. Off by default, and off for installs from before it (a file
+    /// without the key); written only when true.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub eye_tracking: bool,
+    // ---- hands (n1122/gestures) ----
+    /// Camera ▸ Hand Bar (Heimdall T3): hand gestures on the running camera. Off after install; written only when
+    /// true, so another edition's file never gains it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hand_bar: bool,
+    /// The hand bar acts, this session only. False: watch-only (the bar, its HUD and the counters, nothing written,
+    /// pressed or stopped), until his live check C passes (spec section 11). Never read from settings.json and never
+    /// written to it (re-review R2: any shell can write that file), so every launch is watch-only. Only his own line
+    /// through the `settings` tool turns it on (`crate::hand_ask`).
+    #[serde(skip)]
+    pub hand_bar_actions: bool,
+    // ---- end hands ----
     pub parakeet_backend: String,
     pub turn_backend: String,
     /// The one-time move of Smart Turn from the old CPU default to Metal has run (`migrate`). Missing in files
@@ -266,9 +312,20 @@ pub struct Settings {
     /// 2026-10-22T19-16-01). Off by default; written only when true.
     #[serde(default, skip_serializing_if = "is_false")]
     pub computer_control: bool,
-    /// The `computer` tool's pointer-click fallback (a click posted to the app; the pointer stays). Off until the user
-    /// decides; no menu row, only this file. Written only when true.
+    // ---- review 19 Nov (S2): who switched Control Apps off ----
+    /// The user turned Control Apps off himself (his menu click). While set, the agent's `settings` tool turns it back on
+    /// only with his own words asking for it (`owner_asked`, `heimdall_computer::asks::asks_for_control`); his own
+    /// click on turns it on and clears this. Set false by the agent's own off. Written only when true.
     #[serde(default, skip_serializing_if = "is_false")]
+    pub computer_control_off_by_user: bool,
+    // ---- end review 19 Nov (S2) ----
+    /// The `computer` tool's pointer-click fallback (a click posted to the app; the pointer stays, and it waits until
+    /// The user has left the mouse and keyboard alone). On by default since the permission-gates audit (19 Nov; no dated
+    /// words of his kept it off, and 18 Nov 17:44 he asked for no permissions he never asked for); no menu row, only
+    /// this file. Written only when false, so a file without it follows the default and a written false sticks.
+    /// ---- public-t3 ---- The public edition keeps alpha.2's: off by default, written only when true (an update never
+    /// turns clicks on, and alpha.2 put back reads what it wrote).
+    #[serde(skip_serializing_if = "is_default_clicks")]
     pub computer_clicks: bool,
     /// Agent ▸ Model ▸ Claude Code subscription (docs/claude-relay.md): Heimdall's main agent is a Claude
     /// thread in T3 Code on the user's Anthropic subscription instead of Pi's model. Pi stays the record (context only, no
@@ -303,9 +360,13 @@ pub struct Settings {
     /// decider (`pipeline::decider_swap`); a failed swap writes the previous precision back.
     #[serde(deserialize_with = "lenient_precision")]
     pub decider_precision: decide::precision::Precision,
-    /// Decider ▸ which trained decider runs ("Install V6"): "v6" by default, so a file without it (every
-    /// file before it) runs V6; "v5" is the rollback, kept in the bundle. A value this build does not know reads as the
-    /// default. A change hot-swaps the decider like a precision change; a failed swap writes the previous one back.
+    /// Decider ▸ which trained decider runs: "v8" by default (4 Dec 2026, the user 10:53: "we will start using V8"; V8 at
+    /// the default 4-bit, 09:48: "for use we will only use 4 bit versions because they are way faster"), so a file
+    /// without it runs V8 4-bit. A file that names a version keeps it: "v7" is the rollback, "v6" and "v5" older ones,
+    /// all kept in the personal bundle; V8 ships in 4-bit only, so V8 at 8 or 16 bits runs its 4-bit. A value this build
+    /// does not know reads as the default. A change hot-swaps the decider like a precision change; a failed swap writes
+    /// the previous one back. The public edition sets it from the precision: "v8" at 4 bits, "v6" at 8 and 16
+    /// (`public_decider_model`).
     #[serde(deserialize_with = "lenient_model")]
     pub decider_model: decide::precision::DeciderModel,
     /// The T3 harnesses a relay tries, in order, by driver kind (`*` the rest, `-x` never; docs/claude-relay.md).
@@ -315,6 +376,25 @@ pub struct Settings {
     /// Emergency mode skips the T3 relays and offers the local engine at once. Off by default; written only when true.
     #[serde(default, skip_serializing_if = "is_false")]
     pub relay_skip: bool,
+    // ---- Loki, Heimdall's private mode (personal edition only) ----
+    /// Loki exists: the menu row and the voice phrases. On by default; written only when off.
+    #[serde(skip_serializing_if = "is_true")]
+    pub private_agent: bool,
+    /// Loki's T3 model id (Agent ▸ Loki ▸ Model). `None`: Heimdall's relay model (the design's default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_agent_model: Option<String>,
+    /// Loki's T3 provider instance (account). `None`: automatic within the chosen model's provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_agent_account: Option<String>,
+    /// Loki's display and wake name. `None`: "Loki".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_agent_name: Option<String>,
+    /// Loki's voice: a Phonon S stock voice's name (the settings tool's `private_agent_voice`, checked against the
+    /// lighter engine's voices). `None`: Hugh (`loki::app::LOKI_VOICE`). Never Jarvis, never a quoted voice
+    /// (`loki::app::voice_for`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_agent_voice: Option<String>,
+    // ---- end Loki ----
     /// Personalise (26 Oct): the assistant's name, the user's name, the wake words and the mark (`crate::identity`).
     /// Written only when it differs from Heimdall's own, so a default file stays readable by older builds.
     #[serde(skip_serializing_if = "ui::identity::Identity::is_default", deserialize_with = "lenient_identity")]
@@ -330,9 +410,79 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "is_false")]
     pub task_failover_off: bool,
     // ---- end task account failover ----
+    // ---- night1130 accounts-routing ----
+    /// The T3 provider instances (accounts) Heimdall may use by itself: delegate_task, the crew, background jobs, and the
+    /// relay's and the outage's pickers (`agent::accounts::set_allowed`). "only this, that and that
+    /// sub is available to you, and that will be enforced unless I tell you to change it, or you will ask me if you need
+    /// it." Empty: every account T3 lists. Set in words (the settings tool's `allowed_accounts`) or in Agent ▸ Allowed
+    /// Accounts. Written only when set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_accounts: Vec<String>,
+    /// Background Tasks ▸ All Background Tasks off: no recurring background model job runs (bug note
+    /// 2026-11-30T07-13-55, the user 07:06: "We should have an option where we can just disable it"). Each job keeps its own
+    /// switch (`background_off`) for when this is on again. Written only when true.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub background_all_off: bool,
+    // ---- end night1130 accounts-routing ----
+    // ---- night1203 system ----
+    /// Hidden: true stops the swap guard pausing a crewmate's or task's process during a swap surge (`swap_guard`, bug
+    /// note 2026-12-02T03-17-44); the surge warning stays. Off by default, so the guard is on; it never touches the user's
+    /// apps or Heimdall's own. Written only when true.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub swap_guard_off: bool,
+    // ---- end night1203 system ----
+    /// ---- t3native ---- What the file on disk said that Heimdall T3 only pins in memory (`Kept`). Never serialized.
+    #[serde(skip)]
+    pub t3_kept: Kept,
 }
-impl Default for Settings {
-    fn default() -> Self {
+// ---- night1130 accounts-routing ----
+impl Settings {
+    /// The background jobs that are off now: every one while All Background Tasks is off, else those the user turned off.
+    pub fn background_off_now(&self) -> Vec<String> {
+        if self.background_all_off { ui::BackgroundTask::ALL.iter().map(|t| t.key().to_owned()).collect() } else { self.background_off.clone() }
+    }
+    /// Puts the allowed accounts where every account choice reads them (`agent::accounts::set_allowed`).
+    pub fn publish_accounts(&self) {
+        agent::accounts::set_allowed(Some(self.allowed_accounts.clone()));
+    }
+}
+// ---- end night1130 accounts-routing ----
+// ---- t3native ----
+/// The keys Heimdall T3 pins in memory (`Settings::t3native_normalize`): relay mode, the engine, the paid fallback and
+/// the background models. Their values in the file stay as the user left them ("The configurations
+/// should all be the same"), the dropped features' included, unless he changes them in Heimdall T3.
+pub const T3_PINNED: [&str; 8] = ["agent_relay", "relay_added", "relay_skip", "engine_on", "engine_added", "background_fallback_paid", "background_model", "task_models"];
+/// The values Heimdall T3 keeps on every save for what it only pins: for each pinned key, its value as read (after the
+/// one-time migrations every edition makes; `None`: none written) and the value the pin gave it. Equal for any two
+/// settings, so it never makes a change of its own.
+#[derive(Clone, Debug, Default)]
+pub struct Kept {
+    pinned: Vec<(String, Option<serde_json::Value>, Option<serde_json::Value>)>,
+}
+impl PartialEq for Kept {
+    fn eq(&self, _: &Self) -> bool { true }
+}
+impl Kept {
+    /// The pinned keys `before` (the settings as read, before the pins) and `after` (pinned) write differently.
+    pub fn of(before: &Settings, after: &Settings) -> Kept {
+        let map = |s: &Settings| serde_json::to_value(s).ok().and_then(|v| v.as_object().cloned()).unwrap_or_default();
+        let (b, a) = (map(before), map(after));
+        Kept { pinned: T3_PINNED.iter().filter(|k| b.get(**k) != a.get(**k)).map(|k| (k.to_string(), b.get(*k).cloned(), a.get(*k).cloned())).collect() }
+    }
+    /// `out` (the settings as they would be written) with the values as read back for every pinned key the user has not
+    /// changed since (still the pin's value).
+    pub fn restore(&self, out: &mut serde_json::Map<String, serde_json::Value>) {
+        for (k, read, pin) in &self.pinned {
+            if out.get(k) == pin.as_ref() {
+                match read { Some(v) => { out.insert(k.clone(), v.clone()); } None => { out.remove(k); } }
+            }
+        }
+    }
+}
+// ---- end t3native ----
+impl Settings {
+    /// The defaults before the edition's fixed choices (`Default` applies Heimdall T3's).
+    fn base_default() -> Self {
         Self {
             dry_run: true,
             engine_on: false,
@@ -359,6 +509,8 @@ impl Default for Settings {
             first_run_greeting_due: false,
             first_run_said: None,
             t3_connect_allowed: false,
+            relay_setup_done: false,
+            relay_entries_allowed: false,
             harness_autonomy: None,
             arsenal_mcp: None,
             setup_step: None,
@@ -369,6 +521,12 @@ impl Default for Settings {
             paused: false,
             screen: ScreenSettings::default(),
             screen_off: false,
+            camera: false,
+            camera_device: None,
+            show_gaze: false,
+            eye_tracking: false,
+            hand_bar: false,
+            hand_bar_actions: false,
             parakeet_backend: "metal".into(),
             // FP16 Metal: 9 vs 21 ms and 0.030 vs 0.110 CPU+GPU J/decision (opt-small pass 2). The Metal data exists only
             // for the user's tuned model; the public edition ships the stock one, which runs on the CPU (docs/editions.md).
@@ -398,7 +556,8 @@ impl Default for Settings {
             // ---- end speech voice ----
             islands_on_streams: false,
             computer_control: false,
-            computer_clicks: false,
+            computer_control_off_by_user: false, // review 19 Nov (S2)
+            computer_clicks: DEFAULT_COMPUTER_CLICKS, // permission-gates audit, 19 Nov; off in public (alpha.2's)
             agent_relay: false,
             agent_relay_model: None,
             agent_relay_account: None,
@@ -407,13 +566,30 @@ impl Default for Settings {
             goals_added: true,
             menu_collapsed: vec![],
             decider_precision: decide::precision::Precision::DEFAULT,
-            decider_model: decide::precision::DeciderModel::DEFAULT,
+            decider_model: default_decider_model(),
             relay_order: vec![],
             relay_skip: false,
+            private_agent: true,
+            private_agent_model: None,
+            private_agent_account: None,
+            private_agent_name: None,
+            private_agent_voice: None,
             identity: Default::default(),
             bug_inbox: None,
-            task_failover_off: false, // task account failover (bug note 2026-11-06T12-26-36)
+            task_failover_off: false,
+            allowed_accounts: vec![],   // ---- night1130 accounts-routing ----
+            background_all_off: false,  // ---- night1130 accounts-routing ----
+            swap_guard_off: false,      // ---- night1203 system ----
+            t3_kept: Kept::default(), // task account failover (bug note 2026-11-06T12-26-36)
         }
+    }
+}
+impl Default for Settings {
+    fn default() -> Self {
+        let mut s = Self::base_default();
+        // ---- t3native ---- a fresh Heimdall T3 profile starts with its fixed choices, so a first load writes nothing.
+        if crate::edition::RELAY_ONLY { s.t3native_normalize(); }
+        s
     }
 }
 /// A hand-edited identity that does not read or validate never stops the app: Heimdall's own takes its place, said once
@@ -434,12 +610,26 @@ fn lenient_precision<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Res
         decide::precision::Precision::DEFAULT
     }))
 }
+/// The decider a file without `decider_model` runs: Decider V8 in every edition (4 Dec 2026), at the default 4-bit
+/// precision (the public edition's 4-bit download, `public_decider_model`; the personal bundle's d1-2B-heimdall-v8-4bit).
+pub fn default_decider_model() -> decide::precision::DeciderModel {
+    public_decider_model(decide::precision::Precision::DEFAULT).unwrap_or(decide::precision::DeciderModel::DEFAULT)
+}
+/// The public edition runs the decider its download at a precision holds (scripts/downloads_lock.py): Decider V8 at
+/// 4 bits (huggingface.co/Toby-NoSkillSon/heimdall-d1-v8, published in 4-bit only, the default download since 0.2.0),
+/// Decider V6 at 8 and 16 bits. None in the personal editions, which bundle their versions (V8 in 4-bit, the
+/// others in every precision). Applied on load and on every settings change (`apply_menu_settings`).
+pub fn public_decider_model(p: decide::precision::Precision) -> Option<decide::precision::DeciderModel> {
+    use decide::precision::{DeciderModel, Precision};
+    crate::edition::PUBLIC.then_some(if p == Precision::Int4 { DeciderModel::V8 } else { DeciderModel::V6 })
+}
 /// A decider version this build does not ship (a hand edit, a newer build's) runs the default instead of failing the file.
 fn lenient_model<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<decide::precision::DeciderModel, D::Error> {
     let value = serde_json::Value::deserialize(d)?;
     Ok(value.as_str().and_then(decide::precision::DeciderModel::from_key).unwrap_or_else(|| {
-        eprintln!("settings: decider_model {value} is not v6 or v5; Decider V6 runs");
-        decide::precision::DeciderModel::DEFAULT
+        let default = default_decider_model();
+        eprintln!("settings: decider_model {value} is not v6, v5, v7 or v8; {} runs", default.label());
+        default
     }))
 }
 /// Islands ▸ Model became Background Tasks ▸ Model: an `islands_model` carries over as the
@@ -488,6 +678,12 @@ impl Settings {
             let before_tasks=value.get("task_models").is_none();
             let mut s: Self = serde_json::from_value(value).context("read settings")?;
             let mut migrated = renamed | s.migrate() | (missing_engine && s.adopt_engine(path));
+            // The public edition runs the decider its download holds (public_decider_model): an earlier file ("v6" or
+            // "v7" at 4 bits) moves to V8, so an upgrade runs the decider it downloads.
+            if let Some(m) = public_decider_model(s.decider_precision).filter(|m| *m != s.decider_model) {
+                s.decider_model = m;
+                migrated = true;
+            }
             if before_tasks {
                 if s.background_off.iter().any(|k| k == "islands") && !s.background_off.iter().any(|k| k == "plan") { s.background_off.push("plan".into()); }
                 migrated = true;
@@ -518,8 +714,34 @@ impl Settings {
         };
         s.screen.normalize();
         s.normalize_agent_model();
+        // ---- t3native ---- Heimdall T3: the agent is always the relay; no engine, no API-key background model. Pinned in
+        // memory only (switchover, 21 Nov: a copied file is never rewritten for them); the file's own values are kept
+        // for every later save (`Kept`).
+        if crate::edition::RELAY_ONLY {
+            let before = s.clone();
+            s.t3native_normalize();
+            s.t3_kept = Kept::of(&before, &s);
+        }
         s.validate()?;
         Ok((s, migrated))
+    }
+    // ---- t3native ----
+    /// Heimdall T3's fixed choices (docs/editions.md): relay mode always on and never skipped, the local engine off and
+    /// never added, no paid API fallback, and every background job on a T3 instance (a job saved on another provider
+    /// moves to T3's default instance with Claude Haiku 5.5). Returns whether anything changed.
+    pub fn t3native_normalize(&mut self) -> bool {
+        let before = (self.agent_relay, self.relay_added, self.relay_skip, self.engine_on, self.engine_added, self.background_fallback_paid,
+            self.background_model.clone(), self.task_models.clone());
+        (self.agent_relay, self.relay_added, self.relay_skip, self.engine_on, self.engine_added, self.background_fallback_paid) = (true, true, false, false, false, false);
+        let t3 = |provider: &str| provider.starts_with(ui::T3_PROVIDER_PREFIX);
+        if !t3(&self.background_model.provider) {
+            self.background_model = crate::background_model::BackgroundModel { provider: ui::ISLANDS_DEFAULT.0.into(), id: ui::ISLANDS_DEFAULT.1.into() };
+        }
+        for m in self.task_models.iter_mut().filter(|m| !t3(&m.provider)) {
+            (m.provider, m.id) = (ui::ISLANDS_DEFAULT.0.into(), ui::ISLANDS_DEFAULT.1.into());
+        }
+        before != (self.agent_relay, self.relay_added, self.relay_skip, self.engine_on, self.engine_added, self.background_fallback_paid,
+            self.background_model.clone(), self.task_models.clone())
     }
     fn adopt_engine(&mut self,path:&Path)->bool {
         if !self.agent_model.is_local() { return false; }
@@ -669,9 +891,19 @@ impl Settings {
     pub fn save(&self, path: &Path) -> Result<()> {
         private_dir(path.parent().context("settings parent")?)?;
         let temp = path.with_extension("json.tmp");
-        private_write(&temp, &serde_json::to_vec_pretty(self)?)?;
+        // ---- t3native ---- Heimdall T3 writes the file's own values back for what it only pins (`written`); every other
+        // edition writes itself exactly as before.
+        let bytes = if crate::edition::RELAY_ONLY { serde_json::to_vec_pretty(&self.written()?)? } else { serde_json::to_vec_pretty(self)? };
+        private_write(&temp, &bytes)?;
         fs::rename(temp, path)?;
         Ok(())
+    }
+    /// The settings as `save` writes them: Heimdall T3 puts the file's own values back for what it pins only in memory
+    /// (`Kept`); every other edition writes itself as it is.
+    pub fn written(&self) -> Result<serde_json::Value> {
+        let mut v = serde_json::to_value(self)?;
+        if crate::edition::RELAY_ONLY { if let Some(out) = v.as_object_mut() { self.t3_kept.restore(out); } }
+        Ok(v)
     }
     /// The keys capture taps (besides Heimdall's own output).
     pub fn recorded_app_keys(&self) -> Vec<String> {
@@ -737,12 +969,16 @@ impl Settings {
     /// Microphone ▸ primary. Choosing the built-in mic stores the default (absent).
     pub fn choose_microphone(&mut self, uid: &str, seen: &capture::MicrophoneState) {
         let device = seen.devices.iter().find(|d| d.uid == uid);
+        // ---- night1126 mic-neon-cards ---- bug note 2026-11-24T13-33-01: a saved extra picked while capture does not
+        // list it (a restart, no capture) became the primary's absence, the built-in mic; it is kept as the primary.
+        let saved_extra = self.extra_microphones.iter().find(|m| m.uid == uid).cloned();
         self.extra_microphones.retain(|m| m.uid != uid);
         self.microphone = match device {
             Some(d) if d.built_in => None,
             Some(d) => Some(MicrophoneChoice { uid: d.uid.clone(), name: d.name.clone() }),
-            None => self.microphone.clone().filter(|m| m.uid == uid),
+            None => self.microphone.clone().filter(|m| m.uid == uid).or(saved_extra),
         };
+        // ---- end night1126 mic-neon-cards ----
     }
     /// Microphone ▸ an extra mic switched on or off.
     pub fn set_microphone_on(&mut self, uid: &str, on: bool, seen: &capture::MicrophoneState) {
@@ -916,6 +1152,7 @@ mod control_tests {
         assert_eq!(saved["api_models"][1]["context"],272_000,"the repair is saved");
     }
     #[test]
+    #[cfg_attr(all(feature = "relay-only", not(feature = "public")), ignore = "the engine, provider and API-key settings Heimdall T3 removes or pins (Settings::t3native_normalize, settings_tool::T3_NOT_HERE)")]
     #[cfg_attr(feature = "public", ignore = "the personal edition's pre-added models; public starts blank")]
     fn haiku_is_preselected_for_existing_profiles_and_selection_persists() {
         use agent::provider::{AgentModel, ApiModel};
@@ -938,6 +1175,7 @@ mod control_tests {
         assert!(!std::fs::read_to_string(&path).unwrap().contains("sk-"));
     }
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "the engine, provider and API-key settings Heimdall T3 removes or pins (Settings::t3native_normalize, settings_tool::T3_NOT_HERE)")]
     /// Part 0 (30 Oct 01:15): the relay is added or not. A file from before it reads as added when the relay was the
     /// agent or a relay model was chosen, once, and says so on disk; the menu's folded sections are kept as written.
     fn relay_added_migrates_once_and_sections_persist() {
@@ -974,28 +1212,48 @@ mod control_tests {
         assert_eq!(saved["decider_precision"],"16bit");
         assert_eq!(Settings::load(&path).unwrap().decider_precision, Precision::Bf16);
     }
-    /// Decider version ("Install V6"): a file without it runs V6; "v5" is the rollback; a value this build
-    /// does not know reads as V6 rather than failing the file.
+    /// Decider version (V8 is the default since 0.2.0, published in 4-bit only): a file without it runs V8, at the
+    /// default 4-bit, in every edition; a personal file that names "v7", "v6" or "v5" keeps it; a value
+    /// this build does not know reads as V8 rather than failing the file.
     #[test]
-    fn decider_model_defaults_to_v6_and_v5_is_the_rollback() {
-        use decide::precision::DeciderModel;
+    fn decider_model_defaults_to_v8_and_a_chosen_version_stays() {
+        use decide::precision::{DeciderModel, Precision};
         let d=tempfile::tempdir().unwrap();let path=d.path().join("settings.json");
         let load=|bytes:&[u8]| { std::fs::write(&path,bytes).unwrap(); Settings::load_and_migrate(&path).unwrap() };
-        assert_eq!(load(br#"{"decider_precision":"4bit","wake_sound":true}"#).decider_model, DeciderModel::V6, "User's file today: no field, V6");
-        assert_eq!(Settings::default().decider_model, DeciderModel::V6);
-        assert_eq!(load(br#"{"decider_model":"v5"}"#).decider_model, DeciderModel::V5);
-        assert_eq!(load(br#"{"decider_model":"v9","wake_sound":false}"#).decider_model, DeciderModel::V6);
+        // The personal editions read the file's version; the public one runs its download's (public_decider_model):
+        // V8 at 4 bits, V6 at 8 and 16, whatever the file says.
+        let edition = |personal: DeciderModel, public: DeciderModel| if crate::edition::PUBLIC { public } else { personal };
+        let default = DeciderModel::V8;
+        assert_eq!(super::default_decider_model(), default, "V8 in every edition");
+        assert_eq!(Settings::default().decider_precision, Precision::Int4, "at 4 bits");
+        assert_eq!(super::public_decider_model(Precision::Int8), crate::edition::PUBLIC.then_some(DeciderModel::V6));
+        assert_eq!(load(br#"{"decider_precision":"4bit","wake_sound":true}"#).decider_model, default, "a file that never chose a version: V8");
+        assert_eq!(Settings::default().decider_model, default);
+        assert_eq!(load(br#"{"decider_model":"v5"}"#).decider_model, edition(DeciderModel::V5, DeciderModel::V8));
+        assert_eq!(load(br#"{"decider_model":"v9","wake_sound":false}"#).decider_model, default);
         assert!(!Settings::load(&path).unwrap().wake_sound, "the rest of the file still reads");
-        assert_eq!(load(br#"{"decider_model":5}"#).decider_model, DeciderModel::V6);
+        assert_eq!(load(br#"{"decider_model":5}"#).decider_model, default);
+        assert_eq!(load(br#"{"decider_model":"v8"}"#).decider_model, DeciderModel::V8);
+        // A file that chose V7 (the rollback) keeps it in the personal editions; the public one runs its 4-bit download, V8.
+        assert_eq!(load(br#"{"decider_model":"v7","decider_precision":"4bit"}"#).decider_model, edition(DeciderModel::V7, DeciderModel::V8));
+        // A file that chose V6 keeps it in the personal editions; an alpha file ("v6" at 4 bits) runs V8 in the public one.
+        assert_eq!(load(br#"{"decider_model":"v6","decider_precision":"4bit"}"#).decider_model, edition(DeciderModel::V6, DeciderModel::V8));
+        assert_eq!(load(br#"{"decider_model":"v6","decider_precision":"16bit"}"#).decider_model, DeciderModel::V6, "an explicit V6 16-bit stays");
+        assert_eq!(load(br#"{"decider_model":"v6","decider_precision":"16bit"}"#).decider_precision, Precision::Bf16);
+        // A file with neither field (every file before 30 Oct) runs V8 4-bit.
+        let none = load(br#"{"wake_sound":true}"#);
+        assert_eq!((none.decider_model, none.decider_precision), (DeciderModel::V8, Precision::Int4));
+        assert_eq!(load(br#"{"decider_model":"v7","decider_precision":"8bit"}"#).decider_model, edition(DeciderModel::V7, DeciderModel::V6));
         let mut s=Settings::default();s.decider_model=DeciderModel::V5;s.save(&path).unwrap();
         let saved=serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved["decider_model"],"v5");
-        assert_eq!(Settings::load(&path).unwrap().decider_model, DeciderModel::V5);
+        assert_eq!(Settings::load(&path).unwrap().decider_model, edition(DeciderModel::V5, DeciderModel::V8));
     }
     /// Add Provider ▸ Local Splash Engine (28 Oct): a file from before it lists the engine when it ran or served the
     /// agent, once, and says so on disk; a file written since keeps what it says, and the tile's engine stays on under
     /// an API model.
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "the engine, provider and API-key settings Heimdall T3 removes or pins (Settings::t3native_normalize, settings_tool::T3_NOT_HERE)")]
     fn engine_added_migrates_once_and_persists() {
         use agent::provider::AgentModel;
         let d=tempfile::tempdir().unwrap();let path=d.path().join("settings.json");
@@ -1124,6 +1382,7 @@ mod microphone_tests {
         assert_eq!(old.microphone_uids(), (None, vec![]));
     }
 
+    #[cfg_attr(feature = "public", ignore = "personal edition: its defaults (turn backend, voice, vocabulary, a second account)")]
     #[test]
     fn the_old_cpu_turn_default_migrates_to_metal_once_and_a_later_choice_sticks() {
         let dir = tempfile::tempdir().unwrap();
@@ -1153,6 +1412,7 @@ mod microphone_tests {
         assert!(!missing.exists());
     }
 
+    #[cfg_attr(feature = "public", ignore = "personal edition: its defaults (turn backend, voice, vocabulary, a second account)")]
     #[test]
     fn screen_buffer_choices_migrate_to_recording_defaults_once_and_a_later_choice_sticks() {
         let dir = tempfile::tempdir().unwrap();
@@ -1406,7 +1666,7 @@ mod drama3_tests {
     #[test]
     fn voice_speed_defaults_quick_persists_and_rejects_out_of_range() -> Result<()> {
         let old: Settings=serde_json::from_str("{}")?;
-        assert_eq!(old.voice_speed_percent,115,"files from before the slider get the quick default");
+        assert_eq!(old.voice_speed_percent,if cfg!(feature="public"){100}else{115},"files from before the slider get the quick default (public: alpha.2's)");
         let temp=tempfile::tempdir()?;let path=temp.path().join("settings.json");
         let mut settings=old;settings.voice_speed_percent=140;settings.save(&path)?;
         assert_eq!(Settings::load(&path)?.voice_speed_percent,140);
@@ -1474,6 +1734,7 @@ mod retired_provider_tests {
     /// A saved Own Engine model becomes the OpenAI-compatible custom provider's with its URL (also as the agent's and
     /// the background model); an OpenRouter model is dropped with a log line; the file loads and is saved once.
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "the engine, provider and API-key settings Heimdall T3 removes or pins (Settings::t3native_normalize, settings_tool::T3_NOT_HERE)")]
     fn saved_openrouter_and_own_engine_settings_load() {
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("settings.json");
@@ -1508,6 +1769,7 @@ mod background_tasks_tests {
 
     /// The user's Islands ▸ Model carries over as Background Tasks ▸ Model, once, and the file is rewritten without it.
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "the engine, provider and API-key settings Heimdall T3 removes or pins (Settings::t3native_normalize, settings_tool::T3_NOT_HERE)")]
     fn the_islands_model_becomes_the_background_model() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
@@ -1530,6 +1792,7 @@ mod background_tasks_tests {
     /// Per-model thinking levels (Background Tasks ▸ Model): saved and loaded as they were, nothing written while none
     /// is set, and a file without the field loads none.
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "the engine, provider and API-key settings Heimdall T3 removes or pins (Settings::t3native_normalize, settings_tool::T3_NOT_HERE)")]
     fn background_efforts_round_trip() {
         use crate::background_model::BackgroundEffort;
         let dir = tempfile::tempdir().unwrap();
@@ -1577,6 +1840,7 @@ mod background_tasks_tests {
     /// island agent on Claude Haiku 5.5 through T3 on Claude code 2, beside his saved shared model); a task put back
     /// on the shared model stays there across a save and load; an unknown task key is ignored.
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "the engine, provider and API-key settings Heimdall T3 removes or pins (Settings::t3native_normalize, settings_tool::T3_NOT_HERE)")]
     fn task_models_default_and_round_trip() {
         use crate::background_model::{default_task_models, TaskModel};
         let old: Settings = serde_json::from_str(r#"{"background_model":{"provider":"openai","id":"gpt-6-luna"}}"#).unwrap();
@@ -1606,6 +1870,7 @@ mod background_tasks_tests {
     /// Goals (31 Oct): a file from before it (the user's: the shared model on Luna, the island agent on its own) gets Goals
     /// on the default once; Goals put back on the shared model afterwards stays there.
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "the engine, provider and API-key settings Heimdall T3 removes or pins (Settings::t3native_normalize, settings_tool::T3_NOT_HERE)")]
     fn goals_gets_its_default_model_once() {
         if crate::edition::PUBLIC { return }
         let dir = tempfile::tempdir().unwrap();
@@ -1636,5 +1901,72 @@ mod identity_tests {
         // Heimdall's own identity is never written.
         super::Settings::default().save(&p).unwrap();
         assert!(!std::fs::read_to_string(&p).unwrap().contains("identity"));
+    }
+}
+
+// ---- t3native (relay-only: `Kept`) ---- the switchover ("The configurations should all be the same"); a
+// public user's file stays as alpha.2 wrote it the same way.
+#[cfg(all(test, feature = "relay-only"))]
+mod t3_kept_tests {
+    use super::*;
+
+    /// The installed Heimdall's file as it is after its own migrations (every marker set): what the switchover copies.
+    fn installed_file() -> serde_json::Value {
+        let mut s = Settings::base_default();
+        s.migrate();
+        (s.engine_added, s.relay_added, s.goals_added) = (true, false, true);
+        (s.agent_relay, s.engine_on, s.background_fallback_paid) = (false, true, true);
+        s.background_model = crate::background_model::BackgroundModel { provider: "openai".into(), id: "gpt-6-luna".into() };
+        s.task_models = vec![crate::background_model::TaskModel { task: "islands".into(), provider: "openai".into(), id: "gpt-6-luna".into() },
+            crate::background_model::TaskModel { task: "goals".into(), provider: "t3:codex".into(), id: "gpt-6-sol".into() }];
+        s.voice_speed_percent = 110;
+        let v = serde_json::to_value(&s).unwrap();
+        v
+    }
+
+    /// A copied file is never rewritten at Heimdall T3's start: its pins live in memory only.
+    #[test]
+    fn a_copied_file_stays_byte_for_byte_at_first_start() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("settings.json");
+        let bytes = serde_json::to_vec_pretty(&installed_file()).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let s = Settings::load_and_migrate(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "nothing written at start");
+        // In memory, Heimdall T3's fixed choices.
+        assert!(s.agent_relay && !s.engine_on && !s.background_fallback_paid);
+        assert!(s.background_model.provider.starts_with("t3:"));
+        assert_eq!(s.task_models[1].provider, "t3:codex", "a job already on T3 keeps its model");
+        assert_eq!(s.voice_speed_percent, 110);
+    }
+
+    /// A later save writes the user's own change and keeps every value the file had for what Heimdall T3 only pins (the
+    /// dropped features' too).
+    #[test]
+    fn a_save_keeps_the_files_own_values_for_what_is_only_pinned() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("settings.json");
+        let file = installed_file();
+        std::fs::write(&path, serde_json::to_vec_pretty(&file).unwrap()).unwrap();
+        let mut s = Settings::load_and_migrate(&path).unwrap();
+        s.voice_speed_percent = 120;
+        s.save(&path).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for (k, v) in file.as_object().unwrap() {
+            if k == "voice_speed_percent" { continue; }
+            assert_eq!(saved.get(k), Some(v), "{k}");
+        }
+        assert_eq!(saved["voice_speed_percent"], 120);
+        assert_eq!(saved.as_object().unwrap().len(), file.as_object().unwrap().len(), "no key added or lost");
+        // Loaded again: the same pins in memory.
+        let again = Settings::load(&path).unwrap();
+        assert!(again.agent_relay && !again.engine_on && again.background_model.provider.starts_with("t3:"));
+        // A pinned key the user changes in Heimdall T3 is his new choice and is saved.
+        let mut s = again;
+        s.background_model = crate::background_model::BackgroundModel { provider: "t3:antigravity".into(), id: "gemini-4-neon".into() };
+        s.save(&path).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["background_model"], serde_json::json!({"provider": "t3:antigravity", "id": "gemini-4-neon"}));
+        assert_eq!(saved["engine_on"], true, "the dropped engine's switch is still his");
     }
 }

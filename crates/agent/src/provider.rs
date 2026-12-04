@@ -92,7 +92,7 @@ pub struct Workspaces {
 /// personal names never change: existing items keep working.
 macro_rules! keychain_service {
     ($name:literal) => {
-        if cfg!(feature = "public") { concat!("Heimdall Alpha API provider: ", $name) } else { concat!("Heimdall API provider: ", $name) }
+        if cfg!(feature = "t3-identity") { concat!("Heimdall T3 API provider: ", $name) } else if cfg!(feature = "public") { concat!("Heimdall Alpha API provider: ", $name) } else { concat!("Heimdall API provider: ", $name) }
     };
 }
 

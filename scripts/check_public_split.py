@@ -52,6 +52,22 @@ PRIVATE_PATHS = (
     "lab/prompt-split",     # the staged private layer of the app's developer
     "docs/personal",
     "agent/tests/private_layer.rs",  # the pins of the developer's own private layer
+    "gaze/src/band_map.rs",  # fitted on one user's face (bug note 2026-11-21T20-09-35): refit before any export
+    "gaze/src/vision_face.rs",  # fitted on one user's face (gaze climb 22 Nov): the MPIIFaceGaze path needs a refit
+    "gaze/tests/personal",   # one user's hand-motion joint tracks (22 Nov), the replay test's fixture
+    # Quoted voices (docs/personal/quoted-voices.md): other people's voices for quotes, personal edition only. The
+    # public edition compiles without these files (`speak/public`, `agent/public`); a voice store never ships.
+    "speak/src/quoted_voices.rs",
+    "speak/src/quoted_voices_tests.rs",
+    "speak/src/drama3_tests/voice_tag_tests.rs",
+    "speak/drama3/encode_reference.py",
+    "agent/src/quoted_voices.rs",
+    "drama-engine/tests/serve_voices.rs",
+    "app/src/persona",       # persona agents (23 Nov): personal edition only; the public export leaves them out (EXC-PERSONA, 4 Dec)
+    "app/persona-examples",  # the examples written for a public release that has not taken personas
+    "lab/persona-notch-1123",  # the persona notch's renders, with the personas' names
+    "lab/rename-1204",       # the owner's one-time rename install (his paths, his apps)
+    "personas",              # a persona store (briefs, corpora, sessions), if a data folder were ever swept in
 )
 
 # Patterns no public prompt or skill may match. They name no one: a home path, a personal vault, a dated quote of a

@@ -1,9 +1,15 @@
 //! Settings, the local inference engine and the menu's view of them: apply, save, retry, engine control, UI values.
 use super::*;
 
+/// ---- t3native ---- Whether this edition's app starts the local inference engine's manager and shows its state:
+/// Heimdall T3 has no engine (review 20 Nov, F21).
+pub(crate) const fn starts_engine() -> bool { !crate::edition::RELAY_ONLY }
+
 impl Pipeline {
     /// Only the live application starts ownership; replay/idle diagnostics and tests do not.
     pub fn start_inference_engine(&mut self) {
+        // ---- t3native ---- Heimdall T3 has no local engine: no manager starts (review 20 Nov, F21).
+        if !starts_engine() { return; }
         if !self.replay && self.inference_engine.is_none() {
             self.tools.engine_signal.store(1, Ordering::Release);
             // On only with the chosen precision on disk: Splash would download a missing one at its start.
@@ -36,10 +42,12 @@ impl Pipeline {
     pub fn initial_ui(&self) {
         // API Providers: the added models at once; key checks and the catalog follow from the network.
         self.tools.api.set_settings(&self.settings);
+        // ---- t3native ---- Heimdall T3 checks no provider key, keeps no ChatGPT token fresh and fetches no model
+        // catalog: T3 owns models and accounts (review 20 Nov, F21).
         #[cfg(not(test))]
-        if !self.replay { self.tools.api.refresh(true); }
+        if !self.replay && crate::api_providers::starts_providers() { self.tools.api.refresh(true); }
 
-        {
+        if starts_engine() {
             let config = crate::inference_engine::Config::effective(&self.data).0;
             let starting = self.settings.engine_on && self.engine_ready(&config);
             self.engine_receive(config.update(&self.settings.engine_model, if starting { ui::EngineState::Starting } else { ui::EngineState::Off }, None, None));
@@ -63,6 +71,8 @@ impl Pipeline {
         match crate::setup_wizard::first_launch(crate::edition::PUBLIC, self.settings.setup_requested, crate::setup_wizard::resume_step(&self.settings), || heimdall_home::current().needs_choice()) {
             Some(ui::SetupStep::Welcome) => self.ui(ui::UiUpdate::ShowSetup),
             Some(step) => self.ui(ui::UiUpdate::ShowSetupAt(step)),
+            // ---- public-t3 ---- an alpha.2 profile after the update: Connect T3 Code alone, until it is done.
+            None if crate::setup_wizard::update_setup_due(crate::edition::PUBLIC && crate::edition::RELAY_ONLY, &self.settings) => self.ui(ui::UiUpdate::ShowSetupUpdate),
             None => {}
         }
     }
@@ -97,7 +107,16 @@ impl Pipeline {
             islands_shown: !self.settings.islands_hidden,
             islands_on_streams: self.settings.islands_on_streams, computer_control: self.settings.computer_control, islands_display: self.settings.islands_display_lock(), agent_relay: self.settings.agent_relay,
             agent_relay_model: self.settings.agent_relay_model.clone(), agent_relay_account: self.settings.agent_relay_account.clone(), engine_added: self.settings.engine_added,
-            relay_added: self.settings.relay_added || self.settings.agent_relay, collapsed: self.settings.collapsed_sections() }
+            relay_added: self.settings.relay_added || self.settings.agent_relay, collapsed: self.settings.collapsed_sections(), camera: self.settings.camera,
+            camera_device: self.settings.camera_device.clone(), show_gaze: self.settings.show_gaze, eye_tracking: self.settings.eye_tracking, hand_bar: self.settings.hand_bar,
+            private_agent_model: self.settings.private_agent_model.clone(),
+            #[cfg(not(feature = "public"))]
+            loki_on_air: self.loki().is_some_and(|l| l.private()),
+            #[cfg(feature = "public")]
+            loki_on_air: false,
+            loki_enabled: self.settings.private_agent,
+            // ---- night1130 accounts-routing ----
+            background_all_off: self.settings.background_all_off, allowed_accounts: self.settings.allowed_accounts.clone() }
     }
     /// Seeing off (or the screen stream stopping): no frame stays in memory or can be attached later.
     pub fn clear_screen_frames(&mut self) {
@@ -213,12 +232,13 @@ impl Pipeline {
         next.dry_run = self.tools.agent_enabled.stopped_for(StopReason::Agent);
         next.paused = self.tools.stopped_for(StopReason::Heimdall);
         let kept_off = computer_from_file(&self.settings, &mut next);
+        hands_from_file(&self.settings, &mut next); // hands (n1122/gestures, review B7; re-review R2)
         self.applying_file = true;
         let applied = self.apply_menu_settings(next);
         self.applying_file = false;
         applied?;
         if !kept_off.is_empty() {
-            eprintln!("settings: settings.json turned on {}; kept off: only User's Control Apps click or the settings tool with his words turns it on", kept_off.join(" and "));
+            eprintln!("settings: settings.json turned on {}; kept off: only User's Control Apps click or the settings tool turns it on", kept_off.join(" and "));
             crate::diagnostics::record(&self.evidence, "settings_file", "heimdall:settings", serde_json::json!({"event":"computer_kept_off","keys":kept_off}));
             // The file is rewritten with the value in force, so a relaunch does not take the edit either.
             self.save_or_note();
@@ -256,12 +276,15 @@ impl Pipeline {
             }
         }
         self.persisted_stop = (saved.dry_run, saved.paused);
+        self.settings_saved = Some(self.settings.clone());
         self.save_failed = false;
         self.save_failure_noted = false;
         Ok(())
     }
     /// A live-loop save: the applied settings stay in memory, a failure is noted once
     /// and retried by `persist_settings` until the file matches. Never stops listening.
+    /// True when the last successful save wrote exactly the settings in memory.
+    pub(crate) fn settings_saved_match(&self) -> bool { self.settings_saved.as_ref() == Some(&self.settings) }
     pub fn save_or_note(&mut self) {
         if let Err(e) = self.save_settings() { self.note_save_failure(&e); }
     }
@@ -305,6 +328,8 @@ impl Pipeline {
     /// Stop fields only follow the latch here; this path never changes it.
     pub fn apply_menu_settings(&mut self, mut next: Settings) -> Result<()> {
         next.validate()?;
+        // The public edition runs the decider its download at the chosen precision holds (V8 at 4 bits, V6 at 8 and 16).
+        if let Some(m) = crate::settings::public_decider_model(next.decider_precision) { next.decider_model = m; }
         heimdall_archive::rerank::set_candidates(next.memory_rerank);
         // A removed selection leaves nothing chosen (never another model). The agent's model and the engine are
         // independent (30 Oct): a pick in Agent ▸ Model never runs or stops the engine; the Engine tile and section do.
@@ -348,6 +373,11 @@ impl Pipeline {
         // (its own prompt) once; nothing asks while it stays off.
         heimdall_computer::gate::set_enabled(self.settings.computer_control);
         heimdall_computer::gate::set_clicks(self.settings.computer_clicks);
+        // Off puts every window on the work screen back (the helper does it as its input closes).
+        if !self.settings.computer_control && old.computer_control { heimdall_computer::workscreen::shutdown(); }
+        // Review 20 Nov (S3): Seeing off mid-task puts every work-screen window back too (the work screen reads
+        // windows as pictures, so it stops with Seeing; nothing stays on a display the user cannot see).
+        if self.settings.screen_off && !old.screen_off { heimdall_computer::workscreen::shutdown(); }
         if self.settings.computer_control && !old.computer_control && !heimdall_computer::trusted() && !cfg!(test) {
             heimdall_computer::request_access();
         }
@@ -373,7 +403,8 @@ impl Pipeline {
         let model_changed = restart_view(old.selected_api_model()) != restart_view(self.settings.selected_api_model())
             // [menu lane] The local model's context budget is Pi's configuration too.
             || (self.settings.agent_model.is_local() && old.engine_context.get(&old.engine_model) != self.settings.engine_context.get(&self.settings.engine_model));
-        crate::background_model::publish(&self.settings.background_model, &self.settings.background_off);
+        crate::background_model::publish(&self.settings.background_model, &self.settings.background_off_now()); // night1130 accounts-routing
+        self.settings.publish_accounts(); // night1130 accounts-routing
         crate::background_model::publish_efforts(&self.settings.background_efforts);
         crate::background_model::publish_tasks(&self.settings.task_models);
         crate::background_model::publish_engine(self.settings.engine_on);
@@ -449,6 +480,13 @@ impl Pipeline {
         self.menu_lists.1 = a.clone();
         a
     }
+    /// Camera ▸ the cameras connected now, as the menu last got them (personal edition; none in the public one).
+    pub fn menu_cameras(&self) -> ui::Cameras {
+        #[cfg(all(feature = "camera", not(feature = "public")))]
+        return crate::camera::listed();
+        #[cfg(not(all(feature = "camera", not(feature = "public"))))]
+        ui::Cameras::default()
+    }
     /// What the agent's `settings` tool reads (`crate::settings_tool`): the settings and the menu's lists.
     pub fn settings_view(&self) -> crate::settings_tool::View {
         let (engine, _) = crate::inference_engine::Config::effective(&self.data);
@@ -466,6 +504,7 @@ impl Pipeline {
             relay_accounts,
             data: self.data.clone(),
             recent_user: self.tools.recent_user_lines(),
+            cameras: self.menu_cameras(),
         }
     }
     /// The phone's copy of the menu (remote_settings.rs): a new `settings` frame when a value it shows changed.
@@ -528,8 +567,8 @@ impl Pipeline {
 }
 
 /// A settings.json edit never turns Control Apps (`computer_control`) or its pointer clicks (`computer_clicks`) on: any
-/// shell can write that file, and the deny list does not judge writes to it, so the edit would skip the `owner_asked`
-/// check. Only the user's click on Control Apps or the `settings` tool with his words turns them on; the file may turn them
+/// shell can write that file, and the deny list does not judge writes to it. Only the user's click on Control Apps or the
+/// `settings` tool turns Control Apps on (no words needed since bug note 2026-11-12T14-04-13); the file may turn them
 /// off. Returns the keys kept off (`next` then holds the value in force).
 pub(crate) fn computer_from_file(now: &Settings, next: &mut Settings) -> Vec<&'static str> {
     let mut kept = vec![];
@@ -543,6 +582,13 @@ pub(crate) fn computer_from_file(now: &Settings, next: &mut Settings) -> Vec<&'s
     }
     kept
 }
+
+// ---- hands (n1122/gestures, review B7; re-review R2) ----
+/// `hand_bar_actions` is the session's: a settings.json revision, which cannot carry it, changes nothing in it.
+pub(crate) fn hands_from_file(now: &Settings, next: &mut Settings) {
+    next.hand_bar_actions = now.hand_bar_actions;
+}
+// ---- end hands ----
 
 /// The switch a settings change makes that the agent must confirm (bug note 2026-11-10T06-19-44): `(true, what)` when
 /// the relay completes it (relay mode on, or another relay model or account), `(false, what)` when the built-in agent
@@ -558,9 +604,9 @@ pub(crate) fn switch_label(old: &Settings, new: &Settings) -> Option<(bool, Stri
     if new.agent_relay {
         let moved = old.agent_relay_model != new.agent_relay_model || old.agent_relay_account != new.agent_relay_account;
         if old.agent_relay && !moved { return None; }
-        let m = new.agent_relay_model.as_deref().unwrap_or("its default Claude model");
+        let m = new.agent_relay_model.as_deref().unwrap_or("its default model");
         let account = new.agent_relay_account.as_deref().map(|a| format!(" on the {a} account")).unwrap_or_default();
-        return Some((true, format!("{m}{account} (Claude via T3)")));
+        return Some((true, format!("{m}{account} ({})", crate::setup_wizard::relay_via(new.agent_relay_account.as_deref(), &new.relay_order))));
     }
     if old.agent_relay { return Some((false, format!("your built-in agent on {}", model(new)))); }
     (old.agent_model != new.agent_model).then(|| (false, model(new)))
@@ -575,9 +621,18 @@ mod switch_label_tests {
         let base = Settings { dry_run: false, agent_relay: true, agent_relay_account: Some("claudeAgent_2".into()), ..Default::default() };
         // 10 Nov 06:18: the relay moved to the user's main account.
         let moved = Settings { agent_relay_account: Some("claudeAgent".into()), ..base.clone() };
-        assert_eq!(switch_label(&base, &moved), Some((true, "its default Claude model on the claudeAgent account (Claude via T3)".into())));
+        assert_eq!(switch_label(&base, &moved), Some((true, "its default model on the claudeAgent account (Claude Code via T3)".into())));
         let model = Settings { agent_relay_model: Some("claude-opus-5-5".into()), ..moved.clone() };
-        assert_eq!(switch_label(&moved, &model).unwrap().1, "claude-opus-5-5 on the claudeAgent account (Claude via T3)");
+        assert_eq!(switch_label(&moved, &model).unwrap().1, "claude-opus-5-5 on the claudeAgent account (Claude Code via T3)");
+        // Bug note 2026-12-03T18-42-25 (3 Dec 18:00:12): the relay moved to Antigravity on gemini-4-neon and the
+        // handover said "antigravity account (Claude via T3)".
+        let neon = Settings { agent_relay_account: Some("antigravity".into()), agent_relay_model: Some("gemini-4-neon".into()), ..model.clone() };
+        assert_eq!(switch_label(&model, &neon).unwrap().1, "gemini-4-neon on the antigravity account (Antigravity via T3)");
+        assert_eq!(crate::setup_wizard::relay_via(Some("codex_2"), &[]), "Codex via T3");
+        assert_eq!(crate::setup_wizard::relay_via(None, &[]), "Claude Code via T3", "no account: the edition's first driver");
+        assert_eq!(crate::setup_wizard::relay_via(None, &["antigravity".into()]), "Antigravity via T3", "no account: the relay order's first");
+        assert_eq!(crate::setup_wizard::relay_via(Some("opencode"), &[]), "OpenCode via T3", "OpenCode has its Setup row since the Custom provider");
+        assert_eq!(crate::setup_wizard::relay_via(Some("kimi"), &[]), "kimi via T3", "a harness Setup has no row for, by its account");
         // Relay mode on, and back off to the built-in agent.
         let pi = Settings { agent_relay: false, ..base.clone() };
         assert!(switch_label(&pi, &base).is_some_and(|(relay, _)| relay));
@@ -595,5 +650,26 @@ mod switch_label_tests {
         let own = agent::notice::switch_done_message("claude-opus-5-5", false);
         assert!(own.contains("Confirm it to them once") && !own.contains("The user asked"), "{own}");
         assert!(agent::notice::restart_message(0).contains("Don't do anything unless the user talks to you"), "a plain restart stays quiet");
+    }
+}
+
+#[cfg(test)]
+mod t3_start_tests {
+    use super::*;
+    /// ---- t3native ---- Review 20 Nov (F21): Heimdall T3 starts no provider key checks, no ChatGPT token keeper, no
+    /// model catalog fetch and no inference-engine manager, and shows no engine state; the other editions start them
+    /// as before.
+    #[test]
+    fn heimdall_t3_starts_no_providers_and_no_engine() {
+        assert_eq!(starts_engine(), !crate::edition::RELAY_ONLY);
+        assert_eq!(crate::api_providers::starts_providers(), !crate::edition::RELAY_ONLY);
+        if !crate::edition::RELAY_ONLY { return; }
+        let t = tempfile::tempdir().unwrap();
+        let mut a = Pipeline::new(t.path().join("data"), t.path().join("models"), Settings::default(), None, true).unwrap();
+        a.start_inference_engine();
+        assert!(a.inference_engine.is_none(), "no engine manager");
+        a.hooks.ui.lock().unwrap().clear();
+        a.initial_ui();
+        assert!(!a.hooks.ui.lock().unwrap().iter().any(|u| matches!(u, ui::UiUpdate::Engine { .. })), "no engine state at start");
     }
 }

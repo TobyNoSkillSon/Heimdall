@@ -208,3 +208,33 @@ fn a_denied_microphone_says_so_instead_of_no_sound() {
     let none = microphone_row(0, None, false, None, CaptureStart::NotYet);
     assert_eq!(microphone_access(none.clone(), true), none);
 }
+
+/// ---- t3native ---- Integration review 21 Nov (F11): Heimdall T3's install guide drives Setup from the terminal, so its
+/// rows and status file exist; its agent is the T3 thread (green once the relay acts) and its voice has nothing to learn.
+#[test]
+fn heimdall_t3s_agent_and_voice_rows_follow_its_relay_and_speaking() {
+    assert_eq!(state(&t3native_agent_row(true, true)), &ui::ReadyState::Ready);
+    assert!(matches!(state(&t3native_agent_row(false, true)), ui::ReadyState::Working { .. }));
+    assert!(matches!(state(&t3native_agent_row(false, false)), ui::ReadyState::Problem { fix: Some(ui::ReadyFix::Step { step: ui::SetupStep::T3, .. }), .. }));
+    assert_eq!(state(&t3native_voice_row(true)), &ui::ReadyState::Ready);
+    assert!(matches!(state(&t3native_voice_row(false)), ui::ReadyState::Problem { .. }));
+    assert_eq!(t3native_agent_row(true, true).key, "agent", "the guide reads the ready:agent line");
+}
+
+// ---- public-t3 (t3pub/edition, 28 Nov) ----
+/// The public edition's agent row never holds Start: every state but ready is optional, with why and a way back to
+/// Connect T3 Code; no account says so, and an unreadable pairing keeps its own words.
+#[test]
+fn public_t3_agent_row_never_holds_start() {
+    let optional = |r: &ui::ReadyRow| match &r.state { ui::ReadyState::Optional { why, fix: Some(ui::ReadyFix::Step { step: ui::SetupStep::T3, .. }) } => Some(why.clone()), _ => None };
+    for (covering, answered, no_account, want) in [(false, false, false, "T3 Code isn\u{2019}t connected yet"), (false, true, false, "Starting its thread in T3 Code\u{2026}"),
+        (false, false, true, "No agent signed in to T3 Code")] {
+        let r = public_t3_agent_row(t3native_agent_row(covering, answered), no_account);
+        assert_eq!(optional(&r).as_deref(), Some(want));
+        assert_eq!(r.key, "agent");
+        assert!(ui::SetupReadiness { rows: vec![r] }.ready(), "Start never waits on it");
+    }
+    assert_eq!(public_t3_agent_row(t3native_agent_row(true, true), false), t3native_agent_row(true, true), "ready stays ready");
+    let unreadable = agent_key_problem(t3native_agent_row(false, false), Some(keychain::Cause::Unreadable), true);
+    assert_eq!(optional(&public_t3_agent_row(unreadable, true)).as_deref(), Some("This build can\u{2019}t read the T3 pairing: connect T3 Code again"));
+}

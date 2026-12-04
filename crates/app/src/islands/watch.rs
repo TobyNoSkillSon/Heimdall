@@ -20,10 +20,13 @@ pub fn step(h: &Host, last: &mut Option<Vec<(String, Map<String, Value>)>>, publ
     let all = h.root.all();
     if last.as_ref() != Some(&all) {
         h.remember(&all);
+        // Every state, kept (the islands journal; the clock's own changes are no new state).
+        h.journal_states(&all);
         publish(&IslandsEvent::Changed(all.clone()));
         *last = Some(all);
     }
     for r in h.root.take_responses() {
+        h.journal_response(&r);
         if let Some((class, line)) = super::responses::handle(h, &r) {
             h.deliver(class, &line);
         }

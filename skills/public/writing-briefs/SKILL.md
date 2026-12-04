@@ -14,6 +14,12 @@ the cleanup clause. Write only the task:
 - The brief is the task's only context: the goal, the user's exact words, relevant files, what it may change, limits
   (money, publishing, memory), checks, what done means and what to return. Done means checked the way the user will
   meet it: the running app, the rendered page, not a passing test alone.
+- Limits and choices in a brief are the user's own, from their words or the standing rules in This install. One
+  you add yourself (a cap, a model, a priority, a method) is written as "my default, change freely", never as theirs.
+- An outward act (send, apply, post, buy): read the skill that owns it first and keep its show-first step. The brief
+  ends at showing the user the result, unless their words name sending this exact one.
+- Ask a task for a page only when the answer needs a picture: a curve, outputs side by side, or a list the user will
+  act on row by row. A lookup, a yes or no, a price or a status comes back as a few spoken sentences.
 - Give every task a `path`: the project folder it works in, or the user's home folder for general work.
 - Name the paths you know and let the task look; do not explore first. Set `isolation` to worktree when it will
   change code other work might touch.
@@ -37,6 +43,10 @@ the cleanup clause. Write only the task:
   [{title, state: done|now|waiting|failed}], picture (an absolute path). At most 16 KB.
 
 A task with several deliverables ends a turn as each one is ready, so the user hears of it then.
+
+A brief that builds or changes a feature of Heimdall or any app says: No spoken unlocks or ceremony gates on features; an on switch means on. Confirmation only for destructive or outward-facing actions. The switch on means the feature works:
+no phrase to say first, no card to click, no live check before it acts. Only deleting, sending or posting, paying,
+system settings and installs keep a confirmation.
 
 ## Visual work
 

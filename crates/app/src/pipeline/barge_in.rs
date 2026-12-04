@@ -57,6 +57,8 @@ const PREROLL_NS: u64 = 300_000_000;
 const REST_NS: u64 = 1_000_000_000;
 /// How long the checks go on after his last voice: the speech detector's old 1.5 s pause (see the module docs).
 const END_TAIL_NS: u64 = 1_500_000_000;
+/// Audio before a window used as context by the echo check (night 1127, pipeline/playback_echo.rs).
+const ECHO_CONTEXT_NS: u64 = 3_000_000_000;
 /// How long a check may stay unanswered, in audio time (the helper's own deadline is 1.5 s).
 const VOICE_ANSWER_NS: u64 = 3_000_000_000;
 
@@ -108,8 +110,9 @@ impl Pipeline {
     }
     /// Heimdall is speaking (a barge-in), or agent speech waits on his unverified speech on `source` (the hold's
     /// speaker check, bug note 2026-11-07T04-31-47).
-    fn barge_wanted(&self, source: &str) -> bool {
-        self.speaking_for(source) || (self.tools.agent_speech_busy() && self.tools.owner.unverified(source))
+    pub(super) fn barge_wanted(&self, source: &str) -> bool {
+        // night1130 review 1130 #5: an acknowledgement waiting for its moment waits on his unverified speech too.
+        self.speaking_for(source) || ((self.tools.agent_speech_busy() || self.tools.voice_bank.ack_waiting()) && self.tools.owner.unverified(source))
     }
     /// The microphones the user talks over Heimdall on: the primary Mac microphone, and the phone's live microphone while
     /// its source is open (13 Nov).
@@ -251,6 +254,13 @@ impl Pipeline {
         let id = self.next_side_id;
         self.next_side_id += 1;
         self.barge.as_mut().unwrap().pending = Some(Pending { id, start, end });
+        // ---- echo (night 1127, bug note 2026-11-27T19-36-02): the window is the Mac's own output heard back (Heimdall's
+        // or a persona's voice, an app), by its sound (pipeline/playback_echo.rs): never his voice. Before the quiet
+        // rule, so the hold hears it too: quiet echo of a persona's voice is not his. ----
+        if let Some(e) = self.playback_echo(source, start, end, ECHO_CONTEXT_NS).filter(|e| e.playback()) {
+            return self.barge_playback(id, e);
+        }
+        // ---- end echo ----
         if let Some(level) = clip.as_deref().map(heimdall_voice::rms).filter(|l| *l < heimdall_voice::SPEECH_RMS) {
             // Not speech: a quiet window scores like him on his own microphone, so it is never scored.
             return self.barge_quiet(id, level);
@@ -283,6 +293,25 @@ impl Pipeline {
         }
         Ok(())
     }
+    /// ---- echo (night 1127): a window the Mac's output explains: no score, Heimdall talks on, the streak restarts, and
+    /// the hold hears it is not his voice. ----
+    fn barge_playback(&mut self, id: u64, e: super::playback_echo::Echo) -> Result<()> {
+        let mut b = self.barge.take().unwrap();
+        let p = b.pending.take().filter(|p| p.id == id).unwrap();
+        b.checks += 1;
+        b.streak = 0;
+        self.tools.owner.heard(&b.source, Some(false), if e.own { "Heimdall's own output by echo check" } else { "the Mac's playback by echo check" });
+        let record = json!({"check":b.checks,"outcome":"continued","reason":"playback",
+            "echo":{"own":e.own,"source":e.source,"correlation":e.m.correlation,"lag_ms":e.m.lag_ms,"voiced":e.m.voiced,"explained":e.m.explained},
+            "voice":{"window":{"start_ns":p.start,"end_ns":p.end}},"speech_ms":(p.end.saturating_sub(b.onset_ns)) as f64 / 1e6});
+        self.barge_record(&b, record)?;
+        if b.due_ns != u64::MAX {
+            let newest = self.audio.get(&b.source).map_or(0, |r| r.end());
+            b.due_ns = (p.end + heimdall_voice::STEP_NS).max(newest);
+            self.barge = Some(b);
+        }
+        Ok(())
+    }
     /// A check answered (`Ok(scores)`): the user's voice stops Heimdall now; anything else keeps it talking and the
     /// next window is checked half a second later while his speech goes on.
     pub(super) fn barge_voice(&mut self, id: u64, result: std::result::Result<heimdall_voice::Scores, String>) -> Result<()> {
@@ -296,13 +325,15 @@ impl Pipeline {
         b.pending = None;
         b.checks += 1;
         let (who, scores, error) = match &result {
-            Ok(s) => (heimdall_voice::user_verdict_at(s, b.user_min), Some(s), None),
+            // A person the user listens to in the room stops it as he does (room voices, night 1128, room_voice.rs).
+            Ok(s) => (heimdall_voice::barge_verdict_at(s, b.user_min, self.heimdall_voice.room.lock().unwrap().min), Some(s), None),
             Err(e) => (heimdall_voice::Who::Unsure, None, Some(e.as_str())),
         };
         let voice = json!({
             "verdict":who,"user_cosine":scores.and_then(|s| s.user),
             "heimdall_cosine":scores.and_then(|s| s.heimdall.as_ref().map(|h| h.1)),
             "closest_voice":scores.and_then(|s| s.heimdall.as_ref().map(|h| h.0.clone())),"error":error,
+            "listened_voice":scores.and_then(|s| s.room.clone()),
             "window":{"start_ns":p.start,"end_ns":p.end},
             "user_min":b.user_min,"user_margin":heimdall_voice::USER_MARGIN,
             "heimdall_min":heimdall_voice::HEIMDALL_MIN,"other_max":heimdall_voice::OTHER_MAX,

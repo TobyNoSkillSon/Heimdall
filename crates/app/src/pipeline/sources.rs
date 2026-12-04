@@ -98,6 +98,9 @@ impl Pipeline {
             self.fail(&format!("Source archival failed: {e}"));
         }
         self.sources.insert(i.id.0.clone(), i);
+        // Heimdall's own audio while Loki is on air is Loki's speech heard back: it follows him (archive seal.rs).
+        #[cfg(not(feature = "public"))]
+        for id in self.sources.keys().filter(|k| self.own_audio(k)) { heimdall_archive::seal::mark_private(id) }
         self.sources_ui();
     }
     /// The status line's sources: one per mic and per recorded app (its helpers fold into it), by app name.
@@ -148,6 +151,7 @@ impl Pipeline {
             for id in old { self.reset_commands(&id); }
         }
         self.effective_primary_uid = state.in_use.clone();
+        self.mic_names_seen(state);
         self.primary_reported = true;
         self.mic_health(state);
     }
@@ -491,6 +495,8 @@ impl Pipeline {
         Ok(())
     }
     pub fn worker_event(&mut self, event: listen::WorkerEvent) -> Result<()> {
+        // night 1128 lane E: held Mac finals past their wait go on; `mic_source` follows the active microphone.
+        self.phone_wins_tick();
         match event {
             listen::WorkerEvent::Ready => {
                 self.component_status("listen", None);
@@ -784,7 +790,7 @@ impl Pipeline {
                 if let Some(mut final_) = self.awaiting_speaker.remove(&id) {
                     // A person he named: the call is a live conversation (night 1115, `SpeechPolicy::call_line`).
                     if !name.starts_with("Speaker ") && name != "Unknown" && !final_.words.is_empty() {
-                        self.tools.speech_policy.call_line(final_.end, true);
+                        if self.tools.speech_policy.call_line(final_.end, true) { self.persona_call_started(); }
                     }
                     final_.observation.speaker = name.clone();
                     final_.turn.role = decide::Role::Other(name.clone());
@@ -891,6 +897,7 @@ impl Pipeline {
             capture::CaptureEvent::Audio(c) => {
                 // Capture delivers (whatever this loop then makes of the audio): the stall clock restarts.
                 self.mic_audio_arrived(&c.source_id.0);
+                self.mic_delivered(&c.source_id.0);
                 if self
                     .source_cutoffs
                     .get(&c.source_id.0)
@@ -998,7 +1005,13 @@ impl Pipeline {
         // (the voice's health follows the usual residency).
         let sample = !cfg!(test) && !self.replay && self.tools.sample_holds_jarvis();
         let why = jarvis_why(drama_wanted, sample, self.settings.speak_replies, self.settings.dry_run, &self.settings.drama3_residency);
-        self.tools.drama3.configure_for(drama_wanted || sample, why);
+        // ---- night1126 persona-voice ----
+        // Bug 2026-11-24T00-36-41 (the user, 00:36): with another voice chosen (Phonon S to free memory), persona mode
+        // loads the one Drama 3 worker for his voice and it unloads when the mode ends; the persona's voice is that
+        // worker's reference switch, never a second engine.
+        let persona = !cfg!(test) && !self.replay && persona_drama_wanted(self.settings.speak_replies, self.settings.dry_run, crate::persona::live());
+        let why = if persona && !drama_wanted && !sample { "persona mode" } else { why };
+        self.tools.drama3.configure_for(drama_wanted || sample || persona, why);
         for event in self.tools.drama3.events() {
             // A sentence Jarvis could not say after every retry is spoken by the lighter voice; that switch is
             // never silent ("it wasn't the proper Jarvis voice").
@@ -1147,6 +1160,12 @@ pub(crate) fn jarvis_wanted(speak_replies: bool, dry_run: bool, residency: &str,
         // Speaking ▸ the voice: Jarvis (29 GB) stays out of memory while another voice is chosen (night 1022 menu).
         route == crate::speech_voice::Route::Jarvis
 }
+/// Whether persona mode keeps Drama 3 resident whatever voice is chosen: his lines are said in his cloned voice,
+/// which only Drama 3 has (night1126 persona-voice). Never in the public edition, which has no Drama 3: a persona
+/// speaks there in the chosen voice (`bridge::speech::drama_route`, 4 Dec).
+pub(crate) fn persona_drama_wanted(speak_replies: bool, dry_run: bool, persona_live: bool) -> bool {
+    persona_live && speak_replies && !dry_run && !crate::edition::PUBLIC
+}
 /// Why Jarvis is wanted or not, for his residency line (bug note 2026-11-08T02-03-45: an unload by the Speaking switch
 /// logged only "settings: Speaking off", and was read as the memory line's give-way).
 pub(crate) fn jarvis_why(wanted: bool, sample: bool, speak_replies: bool, dry_run: bool, residency: &str) -> &'static str {
@@ -1157,6 +1176,48 @@ pub(crate) fn jarvis_why(wanted: bool, sample: bool, speak_replies: bool, dry_ru
         (false, false) if residency != "always" && !speak_replies => "Speaking off",
         (false, false) if residency != "always" && dry_run => "Agent off",
         (false, false) => "another voice is chosen",
+    }
+}
+// ---- night1126 persona-voice ----
+/// Bug 2026-11-24T00-36-41 (the user, 00:36): persona voices reuse the one loaded Drama 3 worker by switching the
+/// reference, never a second engine; with another voice chosen, persona mode loads it once and the mode's end unloads
+/// it. A fake worker (no model) counts its starts.
+#[cfg(test)]
+mod persona_drama3_tests {
+    use super::persona_drama_wanted;
+    use crate::bridge::speech::drama_route;
+    use crate::speech_voice::Route;
+    use std::time::{Duration, Instant};
+
+    #[cfg_attr(feature = "public", ignore = "personal edition: camera, gaze, Supertonic, Drama 3 or Heimdall T3")]
+    #[test]
+    fn persona_mode_holds_the_one_drama3_worker_and_routes_only_his_lines_to_it() -> anyhow::Result<()> {
+        assert_eq!(persona_drama_wanted(true, false, true), !crate::edition::PUBLIC, "persona mode wants Drama 3 whatever voice is chosen, where there is one");
+        assert!(!persona_drama_wanted(true, false, false), "the mode's end lets it go");
+        assert!(!persona_drama_wanted(false, false, true) && !persona_drama_wanted(true, true, true), "Speaking off or Agent off");
+        let phonon = Route::Phonon("calm".into());
+        assert!(drama_route(&phonon, true, true), "his line (a voice span) goes to Drama 3");
+        assert!(!drama_route(&phonon, false, true), "Heimdall's own lines stay in the chosen voice");
+        assert!(!drama_route(&phonon, true, false), "no persona mode: the chosen voice");
+        assert!(drama_route(&Route::Jarvis, false, false));
+        // One worker: the residency tick claims it every 2 s through the mode; it starts once and stops at the end.
+        let assets = tempfile::tempdir()?;
+        std::fs::create_dir_all(assets.path().join("runtime/bin"))?;
+        std::os::unix::fs::symlink("/usr/bin/python3", assets.path().join("runtime/bin/python3"))?;
+        std::fs::write(assets.path().join("sidecar.py"), "import json,os,sys\nopen(os.path.join(os.path.dirname(__file__),'starts.log'),'a').write(f'{os.getpid()}\\n')\nprint(json.dumps({'event':'ready'}),flush=True)\nsys.stdin.read()\n")?;
+        let starts = || std::fs::read_to_string(assets.path().join("starts.log")).unwrap_or_default().lines().count();
+        let service = speak::drama3::Service::new(assets.path().into());
+        for _ in 0..5 { service.configure_for(true, "persona mode") }
+        anyhow::ensure!(service.wait_ready(Duration::from_secs(10), &|| false), "fake worker did not start: {:?}", service.events());
+        for _ in 0..5 { service.configure_for(true, "persona mode"); service.forget_voices(); }
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(starts(), 1, "one Drama 3 worker for the whole mode");
+        service.configure_for(false, "another voice is chosen");
+        assert!(!service.ready() && !service.wanted(), "unloaded when the mode ends");
+        let began = Instant::now();
+        while began.elapsed() < Duration::from_millis(300) { std::thread::sleep(Duration::from_millis(20)) }
+        assert_eq!(starts(), 1, "nothing restarted it");
+        Ok(())
     }
 }
 #[cfg(test)]

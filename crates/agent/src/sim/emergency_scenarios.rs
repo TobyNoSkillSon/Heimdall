@@ -159,3 +159,55 @@ fn e5_a_long_relay_mirror_is_compacted_in_relay_mode_and_waits_in_emergency_mode
         assert_eq!(prompts(&sim), 0, "and no turn either way");
     }
 }
+
+/// E6 (bug notes 2026-11-21T20-24-33/20-25-31): one relay message per envelope kind, from the bridge that builds the
+/// relayed input to the envelope that builds the relay thread's message. No line that every message would repeat.
+#[test]
+fn e6_each_relay_envelope_kind_says_only_what_is_new() {
+    let mut sim = Sim::new(EVENING_MS);
+    sim.advance(MIN);
+    sim.settle();
+    let (relay, got) = relay();
+    sim.rt.block_on(sim.bridge.hold_turns(Some(relay))).unwrap();
+    sim.pump();
+    let wake = |sim: &mut Sim, words: &str, instruction: &str| {
+        let o = sim.observation("User", words);
+        let (id, at) = (o.id.clone(), o.timestamp_ms);
+        sim.rt.block_on(sim.bridge.observe(o)).unwrap();
+        sim.rt.block_on(sim.bridge.wake_keyed_through(None, instruction, &[], true, None, Some(&id), crate::Speaker::Owner)).unwrap();
+        sim.pump();
+        crate::notice::timed(&format!("[Mic · User] {words}"), at)
+    };
+    let standing = crate::relay_envelope::STANDING_WAKE;
+    let voice = wake(&mut sim, "Why would we say this so many times?", standing);
+    sim.advance(5 * S);
+    let noted = wake(&mut sim, "Yeah.", &format!("{standing}\nYour question \"Install now?\" (ask-1) stays open."));
+    sim.advance(5 * S);
+    let unusual = wake(&mut sim, "Are you there?", "Heard and never answered by Heimdall's failing agent (each line names its speaker):");
+    sim.typed("schedule website work tomorrow");
+    for (id, text) in [
+        ("terminal:mcp:w:run:1:completed", "Task 'Report' (mcp:w) completed. Final reply:\n\nnothing new"),
+        ("ask-2", "Question ask-2: User clicked Install now. Question: Install now?"),
+        ("selfwake:wake-a37a21", "Scheduled wake wake-a37a21: you set it at 23:35 yesterday for 02:05."),
+        ("presence:ea22", "Phone bridge: User left home at 16:28."),
+        ("t3-restarted:1795285532148", "Heimdall restarted. T3 work you still follow (its results still arrive as notices):\n- task mcp:e6f2 · 'Market research' · working"),
+    ] {
+        sim.advance(S);
+        assert!(sim.notice(id, text), "{id}");
+    }
+    let sent: Vec<String> = got.lock().unwrap().iter().map(|r| crate::relay_envelope::text(&format!("[{}]", r.kind), &r.kind, &r.text)).collect();
+    assert_eq!(
+        sent,
+        vec![
+            voice,
+            format!("{noted}\n\nYour question \"Install now?\" (ask-1) stays open."),
+            format!("{unusual}\n\nOwner's wake instruction:\nHeard and never answered by Heimdall's failing agent (each line names its speaker):"),
+            "[typed] schedule website work tomorrow".to_owned(),
+            "[result] Task 'Report' (mcp:w) completed. Final reply:\n\nnothing new".to_owned(),
+            "[answer] Question ask-2: User clicked Install now. Question: Install now?".to_owned(),
+            "[scheduled] Scheduled wake wake-a37a21: you set it at 23:35 yesterday for 02:05.".to_owned(),
+            "[event] Phone bridge: User left home at 16:28.".to_owned(),
+            "[event] Heimdall restarted. T3 work you still follow (its results still arrive as notices):\n- task mcp:e6f2 · 'Market research' · working".to_owned(),
+        ]
+    );
+}

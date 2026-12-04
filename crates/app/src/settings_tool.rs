@@ -39,26 +39,55 @@ pub struct View {
     pub data: std::path::PathBuf,
     /// The user's recent lines, spoken and typed, newest last: what `owner_asked` must quote.
     pub recent_user: Vec<String>,
+    /// Camera ▸ the cameras connected now (personal edition; empty in the public one).
+    pub cameras: ui::Cameras,
 }
 
 /// One row of the catalog: the key, its section in the menu, and what `set` takes.
+#[derive(Clone, Copy)]
 pub struct Key {
     pub key: &'static str,
     pub section: &'static str,
     pub takes: &'static str,
     /// `item` names the microphone, app or task.
     pub item: bool,
+    /// Only the personal edition offers it (the phone's `reply_to`, the camera's `camera`).
+    pub personal: bool,
 }
 
 const fn k(key: &'static str, section: &'static str, takes: &'static str, item: bool) -> Key {
-    Key { key, section, takes, item }
+    Key { key, section, takes, item, personal: false }
+}
+/// A key only the personal edition offers.
+const fn personal(key: &'static str, section: &'static str, takes: &'static str) -> Key {
+    Key { key, section, takes, item: false, personal: true }
 }
 
 /// Every setting, in menu order. `agent::mcp_contract::SETTINGS_KEYS` lists the same keys (a test holds them equal).
-/// The public edition has no phone, so it stops before `reply_to`, the last key.
-pub const KEYS: &[Key] = match ALL_KEYS.split_last() {
-    Some((last, rest)) if crate::edition::PUBLIC && matches!(last.key.as_bytes(), b"reply_to") => rest,
-    _ => ALL_KEYS,
+/// The public edition has no phone and no camera, so it leaves out the personal keys (`reply_to`, `camera`).
+/// Heimdall T3 keeps the personal catalog (the prompt names its keys in every edition); `plan` refuses `T3_NOT_HERE`.
+pub const KEYS: &[Key] = if crate::edition::PUBLIC { &PUBLIC_KEYS } else { ALL_KEYS };
+const fn public_count() -> usize {
+    let (mut i, mut n) = (0, 0);
+    while i < ALL_KEYS.len() {
+        if !ALL_KEYS[i].personal {
+            n += 1;
+        }
+        i += 1;
+    }
+    n
+}
+const PUBLIC_KEYS: [Key; public_count()] = {
+    let mut out = [k("", "", "", false); public_count()];
+    let (mut i, mut j) = (0, 0);
+    while i < ALL_KEYS.len() {
+        if !ALL_KEYS[i].personal {
+            out[j] = ALL_KEYS[i];
+            j += 1;
+        }
+        i += 1;
+    }
+    out
 };
 /// The speaking models `speaking_model` takes: Drama 3 and Supertonic are personal-edition voices.
 const SPEAKING_MODELS: &str = if crate::edition::PUBLIC { "phonon, own_engine, elevenlabs" } else { "drama3, supertonic, phonon, own_engine, elevenlabs" };
@@ -74,6 +103,19 @@ const ALL_KEYS: &[Key] = &[
     k("recording_resolution", "Seeing", "540p, 720p, half, native", false),
     k("recording_fps", "Seeing", "frames per second: 1, 2, 5 or 10", false),
     k("islands_on_streams", "Seeing", "true or false", false),
+    // ---- Camera and gaze (personal edition, night 1120): Seeing's camera switch; Seeing off always cuts it. ----
+    personal("camera", "Camera", "true or false: the camera (records camera footage only while the screen is recorded; where {user} looks only with eye_tracking on); on when {user} asks for it, off when they ask; needs nothing"),
+    // Camera ▸ which camera and Show Gaze (bug notes 2026-11-20T13-35-29, 13-34-01).
+    personal("camera_device", "Camera", "built-in (the Mac's own camera above the screen, the default), or a camera's name as Camera lists it; needs nothing"),
+    // Camera ▸ Eye Tracking: the camera records on its own; gaze only with this on.
+    personal("eye_tracking", "Camera", "true or false: eye tracking (Camera ▸ Eye Tracking; \"eye tracking on/off\"): where {user} looks is worked out from the camera and recorded only while it is on; off, the camera only records footage (and hand gestures still work, but pinch-click, which aims with the gaze, does not); show_gaze and gaze calibration need it on; off by default; needs nothing"),
+    personal("show_gaze", "Camera", "true or false: the live marker on the screen where {user}'s gaze is estimated, with the circle that holds it 9 times in 10 (\"show gaze\", \"hide gaze\"); drawing only; shows nothing while eye_tracking is off; needs nothing"),
+    // ---- hands (n1122/gestures) ----
+    #[cfg(feature = "t3native")]
+    personal("hand_bar", "Camera", "true or false: hand gestures (Camera ▸ Hand Gestures; \"gesture control\", \"hand motions\"): while {user}'s left hand is up beside their head, the other hand scrolls the window under the pointer (index and middle finger up, moved up to scroll up), sweeps sideways to switch Space, and pinches thumb to index to click what they look at (only with eye_tracking on); left hand down, nothing; works only while the camera runs and never turns it on; on means it really acts, and lowering the left hand stops everything; needs nothing"),
+    #[cfg(feature = "t3native")]
+    personal("hand_bar_actions", "Camera", "the old name of hand_bar: reads and sets the same switch (true: hand gestures on and acting); needs nothing"),
+    // ---- end hands ----
     k("agent_model", "Agent", "local, an engine model, or an added model's name or id", false),
     k("agent_thinking", "Agent", "the selected model's thinking level", false),
     k("agent_speed", "Agent", "standard or fast: fast asks the Codex subscription or the OpenAI API for the priority tier (an API key bills priority rates); other providers ignore it; only when {user} asks", false),
@@ -81,8 +123,14 @@ const ALL_KEYS: &[Key] = &[
     k("agent_relay", "Agent", "true or false: Claude Code subscription answers as you (Agent ▸ Model ▸ Claude Code subscription); false goes back to agent_model's row", false),
     k("agent_relay_model", "Agent", "a Claude model T3 lists (id or name); also turns Claude Code subscription on, as its row does", false),
     k("agent_relay_account", "Agent", "automatic, or a Claude account T3 lists (instance id or name); also turns Claude Code subscription on, as its row does", false),
+    // ---- Loki, Heimdall's private mode (personal edition only) ----
+    personal("private_agent", "Loki", "true or false: Loki, the private mode ({user} says \"switch to Loki\" or \"go private\", or Agent ▸ Talk to Loki); on by default; needs nothing"),
+    personal("private_agent_model", "Loki", "heimdall (the same model as yours, the default), or a model T3 lists (id or name): Loki's next turn runs there, on a new thread; needs nothing"),
+    personal("private_agent_voice", "Loki", "default (Hugh, a Phonon S stock voice; never yours, never a quoted voice), or another Phonon S voice's name: the voice Loki speaks in; needs nothing"),
     // night1111 computer control
-    k("computer_control", "Agent", "true or false: Control Apps, your computer tool; true needs owner_asked with their words", false),
+    k("computer_control", "Agent", "true or false: Control Apps, your computer tool's presses, menus and clicks (typing works without it); turn it on when {user}'s request needs it; needs nothing", false),
+    // ---- night1130 accounts-routing ---- "only this, that and that sub is available to you".
+    k("allowed_accounts", "Agent", "the T3 accounts (provider instances) you may use by yourself for tasks, the crew, background jobs and the relay: ids or names T3 lists, comma-separated, or all for every one; enforced in code; set it only as {user} says, and ask {user} before you need an account off it; an account that cannot answer (payment, sign-in) stays on it and is skipped by itself", false),
     k("name", "Personalisation", "your name, also your wake word", false),
     k("user_name", "Personalisation", "what you call the user", false),
     k("icon", "Personalisation", "helmet, an SF Symbol name, an absolute PNG/PDF/SVG path, or SVG source", false),
@@ -92,13 +140,20 @@ const ALL_KEYS: &[Key] = &[
     k("wake_sound", "Personalisation", "true or false", false),
     k("ack_delay", "Personalisation", "seconds of quiet after {user} stops talking before your short spoken acknowledgement and the notch's thinking animation, 0 to 10 (2 or 2.5)", false),
     k("background_model", "Background Tasks", "provider/id, local/<engine model>, or t3:<instance>/<model> (a coding-agent instance T3 lists, no key: t3:<instance id>/<model id> as get shows them); add @<level> for that model's thinking level (@default: each task's own); with item a task (islands, plan, goals, voice_names, day_timeline, suggestions; suggestions never on t3): that task's own model, or shared for Background Tasks ▸ Model; with item paid_fallback true or false: whether a background task whose backend ran out may end on the Anthropic API key, which costs money (off by default; only when {user} asks)", false),
-    k("background_task", "Background Tasks", "item: islands, plan, goals, voice_names, day_timeline or suggestions; value true or false", true),
+    k("background_task", "Background Tasks", "item: islands, plan, goals, voice_names, day_timeline or suggestions, or all for every background job at once (each keeps its own switch); value true or false", true),
     k("show_islands", "Windows", "true or false", false),
     // islands display (night 1107, bug note 2026-11-07T02-02-35)
     k("islands_display", "Windows", "follow (the islands follow the pointer), or a connected display's name, which locks the notch island and the floating islands there; a part of the name is fine", false),
     k("launch_at_login", "System", "true or false", false),
     // night1113 reply route (bug note 2026-11-12T07-39-36)
 ];
+
+// ---- t3native ----
+/// The keys the relay-only app refuses (docs/editions.md): the engine and the built-in agent's model settings.
+pub const T3_NOT_HERE: [&str; 5] = ["engine", "agent_model", "agent_thinking", "agent_speed", "agent_context"];
+/// The relay-only app's name in its refusals: plain "Heimdall" in Heimdall T3 and the public edition since 4 Dec.
+const RELAY_APP: &str = "Heimdall";
+const T3_NOT_HERE_WHY: &str = "This Heimdall has no built-in engine or provider; its agent is the T3 relay thread, whose model and account are agent_relay_model and agent_relay_account";
 
 // ---- Review 1111 (switch confirmation): a settings change the agent made itself. ----
 /// When the agent's `settings` tool last sent a change to the menu (ms; 0 none). The menu applies it like the user's click,
@@ -116,6 +171,35 @@ pub fn take_agent_set() -> bool {
     at != 0 && agent::now_ms().saturating_sub(at) < AGENT_SET_WINDOW_MS
 }
 // ---- end review 1111 ----
+
+// ---- Review 19 Nov (S2): a Control Apps change the agent made itself ----
+/// When the agent's `settings` tool last sent a `computer_control` change (ms; 0 none), so the menu's handler can tell
+/// The user's own click off from the agent's (`take_agent_control`).
+static AGENT_CONTROL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The agent's `settings` tool is sending a `computer_control` change to the menu now.
+pub fn mark_agent_control() {
+    AGENT_CONTROL_MS.store(agent::now_ms(), std::sync::atomic::Ordering::Release);
+}
+/// Whether the Control Apps change being applied is the agent's: one sent in the last `AGENT_SET_WINDOW_MS`, taken once.
+pub fn take_agent_control() -> bool {
+    let at = AGENT_CONTROL_MS.swap(0, std::sync::atomic::Ordering::AcqRel);
+    at != 0 && agent::now_ms().saturating_sub(at) < AGENT_SET_WINDOW_MS
+}
+// ---- gates-1123 (lab/gates-1123.md) ----
+// "whenever you implement a feature like the gestures, oh you need to say that use gestures now …
+// there is no purpose … you don't need this kind of like a check … It's ridiculous." The camera, another camera and
+// Control Apps after his own off took his quoted words (`owner_asked`); they are switches like any other now. An on
+// switch means on. Only turning the agent itself off still needs his words (`agent_off_check`).
+// ---- end gates-1123 ----
+
+/// The camera `picked` names as `camera_device` reads it: "built-in (MacBook Pro Camera)", or the pick's name.
+fn camera_name(cameras: &ui::Cameras, picked: Option<&str>) -> String {
+    let built_in = cameras.devices.iter().find(|c| c.built_in).map(|c| c.name.clone());
+    match picked {
+        None => built_in.map_or_else(|| "built-in".into(), |n| format!("built-in ({n})")),
+        Some(id) => cameras.devices.iter().find(|c| c.id == id).map_or_else(|| "a camera not connected now; the built-in one stands in".into(), |c| c.name.clone()),
+    }
+}
 
 pub fn key(name: &str) -> Result<&'static Key> {
     KEYS.iter().find(|k| k.key == name).with_context(|| format!("NOT_CHANGED: no setting {name}; call settings with action list"))
@@ -201,6 +285,17 @@ impl View {
             "recording_resolution" => json!(resolution_name(s.screen.ui().resolution)),
             "recording_fps" => json!(s.screen.fps),
             "islands_on_streams" => on_off(s.islands_on_streams),
+            "private_agent" => on_off(s.private_agent),
+            "private_agent_model" => json!(s.private_agent_model.as_deref().unwrap_or(LOKI_SAME)),
+            "private_agent_voice" => json!(s.private_agent_voice.as_deref().unwrap_or(AUTOMATIC_VOICE)),
+            "camera" => on_off(s.camera), // camera and gaze (night 1120)
+            "camera_device" => json!(camera_name(&self.cameras, s.camera_device.as_deref())),
+            "show_gaze" => on_off(s.show_gaze),
+            "eye_tracking" => on_off(s.eye_tracking),
+            #[cfg(feature = "t3native")]
+            "hand_bar" => on_off(s.hand_bar), // hands (n1122/gestures)
+            #[cfg(feature = "t3native")]
+            "hand_bar_actions" => on_off(s.hand_bar), // the old name of hand_bar (23 Nov 00:19)
             "computer_control" => on_off(s.computer_control), // night1111 computer control
             "agent_model" => json!(self.model_name()),
             "agent_thinking" => json!(self.thinking()),
@@ -236,6 +331,8 @@ impl View {
                 json!(format!("{}/{}{level}", m.provider, m.id))
             }
             "background_task" => match item {
+                // ---- night1130 accounts-routing ---- All Background Tasks.
+                Some(name) if all_item(name) => on_off(!s.background_all_off),
                 Some(name) => {
                     let task = task_key(find_task(name)?);
                     on_off(!s.background_off.iter().any(|k| k == task))
@@ -243,6 +340,9 @@ impl View {
                 None => json!(ui::BackgroundTask::ALL.iter().filter(|t| !s.background_off.iter().any(|k| k == t.key())).map(|t| t.key()).collect::<Vec<_>>()),
             },
             "show_islands" => on_off(!s.islands_hidden),
+            // ---- night1130 accounts-routing ----
+            "allowed_accounts" if s.allowed_accounts.is_empty() => json!(ALL_ACCOUNTS),
+            "allowed_accounts" => json!(s.allowed_accounts),
             "islands_display" => json!(s.islands_display_lock().as_deref().unwrap_or(ui::islands_display::FOLLOW)),
             "launch_at_login" => on_off(s.launch_at_login),
             other => bail!("NOT_CHANGED: no setting {other}; call settings with action list"),
@@ -274,7 +374,8 @@ impl View {
                 _ => String::new(),
             },
             "speaking_model" | "voice" | "icon" => crate::identity::choices(&self.voices),
-            "background_task" => ui::BackgroundTask::ALL.map(task_key).join(", "),
+            "background_task" => ui::BackgroundTask::ALL.map(task_key).join(", ") + ", all",
+            "allowed_accounts" => std::iter::once(ALL_ACCOUNTS.to_string()).chain(self.relay_accounts.iter().map(|a| format!("{} ({})", a.id, a.name))).collect::<Vec<_>>().join(", "), // night1130 accounts-routing
             "islands_display" => std::iter::once(ui::islands_display::FOLLOW.to_string()).chain(ui::islands_display::connected()).collect::<Vec<_>>().join(", "),
             // The T3 instances and their levels as T3 last listed them (Background Tasks ▸ Model's T3 rows).
             "background_model" => crate::background_call::t3::instances().iter().flat_map(|i| i.models.iter().map(move |m| {
@@ -363,6 +464,30 @@ pub fn find_app<'a>(a: &'a ui::AppAudio, name: &str) -> Result<&'a ui::App> {
     by_name(&a.apps, name, |x| x.name.clone(), "app in App Audio")
 }
 
+// ---- night1130 accounts-routing ----
+/// `allowed_accounts`' value for every account (the list empty).
+const ALL_ACCOUNTS: &str = "all";
+/// `background_task`'s item for every job at once.
+fn all_item(item: &str) -> bool { matches!(fold(item).as_str(), "all" | "every" | "allbackgroundtasks" | "everything") }
+/// `allowed_accounts`' value: "all" (every account: the empty list), or T3 accounts by id or name, separated by commas,
+/// "and" or spaces ("claudeAgent, Codex and Antigravity"). Checked against the accounts T3 lists when it has listed
+/// them; before that, ids are taken as given.
+fn allowed_accounts(view: &View, v: &str) -> Result<Vec<String>> {
+    if matches!(fold(v).as_str(), "all" | "every" | "everyone" | "any" | "allaccounts" | "") { return Ok(vec![]) }
+    let parts: Vec<&str> = v.split([',', ';', '\n']).flat_map(|p| p.split(" and ")).map(str::trim).filter(|p| !p.is_empty()).collect();
+    let mut out: Vec<String> = Vec::new();
+    for p in parts {
+        let id = if view.relay_accounts.is_empty() {
+            ensure!(!p.contains(' '), "NOT_CHANGED: T3 has not listed its accounts yet (is T3 Code running?); name them by id ({p:?} is not one)");
+            p.to_owned()
+        } else {
+            view.relay_accounts.iter().find(|a| a.id == p || fold(&a.id) == fold(p)).map_or_else(|| by_name(&view.relay_accounts, p, |a| a.name.clone(), "account T3 lists"), Ok)?.id.clone()
+        };
+        if !out.contains(&id) { out.push(id); }
+    }
+    Ok(out)
+}
+// ---- end night1130 accounts-routing ----
 fn find_task(name: &str) -> Result<ui::BackgroundTask> {
     let want = fold(name);
     ui::BackgroundTask::ALL
@@ -433,18 +558,6 @@ pub fn agent_off_check(owner_asked: Option<&str>, recent: &[String]) -> Result<S
     Ok(words.to_string())
 }
 
-/// The user's own words turning Control Apps on (`owner_asked`): at least three words, quoted from one of his recent lines,
-/// and that line asks for it in so many words, a verb and its object ("turn on computer control", "you can control my
-/// apps", "go ahead and click it for me"), with no "don't" or "if" just before (review C2, night 10-11 Nov:
-/// `heimdall_computer::asks`). A word that only appears ("my computer is slow", "remote control") is refused. `why`
-/// leads the refusal.
-pub fn owner_words_check(owner_asked: Option<&str>, recent: &[String], why: &str) -> Result<String> {
-    let words = owner_asked.map(str::trim).filter(|w| w.split_whitespace().filter(|x| x.chars().any(char::is_alphabetic)).count() >= 3);
-    let words = words.with_context(|| format!("NOT_CHANGED: {why}; pass owner_asked with their exact words if they did"))?;
-    heimdall_computer::asks::asks_for_control(words, recent).map_err(|e| anyhow::anyhow!("NOT_CHANGED: {why}; {}", agent::identity::tokens(e, &agent::identity::current())))?;
-    Ok(words.to_string())
-}
-
 /// What a `set` sends: the menu's own actions, in order, and the agent-off words when the change needs them.
 #[derive(Debug, PartialEq)]
 pub struct Plan {
@@ -461,7 +574,14 @@ impl Plan {
 
 /// The menu actions that set `key` to `value`: Err (prefixed NOT_CHANGED) when the menu would not offer it.
 pub fn plan(view: &View, key_name: &str, item: Option<&str>, value: &Value, owner_asked: Option<&str>) -> Result<Plan> {
+    // ---- t3native ---- the relay-only app has no engine, provider or built-in agent: its agent is always the T3 relay.
+    ensure!(!(crate::edition::RELAY_ONLY && T3_NOT_HERE.contains(&key_name)), "NOT_CHANGED: {key_name}: {T3_NOT_HERE_WHY}");
     let k = key(key_name)?;
+    // Review F30: "false" and "off" are false too (`boolean`), not only JSON false.
+    ensure!(!(crate::edition::RELAY_ONLY && key_name == "agent_relay" && matches!(boolean(value, key_name), Ok(false))), "NOT_CHANGED: agent_relay: {T3_NOT_HERE_WHY}");
+    ensure!(!(crate::edition::RELAY_ONLY && key_name == "background_model" && item != Some("paid_fallback") && !value.as_str().is_some_and(|v| v.starts_with(ui::T3_PROVIDER_PREFIX) || v == "shared")),
+        "NOT_CHANGED: background_model: {RELAY_APP} runs background tasks on T3 only (t3:<instance>/<model>)");
+    ensure!(!(crate::edition::RELAY_ONLY && key_name == "background_model" && item == Some("paid_fallback")), "NOT_CHANGED: background_model: {RELAY_APP} has no paid API fallback");
     ensure!(!k.item || item.is_some(), "NOT_CHANGED: {key_name} needs item: {}", agent::identity::tokens(k.takes, &agent::identity::current()));
     let s = &view.settings;
     Ok(match key_name {
@@ -506,15 +626,62 @@ pub fn plan(view: &View, key_name: &str, item: Option<&str>, value: &Value, owne
             Plan::one(UiAction::SetScreenRecording(ui::ScreenRecording { resolution: s.screen.ui().resolution, fps: fps as u32 }))
         }
         "islands_on_streams" => Plan::one(UiAction::SetIslandsOnStreams(boolean(value, key_name)?)),
-        // Control Apps goes on only on the user's own words (bug note 2026-10-22T19-16-01: "gated by the user's permission");
-        // off is always allowed.
-        "computer_control" => {
+        // ---- Loki ----
+        "private_agent" => {
             let on = boolean(value, key_name)?;
-            if on {
-                owner_words_check(owner_asked, &view.recent_user, &format!("Control Apps turns on only when {} asks for it", agent::identity::user()))?;
-            }
-            Plan::one(UiAction::SetComputerControl(on))
+            if on == s.private_agent { Plan { actions: vec![], agent_off_by: None } } else { Plan::one(UiAction::SetLokiEnabled(on)) }
         }
+        "private_agent_model" => {
+            let v = text(value, key_name)?;
+            if fold(v) == fold(LOKI_SAME) { return Ok(Plan::one(UiAction::SelectLokiModel(None))); }
+            ensure!(!view.relay_models.is_empty(), "NOT_CHANGED: T3 has not listed its models yet (is T3 Code running?); heimdall works now");
+            let m = view.relay_models.iter().find(|m| m.id == v).map_or_else(|| by_name(&view.relay_models, v, |m| m.name.clone(), "model T3 lists"), Ok)?;
+            Plan::one(UiAction::SelectLokiModel(Some(m.id.clone())))
+        }
+        "private_agent_voice" => {
+            let v = text(value, key_name)?.trim();
+            if fold(v) == fold(AUTOMATIC_VOICE) { return Ok(Plan::one(UiAction::SelectLokiVoice(None))); }
+            ensure!(!v.is_empty() && v.len() <= 64 && v.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '\'')), "NOT_CHANGED: a voice is a Phonon S voice's name, such as Hugh");
+            // Only a voice the lighter engine has (Phonon S's presets): a name it lacks would never be said.
+            ensure!(!view.presets.is_empty(), "NOT_CHANGED: Phonon S's voices are not listed yet (is its model downloaded?)");
+            let name = by_name(&view.presets, v, |p| p.clone(), "Phonon S voice")?;
+            ensure!(!matches!(fold(name).as_str(), "jarvis" | "heimdall"), "NOT_CHANGED: Loki never speaks in Heimdall's voice");
+            Plan::one(UiAction::SelectLokiVoice(Some(name.clone())))
+        }
+        // Camera and gaze (night 1120). gates-1123: a switch like any other, on or off, no quoted words.
+        "camera" => Plan::one(UiAction::SetCamera(boolean(value, key_name)?)),
+        // Bug note 2026-11-20T13-35-29, gates-1123: the built-in camera or any listed one, no quoted words.
+        "camera_device" => {
+            let want = text(value, key_name)?;
+            if matches!(fold(want).as_str(), "builtin" | "builtincamera" | "default" | "mac" | "maccamera") {
+                return Ok(Plan::one(UiAction::SelectCamera(None)));
+            }
+            ensure!(!view.cameras.devices.is_empty(), "NOT_CHANGED: no camera is listed now (is the camera connected?)");
+            let camera = by_name(&view.cameras.devices, want, |c| c.name.clone(), "camera")?;
+            if camera.built_in {
+                return Ok(Plan::one(UiAction::SelectCamera(None)));
+            }
+            Plan::one(UiAction::SelectCamera(Some(camera.id.clone())))
+        }
+        // Bug note 2026-11-20T13-34-01: drawing only ("show gaze", "hide gaze"); no gate.
+        "show_gaze" => Plan::one(UiAction::SetShowGaze(boolean(value, key_name)?)),
+        // A switch of the Camera menu like Show Gaze; it opens no camera, so no gate.
+        "eye_tracking" => Plan::one(UiAction::SetEyeTracking(boolean(value, key_name)?)),
+        // ---- hands (n1122/gestures): no gate, as it opens no camera and records nothing ----
+        #[cfg(feature = "t3native")]
+        "hand_bar" => Plan::one(UiAction::SetHandBar(boolean(value, key_name)?)),
+        // and 20:51: no spoken unlock; the old key is the same switch as hand_bar.
+        #[cfg(feature = "t3native")]
+        "hand_bar_actions" => Plan::one(UiAction::SetHandBar(boolean(value, key_name)?)),
+        // ---- end hands ----
+        // ---- Permission gates (bug note 2026-11-12T14-04-13) ----
+        // Control Apps goes on or off like any other switch: no phrase, no quoted words ("Why do
+        // you have those arbitrary permissions where I never asked for them?"). Sending, posting, deleting and buying
+        // keep their own gate inside the computer tool.
+        // gates-1123: also after the user's own off (review 19 Nov S2 had it wait for their quoted words): their request,
+        // relayed by the agent, is enough.
+        "computer_control" => Plan::one(UiAction::SetComputerControl(boolean(value, key_name)?)),
+        // ---- end permission gates ----
         "agent_model" => Plan::one(agent_model(view, text(value, key_name)?)?),
         "agent_relay" => match boolean(value, key_name)? {
             true => Plan::one(UiAction::SelectAgentRelay),
@@ -524,15 +691,21 @@ pub fn plan(view: &View, key_name: &str, item: Option<&str>, value: &Value, owne
         },
         "agent_relay_model" => {
             let v = text(value, key_name)?;
-            ensure!(!view.relay_models.is_empty(), "NOT_CHANGED: T3 has not listed its Claude models yet (is T3 Code running?)");
-            let m = view.relay_models.iter().find(|m| m.id == v).map_or_else(|| by_name(&view.relay_models, v, |m| m.name.clone(), "Claude model T3 lists"), Ok)?;
+            // ---- t3native ---- Heimdall T3 lists every T3 agent's models (Antigravity's too), not only Claude's.
+            let what = if crate::edition::RELAY_ONLY { "model T3 lists" } else { "Claude model T3 lists" };
+            ensure!(!view.relay_models.is_empty(), "NOT_CHANGED: T3 has not listed its {} yet (is T3 Code running?)", if crate::edition::RELAY_ONLY { "models" } else { "Claude models" });
+            let m = view.relay_models.iter().find(|m| m.id == v).map_or_else(|| by_name(&view.relay_models, v, |m| m.name.clone(), what), Ok)?;
             Plan::one(UiAction::SelectRelayModel(m.id.clone()))
         }
         "agent_relay_account" => {
             let v = text(value, key_name)?;
             if fold(v) == fold(AUTOMATIC) { return Ok(Plan::one(UiAction::SelectRelayAccount(None))); }
-            ensure!(!view.relay_accounts.is_empty(), "NOT_CHANGED: T3 has not listed its Claude accounts yet (is T3 Code running?); automatic works now");
-            let a = view.relay_accounts.iter().find(|a| a.id == v).map_or_else(|| by_name(&view.relay_accounts, v, |a| a.name.clone(), "Claude account T3 lists"), Ok)?;
+            let what = if crate::edition::RELAY_ONLY { "account T3 lists" } else { "Claude account T3 lists" };
+            ensure!(!view.relay_accounts.is_empty(), "NOT_CHANGED: T3 has not listed its {} yet (is T3 Code running?); automatic works now", if crate::edition::RELAY_ONLY { "accounts" } else { "Claude accounts" });
+            let a = view.relay_accounts.iter().find(|a| a.id == v).map_or_else(|| by_name(&view.relay_accounts, v, |a| a.name.clone(), what), Ok)?;
+            // ---- night1130 accounts-routing ---- an account off the user's list needs his yes first.
+            ensure!(agent::accounts::allowed_in(Some(&view.settings.allowed_accounts), &a.id),
+                "NOT_CHANGED: {} is not on the accounts {} allowed ({}); ask {}, and with their yes add it to allowed_accounts first", a.name, agent::identity::user(), view.settings.allowed_accounts.join(", "), agent::identity::user());
             Plan::one(UiAction::SelectRelayAccount(Some(a.id.clone())))
         }
         "agent_thinking" => {
@@ -633,6 +806,10 @@ pub fn plan(view: &View, key_name: &str, item: Option<&str>, value: &Value, owne
             }
             Plan { actions, agent_off_by: None }
         }
+        // ---- night1130 accounts-routing ----
+        "background_task" if item.is_some_and(all_item) => Plan::one(UiAction::SetBackgroundAll(boolean(value, key_name)?)),
+        "allowed_accounts" => Plan::one(UiAction::SetAllowedAccounts(allowed_accounts(view, text(value, key_name)?)?)),
+        // ---- end night1130 accounts-routing ----
         "background_task" => Plan::one(UiAction::SetBackgroundTask { task: find_task(item.unwrap())?, on: boolean(value, key_name)? }),
         "show_islands" => Plan::one(UiAction::SetIslandsShown(boolean(value, key_name)?)),
         "islands_display" => Plan::one(UiAction::SetIslandsDisplay(islands_display(text(value, key_name)?, &ui::islands_display::connected())?)),
@@ -681,6 +858,10 @@ fn islands_display(v: &str, connected: &[String]) -> Result<Option<String>> {
 }
 // ---- end islands display ----
 
+/// `private_agent_model`'s word for `None`: Heimdall's own model.
+const LOKI_SAME: &str = "heimdall";
+/// `private_agent_voice`'s word for `None`.
+const AUTOMATIC_VOICE: &str = "default";
 /// `agent_relay_account`'s word for `None`: the menu's Automatic row.
 const AUTOMATIC: &str = "automatic";
 
@@ -760,11 +941,88 @@ pub(crate) mod tests {
             relay_accounts: vec![ui::RelayAccount { id: "claudeAgent".into(), name: "Claude".into() }, ui::RelayAccount { id: "claudeAgent_2".into(), name: "Claude (work)".into() }],
             data: data.into(),
             recent_user: vec!["User: the build is green".into(), "Okay, turn the agent off for tonight.".into()],
+            cameras: ui::Cameras {
+                devices: vec![
+                    ui::CameraChoice { id: "iphone-uid".into(), name: "User’s iPhone Camera".into(), built_in: false },
+                    ui::CameraChoice { id: "facetime-uid".into(), name: "MacBook Pro Camera".into(), built_in: true },
+                ],
+                caption: None,
+                can_calibrate: false,
+            },
         }
     }
 
     fn set(v: &View, key: &str, item: Option<&str>, value: Value) -> Result<Vec<UiAction>> {
         plan(v, key, item, &value, None).map(|p| p.actions)
+    }
+
+    /// Review 23 Nov (item 6): Loki's voice is one the lighter engine has (a Phonon S preset, matched by name), never a
+    /// name it lacks.
+    #[cfg(not(feature = "public"))]
+    #[test]
+    fn lokis_voice_must_be_a_phonon_s_voice() {
+        let t = tempfile::tempdir().unwrap();
+        let mut v = view(t.path());
+        assert!(set(&v, "private_agent_voice", None, json!("Hugh")).unwrap_err().to_string().contains("not listed yet"));
+        v.presets = vec!["Edwin".into(), "Hugh".into(), "Spencer".into()];
+        assert_eq!(set(&v, "private_agent_voice", None, json!("hugh")).unwrap(), [UiAction::SelectLokiVoice(Some("Hugh".into()))]);
+        assert_eq!(set(&v, "private_agent_voice", None, json!("Spencer")).unwrap(), [UiAction::SelectLokiVoice(Some("Spencer".into()))]);
+        let e = set(&v, "private_agent_voice", None, json!("Morgan Freeman")).unwrap_err().to_string();
+        assert!(e.starts_with("NOT_CHANGED: no Phonon S voice named Morgan Freeman") && e.contains("Hugh"), "{e}");
+        assert_eq!(set(&v, "private_agent_voice", None, json!("default")).unwrap(), [UiAction::SelectLokiVoice(None)]);
+    }
+
+    /// ---- t3native ---- Any provider signed into T3 Code runs the relay. The `settings` tool takes
+    /// Antigravity's model and account as the menu lists them (by id or name).
+    #[cfg(feature = "relay-only")]
+    #[test]
+    fn heimdall_t3_takes_any_t3_model_for_the_relay_antigravity_too() {
+        let t = tempfile::tempdir().unwrap();
+        let mut v = view(t.path());
+        v.relay_models.push(ui::RelayModel { id: "gemini-4-neon".into(), name: "Gemini 4 Neon".into() });
+        v.relay_accounts.push(ui::RelayAccount { id: "antigravity".into(), name: "Antigravity".into() });
+        assert_eq!(set(&v, "agent_relay_model", None, json!("gemini-4-neon")).unwrap(), [UiAction::SelectRelayModel("gemini-4-neon".into())]);
+        assert_eq!(set(&v, "agent_relay_model", None, json!("Gemini 4 Neon")).unwrap(), [UiAction::SelectRelayModel("gemini-4-neon".into())]);
+        assert_eq!(set(&v, "agent_relay_account", None, json!("Antigravity")).unwrap(), [UiAction::SelectRelayAccount(Some("antigravity".into()))]);
+        let e = set(&v, "agent_relay_model", None, json!("gemini-9")).unwrap_err().to_string();
+        assert!(e.starts_with("NOT_CHANGED: no model T3 lists named gemini-9") && e.contains("Gemini 4 Neon"), "{e}");
+    }
+
+    // ---- t3native ----
+    #[test]
+    #[cfg(feature = "relay-only")]
+    fn heimdall_t3_refuses_the_engine_and_built_in_agent_keys() {
+        let d = tempfile::tempdir().unwrap();
+        let v = view(d.path());
+        for key in T3_NOT_HERE {
+            let e = set(&v, key, None, json!("x")).unwrap_err().to_string();
+            assert!(e.starts_with("NOT_CHANGED") && e.contains("T3 relay"), "{key}: {e}");
+        }
+        assert!(set(&v, "agent_relay", None, json!(false)).is_err(), "the relay cannot be switched off");
+        assert!(set(&v, "background_model", None, json!("anthropic/claude-haiku-5-5")).is_err());
+        assert!(set(&v, "background_model", Some("paid_fallback"), json!(true)).is_err());
+        assert!(set(&v, "agent_relay_model", None, json!("claude-opus-5-5")).is_ok());
+    }
+
+    /// Review F30: "false" and "off" cannot turn the relay off. Suggestions runs in Heimdall T3 on a T3
+    /// model (`suggester::t3`), so its switch and its own model are set like any task's.
+    #[test]
+    #[cfg(feature = "relay-only")]
+    fn heimdall_t3_catalog_relay_guard_and_suggestions() {
+        let d = tempfile::tempdir().unwrap();
+        let v = view(d.path());
+        for off in [json!(false), json!("false"), json!("off"), json!("OFF")] {
+            let e = set(&v, "agent_relay", None, off.clone()).unwrap_err().to_string();
+            assert!(e.contains("T3 relay"), "{off}: {e}");
+        }
+        let task = ui::BackgroundTask::Suggestions;
+        assert_eq!(set(&v, "background_model", Some("suggestions"), json!("t3:claudeAgent/claude-haiku-5-5")).unwrap(),
+            [UiAction::SetTaskModel { task, provider: "t3:claudeAgent".into(), id: "claude-haiku-5-5".into() }]);
+        assert_eq!(set(&v, "background_model", Some("suggestions"), json!("shared")).unwrap(), [UiAction::SetTaskModel { task, provider: String::new(), id: String::new() }]);
+        assert_eq!(set(&v, "background_task", Some("suggestions"), json!(true)).unwrap(), [UiAction::SetBackgroundTask { task, on: true }]);
+        assert!(v.get("background_task", None).unwrap().as_array().unwrap().contains(&json!("suggestions")), "listed with the tasks that are on");
+        assert!(set(&v, "background_task", Some("plan"), json!(false)).is_ok());
+        for k in T3_NOT_HERE { assert!(set(&v, k, None, json!(true)).unwrap_err().to_string().contains("T3 relay"), "{k}"); }
     }
 
     #[test]
@@ -807,6 +1065,7 @@ pub(crate) mod tests {
 
     /// Standard or Fast. Standard by default; only the two words pass.
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "the engine, provider and API-key settings Heimdall T3 removes or pins (Settings::t3native_normalize, settings_tool::T3_NOT_HERE)")]
     fn agent_speed_is_standard_or_fast() {
         let t = tempfile::tempdir().unwrap();
         let v = view(t.path());
@@ -820,6 +1079,7 @@ pub(crate) mod tests {
 
     /// Tiles: each maps to the tile's own action; a word for a boolean is read, anything else refused.
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "the engine, provider and API-key settings Heimdall T3 removes or pins (Settings::t3native_normalize, settings_tool::T3_NOT_HERE)")]
     fn tiles() {
         let t = tempfile::tempdir().unwrap();
         let v = view(t.path());
@@ -845,6 +1105,8 @@ pub(crate) mod tests {
         assert!(e.contains("not in their recent lines"), "words he never said are refused: {e}");
         let p = plan(&v, "agent", None, &json!(false), Some("turn the agent off for tonight")).unwrap();
         assert_eq!(p, Plan { actions: vec![UiAction::SetDryRun(true)], agent_off_by: Some("turn the agent off for tonight".into()) });
+        // ---- t3native ---- Heimdall T3 has no engine (the key is refused: heimdall_t3_refuses_the_engine_and_built_in_agent_keys).
+        if crate::edition::RELAY_ONLY { return; }
         // The engine under a local agent is the agent too; under an API model it is not.
         v.settings.agent_model = agent::provider::AgentModel::Local;
         assert!(plan(&v, "engine", None, &json!(false), None).is_err());
@@ -854,33 +1116,102 @@ pub(crate) mod tests {
         assert_eq!(plan(&v, "engine", None, &json!(false), None).unwrap().actions, [UiAction::SetEngine(false)]);
     }
 
-    /// Control Apps (bug note 2026-10-22T19-16-01): off by default; on only with the user's own recent words; off any time.
+    /// Control Apps (bug note 2026-11-12T14-04-13): off by default; the agent turns it on or off with no words of
+    /// The user's, as he asked ("when I say you write it, just write it").
     #[test]
-    fn control_apps_goes_on_only_on_owners_words() {
+    fn control_apps_turns_on_without_a_phrase() {
         let t = tempfile::tempdir().unwrap();
-        let mut v = view(t.path());
-        assert!(!v.settings.computer_control && !v.settings.computer_clicks, "both off by default");
-        let e = plan(&v, "computer_control", None, &json!(true), None).unwrap_err().to_string();
-        assert!(e.starts_with("NOT_CHANGED: Control Apps turns on only when the user asks for it"), "{e}");
-        assert!(plan(&v, "computer_control", None, &json!(true), Some("User wants app control")).is_err(), "words he never said");
-        v.recent_user.push("mute morgan in Discord".into());
-        let e = plan(&v, "computer_control", None, &json!(true), Some("mute morgan in")).unwrap_err().to_string();
-        assert!(e.contains("must be their words asking for it"), "his words, but not asking for this: {e}");
-        // Review C2 (night 10-11 Nov): a word that only appears is not an ask.
-        for line in ["my computer is slow", "My computer is slow, click on that link", "where is the remote control", "the controller is broken"] {
-            v.recent_user.push(line.into());
-            assert!(plan(&v, "computer_control", None, &json!(true), Some(line)).is_err(), "{line}");
-        }
-        v.recent_user.push("don't turn on computer control".into());
-        assert!(plan(&v, "computer_control", None, &json!(true), Some("turn on computer control")).is_err(), "negated");
-        v.recent_user.push("Turn on control apps so you can mute people".into());
-        assert_eq!(plan(&v, "computer_control", None, &json!(true), Some("turn on control apps")).unwrap().actions, [UiAction::SetComputerControl(true)]);
-        for line in ["you can control my apps", "go ahead and click it for me", "please turn on computer control"] {
-            v.recent_user.push(line.into());
-            assert!(plan(&v, "computer_control", None, &json!(true), Some(line)).is_ok(), "{line}");
-        }
+        let v = view(t.path());
+        assert!(!v.settings.computer_control, "off by default");
+        assert_eq!(v.settings.computer_clicks, crate::settings::DEFAULT_COMPUTER_CLICKS, "pointer clicks on by default in the personal edition (permission-gates audit, 19 Nov); off in public (alpha.2's)");
+        assert!(v.recent_user.iter().all(|l| !l.contains("computer control")), "no phrase in the user's lines");
+        assert_eq!(plan(&v, "computer_control", None, &json!(true), None).unwrap().actions, [UiAction::SetComputerControl(true)]);
+        assert_eq!(plan(&v, "computer_control", None, &json!(true), Some("write hello in that field")).unwrap().actions, [UiAction::SetComputerControl(true)]);
         assert_eq!(set(&v, "computer_control", None, json!(false)).unwrap(), [UiAction::SetComputerControl(false)]);
         assert!(set(&v, "computer_control", None, json!("yes")).is_err());
+    }
+
+    /// gates-1123 (no ceremony gates on switches): Control Apps goes on as asked, also after the user
+    /// switched it off himself; another camera than the built-in one, as asked, with no quoted words.
+    #[cfg_attr(feature = "public", ignore = "personal edition: camera, gaze, Supertonic, Drama 3 or Heimdall T3")]
+    #[test]
+    fn control_apps_and_the_camera_choice_are_switches_with_no_quoted_words() {
+        let t = tempfile::tempdir().unwrap();
+        let mut v = view(t.path());
+        v.settings.computer_control_off_by_user = true;
+        assert_eq!(plan(&v, "computer_control", None, &json!(true), None).unwrap().actions, [UiAction::SetComputerControl(true)]);
+        assert_eq!(set(&v, "computer_control", None, json!(false)).unwrap(), [UiAction::SetComputerControl(false)]);
+        // Typing works while it is off, his off included.
+        assert!(heimdall_computer::works_while_off(heimdall_computer::Action::Type));
+        assert_eq!(v.get("camera_device", None).unwrap(), json!("built-in (MacBook Pro Camera)"));
+        assert_eq!(set(&v, "camera_device", None, json!("built-in")).unwrap(), [UiAction::SelectCamera(None)]);
+        assert_eq!(set(&v, "camera_device", None, json!("MacBook Pro Camera")).unwrap(), [UiAction::SelectCamera(None)]);
+        assert_eq!(set(&v, "camera_device", None, json!("iPhone")).unwrap(), [UiAction::SelectCamera(Some("iphone-uid".into()))]);
+        v.settings.camera_device = Some("iphone-uid".into());
+        assert_eq!(v.get("camera_device", None).unwrap(), json!("User’s iPhone Camera"));
+        assert!(set(&v, "camera_device", None, json!("Nonesuch Cam")).is_err(), "only a camera the menu lists");
+    }
+
+    /// Bug note 2026-11-20T13-34-01: "show gaze" and "hide gaze" need nothing; the setting is drawing only.
+    #[cfg_attr(feature = "public", ignore = "personal edition: camera, gaze, Supertonic, Drama 3 or Heimdall T3")]
+    #[test]
+    fn show_gaze_needs_no_words() {
+        let t = tempfile::tempdir().unwrap();
+        let v = view(t.path());
+        assert_eq!(v.get("show_gaze", None).unwrap(), json!(false), "off by default");
+        assert_eq!(set(&v, "show_gaze", None, json!(true)).unwrap(), [UiAction::SetShowGaze(true)]);
+        assert_eq!(set(&v, "show_gaze", None, json!(false)).unwrap(), [UiAction::SetShowGaze(false)]);
+    }
+
+    /// "eye tracking on" flips Camera ▸ Eye Tracking, off by default, with no words needed.
+    #[cfg_attr(feature = "public", ignore = "personal edition: camera, gaze, Supertonic, Drama 3 or Heimdall T3")]
+    #[test]
+    fn eye_tracking_is_its_own_switch_off_by_default() {
+        let t = tempfile::tempdir().unwrap();
+        let v = view(t.path());
+        assert_eq!(v.get("eye_tracking", None).unwrap(), json!(false), "off after install");
+        assert_eq!(set(&v, "eye_tracking", None, json!(true)).unwrap(), [UiAction::SetEyeTracking(true)]);
+        assert_eq!(set(&v, "eye_tracking", None, json!(false)).unwrap(), [UiAction::SetEyeTracking(false)]);
+    }
+
+    // ---- hands (n1122/gestures) ----
+    /// "Turn on gesture control": the settings tool flips Camera ▸ Hand Bar, and never the camera with it.
+    #[cfg(feature = "t3native")]
+    #[test]
+    fn the_hand_bar_is_reachable_by_voice_and_never_turns_the_camera_on() {
+        let t = tempfile::tempdir().unwrap();
+        let v = view(t.path());
+        assert_eq!(v.get("hand_bar", None).unwrap(), json!(false), "off after install");
+        assert_eq!(set(&v, "hand_bar", None, json!(true)).unwrap(), [UiAction::SetHandBar(true)]);
+        assert_eq!(set(&v, "hand_bar", None, json!(false)).unwrap(), [UiAction::SetHandBar(false)]);
+    }
+
+    /// and 23 Nov 00:19: the old key is hand_bar, with no spoken unlock.
+    #[cfg(feature = "t3native")]
+    #[test]
+    fn hand_actions_need_no_words() {
+        let t = tempfile::tempdir().unwrap();
+        let mut v = view(t.path());
+        assert_eq!(v.get("hand_bar_actions", None).unwrap(), json!(false), "off after install, like hand_bar");
+        assert_eq!(set(&v, "hand_bar_actions", None, json!(true)).unwrap(), [UiAction::SetHandBar(true)], "no words needed");
+        v.settings.hand_bar = true;
+        assert_eq!(v.get("hand_bar_actions", None).unwrap(), json!(true), "mirrors hand_bar");
+        assert_eq!(set(&v, "hand_bar_actions", None, json!(false)).unwrap(), [UiAction::SetHandBar(false)]);
+    }
+    // ---- end hands ----
+
+    /// gates-1123 ("an on switch means on"): the camera goes on and off as asked, no quoted words.
+    #[cfg_attr(feature = "public", ignore = "personal edition: camera, gaze, Supertonic, Drama 3 or Heimdall T3")]
+    #[test]
+    fn the_camera_is_a_switch_with_no_quoted_words() {
+        let t = tempfile::tempdir().unwrap();
+        let mut v = view(t.path());
+        assert!(!v.settings.camera, "off by default");
+        assert_eq!(plan(&v, "camera", None, &json!(true), None).unwrap().actions, [UiAction::SetCamera(true)]);
+        assert_eq!(set(&v, "camera", None, json!(false)).unwrap(), [UiAction::SetCamera(false)]);
+        v.settings.camera = true;
+        assert_eq!(set(&v, "camera", None, json!(true)).unwrap(), [UiAction::SetCamera(true)]);
+        assert_eq!(set(&v, "camera", None, json!(false)).unwrap(), [UiAction::SetCamera(false)]);
     }
 
     /// Microphones by the names the menu shows, never by id: exact, folded, a unique part, "built-in".
@@ -938,6 +1269,7 @@ pub(crate) mod tests {
 
     /// The agent's model among the added ones (by name or id) or the engine's; thinking and context for the selected one.
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "the engine, provider and API-key settings Heimdall T3 removes or pins (Settings::t3native_normalize, settings_tool::T3_NOT_HERE)")]
     fn agent_model_thinking_and_context() {
         let t = tempfile::tempdir().unwrap();
         let v = view(t.path());
@@ -963,6 +1295,7 @@ pub(crate) mod tests {
     /// Claude Code subscription: on and off, its model and its account, each as the menu's own row; only what
     /// T3 lists (the menu's rows) is offered or taken.
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "the engine, provider and API-key settings Heimdall T3 removes or pins (Settings::t3native_normalize, settings_tool::T3_NOT_HERE)")]
     fn claude_via_t3_its_model_and_account() {
         let t = tempfile::tempdir().unwrap();
         let mut v = view(t.path());
@@ -1000,6 +1333,7 @@ pub(crate) mod tests {
 
     /// Personalisation: the name (the wake word), the user's name, the mark, the speaking model and voice, the speed
     /// and the wake sound, each as the menu's own action, invalid values refused before anything is sent.
+    #[cfg_attr(feature = "public", ignore = "personal edition: camera, gaze, Supertonic, Drama 3 or Heimdall T3")]
     #[test]
     fn personalisation() {
         let t = tempfile::tempdir().unwrap();
@@ -1055,6 +1389,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "the engine, provider and API-key settings Heimdall T3 removes or pins (Settings::t3native_normalize, settings_tool::T3_NOT_HERE)")]
     fn background_windows_and_login() {
         let t = tempfile::tempdir().unwrap();
         let v = view(t.path());
@@ -1073,6 +1408,7 @@ pub(crate) mod tests {
 
     /// A T3 instance and a model's thinking level, as the menu sends them; a Codex instance never in the personal edition.
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "the engine, provider and API-key settings Heimdall T3 removes or pins (Settings::t3native_normalize, settings_tool::T3_NOT_HERE)")]
     fn background_model_on_t3_with_a_level() {
         let t = tempfile::tempdir().unwrap();
         let mut v = view(t.path());
@@ -1096,6 +1432,7 @@ pub(crate) mod tests {
 
     /// The fallback's paid step: off by default, set only as a yes or no.
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "the engine, provider and API-key settings Heimdall T3 removes or pins (Settings::t3native_normalize, settings_tool::T3_NOT_HERE)")]
     fn the_paid_fallback_is_a_switch() {
         let t = tempfile::tempdir().unwrap();
         let mut v = view(t.path());
@@ -1108,6 +1445,7 @@ pub(crate) mod tests {
 
     /// A task's own model (the islands model): set, read, and back to the shared one.
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "the engine, provider and API-key settings Heimdall T3 removes or pins (Settings::t3native_normalize, settings_tool::T3_NOT_HERE)")]
     fn a_tasks_own_model() {
         let t = tempfile::tempdir().unwrap();
         let mut v = view(t.path());
@@ -1128,3 +1466,57 @@ pub(crate) mod tests {
         assert_eq!(v.get("background_model", Some("plan")).unwrap(), json!("shared"));
     }
 }
+
+// ---- night1130 accounts-routing ----
+#[cfg(test)]
+mod night1130_accounts_routing_tests {
+    use super::tests::view;
+    use super::*;
+
+    fn set(v: &View, key: &str, item: Option<&str>, value: Value) -> Result<Vec<UiAction>> {
+        plan(v, key, item, &value, None).map(|p| p.actions)
+    }
+    fn accounts() -> Vec<ui::RelayAccount> {
+        [("claudeAgent", "Claude"), ("claudeAgent_2", "Claude code 2"), ("codex", "Codex"), ("antigravity", "Antigravity")]
+            .map(|(id, name)| ui::RelayAccount { id: id.into(), name: name.into() }).to_vec()
+    }
+
+    /// The allowed accounts are set in words: "only this, that and that sub". Names or ids, "all" for every account; an account T3
+    /// does not list is refused.
+    #[test]
+    fn the_allowed_accounts_are_set_in_words() {
+        let t = tempfile::tempdir().unwrap();
+        let mut v = view(t.path());
+        v.relay_accounts = accounts();
+        assert_eq!(v.get("allowed_accounts", None).unwrap(), json!("all"));
+        assert_eq!(set(&v, "allowed_accounts", None, json!("claudeAgent, Codex and Antigravity")).unwrap(),
+            [UiAction::SetAllowedAccounts(vec!["claudeAgent".into(), "codex".into(), "antigravity".into()])]);
+        assert_eq!(set(&v, "allowed_accounts", None, json!("claudeagent")).unwrap(), [UiAction::SetAllowedAccounts(vec!["claudeAgent".into()])]);
+        assert_eq!(set(&v, "allowed_accounts", None, json!("all")).unwrap(), [UiAction::SetAllowedAccounts(vec![])]);
+        assert!(set(&v, "allowed_accounts", None, json!("Gemini")).is_err());
+        assert!(v.choices("allowed_accounts").contains("claudeAgent_2 (Claude code 2)"));
+        v.settings.allowed_accounts = vec!["claudeAgent".into()];
+        assert_eq!(v.get("allowed_accounts", None).unwrap(), json!(["claudeAgent"]));
+        // The relay on an account off his list: refused, with what to do.
+        let e = set(&v, "agent_relay_account", None, json!("Claude code 2")).unwrap_err().to_string();
+        assert!(e.contains("not on the accounts") && e.contains("allowed_accounts"), "{e}");
+        assert!(set(&v, "agent_relay_account", None, json!("claudeAgent")).is_ok());
+    }
+
+    /// Bug note 2026-11-30T07-13-55: one switch for every background job, beside each job's own.
+    #[test]
+    fn one_switch_turns_every_background_job_off() {
+        let t = tempfile::tempdir().unwrap();
+        let mut v = view(t.path());
+        assert_eq!(v.get("background_task", Some("all")).unwrap(), json!(true));
+        assert_eq!(set(&v, "background_task", Some("all"), json!(false)).unwrap(), [UiAction::SetBackgroundAll(false)]);
+        assert_eq!(set(&v, "background_task", Some("goals"), json!(false)).unwrap(), [UiAction::SetBackgroundTask { task: ui::BackgroundTask::Goals, on: false }]);
+        v.settings.background_all_off = true;
+        assert_eq!(v.get("background_task", Some("All")).unwrap(), json!(false));
+        assert_eq!(v.settings.background_off_now().len(), ui::BackgroundTask::ALL.len(), "every job off");
+        v.settings.background_all_off = false;
+        v.settings.background_off = vec!["goals".into()];
+        assert_eq!(v.settings.background_off_now(), ["goals"], "each keeps its own switch");
+    }
+}
+// ---- end night1130 accounts-routing ----

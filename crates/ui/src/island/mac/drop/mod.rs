@@ -21,6 +21,14 @@
 //! `UiAction::Dropped` to the app, and plays the swallow: the item's thumbnail flies into the shape, shrinking, the
 //! shape takes it with one soft bounce and returns into the notch; then the island's own result cue says what it
 //! took ("1 image"). Reduce Motion: only fades.
+//!
+//! The catcher is a new window for each drag (`renew_catcher`, bug note 2026-11-22T02-15-35). A window that is ordered
+//! out keeps a list of Spaces, and it can shrink: on 22 Nov the live catcher was in `[4, 1058]` of five Spaces (read
+//! on the process; the likely trigger, inferred from timing alone, is the full-screen Space closed on 21 Nov 23:29:53),
+//! so over the other full-screen apps the drag went to the app underneath, until Mission Control opened at the
+//! screen's top edge and switched to the Desktop.
+//! A new catcher is not in a running recording's filter (`screen::EXCLUDED_WINDOW_TITLES` is matched when it starts), so
+//! it must stay empty: what is drawn goes in the drawn window, which is never made afresh.
 
 pub(crate) mod check;
 pub(crate) mod pasteboard;
@@ -124,6 +132,12 @@ impl DragWatch {
         self.polling = false;
     }
 
+    /// An armed drag is over, with the count then: what its source wrote meanwhile is no new drag, so a later
+    /// press-drag (a selection, a window moved) never arms on this one's leftovers.
+    pub(crate) fn settled(&mut self, count: isize) {
+        self.seen = count;
+    }
+
     /// A poll tick: the count now, and whether the left button is still down.
     pub(crate) fn tick(&mut self, count: isize, button_down: bool) -> Arming {
         if count != self.seen {
@@ -147,12 +161,17 @@ impl DragWatch {
 pub(crate) struct Seen {
     /// macOS offered it to the catcher over the zone (`draggingEntered:`/`draggingUpdated:`).
     pub offered: bool,
+    /// The change count of the drag's own pasteboard when macOS last offered it over the zone: proof that what the
+    /// pasteboard holds at that count is this drag, live over the notch (`holds_this_drag`).
+    pub offered_count: Option<isize>,
     /// macOS offered it, but the notch does not take it (Heimdall's own invite, or its source allows no copy).
     pub refused: bool,
     /// It was dropped on the catcher (`performDragOperation:`).
     pub performed: bool,
     /// Its items went to the app.
     pub taken: bool,
+    /// They went by a late take: a drop macOS still delivers afterwards adds nothing.
+    pub late: bool,
 }
 
 /// What the end of an armed drag does (`Seen::end`).
@@ -170,6 +189,12 @@ pub(crate) enum End {
 }
 
 impl Seen {
+    /// Whether a pasteboard at change count `now` is the drag macOS offered over the notch. Only then may a late take
+    /// hold its links: one left from an earlier drag, or a tab that never reached the notch, is never sent.
+    pub(crate) fn holds_this_drag(self, now: isize) -> bool {
+        self.offered && self.offered_count == Some(now)
+    }
+
     /// What a drag let go over the zone (`over`) or elsewhere does at its end. A drop is never refused for the agent's
     /// state: nothing here knows it, and the app queues or steers a drop like a typed message.
     pub(crate) fn end(self, over: bool) -> End {
@@ -186,7 +211,7 @@ impl Seen {
             return None;
         }
         Some(if self.refused && !self.offered {
-            "the notch does not take it (Heimdall's own invite, or a drag that allows no copy)"
+            "the notch does not take it (Heimdall's own invite, or a drag that allows neither copy nor link)"
         } else if !self.offered {
             "macOS never offered it to the notch (a window or menu over it, or the catcher not up)"
         } else if !self.performed {
@@ -214,7 +239,7 @@ pub(crate) struct LateFacts {
 /// Whether a drag let go over the notch and never dropped on it is taken from the drag pasteboard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Late {
-    /// Read its pasteboard; take its images and files (`late_items`).
+    /// Read its pasteboard; take its images and files, and its links when they are proven this drag's (`late_items`).
     Take,
     /// Not taken, and why (said in the log).
     Skip(&'static str),
@@ -234,11 +259,16 @@ pub(crate) fn late_take(f: LateFacts) -> Late {
     }
 }
 
-/// What a late take keeps: images and files already on disk (or saved from image data). Links and text are left (a
-/// tab or a selection let go near the menu bar is not a drop), and promised files (Photos, Mail) cannot be received
-/// once the drag is over.
-pub(crate) fn late_items(mut items: Vec<DropItem>) -> Vec<DropItem> {
-    items.retain(|i| i.path.is_some() && !matches!(i.kind, DropKind::Link | DropKind::Text));
+/// What a late take keeps: images and files already on disk (or saved from image data), and web links when `live`
+/// (`Seen::holds_this_drag`: this very drag was offered over the notch). Text is left (a selection let go near the
+/// menu bar is not a drop), and promised files (Photos, Mail) cannot be received once the drag is over.
+pub(crate) fn late_items(mut items: Vec<DropItem>, live: bool) -> Vec<DropItem> {
+    items.retain(|i| match i.kind {
+        DropKind::Link => live && i.url.as_deref().and_then(drop::as_link).is_some(),
+        DropKind::Text => false,
+        // A file that could not be read stays, said plainly (`drop::unreadable`), rather than vanishing.
+        _ => i.path.is_some() || drop::unreadable(i),
+    });
     items
 }
 
@@ -322,16 +352,33 @@ mod seen_tests {
     }
 
     #[test]
-    fn a_late_take_keeps_images_and_files_only() {
+    fn a_late_take_keeps_images_and_files_and_links_only_of_the_drag_offered_over_the_notch() {
         use super::late_items;
         use crate::island::drop::{DropItem, DropKind};
         let file = |kind, p: &str| DropItem { kind, path: Some(p.into()), url: None, text: None };
         let link = DropItem { kind: DropKind::Link, path: None, url: Some("https://x".into()), text: None };
         let text = DropItem { kind: DropKind::Text, path: None, url: None, text: Some("hi".into()) };
-        let kept = late_items(vec![file(DropKind::Image, "/d/shot.png"), link.clone(), text.clone(), file(DropKind::Document, "/d/a.pdf")]);
+        let kept = late_items(vec![file(DropKind::Image, "/d/shot.png"), link.clone(), text.clone(), file(DropKind::Document, "/d/a.pdf")], false);
         assert_eq!(kept.iter().map(|i| i.kind).collect::<Vec<_>>(), [DropKind::Image, DropKind::Document]);
-        assert!(late_items(vec![link, text]).is_empty(), "a tab or a selection let go near the menu bar is no drop");
-        assert!(late_items(vec![]).is_empty(), "promised files only: nothing to take once the drag is over");
+        assert!(late_items(vec![link.clone(), text.clone()], false).is_empty(), "a tab or a selection let go near the menu bar is no drop");
+        // Bug note 2026-11-22T02-15-35: the links of a drag macOS offered over the notch are its drop; text never is.
+        assert_eq!(late_items(vec![link.clone(), text], true), vec![link]);
+        let odd = DropItem { kind: DropKind::Link, path: None, url: Some("javascript:void(0)".into()), text: None };
+        assert!(late_items(vec![odd], true).is_empty(), "only web and mail links");
+        assert!(late_items(vec![], true).is_empty(), "promised files only: nothing to take once the drag is over");
+        // Bug note 2026-11-18T23-51-26: a file that could not be read is kept and said plainly, never dropped silently.
+        let gone = DropItem { kind: DropKind::Image, path: None, url: None, text: Some("shot.png: macOS did not let Heimdall read it".into()) };
+        assert_eq!(late_items(vec![gone.clone()], false), vec![gone]);
+    }
+
+    /// Bug note 2026-11-22T02-15-35: a link is taken late only from the pasteboard of the drag seen over the notch.
+    #[test]
+    fn only_the_pasteboard_of_the_drag_offered_over_the_notch_proves_a_link() {
+        let offered = Seen { offered: true, offered_count: Some(41), ..Seen::default() };
+        assert!(offered.holds_this_drag(41));
+        assert!(!offered.holds_this_drag(42), "another drag's, written since");
+        assert!(!Seen::default().holds_this_drag(41), "never offered: whatever lies on the pasteboard is not his drop");
+        assert!(!Seen { offered_count: Some(41), ..Seen::default() }.holds_this_drag(41), "not over the zone");
     }
 
     /// The release is read when the button comes up (the mouse-up monitor), not where the pointer is a tick later; a
@@ -352,6 +399,19 @@ mod seen_tests {
 }
 
 #[cfg(test)]
+mod operation_tests {
+    use super::{operation, NSDragOperation};
+
+    /// Bug note 2026-11-22T02-15-35: a source that offers a link and no copy was turned away from the notch.
+    #[test]
+    fn a_link_only_drag_is_answered_with_a_link() {
+        assert_eq!(operation(NSDragOperation::Link), NSDragOperation::Link);
+        assert_eq!(operation(NSDragOperation::Copy | NSDragOperation::Link), NSDragOperation::Copy);
+        assert_eq!(operation(NSDragOperation::Move), NSDragOperation::None, "a move would take the thing away from where it was");
+    }
+}
+
+#[cfg(test)]
 mod drag_watch_tests {
     use super::{Arming, DragWatch};
 
@@ -368,6 +428,17 @@ mod drag_watch_tests {
         // Armed: the next drag needs a new count.
         assert_eq!(w.dragged(6), Arming::Poll);
         assert_eq!(w.tick(6, false), Arming::Stop);
+    }
+
+    /// Bug note 2026-11-22T02-15-35: a source that wrote again while its drag was armed left a newer count than the
+    /// watch had seen, so the next plain press-drag (a selection let go near the notch) armed on that stale drag.
+    #[test]
+    fn a_finished_drag_leaves_nothing_for_the_next_press_to_arm_on() {
+        let mut w = DragWatch::new(5);
+        assert_eq!(w.dragged(6), Arming::Arm);
+        w.settled(7);
+        assert_eq!(w.dragged(7), Arming::Poll, "the same drag's later write is no new drag");
+        assert_eq!(w.tick(7, false), Arming::Stop);
     }
 
     #[test]
@@ -558,15 +629,9 @@ impl Target {
         view.setLayer(Some(&layers.root));
         view.setWantsLayer(true);
         panel.setContentView(Some(&view));
-        // The catcher: nothing drawn, so never shared; click-through until a drag arms it.
-        let catcher = make_panel(mtm, NSWindowSharingType::None);
-        let catch_view: Retained<DropView> = unsafe { msg_send![DropView::alloc(mtm), initWithFrame: rect(0.0, 0.0, ZONE_W, ZONE_H)] };
-        catch_view.setWantsLayer(true);
-        catch_view.registerForDraggedTypes(&pasteboard::types());
-        catcher.setContentView(Some(&catch_view));
+        let (catcher, catch_view) = make_catcher(mtm, offscreen);
         if offscreen {
             panel.setAlphaValue(0.0);
-            catcher.setAlphaValue(0.0);
         }
         let drag = DragWatch::new(drag_count());
         let mut t = Target {
@@ -625,6 +690,17 @@ impl Target {
         self.panel.setFrame_display(rect(self.place.center_x - PANEL_W / 2.0, self.place.top - h, PANEL_W, h), false);
         self.view.setFrame(rect(0.0, 0.0, PANEL_W, h));
         self.place_catcher();
+    }
+
+    /// A catcher made afresh for the drag starting, so it is ordered in on the Space in front (the module's note:
+    /// the old window remembers Spaces, and loses those macOS takes from it, for good).
+    fn renew_catcher(&mut self) {
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        let (catcher, view) = make_catcher(mtm, self.offscreen);
+        let old = std::mem::replace(&mut self.catcher, catcher);
+        self.catch_view = view;
+        old.orderOut(None);
+        old.close();
     }
 
     /// The catcher's hit area: the drop zone, the island's current frame while it shows (it follows the island as it
@@ -759,6 +835,7 @@ impl Target {
         }
         if !self.armed {
             self.seen = Seen::default();
+            self.renew_catcher();
         }
         if !self.armed {
             self.own = self.last_own;
@@ -803,6 +880,7 @@ impl Target {
         if self.armed && !self.offscreen && self.clock.is_none() {
             // Judged while the catcher is still up (what is in front of it is read).
             self.end_drag(release);
+            self.drag.settled(drag_count());
         }
         self.armed = false;
         // Clicks back for the click target; a host busy this instant gets it on the next turn of the main queue.
@@ -843,12 +921,20 @@ impl Target {
                     rewritten: release.rewritten(drag_count()),
                 };
                 match late_take(facts) {
-                    Late::Take => match self.take_late(at) {
+                    Late::Take => match self.take_late(&NSPasteboard::pasteboardWithName(unsafe { NSPasteboardNameDrag }), at) {
                         Ok(n) => {
                             eprintln!("drop: a drag let go over the notch was taken late ({missed}): {n} item(s) from its pasteboard");
                             return;
                         }
-                        Err(why) => why,
+                        Err(why) => {
+                            eprintln!(
+                                "drop: a drag let go over the notch was not taken: {missed}; {why} (at {:.0}, {:.0}; catcher on this Space: {})",
+                                at.x,
+                                at.y,
+                                self.catcher.isOnActiveSpace()
+                            );
+                            return;
+                        }
                     },
                     Late::Skip(why) if cover.is_some() => {
                         eprintln!("drop: a drag let go over the notch was not taken: {missed}; {why} ({})", cover.unwrap_or_default());
@@ -861,14 +947,18 @@ impl Target {
         eprintln!("drop: a drag let go over the notch was not taken: {why}");
     }
 
-    /// The late take: this drag's images and files from the drag pasteboard, routed like a drop (the composer, or the
-    /// agent). Its count of items, or why nothing was taken.
-    fn take_late(&mut self, p: Point) -> Result<usize, &'static str> {
-        let pb = NSPasteboard::pasteboardWithName(unsafe { NSPasteboardNameDrag });
-        let snap = pasteboard::snapshot(&pb);
-        if snap.files.is_empty() && snap.image.is_none() {
-            return Err(if pasteboard::promises(&pb).is_empty() {
-                "macOS never dropped it on the notch, and it held no picture or file (a link or text is not taken late)"
+    /// The late take: this drag's images and files from its pasteboard `pb`, and its links when that is proven the
+    /// drag offered over the notch, routed like a drop (the composer, or the agent). Its count of items, or why
+    /// nothing was taken.
+    fn take_late(&mut self, pb: &NSPasteboard, p: Point) -> Result<usize, &'static str> {
+        let live = self.seen.holds_this_drag(pb.changeCount());
+        // Held until the files are copied (a screenshot thumbnail's file is readable only through it).
+        let access = pasteboard::file_access(pb);
+        let snap = pasteboard::snapshot_with(pb, &access);
+        let links = if live { drop::links(&snap) } else { vec![] };
+        if snap.files.is_empty() && snap.image.is_none() && links.is_empty() {
+            return Err(if pasteboard::promises(pb).is_empty() {
+                "macOS never dropped it on the notch, and it held no picture or file (text is never taken late, a link only once the drag was offered over the notch)"
             } else {
                 "macOS never dropped it on the notch, and its files were only promised (they cannot arrive once the drag is over)"
             });
@@ -876,13 +966,15 @@ impl Target {
         let at_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
         let stamp = drop::stamp(at_ms);
         let dir = drop::drops_dir();
-        let only = drop::Snapshot { urls: vec![], text: None, ..snap };
-        let items = late_items(drop::classify(only, &|p: &Path| p.is_dir(), &mut |name, bytes| save(&dir, name, bytes), &stamp));
+        let only = drop::Snapshot { urls: links, text: None, ..snap };
+        let items = late_items(drop::classify(only, &|p: &Path| p.is_dir(), &mut |name, bytes| save(&dir, name, bytes), &stamp), live);
+        std::mem::drop(access);
         if items.is_empty() {
             return Err("macOS never dropped it on the notch, and nothing on its pasteboard could be read");
         }
         let n = items.len();
         self.seen.taken = true;
+        self.seen.late = true;
         let now = self.now();
         if !self.attach(&items, now) {
             self.taken(Dropped { items, at_ms }, p, now);
@@ -934,13 +1026,21 @@ impl Target {
     /// Let go at `p` over the zone: the items go to the app, the swallow plays, the island confirms.
     pub(crate) fn take(&mut self, pb: &NSPasteboard, p: Point) -> bool {
         self.seen.performed = true;
+        if self.seen.late {
+            return true;
+        }
         let now = self.now();
         let at_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
         let stamp = drop::stamp(at_ms);
         let dir = drop::drops_dir();
-        let snap = pasteboard::snapshot(pb);
+        // Read inside the drop, while macOS grants it: a screenshot thumbnail's file is readable only now and only
+        // through the URL objects (bug note 2026-11-18T23-51-26), so it is copied into the drops folder here.
+        let access = pasteboard::file_access(pb);
+        let snap = pasteboard::snapshot_with(pb, &access);
         let mut items = drop::classify(snap, &|p: &Path| p.is_dir(), &mut |name, bytes| save(&dir, name, bytes), &stamp);
-        if items.is_empty() {
+        std::mem::drop(access);
+        // Nothing, or only files that could not be read: the drag's promises, when it made any, are the files.
+        if items.is_empty() || items.iter().all(drop::unreadable) {
             let promises = pasteboard::promises(pb);
             if !promises.is_empty() {
                 // Where they go is decided now, at the drop, not when the files arrive.
@@ -1268,10 +1368,35 @@ fn covering_app(catcher: &NSPanel, p: NSPoint) -> Option<String> {
     None
 }
 
-/// Whether the notch takes this drag: its source allows a copy, and it is not Heimdall's own invite drag. The invite's PNG
+/// The empty window that takes a drag, and its view registered for what the notch takes: nothing drawn, so never
+/// shared; click-through until a drag arms it.
+fn make_catcher(mtm: MainThreadMarker, offscreen: bool) -> (Retained<NSPanel>, Retained<DropView>) {
+    let catcher = make_panel(mtm, NSWindowSharingType::None);
+    let view: Retained<DropView> = unsafe { msg_send![DropView::alloc(mtm), initWithFrame: rect(0.0, 0.0, ZONE_W, ZONE_H)] };
+    view.setWantsLayer(true);
+    view.registerForDraggedTypes(&pasteboard::types());
+    catcher.setContentView(Some(&view));
+    if offscreen {
+        catcher.setAlphaValue(0.0);
+    }
+    (catcher, view)
+}
+
+/// What the notch answers a drag whose source allows `mask`: a copy, else a link (some sources offer a link only).
+fn operation(mask: NSDragOperation) -> NSDragOperation {
+    if mask.contains(NSDragOperation::Copy) {
+        NSDragOperation::Copy
+    } else if mask.contains(NSDragOperation::Link) {
+        NSDragOperation::Link
+    } else {
+        NSDragOperation::None
+    }
+}
+
+/// Whether the notch takes this drag: its source allows a copy or a link, and it is not Heimdall's own invite drag. The invite's PNG
 /// is dragged out to another app (crates/ui/src/mac/friend_invite.rs), so it is not a drop for the notch.
 fn takes(sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
-    if !sender.draggingSourceOperationMask().contains(NSDragOperation::Copy) {
+    if operation(sender.draggingSourceOperationMask()) == NSDragOperation::None {
         return false;
     }
     let own_invite = sender
@@ -1287,14 +1412,18 @@ fn dragged(sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
         return NSDragOperation::None;
     }
     let at = sender.draggingLocation();
+    let count = sender.draggingPasteboard().changeCount();
     let inside = with_target(|t| {
         let p = t.island_point(at);
         let inside = t.hover(Some(p));
-        t.seen.offered |= inside;
+        if inside {
+            t.seen.offered = true;
+            t.seen.offered_count = Some(count);
+        }
         inside
     })
     .unwrap_or(false);
-    if inside { NSDragOperation::Copy } else { NSDragOperation::None }
+    if inside { operation(sender.draggingSourceOperationMask()) } else { NSDragOperation::None }
 }
 
 define_class!(

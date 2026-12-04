@@ -525,8 +525,12 @@ impl<'a> Runner<'a> {
             return;
         }
         // I10.
-        // The window holds the widest shape plus the spring's overshoot (about 1 %) and the flares.
-        if f.shape.w > WINDOW_W - 2.0 * 30.0 || f.shape.w < 0.0 || f.shape.h < 0.0 || f.shape.h > self.display.height / 2.0 + 120.0 {
+        // The window holds the widest shape plus the spring's overshoot (about 1 %) and the flares. Below the default
+        // scalings (Morgan item 3) the shape's depth, overshoot included, stays inside the window's height
+        // (`Display::island_max_h`), past which the window cuts it off; at the defaults and taller the bound is as
+        // tuned (`height / 2 + 120`).
+        let deepest = if self.display.below_default() { self.display.island_max_h() + 0.5 } else { self.display.height / 2.0 + 120.0 };
+        if f.shape.w > WINDOW_W - 2.0 * 30.0 || f.shape.w < 0.0 || f.shape.h < 0.0 || f.shape.h > deepest {
             found.push(("I10 bounds", format!("shape {:?}", f.shape)));
         }
         let (nw, nh) = self.display.notch_size();
@@ -821,6 +825,7 @@ impl<'a> Runner<'a> {
         exits.extend([Switch::Listening, Switch::Seeing].map(|switch| Event::Switch { switch, on: true, moment: false }));
         // Dictating to Vella holds its token until Vella says it stopped.
         exits.push(Event::Vella { on: false, keys: None });
+        exits.push(Event::Persona(None));
         // Emergency mode's token holds until emergency mode ends (docs/claude-relay.md).
         exits.push(Event::Emergency(false));
         for id in &self.seen_ids {
@@ -1044,6 +1049,16 @@ pub fn vocabulary(k: usize, rng_bits: u64) -> Step {
         46 if (r >> 20) % 2 == 0 => Event::Switch { switch: [Switch::Listening, Switch::Seeing, Switch::Islands][(r % 3) as usize], on: (r >> 2) % 2 == 0, moment: (r >> 3) % 4 != 0 },
         // Dictating to Vella started or stopped, with its shortcut (one that fits an ear, one that does not, none).
         46 if (r >> 20) % 4 == 1 => Event::Vella { on: (r >> 2) % 3 != 0, keys: [None, Some("⌃⌘N".into()), Some("⌃⌥Space".into())][(r % 3) as usize].clone() },
+        // Persona mode: on (empty, his question, thinking, a long answer) or off; Back is among the clicks.
+        46 if (r >> 20) % 4 == 3 && (r >> 4) % 2 == 0 => Event::Persona(((r >> 2) % 5 != 0).then(|| {
+            use crate::island::persona::{PersonaLine, PersonaView, ACCENTS};
+            let lines = match (r >> 6) % 3 {
+                0 => vec![],
+                1 => vec![PersonaLine::Owner("What should I read first?".into())],
+                _ => vec![PersonaLine::Owner("Why?".into()), PersonaLine::Persona("Because. ".repeat(60))],
+            };
+            PersonaView { name: ["Ada Byron", "X", "A rather long persona name that will not fit"][(r % 3) as usize].into(), accent: ACCENTS[(r % 5) as usize], thinking: (r >> 8) % 2 == 0, lines }
+        })),
         _ => return if r % 7 == 0 { Step::Crash } else { Step::ClickAny((r % 8) as usize) },
     };
     Step::Ev(ev)

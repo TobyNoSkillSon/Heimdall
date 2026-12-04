@@ -39,10 +39,11 @@ define_class!(
             false
         }
 
-        /// ⌘-scroll over an open viewer zooms it before any view scrolls (bug note 2026-11-10T10-52-07).
+        /// ⌘-scroll over an open viewer zooms it before any view scrolls (bug note 2026-11-10T10-52-07); a pinch over a
+        /// PDF goes to the viewer before PDFKit's own (`viewer::pinch`).
         #[unsafe(method(sendEvent:))]
         fn send_event(&self, e: &NSEvent) {
-            if !super::viewer::command_scroll(self, e) {
+            if !super::viewer::command_scroll(self, e) && !super::viewer::pinch(self, e) {
                 let _: () = unsafe { msg_send![super(self), sendEvent: e] };
             }
         }
@@ -173,16 +174,16 @@ define_class!(
         }
 
         #[unsafe(method(mouseEntered:))]
-        fn mouse_entered(&self, _e: &NSEvent) {
+        fn mouse_entered(&self, e: &NSEvent) {
             if let Some(c) = self.ctl() {
-                c.share_hover(true);
+                c.pointer_entered(e.trackingArea().as_deref());
             }
         }
 
         #[unsafe(method(mouseExited:))]
         fn mouse_exited(&self, _e: &NSEvent) {
             if let Some(c) = self.ctl() {
-                c.share_hover(false);
+                c.pointer_exited();
             }
         }
 

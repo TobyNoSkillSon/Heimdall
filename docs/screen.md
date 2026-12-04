@@ -82,6 +82,10 @@ flowchart LR
   Table layout: [archive.md](archive.md).
 - At the next recording start, open epochs of a dead writer are closed after checking their `owner_pid`; another live
   writer's epochs are left alone (`Writer::recover_previous`).
+- A forget of a window ([archive.md](archive.md#forget-a-range)) cuts the epochs in it and closes an open one. The
+  recorder sees the store's forget generation change (`video::forget_generation`) and begins a new epoch, with a
+  keyframe, at its next frame; an idle callback on the closed epoch is dropped. Nothing fails, so the stream is not
+  restarted.
 
 ## Tiering old footage
 

@@ -23,6 +23,7 @@
         assert!(heimdall_archive::Journal::open_read_only(&d.path().join("session"))?.records()?.is_empty());Ok(())
     }
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
     fn off_at_each_startup_await_prevents_pi_execution_including_off_on() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         for stage in ["prepare","readiness","metadata"] {for back_on in [false,true] {

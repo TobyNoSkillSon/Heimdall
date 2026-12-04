@@ -6,6 +6,7 @@ mod echo;
 #[cfg(target_os = "macos")]
 mod macos;
 mod pipeline;
+pub mod playback_match;
 mod resample;
 mod source;
 pub mod tap_gate;
@@ -17,6 +18,8 @@ pub use pipeline::{settle_stopped_archives, AudioChunk, CaptureEvent, CaptureRec
 pub use source::{app_identity, owning_app_path, AppIdentity, AppOwner, NativeFormat, SourceId, SourceInfo, SourceKind};
 use std::{path::PathBuf, sync::Arc, thread::JoinHandle};
 pub use time::{host_now_ns, ClockMapper};
+// ---- t3native ---- Heimdall T3's single-listener guard (docs/editions.md).
+pub use macos::processes_using_input;
 
 /// An app-owned raw archive adapter. Called only on the intake thread, before
 /// downmix/resampling/VAD. This permits format/retention/disk policy in app.

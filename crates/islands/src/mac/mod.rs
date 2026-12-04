@@ -2,12 +2,14 @@
 //!   FloatingIslands [--max-hours N (0: no limit)] [--parent-pid PID] [--offscreen]
 //! Lab harnesses (`--features lab`, never in the bundled helper; each needs FLOATING_ISLANDS_DIR, see `LAB_MODES`):
 //!   [--selftest] [--flicktest] [--render DIR] [--render-lane DIR] [--render-toggle DIR] [--record-toggle DIR]
-//!   [--streams-check] [--share-check OUT PAGE FILE] [--viewer-pinch-shots OUT PAGE SEQUENCES]
+//!   [--streams-check] [--share-check OUT PAGE FILE] [--viewer-pinch-shots OUT PAGE SEQUENCES] [--render-view-check DIR]
 //!   and [--viewer-shots OUT FIXTURES], which needs no lab folder.
 //! Data folder: ~/Library/Application Support/FloatingIslands (FLOATING_ISLANDS_DIR overrides it).
 
 pub mod app;
 pub mod confirm;
+// The Crew island.
+pub mod crew;
 pub mod draw;
 pub mod filewatch;
 pub mod glance;
@@ -21,7 +23,9 @@ pub mod outside_click;
 pub mod overlay;
 pub mod panel;
 pub mod parts;
+pub mod provider;
 pub mod scheduled;
+pub mod steps;
 pub mod settled;
 pub mod share;
 pub mod store;
@@ -39,6 +43,8 @@ pub mod flicktest;
 #[cfg(feature = "lab")]
 pub mod lane_render;
 #[cfg(feature = "lab")]
+pub mod open_seq;
+#[cfg(feature = "lab")]
 pub mod render;
 #[cfg(feature = "lab")]
 pub mod selftest;
@@ -49,7 +55,12 @@ pub mod toggle_render;
 #[cfg(feature = "lab")]
 pub mod viewer_pinch_shots;
 #[cfg(feature = "lab")]
+pub mod viewer_read_probe;
+#[cfg(feature = "lab")]
 pub mod viewer_shots;
+// Night1201 viewer: islands_view's write opens the viewer whatever it was (bug note 2026-11-30T18-23-55).
+#[cfg(feature = "lab")]
+pub mod view_check;
 
 use std::os::unix::io::AsRawFd;
 
@@ -79,9 +90,11 @@ pub fn terminate() -> ! {
 /// or clear the data folder (`clear_folder`, removed island files, the zoom memory). They run only on a lab folder named
 /// by FLOATING_ISLANDS_DIR, never on the user's real one (review 23 Oct, finding 15: `--render-lane` had no guard; ISL-8, 14
 /// Nov: the viewer harnesses checked only `is_err`, and an empty value is the real folder).
-const LAB_MODES: [(&str, bool); 10] = [
+const LAB_MODES: [(&str, bool); 12] = [
     ("--offscreen", true),
     ("--share-check", true),
+    // night1203 islands (bug note 2026-12-02T11-09-23): the handle clicked through the window's hit test.
+    ("--share-click-check", true),
     ("--selftest", false),
     ("--flicktest", false),
     ("--render", true),
@@ -90,6 +103,7 @@ const LAB_MODES: [(&str, bool); 10] = [
     ("--record-toggle", false),
     ("--streams-check", true),
     ("--viewer-pinch-shots", false),
+    ("--render-view-check", true),
 ];
 
 /// Harness flags deleted on 14 Nov (audit ISL-2): refused rather than run as the plain app.
@@ -193,6 +207,11 @@ mod lab {
             NSApplication::sharedApplication(mtm).setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
             viewer_shots::run_viewer_shots(&args[i + 1], &args[i + 2]);
         }
+        if let Some(i) = at("--viewer-read-probe", 1) {
+            // What a local page may read (bug note 2026-11-19T13-05-15): clips in sibling Vault folders.
+            NSApplication::sharedApplication(mtm).setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
+            viewer_read_probe::run(&args[i + 1]);
+        }
         if let Some(i) = at("--viewer-pinch-shots", 3) {
             // A page's own pinch (13 Nov): synthesized magnify gestures reach its hook; parity data for lab/pinch_parity.py.
             NSApplication::sharedApplication(mtm).setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
@@ -224,9 +243,16 @@ mod lab {
         if let Some(out) = arg("--render-lane", 1) {
             lane_render::run(out);
         }
+        if let Some(out) = arg("--render-view-check", 1) {
+            view_check::run(out);
+        }
         if let (Some(out), Some(page), Some(plain)) = (arg("--share-check", 1), arg("--share-check", 2), arg("--share-check", 3)) {
             let (out, page, plain) = (out.clone(), page.clone(), plain.clone());
             sys::soon(move || share_check::run(&out, &page, &plain));
+        }
+        if let (Some(out), Some(page)) = (arg("--share-click-check", 1), arg("--share-click-check", 2)) {
+            let (out, page) = (out.clone(), page.clone());
+            sys::soon(move || share_check::run_click(&out, &page));
         }
     }
 }
@@ -271,14 +297,13 @@ mod tests {
     /// neighbours. They share one process here; every case still runs, and a failure names its case.
     #[test]
     fn appkit_renders() {
-        let cases: [(&str, fn()); 10] = [
-            ("mac::goals::tests::a_proposal_ghost_has_yes_and_no_and_a_no_answers_it_once", super::goals::tests::a_proposal_ghost_has_yes_and_no_and_a_no_answers_it_once),
-            ("mac::goals::tests::goals_draw_the_active_goals_their_queue_and_one_ghost", super::goals::tests::goals_draw_the_active_goals_their_queue_and_one_ghost),
-            ("mac::goals::tests::a_goal_proposal_is_a_ghost_goal_and_nothing_at_all_is_the_empty_sign", super::goals::tests::a_goal_proposal_is_a_ghost_goal_and_nothing_at_all_is_the_empty_sign),
-            ("mac::goals::tests::an_ongoing_goal_draws_a_loop_and_a_done_card_adds_no_segment", super::goals::tests::an_ongoing_goal_draws_a_loop_and_a_done_card_adds_no_segment),
-            ("mac::settled::tests::today_shows_three_rows_then_earlier_and_claims_are_not_counted", super::settled::tests::today_shows_three_rows_then_earlier_and_claims_are_not_counted),
-            ("mac::scheduled::tests::scheduled_draws_the_guarantee_the_strip_and_a_ghost_in_its_place", super::scheduled::tests::scheduled_draws_the_guarantee_the_strip_and_a_ghost_in_its_place),
-            ("mac::scheduled::tests::a_waiting_item_offers_its_choices_and_nothing_promised_says_so", super::scheduled::tests::a_waiting_item_offers_its_choices_and_nothing_promised_says_so),
+        let cases: [(&str, fn()); 9] = [
+            ("mac::crew::tests::crew_rows_say_what_each_is_on_and_the_idle_rest_on_the_bench", super::crew::tests::crew_rows_say_what_each_is_on_and_the_idle_rest_on_the_bench),
+            ("mac::goals::tests::goals_draw_name_momentum_steps_and_status", super::goals::tests::goals_draw_name_momentum_steps_and_status),
+            ("mac::goals::tests::an_ongoing_goal_draws_a_loop_a_long_name_wraps_twice_and_none_is_the_empty_sign", super::goals::tests::an_ongoing_goal_draws_a_loop_a_long_name_wraps_twice_and_none_is_the_empty_sign),
+            ("mac::settled::tests::today_shows_four_rows_with_their_proof_then_earlier", super::settled::tests::today_shows_four_rows_with_their_proof_then_earlier),
+            ("mac::scheduled::tests::scheduled_draws_the_week_and_rows_by_time_and_no_done_line", super::scheduled::tests::scheduled_draws_the_week_and_rows_by_time_and_no_done_line),
+            ("mac::scheduled::tests::a_missed_promise_is_asked_once_and_many_rows_fold", super::scheduled::tests::a_missed_promise_is_asked_once_and_many_rows_fold),
             ("mac::draw::tests::thumbnail_of_bad_files_is_none", super::draw::tests::thumbnail_of_bad_files_is_none),
             ("mac::parts::tests::a_closed_rows_detail_line_is_one_line_cut_with_an_ellipsis_at_the_row_width", super::parts::tests::a_closed_rows_detail_line_is_one_line_cut_with_an_ellipsis_at_the_row_width),
             ("mac::lists::tests::a_title_cut_at_two_lines_is_as_tall_as_the_lines_it_draws", super::lists::tests::a_title_cut_at_two_lines_is_as_tall_as_the_lines_it_draws),

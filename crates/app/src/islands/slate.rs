@@ -3,11 +3,12 @@
 //! carries no `slate`): the three lists, their kept and closed copies and the old To do are copied into
 //! `<root>/record/clean-slate-<stamp>/`, then Goals, Scheduled and Settled are written empty with `slate`. Nothing is
 //! deleted: the old items stay in the record and are not shown. The old Scheduled and Settled items never come back
-//! as proposals (his decision, 2 Nov); the old active goals do, one at a time, for his yes. Every list keeps its
+//! as proposals (his decision, 2 Nov). The old active goals stay, by name, `about` and icon (15 Nov: Goals take no
+//! proposals, and goals he once said yes to are his); their steps stay in the record only. Every list keeps its
 //! `removed` memory (what he did not want stays unwanted; bug note 2026-11-01T12-48-26).
 
 use super::files::{read_object, write_atomic, Root};
-use super::proposals::{self, Draft};
+use super::proposals;
 use crate::goals::ops;
 use anyhow::Result;
 use serde_json::{json, Map, Value};
@@ -22,8 +23,8 @@ pub fn slate(root: &Root) -> Option<i64> {
 }
 
 /// Runs the clean slate once (call before anything else writes the lists: `islands::live::start`, ahead of
-/// `goals::ops::ensure`). `seed`: the personal edition, whose first run proposes the four seed goals. Returns what it did.
-pub fn ensure(root: &Root, now: i64, seed: bool) -> Result<Vec<String>> {
+/// `goals::ops::ensure`). `seed` is unused since 15 Nov (a first run starts empty in every edition). Returns what it did.
+pub fn ensure(root: &Root, now: i64, _seed: bool) -> Result<Vec<String>> {
     if slate(root).is_some() { return Ok(Vec::new()) }
     root.ensure()?;
     let mut did = Vec::new();
@@ -41,7 +42,7 @@ pub fn ensure(root: &Root, now: i64, seed: bool) -> Result<Vec<String>> {
         // What the user removed from each list stays removed across the slate (bug note 2026-11-01T12-48-26).
         let removed_before: Vec<(&str, Value)> = LISTS.iter()
             .filter_map(|l| ops::current(root, l).and_then(|o| o.get("removed").filter(|r| r.is_array()).cloned()).map(|r| (*l, r))).collect();
-        let mut proposed = 0;
+        let mut kept_goals = 0;
         if !present.is_empty() {
             let dir = proposals::record_dir(root).join(format!("clean-slate-{}", chrono::Local::now().format("%Y%m%d-%H%M%S")));
             std::fs::create_dir_all(&dir)?;
@@ -61,13 +62,10 @@ pub fn ensure(root: &Root, now: i64, seed: bool) -> Result<Vec<String>> {
             if l == "goals" {
                 o.insert("goals".into(), json!([]));
                 o.insert("seeded".into(), json!(true));
-                // Goals refill from the user's yes, drafted in the same hold of the lock (never a slate without them).
-                for d in drafts(goals_before.as_ref(), seed) {
-                    match proposals::push(root, &mut o, &d, now) {
-                        Ok(_) => proposed += 1,
-                        Err(e) => eprintln!("Clean slate: goal {:?} not proposed: {e:#}", d.title),
-                    }
-                }
+                // The old active goals stay (name, about, icon), their steps left in the record.
+                let carried = carried(goals_before.as_ref(), now);
+                kept_goals = carried.len();
+                o.insert("goals".into(), Value::Array(carried));
             }
             // After the old goals are proposed: the memory keeps out what comes later, never his own goals.
             if let Some((_, r)) = removed_before.iter().find(|(k, _)| *k == l) { o.insert("removed".into(), r.clone()); }
@@ -83,22 +81,23 @@ pub fn ensure(root: &Root, now: i64, seed: bool) -> Result<Vec<String>> {
             std::fs::remove_file(&todo)?;
         }
         did.push("Goals, Scheduled and Settled start empty".into());
-        if proposed > 0 { did.push(format!("{proposed} goal(s) proposed for {}'s yes", agent::identity::user())) }
+        if kept_goals > 0 { did.push(format!("{kept_goals} active goal(s) kept")) }
         Ok(())
     })?;
     Ok(did)
 }
 
-/// The goals the slate proposes: the old active goals (a truly first run: the seeds, personal edition only).
-fn drafts(goals_before: Option<&Map<String, Value>>, seed: bool) -> Vec<Draft> {
-    match goals_before.filter(|o| ops::has_goals(o)) {
-        Some(o) => o["goals"].as_array().into_iter().flatten().filter_map(Value::as_object).filter(|g| ops::goal_state(g) == "active")
-            .map(|g| Draft { list: "goals".into(), kind: "goal".into(), title: s(g, "title").into(), icon: s(g, "icon").into(), about: s(g, "about").into(),
-                             why: "One of your goals before the clean slate.".into(), by: "slate".into(), ..Draft::default() }).collect(),
-        None if seed => ops::SEED.iter().map(|(_, title, icon, about)| Draft { list: "goals".into(), kind: "goal".into(), title: (*title).into(),
-                             icon: (*icon).into(), about: (*about).into(), by: "slate".into(), ..Draft::default() }).collect(),
-        None => Vec::new(),
-    }
+/// The old active goals, carried over the slate as they were named: id, title, icon, about, ongoing and his yes; no
+/// steps (they stay in the record).
+fn carried(goals_before: Option<&Map<String, Value>>, now: i64) -> Vec<Value> {
+    goals_before.filter(|o| ops::has_goals(o)).into_iter().flat_map(|o| o["goals"].as_array().cloned().unwrap_or_default())
+        .filter_map(|g| g.as_object().cloned()).filter(|g| ops::goal_state(g) == "active")
+        .map(|g| {
+            let mut n = json!({"id": s(&g, "id"), "title": s(&g, "title"), "icon": s(&g, "icon"), "about": s(&g, "about"), "state": "active",
+                               "now": "", "moved": now, "tasks": [], "expanded": false});
+            for k in ["ongoing", "yes", "kind"] { if let Some(v) = g.get(k) { n[k] = v.clone() } }
+            n
+        }).collect()
 }
 
 #[cfg(test)]
@@ -134,7 +133,7 @@ mod tests {
         assert!(rec.join(".closed-scheduled.json").exists() && rec.join("settled.json").exists() && rec.join(".kept-goals.json").exists());
         // Empty lists with the slate; the user's place kept; Settled keeps what he removed.
         let g = r.read("goals").unwrap();
-        assert_eq!((g["slate"].as_i64(), g["goals"].as_array().unwrap().len(), g["items"].as_array().unwrap().len(), g["edgeY"].as_i64()), (Some(1000), 0, 0, Some(287)));
+        assert_eq!((g["slate"].as_i64(), g["items"].as_array().unwrap().len(), g["edgeY"].as_i64()), (Some(1000), 0, Some(287)));
         assert!(r.read("scheduled").unwrap()["items"].as_array().unwrap().is_empty());
         assert!(!ops::closed_file(&r, "scheduled").exists());
         let st = r.read("settled").unwrap();
@@ -142,28 +141,27 @@ mod tests {
         assert_eq!(st["removed"][0]["title"], "Never this");
         // So does Goals (bug note 2026-11-01T12-48-26): an ask he removed is not proposed after the slate either.
         assert_eq!(g["removed"][0]["title"], "Use cases: pick ideas");
-        let again = Draft { list: "goals".into(), kind: "goal".into(), title: "Pick use cases ideas".into(), by: "goals".into(), ..Draft::default() };
-        assert!(proposals::propose(&r, &again, 1001).is_err());
-        // The old active goal comes back as a proposal, not as a goal; the finished one does not.
-        let q = proposals::queue(&g);
-        assert_eq!(q.iter().map(|p| p["title"].as_str().unwrap()).collect::<Vec<_>>(), ["Get a job"]);
-        assert_eq!((q[0]["front"].as_i64(), q[0].get("shown").is_none()), (Some(1000), true), "on screen; its two days start when User sees it");
+        // The old active goal stays by name, its steps only in the record; the finished one does not; nothing is proposed.
+        assert!(proposals::queue(&g).is_empty());
+        let names: Vec<&str> = g["goals"].as_array().unwrap().iter().map(|x| x["title"].as_str().unwrap()).collect();
+        assert_eq!(names, ["Get a job"]);
+        assert_eq!((g["goals"][0]["id"].as_str(), g["goals"][0]["icon"].as_str(), g["goals"][0]["tasks"].as_array().map(Vec::len)), (Some("g-job"), Some("briefcase"), Some(0)));
         // Scheduled and Settled items never come back as proposals.
         assert!(proposals::queue(&r.read("scheduled").unwrap()).is_empty());
-        // Nothing brings the old goals back from a copy, and the Goals job does not reseed.
+        // Nothing brings the old finished goal back from a copy, and the Goals job does not reseed.
         assert!(ops::ensure(&r, 1001, true).unwrap().is_empty());
-        assert!(ops::current(&r, "goals").unwrap()["goals"].as_array().unwrap().is_empty());
+        assert_eq!(ops::current(&r, "goals").unwrap()["goals"].as_array().unwrap().len(), 1);
         // Once.
         assert!(ensure(&r, 2000, true).unwrap().is_empty());
         assert_eq!(slate(&r), Some(1000));
     }
 
     #[test]
-    fn a_first_run_proposes_the_seed_goals_and_the_public_edition_nothing() {
+    fn a_first_run_starts_empty_and_proposes_nothing_in_either_edition() {
         let (_d, r) = root();
         ensure(&r, 5, true).unwrap();
         let g = r.read("goals").unwrap();
-        assert_eq!(proposals::queue(&g).len(), ops::SEED.len(), "the four seeds; none compiled into the public edition");
+        assert!(proposals::queue(&g).is_empty(), "Goals take no proposals (15 Nov)");
         assert!(g["goals"].as_array().unwrap().is_empty());
         assert!(ops::ensure(&r, 6, true).unwrap().is_empty(), "no seeding over the slate");
         let (_d2, p) = root();

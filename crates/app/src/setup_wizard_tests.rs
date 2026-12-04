@@ -147,7 +147,8 @@ fn wizard_t3_consent_gate_per_edition() {
     load_consent(&saved);
     assert!(t3_consent().load(Ordering::Acquire));
     load_consent(&crate::settings::Settings::default());
-    assert_eq!(t3_consent().load(Ordering::Acquire), !crate::edition::PUBLIC);
+    // ---- t3native ---- the relay-only app waits for Setup's Connect too.
+    assert_eq!(t3_consent().load(Ordering::Acquire), !crate::edition::PUBLIC && !crate::edition::RELAY_ONLY);
     // The choice is saved only when made: a default settings file never carries it.
     let json = serde_json::to_string(&crate::settings::Settings::default()).unwrap();
     assert!(!json.contains("t3_connect_allowed"));
@@ -238,4 +239,257 @@ fn a_launch_past_the_listening_page_resumes_the_downloads() {
     for step in ["voice", "permissions", "microphone", "models"] { assert!(downloads_wanted(&at(Some(step))), "{step}"); }
     assert!(downloads_wanted(&crate::settings::Settings { setup_requested: true, ..at(None) }), "after Allow All");
     assert!(!past_listening(Some("not-a-step")));
+}
+
+// ---- t3native ----
+fn order() -> Vec<String> { agent::emergency::default_order() }
+fn ids(list: &[&str]) -> Vec<String> { list.iter().map(|s| s.to_string()).collect() }
+
+/// Review 20 Nov (F10): the harness Setup requires is the one the relay starts on.
+#[test]
+fn the_relays_harness_is_the_picked_accounts_else_the_first_in_relay_order() {
+    // Nothing known yet: Claude Code, first in the default order.
+    assert_eq!(relay_harness(None, &order(), &[]), Some("claude"));
+    // T3 lists Claude accounts: Claude Code; only Codex: Codex (Automatic falls through the order).
+    assert_eq!(relay_harness(None, &order(), &ids(&["claudeAgent_2", "codex"])), Some("claude"));
+    assert_eq!(relay_harness(None, &order(), &ids(&["codex", "grok"])), Some("codex"));
+    assert_eq!(relay_harness(None, &order(), &ids(&["grok"])), Some("grok"), "`*`: T3's first other account");
+    // ---- pub1204 custom ---- OpenCode has its row now (the Custom provider runs there).
+    assert_eq!(relay_harness(None, &order(), &ids(&["opencode"])), Some("opencode"), "`*`: OpenCode, T3's only account");
+    assert_eq!(relay_harness(None, &order(), &ids(&["cursor"])), None, "a harness Setup has no row for");
+    // The picked account leads, while T3 lists it (or nothing is known).
+    assert_eq!(relay_harness(Some("codex"), &order(), &[]), Some("codex"));
+    assert_eq!(relay_harness(Some("codex"), &order(), &ids(&["claudeAgent", "codex"])), Some("codex"));
+    assert_eq!(relay_harness(Some("codex"), &order(), &ids(&["claudeAgent"])), Some("claude"), "a picked account T3 no longer lists");
+    // The user's own order, a driver left out.
+    assert_eq!(relay_harness(None, &ids(&["-claude", "*"]), &ids(&["claudeAgent", "grok"])), Some("grok"));
+}
+
+/// Review 20 Nov (F11, F15): the line under the harness card says why Continue waits, or what Write failed on.
+#[test]
+fn connect_t3_codes_line_says_why_continue_waits() {
+    let row = |id: &str, label: &str, written: bool| ui::HarnessMcpRow { id: id.into(), label: label.into(), written, command: String::new() };
+    let app = ui::T3App { path: "/Applications/T3 Code.app".into(), name: "T3 Code".into(), version: "0.1.3".into(), supports_v2: true };
+    let mut s = ui::T3Setup { found: Some(app), connect_allowed: true, harness_mcp: vec![row("claude", "Claude Code", false), row("codex", "Codex", true)], relay_harness: Some("claude".into()), ..Default::default() };
+    assert_eq!(t3_note(&s, None).as_deref(), Some("Heimdall\u{2019}s agent runs on Claude Code first: write its entry there."));
+    assert_eq!(t3_note(&s, Some("Codex not written: denied")).as_deref(), Some("Codex not written: denied"), "a failed Write first");
+    s.unanswered = true;
+    assert!(t3_note(&s, None).is_some_and(|n| n.contains("Waiting for T3 Code")));
+    s.unanswered = false;
+    s.harness_mcp[0].written = true;
+    assert_eq!(t3_note(&s, None), None, "nothing waits");
+    s.connect_allowed = false;
+    s.harness_mcp[0].written = false;
+    assert_eq!(t3_note(&s, None), None, "before Connect the rows say it all");
+}
+
+/// Review 20 Nov (F09): Heimdall T3's agent is on when its first Setup finishes; a later Done keeps an Off.
+#[test]
+fn t3_setup_done_turns_the_agent_on_once() {
+    assert!(t3_agent_on_at_done(true, true, true));
+    assert!(!t3_agent_on_at_done(true, false, true), "a later Setup's Done keeps the Off chosen since");
+    assert!(!t3_agent_on_at_done(true, true, false), "already on");
+    assert!(!t3_agent_on_at_done(false, true, true), "the other editions as before");
+    // The first finish is the Done before the greeting was marked due, on a profile never greeted.
+    let fresh = crate::settings::Settings::default();
+    assert!(setup_unfinished(&fresh) && fresh.dry_run, "a fresh profile: Setup unfinished, the agent off");
+    let done = crate::settings::Settings { first_run_greeting_due: true, ..Default::default() };
+    assert!(!setup_unfinished(&done));
+}
+
+/// Review 20 Nov (F13): the entry carries `--data-dir` unless the folder is the one the CLI finds alone, judged without
+/// this run's `--data-dir`; a build that is not installed never writes its own CLI into a harness's config.
+#[test]
+fn the_entrys_folder_is_judged_without_this_runs_data_dir_and_a_build_never_writes() {
+    let user = tempfile::tempdir().unwrap();
+    let mut e = env(user.path(), heimdall_home::T3_ID);
+    e.data_override = Some(user.path().join("lab"));
+    assert_eq!(edition_default_data(e), user.path().join(heimdall_home::T3_DATA));
+    // This test binary is no installed bundle: Write refuses and touches nothing.
+    fs::create_dir_all(user.path().join(".codex")).unwrap();
+    fs::write(user.path().join(".codex/config.toml"), "model = \"x\"\n").unwrap();
+    assert_eq!(write_harness_mcp(user.path(), &user.path().join("data"), "codex"), Err(WRITE_NOT_INSTALLED.to_string()));
+    assert_eq!(fs::read_to_string(user.path().join(".codex/config.toml")).unwrap(), "model = \"x\"\n");
+    // The write itself, given an installed CLI.
+    let entry = heimdall_emergency::harness::McpEntry { cli: "/Applications/Heimdall T3.app/Contents/MacOS/heimdall-emergency".into(), data: user.path().join("data"), default_data: false };
+    assert_eq!(write_harness_mcp_with(user.path(), &user.path().join("data"), "codex", entry.clone()), Ok(()));
+    let setup = heimdall_emergency::harness::Setup { user: user.path(), hook_command: None, backups: None, mcp: Some(entry) };
+    assert!(heimdall_emergency::harness::mcp_written(&setup, "codex"));
+    assert!(write_harness_mcp_with(user.path(), &user.path().join("data"), "grok", setup.mcp.clone().unwrap()).is_err_and(|e| e.contains("not installed")));
+}
+
+/// Morgan item 8 (3 Dec): while Homebrew installs, Setup shows its steps (updating itself, downloading with its share,
+/// installing, moving into Applications), not one fixed line.
+#[test]
+fn homebrews_steps_show_while_it_installs() {
+    assert_eq!(brew_stage("==> Auto-updating Homebrew...", "Arsenal").as_deref(), Some("Updating Homebrew\u{2026}"));
+    assert_eq!(brew_stage("==> Downloading https://github.com/TobyNoSkillSon/Arsenal/releases/download/v1.0.2/Arsenal.zip", "Arsenal").as_deref(), Some("Downloading Arsenal\u{2026}"));
+    assert_eq!(brew_stage("######################################################################### 45.6%", "Arsenal").as_deref(), Some("Downloading Arsenal\u{2026} 46%"));
+    assert_eq!(brew_stage("==> Installing Cask arsenal", "Arsenal").as_deref(), Some("Installing Arsenal\u{2026}"));
+    assert_eq!(brew_stage("==> Moving App 'Arsenal.app' to '/Applications/Arsenal.app'", "Arsenal").as_deref(), Some("Moving Arsenal to Applications\u{2026}"));
+    assert_eq!(brew_stage("arsenal was successfully installed!", "Arsenal").as_deref(), Some("Arsenal is installed"));
+    assert_eq!(brew_stage("Warning: some note", "Arsenal"), None);
+    // A fake brew: its steps arrive in order, each once, from stdout and stderr, curl's \r updates included.
+    let mut fake = std::process::Command::new("/bin/sh");
+    fake.args(["-c", "echo '==> Downloading https://x/a.zip'; printf '##### 10.0%%\\r##### 10.0%%\\r########## 90.0%%\\n'; echo '==> Installing Cask arsenal' >&2; echo 'Error-free' >&2; exit 0"]);
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let s2 = seen.clone();
+    let (status, stderr) = run_brew(fake, "Arsenal", move |s| s2.lock().unwrap().push(s)).unwrap();
+    assert!(status.success() && stderr.contains("Installing Cask"));
+    let seen = seen.lock().unwrap().clone();
+    let pos = |t: &str| seen.iter().position(|s| s == t).unwrap_or_else(|| panic!("{t} in {seen:?}"));
+    assert!(pos("Downloading Arsenal\u{2026}") < pos("Downloading Arsenal\u{2026} 10%") && pos("Downloading Arsenal\u{2026} 10%") < pos("Downloading Arsenal\u{2026} 90%"));
+    assert_eq!(seen.iter().filter(|s| s.as_str() == "Downloading Arsenal\u{2026} 10%").count(), 1, "a repeated step is shown once");
+    assert!(seen.contains(&"Installing Arsenal\u{2026}".to_string()));
+}
+
+// ---- pub1204 setup ----
+fn tool(dir: &Path, name: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir_all(dir).unwrap();
+    let p = dir.join(name);
+    fs::write(&p, "#!/bin/sh\n").unwrap();
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Setup picks up the coding agents already installed, the way T3 Code finds them: each driver's default
+/// instance and those in `providerInstances`, unless off, whose binary runs (its `binaryPath`, else the driver's own
+/// command on T3's cached login PATH or the given PATH); Antigravity and managed Codex are T3's own downloads.
+#[test]
+fn setup_finds_the_coding_agents_t3_code_finds() {
+    let user = tempfile::tempdir().unwrap();
+    let u = user.path();
+    let nothing = std::ffi::OsString::from(u.join("empty-path"));
+    assert!(t3_harnesses(u, Some(&nothing)).is_empty(), "no T3 settings, nothing on PATH");
+    // Claude Code on the PATH T3 Code cached from the login shell.
+    tool(&u.join("shell-bin"), "claude");
+    fs::create_dir_all(u.join(".t3/userdata")).unwrap();
+    fs::write(u.join(".t3/userdata/shell-environment-cache.json"), serde_json::json!({"version": 1, "environment": {"PATH": u.join("shell-bin")}}).to_string()).unwrap();
+    assert_eq!(t3_harnesses(u, Some(&nothing)), vec!["claude"]);
+    // Codex on the process PATH; Grok at the path its instance names; OpenCode installed but turned off in T3.
+    tool(&u.join("proc-bin"), "codex");
+    tool(&u.join("proc-bin"), "opencode");
+    tool(&u.join("tools/grok-cli"), "grok-x");
+    fs::write(u.join(".t3/userdata/settings.json"), serde_json::json!({
+        "providerInstances": {
+            "grok": {"driver": "grok", "enabled": true, "config": {"binaryPath": u.join("tools/grok-cli/grok-x")}},
+        },
+        "providers": {"opencode": {"enabled": false}},
+    }).to_string()).unwrap();
+    let path = std::ffi::OsString::from(u.join("proc-bin"));
+    assert_eq!(t3_harnesses(u, Some(&path)), vec!["claude", "codex", "grok"]);
+    // An explicit instance under the driver's own id replaces the default one: off, so Claude Code is not found.
+    fs::write(u.join(".t3/userdata/settings.json"), serde_json::json!({
+        "providerInstances": {"claudeAgent": {"driver": "claudeAgent", "enabled": false}},
+    }).to_string()).unwrap();
+    assert_eq!(t3_harnesses(u, Some(&path)), vec!["codex", "opencode"]);
+    // A second Claude instance that is on finds it again; a binary path that does not run does not count.
+    fs::write(u.join(".t3/userdata/settings.json"), serde_json::json!({
+        "providerInstances": {
+            "claudeAgent": {"driver": "claudeAgent", "enabled": false},
+            "claudeAgent_2": {"driver": "claudeAgent", "config": {"homePath": "~/.claude-2"}},
+            "grok": {"driver": "grok", "config": {"binaryPath": "~/nowhere/grok"}},
+        },
+    }).to_string()).unwrap();
+    assert_eq!(t3_harnesses(u, Some(&path)), vec!["claude", "codex", "opencode"]);
+    // Antigravity: T3's own runtime; Codex set up by T3 Code: its own download, whatever is on PATH.
+    fs::create_dir_all(u.join(".t3/tools/antigravity-acp/darwin-arm64")).unwrap();
+    fs::write(u.join(".t3/userdata/settings.json"), serde_json::json!({"providers": {"codex": {"setupMode": "managed"}}}).to_string()).unwrap();
+    assert_eq!(t3_harnesses(u, Some(&path)), vec!["claude", "antigravity", "opencode"], "managed Codex not downloaded yet");
+    fs::create_dir_all(u.join(".t3/tools/codex")).unwrap();
+    assert_eq!(t3_harnesses(u, Some(&path)), vec!["claude", "codex", "antigravity", "opencode"]);
+}
+
+/// VM run A of 0.2.0 (2 Dec): Setup said there was no agent at a moment its entry was simply one page away. Connect is
+/// the consent: each harness found whose entry is missing is written then, once, and a failure is shown once.
+#[test]
+fn connect_writes_every_missing_entry_once() {
+    let row = |id: &str, label: &str, written: bool| ui::HarnessMcpRow { id: id.into(), label: label.into(), written, command: String::new() };
+    let rows = vec![row("claude", "Claude Code", false), row("codex", "Codex", true), row("grok", "Grok", false)];
+    let mut tried = vec![];
+    let mut wrote = vec![];
+    let failed = write_missing(&rows, &mut tried, |id| { wrote.push(id.to_string()); if id == "grok" { Err("denied".into()) } else { Ok(()) } });
+    assert_eq!(wrote, ["claude", "grok"], "the written one is left alone");
+    assert_eq!(failed, Some(("grok".into(), "Grok not written: denied".into())));
+    // The next poll tries nothing again; a harness found since is written.
+    let mut again = vec![];
+    let rows = vec![row("claude", "Claude Code", true), row("grok", "Grok", false), row("opencode", "OpenCode", false)];
+    assert_eq!(write_missing(&rows, &mut tried, |id| { again.push(id.to_string()); Ok(()) }), None);
+    assert_eq!(again, ["opencode"]);
+}
+
+/// With no coding agent found, Continue waits and the page says what to do.
+#[test]
+fn connect_t3_code_says_so_when_no_coding_agent_is_found() {
+    let app = ui::T3App { path: "/Applications/T3 Code.app".into(), name: "T3 Code".into(), version: "0.1.3".into(), supports_v2: true };
+    let s = ui::T3Setup { found: Some(app), connect_allowed: true, ..Default::default() };
+    assert_eq!(t3_note(&s, None).as_deref(), Some(NO_HARNESS));
+    assert_eq!(t3_note(&ui::T3Setup { connect_allowed: false, ..s.clone() }, None), None, "before Connect");
+}
+
+// ---- public-t3 (t3pub/edition, 28 Nov) ----
+/// No agent account in T3 Code: the line names what to sign in to (T3's own unusable agents, else the ones it runs) and
+/// says Heimdall goes on.
+#[test]
+fn public_t3_no_account_line_names_what_to_sign_in_to() {
+    let line = no_account_line(&[]);
+    assert_eq!(line, "Sign in to Claude Code, Codex, Grok or Antigravity in T3 Code. Heimdall keeps listening meanwhile.");
+    assert!(no_account_line(&["Claude".into()]).starts_with("Sign in to Claude in T3 Code."));
+    assert!(no_account_line(&["Claude".into(), "Codex".into(), "Grok".into()]).starts_with("Sign in to Claude, Codex or Grok in T3 Code."));
+}
+
+/// The update's one-page Setup: only the relay-only public edition, only a finished first Setup (alpha.2's), only until
+/// Connect T3 Code was done.
+#[test]
+fn public_t3_update_setup_opens_once_for_a_finished_profile() {
+    let mut s = crate::settings::Settings::default();
+    s.first_run_greeted = Some(true);
+    assert!(update_setup_due(true, &s));
+    assert!(!update_setup_due(false, &s), "the personal edition and Heimdall T3 never");
+    s.relay_setup_done = true;
+    assert!(!update_setup_due(true, &s), "done once");
+    let mut fresh = crate::settings::Settings::default();
+    fresh.first_run_greeted = Some(false);
+    assert!(!update_setup_due(true, &fresh), "a first Setup still running shows the whole tour instead");
+}
+
+/// `relay_setup_done` is written only once true: alpha.2's and Heimdall T3's files never gain the key from it.
+#[test]
+fn public_t3_relay_setup_done_is_written_only_when_true() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("settings.json");
+    let mut s = crate::settings::Settings::default();
+    s.save(&path).unwrap();
+    assert!(!fs::read_to_string(&path).unwrap().contains("relay_setup_done"));
+    s.relay_setup_done = true;
+    s.save(&path).unwrap();
+    assert!(crate::settings::Settings::load_and_migrate(&path).unwrap().relay_setup_done);
+}
+
+/// A pairing this build cannot read asks for Connect again and says why a click did not pair; otherwise no line.
+#[test]
+fn public_t3_pairing_line_says_why_connect_is_asked_again() {
+    assert!(pairing_line(true, None).unwrap().ends_with("Connect again."));
+    assert_eq!(pairing_line(true, Some("T3 CLI timed out".into())).unwrap(), "T3 Code did not connect: T3 CLI timed out");
+    assert_eq!(pairing_line(false, Some("old".into())), None);
+}
+
+/// Connect T3 Code comes before the listening page in the public relay-only order, so reaching it starts no download.
+#[test]
+fn public_t3_downloads_start_after_the_listening_page_in_this_editions_order() {
+    if crate::edition::PUBLIC && crate::edition::RELAY_ONLY { assert!(!past_listening(Some("t3"))); }
+    assert!(!past_listening(Some("decider")) && past_listening(Some("voice")));
+}
+
+/// Review of the 0.2.0 merge (4 Dec): an alpha.2 profile carries `t3_connect_allowed`, so the update's Connect page was
+/// connected at once and its poll wrote Heimdall's entry into every coding agent with no click. In the public edition
+/// only this version's Connect, Write or Set Up (`relay_entries_allowed`) lets the page write; elsewhere the connection
+/// alone, as main has it. Nothing is written before T3 Code is connected, or outside the relay-only app.
+#[test]
+fn connect_page_writes_without_a_click_only_on_this_versions_consent() {
+    assert!(!auto_write_allowed(true, true, true, false), "public, alpha.2's carried Connect: no write");
+    assert!(auto_write_allowed(true, true, true, true), "public, after this version's click");
+    assert!(auto_write_allowed(true, false, true, false), "Heimdall T3: Connect is the consent");
+    assert!(!auto_write_allowed(true, true, false, true) && !auto_write_allowed(true, false, false, true), "not connected");
+    assert!(!auto_write_allowed(false, false, true, true), "the personal edition has no Connect step");
 }

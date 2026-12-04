@@ -8,6 +8,16 @@ description = "Heimdall's outside-client T3 Code control: pairing, worker thread
 [features]
 # The public edition (app's `public` feature, docs/editions.md): its own Keychain name for the T3 pairing.
 public = []
+# ---- t3native ---- Heimdall T3 (app's `t3native` feature, docs/editions.md): its own names beside the other editions;
+# the proxy accepts the relay's one-time binding on Codex and Grok (`heimdall_emergency::binding`); `harness` itself is
+# plain library code the personal edition never calls. The journal's capture triggers (`journal_triggers`): a send,
+# launch or finished run tells Heimdall T3's journal to read the thread now.
+t3native = ["relay-only", "t3-identity", "t3-coexist", "heimdall-emergency/t3native"]
+# The parts of t3native (docs/editions.md): (a) relay-only: the journal's capture triggers and the relay's binding;
+# (b) t3-identity: its pairing names; (c) t3-coexist: the switchover's names.
+relay-only = ["heimdall-emergency/relay-only", "dep:heimdall-journal"]
+t3-identity = ["heimdall-emergency/t3-identity"]
+t3-coexist = ["heimdall-emergency/t3-coexist"]
 
 [dependencies]
 # Delivery permits and the action ledger are shared runtime objects owned by the agent harness.
@@ -15,6 +25,8 @@ agent = { path = "../agent" }
 anyhow = "1"
 # The approval hook's launch record (`heimdall_emergency::approvals`): a digest of each thread Heimdall launches.
 heimdall-emergency = { path = "../emergency-cli" }
+# t3native only: the journal's capture triggers (`journal_triggers`).
+heimdall-journal = { path = "../journal", optional = true }
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 futures-util = "0.3"

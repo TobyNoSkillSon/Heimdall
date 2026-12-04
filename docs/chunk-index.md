@@ -178,7 +178,13 @@ Identity: `embedding::MODEL_ID`, `MODEL_VERSION`, `DIMENSIONS` (768, stored as f
   the model, is most of the indexing cost.
 - Jobs (`crates/app/src/embeddings.rs`): `timeline::embed_live` embeds chunks overlapping the last hour without
   admission; `timeline::embed_batch` takes the older backlog only when `BackfillGate` allows it (on AC and at least
-  300 s idle; unknown power or idle fails closed). Both re-check before inference and before publication; a closed
+  300 s idle; unknown power or idle fails closed). Live screen states are paced (`timeline::SCREEN_PACE_NS` 30 s,
+  `SCREEN_SETTLE_NS` 60 s): a state embeds live only once it stopped growing (closed, followed by a newer state of its
+  display, or not extended for 60 s) and only the first state of a window (display, app, window id and title) in each
+  30 s wall-clock bucket; the backlog pass embeds the rest. Why: an open state is re-projected every 5 s and each
+  re-projection changes its content hash, so the live pass embedded the same frame and title up to ten times (17 Nov:
+  23.7 screen items a minute from one display, the worker at up to 56% CPU). Speech, text, sound and moments are not
+  paced. Both re-check before inference and before publication; a closed
   gate or changed content hash discards the result. Inference holds the archive's reader lock but no SQLite write
   transaction.
 - Failures are recorded in `chunk_embedding_errors` with a 300 s retry (`RETRY_AFTER_NS`) keyed by content hash; one

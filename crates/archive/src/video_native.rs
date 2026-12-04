@@ -142,6 +142,22 @@ impl Encoder {
                 CVPixelBufferUnlockBaseAddress(&pixel, CVPixelBufferLockFlags::empty()),
                 "unlock encoder pixels",
             )?;
+            self.encode_pixels(&pixel, host_ns, end_ns)
+        }
+    }
+    /// Encodes a frame already in a pixel buffer of the encoder's size (a camera frame, 32BGRA or the camera's own
+    /// 4:2:0), without a copy through RGB.
+    pub fn encode_pixels(&mut self, pixel: &CVPixelBuffer, host_ns: u64, end_ns: u64) -> Result<(Format, Sample)> {
+        ensure!(end_ns > host_ns, "invalid encoder frame");
+        ensure!(
+            CVPixelBufferGetWidth(pixel) == self.width as usize && CVPixelBufferGetHeight(pixel) == self.height as usize,
+            "encoder frame is {}x{}, the encoder {}x{}",
+            CVPixelBufferGetWidth(pixel),
+            CVPixelBufferGetHeight(pixel),
+            self.width,
+            self.height
+        );
+        unsafe {
             let (tx, rx) = mpsc::sync_channel(1);
             let block = RcBlock::new(
                 move |status: i32, _: VTEncodeInfoFlags, sample: *mut CMSampleBuffer| {
@@ -246,7 +262,7 @@ impl Encoder {
             );
             ok(
                 self.session.encode_frame_with_output_handler(
-                    &pixel,
+                    pixel,
                     time(host_ns),
                     time(end_ns - host_ns),
                     None,

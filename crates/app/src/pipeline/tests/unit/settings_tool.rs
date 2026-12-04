@@ -171,6 +171,7 @@
     /// Claude Code subscription through the tool: on, its model and its account (Automatic too) through the
     /// menu's actions, read back and in the menu's update; what T3 does not list sends nothing; off returns to the model.
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "the engine, provider and API-key settings Heimdall T3 removes or pins (Settings::t3native_normalize, settings_tool::T3_NOT_HERE)")]
     fn settings_tool_claude_via_t3_model_and_account() {
         let mut r = rig();
         r.a.tools.relay_catalog.set(
@@ -197,6 +198,7 @@
 
     /// Background Tasks and the agent's thinking: changed, read back, in the menu's update; bad values send nothing.
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "the engine, provider and API-key settings Heimdall T3 removes or pins (Settings::t3native_normalize, settings_tool::T3_NOT_HERE)")]
     fn settings_tool_background_and_agent_reach_the_menu() {
         let mut r = rig();
         r.set("background_task", Some("Voice Names"), json!(false)).unwrap();

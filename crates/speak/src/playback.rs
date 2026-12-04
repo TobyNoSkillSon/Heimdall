@@ -532,15 +532,24 @@ fn rate_after_underrun() {
     set_generation_rate(generation_rate() * 0.8);
 }
 
-/// One stretch of silence inside a sentence because generation fell behind.
+/// One stretch of silence inside a sentence because generation fell behind, or (`between`) a long wait before the next
+/// sentence of the reply.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Underrun {
     /// Seconds of the stream's real audio played before the hole.
     pub(crate) at: f64,
     /// Seconds of silence.
     pub(crate) silent: f64,
+    /// The sentence it was in, or for a wait between sentences the one it came before.
     pub(crate) sentence: Option<Arc<str>>,
+    /// Between two sentences of the reply, not inside one.
+    pub(crate) between: bool,
 }
+/// A wait between two sentences of a reply at least this long is logged (voice-drop sweep 27 Nov, bug note
+/// 2026-11-27T19-28-10: a retaken sentence left a 1-5 s hole mid-reply that no line showed, under `SLOW_GAP`; only a
+/// hole inside a sentence was an underrun). Counted in rendered silence, so at most `IDLE_RELEASE`: a longer wait also
+/// gets the `SLOW_GAP` line when it reaches that.
+pub(crate) const BETWEEN_GAP_LOG: f64 = 1.0;
 /// Incidents from the render callback to the waiting thread, never blocking the callback (`try_lock`).
 #[derive(Default)]
 pub(crate) struct Incidents {
@@ -578,6 +587,7 @@ impl UnderrunLimiter {
         }
         self.last = Some(now);
         let more = std::mem::take(&mut self.held);
+        let more = if more > 0 { format!(" (and {more} more since the last line)") } else { String::new() };
         let sentence = underrun
             .sentence
             .as_deref()
@@ -586,21 +596,30 @@ impl UnderrunLimiter {
                 format!(" in \"{short}{}\"", if s.chars().count() > 60 { "…" } else { "" })
             })
             .unwrap_or_default();
+        if underrun.between {
+            let before = sentence.replacen(" in ", " before ", 1);
+            return Some(format!(
+                "voice: {:.1} s of silence between sentences {:.2} s into the reply{before}; the next sentence was not ready (a retaken or slow take){more}",
+                underrun.silent, underrun.at
+            ));
+        }
         Some(format!(
-            "voice: playback underrun: {:.0} ms of silence {:.2} s into the reply{sentence}; generation fell behind playback at {:.0}% speed{}",
+            "voice: playback underrun: {:.0} ms of silence {:.2} s into the reply{sentence}; generation fell behind playback at {:.0}% speed{more}",
             underrun.silent * 1000.,
             underrun.at,
             pace * 100.,
-            if more > 0 { format!(" (and {more} more since the last line)") } else { String::new() }
         ))
     }
 }
 static UNDERRUN_LOG: Mutex<UnderrunLimiter> = Mutex::new(UnderrunLimiter::new());
+/// Waits between sentences (`Underrun::between`), limited apart from the underruns.
+static BETWEEN_LOG: Mutex<UnderrunLimiter> = Mutex::new(UnderrunLimiter::new());
 fn report_underruns(incidents: &Incidents, pace: f32) {
     let (list, lost) = incidents.take();
     for underrun in &list {
-        rate_after_underrun();
-        if let Some(line) = UNDERRUN_LOG.lock().unwrap().line(underrun, pace, std::time::Instant::now()) {
+        // A wait for the next sentence is no sign that generation is slow: the rate estimate is kept.
+        let log = if underrun.between { &BETWEEN_LOG } else { rate_after_underrun(); &UNDERRUN_LOG };
+        if let Some(line) = log.lock().unwrap().line(underrun, pace, std::time::Instant::now()) {
             eprintln!("{line}");
         }
     }
@@ -894,6 +913,14 @@ impl PlaybackCursor {
                                 at: self.produced as f64 / self.rate,
                                 silent: frames as f64 / self.rate,
                                 sentence: self.sentence.clone(),
+                                between: false,
+                            });
+                        } else if self.produced > 0 && frames as f64 / self.rate >= BETWEEN_GAP_LOG {
+                            self.incidents.push(Underrun {
+                                at: self.produced as f64 / self.rate,
+                                silent: frames as f64 / self.rate,
+                                sentence: chunk.label.clone(),
+                                between: true,
                             });
                         }
                         self.flow = Flow::Playing;
@@ -2009,6 +2036,24 @@ mod tests {
         assert!((incidents[0].silent - 0.02).abs() < 0.001, "{:?}", incidents[0]);
         assert_eq!(incidents[0].sentence.as_deref(), Some("Not that hard."));
     }
+    /// Bug note 2026-11-27T19-28-10: a sentence that came late (a retaken take) left a hole mid-reply that no line
+    /// showed. A wait of `BETWEEN_GAP_LOG` or more between two sentences is recorded, with the sentence it came before.
+    #[test]
+    fn a_long_wait_between_sentences_is_recorded_with_the_sentence_after_it() {
+        let rate = SIM_RATE as f64;
+        let (mut cursor, tx) = fed(vec![0.5; (0.5 * rate) as usize], Some("First."));
+        for _ in 0..((0.5 + 1.2) * rate) as usize {
+            cursor.next();
+        }
+        tx.send(audio(4410, Some("Second, late."))).unwrap();
+        cursor.next();
+        let (incidents, _) = cursor.incidents.take();
+        assert_eq!(incidents.len(), 1, "{incidents:?}");
+        assert!(incidents[0].between && (incidents[0].silent - 1.2).abs() < 0.01 && (incidents[0].at - 0.5).abs() < 0.001, "{incidents:?}");
+        assert_eq!(incidents[0].sentence.as_deref(), Some("Second, late."));
+        let line = UnderrunLimiter::new().line(&incidents[0], 1.6, std::time::Instant::now()).unwrap();
+        assert_eq!(line, "voice: 1.2 s of silence between sentences 0.50 s into the reply before \"Second, late.\"; the next sentence was not ready (a retaken or slow take)");
+    }
     #[test]
     fn a_gap_between_sentences_and_the_end_of_a_stream_are_not_underruns() {
         let (mut cursor, tx) = fed(vec![0.5; 4410], Some("First."));
@@ -2033,7 +2078,7 @@ mod tests {
         use std::time::{Duration, Instant};
         let mut limiter = UnderrunLimiter::new();
         let now = Instant::now();
-        let u = Underrun { at: 0.102, silent: 0.15, sentence: Some("Not that hard, and it suits a small model well.".into()) };
+        let u = Underrun { at: 0.102, silent: 0.15, sentence: Some("Not that hard, and it suits a small model well.".into()), between: false };
         let line = limiter.line(&u, 1.6, now).unwrap();
         assert_eq!(line, "voice: playback underrun: 150 ms of silence 0.10 s into the reply in \"Not that hard, and it suits a small model well.\"; generation fell behind playback at 160% speed");
         assert!(limiter.line(&u, 1.6, now + Duration::from_secs(3)).is_none());

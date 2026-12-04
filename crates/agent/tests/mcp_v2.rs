@@ -6,6 +6,7 @@ use agent::{
 use anyhow::Result;
 use serde_json::{json, Value};
 use std::sync::{atomic::Ordering, Arc, Mutex};
+#[cfg_attr(feature = "public", ignore = "personal edition: the taste ledger and approval grants are not in public")]
 #[test]
 fn full_catalog_schema_snapshot() {
     // `MCP_SCHEMA_WRITE=1` writes the fixture from the catalog instead of checking it (then read the diff).
@@ -20,27 +21,69 @@ fn full_catalog_schema_snapshot() {
     if cfg!(feature = "public") { expected.as_array_mut().unwrap().retain(|t| t["name"] != "bug_note"); }
     // Nor `phone_show`: the phone endpoint is personal only (docs/personal/remote.md, docs/editions.md).
     if cfg!(feature = "public") { expected.as_array_mut().unwrap().retain(|t| t["name"] != "phone_show"); }
-    // Nor a grant on an ask option: the user's clicks grant nothing there (`heimdall_emergency::grants::ENABLED`).
-    if !heimdall_emergency::grants::ENABLED {
-        let ask = expected.as_array_mut().unwrap().iter_mut().find(|t| t["name"] == "ask").unwrap();
-        ask["inputSchema"]["properties"]["questions"]["items"]["properties"]["options"]["items"]["oneOf"][1]["properties"].as_object_mut().unwrap().remove("grant").expect("the fixture's grant");
+    // Nor `gaze` (camera and gaze, night 1120): the camera is personal only.
+    if cfg!(feature = "public") { expected.as_array_mut().unwrap().retain(|t| t["name"] != "gaze"); }
+    // Nor the persona tools (persona agents, 23 Nov): personal only, never in the public edition.
+    if cfg!(feature = "public") { expected.as_array_mut().unwrap().retain(|t| t["name"] != "persona_start" && t["name"] != "persona_end" && t["name"] != "persona_message"); }
+    // The account of crew_change is the relay-only agent's alone: only it has the engine that moves one (review 22 Nov N12).
+    if cfg!(feature = "relay-only") {
+        let t = expected.as_array_mut().unwrap().iter_mut().find(|t| t["name"] == "crew_change").expect("crew_change");
+        t["inputSchema"]["properties"]["account"] = serde_json::json!({"type":"string","minLength":1,"maxLength":128});
+        let catalog = agent::mcp_contract::templates();
+        let real = serde_json::to_value(&catalog).unwrap();
+        let said = real.as_array().unwrap().iter().find(|x| x["name"] == "crew_change").unwrap()["description"].clone();
+        // Their shared words, then the account's.
+        assert!(said.as_str().unwrap().starts_with(&format!("{} account: the T3 provider instance", t["description"].as_str().unwrap())), "{said}");
+        t["description"] = said;
     }
+    // Grants are on in every edition since 4 Dec; the public one leaves out the transcript prune's grant and its words
+    // (the personal description's tail from ` pruneTranscripts "once"`; `agent::mcp_contract::GRANT_NIGHT1201`).
+    if cfg!(feature = "public") {
+        let ask = expected.as_array_mut().unwrap().iter_mut().find(|t| t["name"] == "ask").unwrap();
+        let grant = &mut ask["inputSchema"]["properties"]["questions"]["items"]["properties"]["options"]["items"]["oneOf"][1]["properties"]["grant"];
+        grant["properties"].as_object_mut().expect("the fixture's grant").remove("pruneTranscripts").expect("the fixture's prune grant");
+        let said = grant["description"].as_str().expect("the grant's description").to_owned();
+        let cut = said.find(" pruneTranscripts \"once\"").expect("the prune grant's words");
+        grant["description"] = Value::String(said[..cut].to_owned());
+    }
+    // ---- hands (n1122/gestures): Heimdall T3's settings also take hand_bar ----
+    if cfg!(feature = "t3native") {
+        let t = expected.as_array_mut().unwrap().iter_mut().find(|t| t["name"] == "settings").unwrap();
+        let keys = t["inputSchema"]["properties"]["key"]["enum"].as_array_mut().unwrap();
+        let at = keys.iter().position(|k| k == "show_gaze").expect("the fixture's show_gaze") + 1;
+        keys.insert(at, "hand_bar".into());
+        keys.insert(at + 1, "hand_bar_actions".into());
+    }
+    // ---- end hands ----
     // Nor `reply_to` (the phone's reply route) or the personal edition's voices Drama 3 and Supertonic, and its
     // delegate_task default is the user's own providers, not a named model.
     if cfg!(feature = "public") {
         for t in expected.as_array_mut().unwrap().iter_mut() {
             match t["name"].as_str().unwrap() {
-                "settings" => t["inputSchema"]["properties"]["key"]["enum"].as_array_mut().unwrap().retain(|k| k != "reply_to"),
+                // Nor Loki's keys (private mode, personal only).
+                "settings" => t["inputSchema"]["properties"]["key"]["enum"].as_array_mut().unwrap().retain(|k| k != "reply_to" && k != "camera" && k != "camera_device" && k != "eye_tracking" && k != "show_gaze"
+                    && k != "private_agent" && k != "private_agent_model" && k != "private_agent_voice"),
                 "personalise" => t["inputSchema"]["properties"]["speaking_model"]["enum"].as_array_mut().unwrap().retain(|m| m != "drama3" && m != "supertonic"),
                 "delegate_task" => {
                     let live = agent::mcp_contract::templates().as_array().unwrap().iter().find(|t| t["name"] == "delegate_task").unwrap()["description"].clone();
                     t["description"] = live;
+                }
+                // Nor Loki's scope (the personal edition's private mode): no `scope`, no word of Loki.
+                "timeline_search" | "taste_search" => {
+                    t["inputSchema"]["properties"].as_object_mut().unwrap().remove("scope").expect("the fixture's scope");
+                    let d = t["description"].as_str().unwrap();
+                    t["description"] = json!(d[..d.find(" scope:").expect("the fixture's scope sentence")].to_owned());
                 }
                 _ => {}
             }
         }
     }
     assert_eq!(agent::mcp_contract::templates(), expected);
+    // The public edition's tool contract never names Loki (review 23 Nov).
+    if cfg!(feature = "public") {
+        let all = agent::mcp_contract::templates().to_string().to_lowercase();
+        assert!(!all.contains("loki") && !all.contains("private mode"), "the public contract mentions Loki");
+    }
     let list = tools();
     let list = list.as_array().unwrap();
     // 23, plus refresh_plan and the four Floating Islands tools (night 1022), plus name_voice (23 Oct), plus
@@ -49,7 +92,10 @@ fn full_catalog_schema_snapshot() {
     // Computer, both editions (10 Nov).
     // islands_list, both editions (bug note 2026-11-13T12-27-46).
     // The six crew tools, both editions (14 Nov).
-    assert_eq!(list.len(), if cfg!(feature = "public") { 42 } else { 44 });
+    // write_at_caret, both editions (16 Nov).
+    // forget_range, both editions (17 Nov).
+    // MCP rebuild (20 Nov): personalise and screen_frames hidden (still answered), `more` appended last; gaze personal only.
+    assert_eq!(list.len(), if cfg!(feature = "public") { 43 } else { 45 + GAZE_TAIL });
     let mut names = std::collections::HashSet::new();
     for t in list {
         assert!(names.insert(t["name"].as_str().unwrap()));
@@ -117,6 +163,7 @@ fn personalise_refuses_an_icon_and_a_drawing_together_and_relative_paths() {
     assert!(validate_tool("personalise", &json!({"voice":"Bryony"})).is_err(), "a voice names its model");
     assert!(validate_tool("personalise", &json!({"speaking_model":"drama4"})).is_err());
 }
+#[cfg_attr(feature = "public", ignore = "personal edition: the taste ledger and approval grants are not in public")]
 #[test]
 fn validates_every_tool_and_rejects_unknown_keys_wrong_types_and_blank_text() {
     let cases = [
@@ -285,7 +332,7 @@ fn island_notice_detail_and_ask_bounds() {
     // The retired `kind` (status icons, 19 Oct) is not advertised; a call that still sends it is told to remove it.
     assert!(tools().as_array().unwrap().iter().find(|t| t["name"] == "island_notice").unwrap()["inputSchema"]["properties"].get("kind").is_none());
     let e = validate_tool("island_notice", &json!({"text":"Done","kind":"success","detail":{"type":"text","text":"a"}})).unwrap_err().to_string();
-    assert!(e.contains("kind: unknown field; remove it"), "{e}");
+    assert!(e.contains("kind: unknown field; this takes detail, notice_id, text"), "{e}");
     // 19 Oct: no agent status icons. A status line ("Working", kind) is refused; content needs its detail.
     for (args, why) in [
         (json!({"text":"x".repeat(41),"detail":{"type":"text","text":"a"}}), "41 characters; the limit is 1 to 40"),
@@ -294,7 +341,7 @@ fn island_notice_detail_and_ask_bounds() {
         (json!({"text":"Table","detail":{"type":"table","headers":[],"rows":[["1"]]}}), "headers: 0 items; the limit is"),
         (json!({"text":"Chart","detail":{"type":"svg","svg":"not svg"}}), "one <svg>"),
         (json!({"text":"Pic","detail":{"type":"image"}}), "archive_id: required"),
-        (json!({"text":"Pic","detail":{"type":"video","archive_id":"x"}}), "wrong type"),
+        (json!({"text":"Pic","detail":{"type":"video","archive_id":"x"}}), "expected an object {text, type} or"),
         (json!({"text":"Text","detail":{"type":"text","text":"a","extra":1}}), "unknown field"),
     ] {
         let e = validate_tool("island_notice", &args).unwrap_err().to_string();
@@ -488,8 +535,11 @@ fn schedule_wake_takes_a_time_or_a_delay_and_a_bounded_note() {
     assert!(validate_tool("schedule_wake", &json!({"at":"07:00"})).is_err());
     assert!(validate_tool("schedule_wake", &json!({"in_minutes":0,"message":"x"})).is_err());
     assert!(validate_tool("schedule_wake", &json!({"in_minutes":43_201,"message":"x"})).is_err());
-    assert!(validate_tool("schedule_wake", &json!({"in_minutes":5,"message":"x".repeat(2001)})).is_err());
-    assert!(validate_tool("schedule_wake", &json!({"in_minutes":5,"message":"ż".repeat(2000)})).is_ok());
+    assert!(validate_tool("schedule_wake", &json!({"in_minutes":5,"message":"x".repeat(8001)})).is_err());
+    assert!(validate_tool("schedule_wake", &json!({"in_minutes":5,"message":"ż".repeat(8000)})).is_ok());
+    // MCP rebuild (20 Nov): a repeat rhythm instead of re-sending the same note.
+    assert!(validate_tool("schedule_wake", &json!({"at":"07:00","message":"x","repeat_minutes":1440})).is_ok());
+    assert!(validate_tool("schedule_wake", &json!({"at":"07:00","message":"x","repeat_minutes":10})).is_err());
     assert!(validate_tool("cancel_wake", &json!({})).is_err());
     let list = tools();
     let read_only = |name: &str| list.as_array().unwrap().iter().find(|t| t["name"] == name).unwrap()["annotations"]["readOnlyHint"].clone();
@@ -548,8 +598,9 @@ fn phone_show_is_personal_only_and_strict() {
         assert!(validate_tool("phone_show", &json!({"path": "/tmp/r.html"})).is_err());
         return;
     }
-    // Appended last on 9 Nov; only `computer` (night1111) and the six crew tools (14 Nov) follow it.
-    assert_eq!(names[names.len() - 8], "phone_show", "appended last: the prompt prefix before it is unchanged");
+    // Appended last on 9 Nov; only `computer` (night1111), the six crew tools (14 Nov), `write_at_caret` (16 Nov) and
+    // `forget_range` (17 Nov) follow it.
+    assert_eq!(names[names.len() - 11 - GAZE_TAIL], "phone_show", "appended last: the prompt prefix before it is unchanged");
     assert!(validate_tool("phone_show", &json!({"path": "/tmp/r.html"})).is_ok());
     assert!(validate_tool("phone_show", &json!({"path": "/tmp/r.html", "title": "Latency"})).is_ok());
     assert!(validate_tool("phone_show", &json!({"path": "/tmp/r.html", "title": "x".repeat(60)})).is_ok());
@@ -565,9 +616,9 @@ fn phone_show_is_personal_only_and_strict() {
 fn computer_is_last_and_strict() {
     let list = tools();
     let names: Vec<&str> = list.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    // Only the six crew tools (14 Nov) follow it.
-    assert_eq!(names[names.len() - 7], "computer", "appended last: the prompt prefix before it is unchanged");
-    assert_eq!(names[names.len() - 6..], ["crew_add", "crew_tell", "crew_status", "crew_change", "crew_schedule", "crew_retire"]);
+    // Only the six crew tools (14 Nov), `write_at_caret` (16 Nov) and `forget_range` (17 Nov) follow it.
+    assert_eq!(names[names.len() - 10 - GAZE_TAIL], "computer", "appended last: the prompt prefix before it is unchanged");
+    assert_eq!(names[names.len() - 9 - GAZE_TAIL..names.len() - 3 - GAZE_TAIL], ["crew_add", "crew_tell", "crew_status", "crew_change", "crew_schedule", "crew_retire"]);
     for (args, ok) in [
         (json!({"action":"find","app":"Discord"}), true),
         (json!({"action":"menu","app":"Discord","title":"morgan"}), true),
@@ -585,8 +636,21 @@ fn computer_is_last_and_strict() {
         (json!({"action":"click","app":"Discord","x":1,"y":2,"button":"middle"}), false),
         (json!({"action":"type","app":"Discord","text":"x".repeat(4001)}), false),
         (json!({"action":"find","app":"Discord","keys":"cmd+q"}), false),
+        // The work screen (14 Nov): open, see, numbered targets, keys, scrolling, done.
+        (json!({"action":"open","app":"Discord"}), true),
+        (json!({"action":"see","app":"Discord"}), true),
+        (json!({"action":"click","app":"Discord","target":13}), true),
+        (json!({"action":"click","app":"Discord","target":0}), false),
+        (json!({"action":"key","app":"Discord","key":"return","owner_asked":"send a message"}), true),
+        (json!({"action":"key","app":"Discord","key":""}), false),
+        (json!({"action":"scroll","app":"Discord","direction":"up","target":4}), true),
+        (json!({"action":"scroll","app":"Discord","direction":"sideways"}), false),
+        (json!({"action":"done","app":"Discord"}), true),
         // night1111 fix-computer (review C3): the user's words naming an outward button.
         (json!({"action":"press","app":"Mail","title":"Send","owner_asked":"press Send"}), true),
+        // Type and send in one call.
+        (json!({"action":"type","app":"Discord","text":"hi","send":true,"owner_asked":"send it"}), true),
+        (json!({"action":"type","app":"Discord","text":"hi","send":1}), false),
         (json!({"action":"press","app":"Mail","title":"Send","owner_asked":""}), false),
         (json!({"action":"press","app":"Mail","title":"Send","owner_asked":"x".repeat(501)}), false),
     ] {
@@ -608,4 +672,142 @@ fn the_public_tool_list_has_no_personal_tools() {
     for kept in ["timeline_search", "computer", "islands_list", "settings"] {
         assert!(names.iter().any(|n| n == kept), "{kept}");
     }
+}
+
+/// `write_at_caret`: in both catalogs, appended last then (only `forget_range` follows it); text and the user's words,
+/// nothing that targets.
+#[test]
+fn write_at_caret_is_last_and_strict() {
+    let list = tools();
+    let list = list.as_array().unwrap();
+    let tool = &list[list.len() - 3 - GAZE_TAIL];
+    assert_eq!(tool["name"], "write_at_caret", "appended last: the prompt prefix before it is unchanged");
+    let description = tool["description"].as_str().unwrap();
+    // Return only with send, on the user's words asking to send, in the same call.
+    assert!(description.contains("owner_asked") && description.contains("Return only with send") && description.contains("no confirmation"), "{description}");
+    // 17 Nov: it checks the focused field and says what it saw.
+    assert!(description.contains("checks that a text field") && description.contains("PASTED, NOT CONFIRMED") && description.contains("NOT_WRITTEN"), "{description}");
+    for (args, ok) in [
+        (json!({"text":"Cześć!","owner_asked":"napisz cześć"}), true),
+        (json!({"text":"x".repeat(4000),"owner_asked":"type it in"}), true),
+        (json!({"owner_asked":"write hi"}), false),
+        // No words of the owner's needed.
+        (json!({"text":"hi"}), true),
+        (json!({"text":"","owner_asked":"write hi"}), false),
+        (json!({"text":"x".repeat(4001),"owner_asked":"type it in"}), false),
+        (json!({"text":"hi","owner_asked":"write hi","app":"Discord"}), false),
+        (json!({"text":"hi","owner_asked":"write hi and send it","send":true}), true),
+        (json!({"text":"hi","send":"yes"}), false),
+    ] {
+        assert_eq!(validate_tool("write_at_caret", &args).is_ok(), ok, "{args}");
+    }
+    assert!(!agent::mcp_contract::writes_state("write_at_caret"));
+}
+
+/// `forget_range` (footage forgotten without anyone looking at it): in both catalogs, last; a window of at
+/// most two hours, screen only, and the user's words unless it only counts.
+#[test]
+fn forget_range_is_last_and_strict() {
+    let list = tools();
+    let list = list.as_array().unwrap();
+    assert_eq!(list[list.len() - 1 - GAZE_TAIL]["name"], "more", "the continuation of cut results is last of the shared tools (20 Nov)");
+    let tool = &list[list.len() - 2 - GAZE_TAIL];
+    assert_eq!(tool["name"], "forget_range", "appended last: the prompt prefix before it is unchanged");
+    let description = tool["description"].as_str().unwrap();
+    assert!(description.contains("owner_asked") && description.contains("dry_run") && description.contains("cannot be undone"), "{description}");
+    // The template names no one: `tools()` fills {user} with the configured name.
+    let templates = agent::mcp_contract::templates();
+    let template = templates.as_array().unwrap().iter().find(|t| t["name"] == "forget_range").unwrap()["description"].as_str().unwrap().to_owned();
+    assert!(template.contains("{user}"), "general text names no one: {template}");
+    for (args, ok) in [
+        (json!({"start":"2026-11-17T20:42:00+01:00","end":"2026-11-17T20:55:00+01:00","owner_asked":"delete the last ten minutes of footage"}), true),
+        (json!({"start":"2026-11-17T20:42:00+01:00","end":"2026-11-17T20:55:00+01:00","kinds":["screen"],"dry_run":true}), true),
+        (json!({"start":"2026-11-17T20:42","end":"2026-11-17T20:55","dry_run":true}), true),
+        (json!({"start":"2026-11-17T20:42:00+01:00","end":"2026-11-17T20:55:00+01:00"}), false),
+        (json!({"start":"2026-11-17T20:42:00+01:00","end":"2026-11-17T20:55:00+01:00","dry_run":false}), false),
+        (json!({"start":"2026-11-17T20:55:00+01:00","end":"2026-11-17T20:42:00+01:00","dry_run":true}), false),
+        (json!({"start":"2026-11-17T18:00:00+01:00","end":"2026-11-17T20:00:01+01:00","dry_run":true}), false),
+        (json!({"start":"2026-11-17T20:42:00+01:00","end":"2026-11-17T20:55:00+01:00","kinds":["audio"],"dry_run":true}), false),
+        (json!({"start":"2026-11-17T20:42:00+01:00","end":"2026-11-17T20:55:00+01:00","kinds":[],"dry_run":true}), false),
+        (json!({"end":"2026-11-17T20:55:00+01:00","dry_run":true}), false),
+        (json!({"start":"2026-11-17T20:42:00+01:00","end":"2026-11-17T20:55:00+01:00","dry_run":true,"path":"/tmp"}), false),
+    ] {
+        assert_eq!(validate_tool("forget_range", &args).is_ok(), ok, "{args}");
+    }
+    assert!(!agent::mcp_contract::writes_state("forget_range"));
+}
+
+/// The personal edition's `gaze` (camera and gaze, night 1120) and the three persona tools (23 Nov) come after every
+/// tool both editions share: the tests above count from the end past them. Personas stay out of the public edition
+/// (its export's EXC-PERSONA, 4 Dec).
+const GAZE_TAIL: usize = if cfg!(feature = "public") { 0 } else { 1 + PERSONA_TAIL };
+/// `persona_start` and `persona_end` (persona agents, 23 Nov) and `persona_message` (night 1128), personal only,
+/// after `gaze`.
+const PERSONA_TAIL: usize = 3;
+/// `gaze` (camera and gaze, night 1120): personal only, last; each action's arguments checked before the app reads.
+#[test]
+fn gaze_is_personal_only_and_checks_each_action() {
+    let names: Vec<String> = tools().as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(names.iter().any(|n| n == "gaze"), !cfg!(feature = "public"));
+    assert_eq!(names.len() > PERSONA_TAIL && names[names.len() - 1 - PERSONA_TAIL] == "gaze", !cfg!(feature = "public"), "appended after the shared tools: the prompt prefix before it is unchanged");
+    if cfg!(feature = "public") {
+        return;
+    }
+    let t = "2026-11-20T10:00:00+01:00";
+    let later = "2026-11-20T11:00:00+01:00";
+    for (args, ok) in [
+        (json!({"action":"status"}), true),
+        (json!({"action":"calibrate"}), true),
+        (json!({"action":"at","at":t}), true),
+        (json!({"action":"at"}), false),
+        (json!({"action":"dwell","start":t,"end":later,"match":"Safari"}), true),
+        (json!({"action":"dwell","start":later,"end":t}), false),
+        (json!({"action":"dwell","start":"2026-11-18T10:00:00+01:00","end":later}), false),
+        (json!({"action":"looked_at","start":t,"end":later,"display":1,"region":[0.0,0.0,0.5,0.5]}), true),
+        (json!({"action":"looked_at","start":t,"end":later,"display":1,"region":[0.6,0.0,0.5,0.5]}), false),
+        (json!({"action":"looked_at","start":t,"end":later}), false),
+        (json!({"action":"stare"}), false),
+    ] {
+        assert_eq!(validate_tool("gaze", &args).is_ok(), ok, "{args}");
+    }
+}
+
+/// Review 20 Nov (N1): every listed tool has hints of its own; none falls back to the worst-case "Heimdall tool"
+/// (destructive, open world), so a host that honours hints never asks for approval of a read.
+#[test]
+fn every_listed_tool_has_its_own_hints() {
+    for t in agent::mcp_contract::templates().as_array().unwrap() {
+        assert_ne!(t["annotations"]["title"], "Heimdall tool", "{} has no hints", t["name"]);
+    }
+    let gaze = agent::mcp_contract::hints("gaze");
+    assert!(!gaze.destructive && !gaze.idempotent && !gaze.open_world, "gaze reads, its calibrate removes nothing, and a second run can replace the stored calibration");
+}
+
+/// Persona agents (23 Nov): `persona_start`, `persona_end` and `persona_message` (night 1128) are personal only and
+/// last; a name is required.
+#[test]
+fn persona_tools_are_personal_only_last_and_strict() {
+    let names: Vec<String> = tools().as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect();
+    for t in ["persona_start", "persona_end", "persona_message"] {
+        assert_eq!(names.iter().any(|n| n == t), !cfg!(feature = "public"), "{t}");
+    }
+    if cfg!(feature = "public") {
+        return;
+    }
+    assert_eq!(names[names.len() - 3..], ["persona_start", "persona_end", "persona_message"]);
+    assert!(validate_tool("persona_start", &json!({"name":"Socrates"})).is_ok());
+    assert!(validate_tool("persona_start", &json!({})).is_err());
+    assert!(validate_tool("persona_start", &json!({"name":""})).is_err());
+    assert!(validate_tool("persona_end", &json!({})).is_ok());
+    assert!(validate_tool("persona_end", &json!({"name":"x"})).is_err());
+    assert!(!agent::mcp_contract::writes_state("persona_start"));
+    // ---- night1128 persona-messaging (bug note 2026-11-28T05-40-49) ----
+    assert!(validate_tool("persona_message", &json!({"name":"Sam","message":"What did you mean by that?"})).is_ok());
+    assert!(validate_tool("persona_message", &json!({"name":"Sam","message":"Tell him.","aloud":true})).is_ok());
+    for bad in [json!({"name":"Sam"}), json!({"message":"hi"}), json!({"name":"Sam","message":""}), json!({"name":"Sam","message":"x".repeat(4001)}),
+                json!({"name":"Sam","message":"hi","aloud":"yes"}), json!({"name":"Sam","message":"hi","speak":true})] {
+        assert!(validate_tool("persona_message", &bad).is_err(), "{bad}");
+    }
+    let d = tools().as_array().unwrap().iter().find(|t| t["name"] == "persona_message").unwrap()["description"].as_str().unwrap().to_owned();
+    for must in ["never starts persona mode", "own session", "aloud true", "voice tag", "tell_heimdall"] { assert!(d.contains(must), "{must}: {d}") }
 }

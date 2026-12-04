@@ -120,6 +120,7 @@ fn s07_question_wakes_once_per_request_set() {
 }
 
 /// S08 (E7.2): an approval wait reported on ten passes wakes once.
+#[cfg_attr(feature = "public", ignore = "personal edition: the built-in Pi agent's wake path (public is relay-only)")]
 #[test]
 fn s08_approval_wait_wakes_once() {
     let mut sim = Sim::new(EVENING_MS);
@@ -155,6 +156,7 @@ fn approval_waits_on_different_runs_each_wake_once() {
 
 /// E11.3 (18 Oct 17:43:07 +5.1 s, 17:43:38 +9.2 s): the user's click on a question Heimdall asked is not held behind the
 /// 30-second notice gap. The notice turn here runs 20 s; the answer steers it (19 Oct 18:48) instead of waiting.
+#[cfg_attr(feature = "public", ignore = "personal edition: the built-in Pi agent's wake path (public is relay-only)")]
 #[test]
 fn an_answer_never_waits_behind_the_notice_gap() {
     let mut sim = Sim::new(EVENING_MS);

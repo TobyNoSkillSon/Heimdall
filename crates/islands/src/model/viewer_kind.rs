@@ -7,6 +7,21 @@ use serde_json::Value;
 
 use super::{j, Json};
 
+/// The browser's defaults the viewer's WebKit lacks (bug note 2026-11-30T09-58-03: the Job hunt report's arrows, an
+/// inline `<svg viewBox>` with no width or height in a 26 px grid column, drew hundreds of points wide in the viewer and
+/// 26 px in Chromium). An SVG without a `width` keeps within its box, as Chromium sizes it. Zero specificity
+/// (`:where`) and first in the document: any rule of the page wins.
+pub const BROWSER_DEFAULTS_CSS: &str = ":where(svg:not([width])){max-width:100%}";
+
+/// The document-start script that puts `BROWSER_DEFAULTS_CSS` ahead of the page's own styles.
+pub fn browser_defaults_script() -> String {
+    format!(
+        "(()=>{{const s=document.createElement('style');s.id='heimdall-viewer-defaults';s.textContent={:?};\
+         (document.head||document.documentElement).prepend(s)}})();",
+        BROWSER_DEFAULTS_CSS
+    )
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ViewerKind {
     Markdown,
@@ -246,5 +261,20 @@ impl ViewerAction {
     /// Rows of at most three, in order (the first is the primary).
     pub fn rows(actions: &[ViewerAction]) -> Vec<Vec<ViewerAction>> {
         actions.chunks(3).map(|c| c.to_vec()).collect()
+    }
+}
+
+#[cfg(test)]
+mod browser_defaults_tests {
+    use super::*;
+
+    /// Bug note 2026-11-30T09-58-03: an SVG with no width keeps within its box, and never beats a rule of the page.
+    #[test]
+    fn an_svg_without_a_width_keeps_within_its_box_and_the_page_still_wins() {
+        assert!(BROWSER_DEFAULTS_CSS.starts_with(":where(svg:not([width]))"), "zero specificity: {BROWSER_DEFAULTS_CSS}");
+        assert!(BROWSER_DEFAULTS_CSS.contains("max-width:100%"));
+        let js = browser_defaults_script();
+        assert!(js.contains(&format!("{BROWSER_DEFAULTS_CSS:?}")), "{js}");
+        assert!(js.contains(".prepend(s)"), "first in the document, before the page's own styles: {js}");
     }
 }

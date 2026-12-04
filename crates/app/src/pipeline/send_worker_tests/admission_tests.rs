@@ -3,6 +3,7 @@
     use std::time::Duration;
     const S: u64 = 1_000_000_000;
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
     fn consecutive_explicit_finals_send_all_pending_while_an_older_command_is_held() {
         let (_t, mut app, mic) = rig(true);
         let (entered, started) = crossbeam_channel::bounded(1);

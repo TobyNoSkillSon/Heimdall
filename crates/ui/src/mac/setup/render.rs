@@ -61,6 +61,26 @@ pub(crate) fn render(dir: &std::path::Path, mtm: MainThreadMarker) -> Vec<String
     std::env::set_var("HOME", &user_home);
     let fresh_permissions: Vec<_> = Permission::ALL.iter().map(|p| (*p, PermissionState::NotDetermined)).collect();
     let granted: Vec<_> = Permission::ALL.iter().map(|p| (*p, PermissionState::Granted)).collect();
+    // Camera and gaze (personal edition, night 1120): the personal flow's Camera step, asked and allowed.
+    #[cfg(not(feature = "public"))]
+    {
+        let mut w = SetupWindow::build(&target, mtm, false);
+        w.show(&fresh_permissions);
+        match w.pages.iter().position(|(k, _)| *k == PageKind::Extra(CAMERA_EXTRA)) {
+            Some(i) => {
+                w.go(i);
+                let page = w.camera.as_ref().unwrap();
+                page.sync(PermissionState::NotDetermined, false);
+                let ok = page.allow.label() == "Allow Camera" && !page.not_now.isHidden();
+                shot(&w, "20-camera-ask", ok, &mut failures);
+                page.sync(PermissionState::Granted, false);
+                let ok = page.allow.label() == "Allowed" && page.not_now.isHidden();
+                shot(&w, "21-camera-allowed", ok, &mut failures);
+            }
+            None => failures.push("camera: the personal flow has no Camera step".into()),
+        }
+        w.window.close();
+    }
 
     let mut w = fresh();
     w.show(&fresh_permissions);
@@ -221,8 +241,8 @@ pub(crate) fn render(dir: &std::path::Path, mtm: MainThreadMarker) -> Vec<String
         ("08-t3-installing", T3Setup { install: T3Install::Working("Downloading T3 Code…".into()), ..Default::default() }, false),
         ("08-t3-failed", T3Setup { install: T3Install::Failed("The download does not match its checksum.".into()), ..Default::default() }, true),
         ("08-t3-too-old", T3Setup { found: Some(T3App { path: "/Applications/T3 Code (Alpha).app".into(), name: "T3 Code (Alpha)".into(), version: "0.0.45".into(), supports_v2: false }), ..Default::default() }, true),
-        ("08-t3-found", T3Setup { found: Some(found.clone()), connect_allowed: false, install: T3Install::Idle }, true),
-        ("08-t3-connected", T3Setup { found: Some(found.clone()), connect_allowed: true, install: T3Install::Idle }, false),
+        ("08-t3-found", T3Setup { found: Some(found.clone()), connect_allowed: false, install: T3Install::Idle , ..Default::default() }, true),
+        ("08-t3-connected", T3Setup { found: Some(found.clone()), connect_allowed: true, install: T3Install::Idle , ..Default::default() }, false),
     ];
     for (name, state, button) in t3_states {
         w.set_t3(&state);
@@ -311,16 +331,17 @@ pub(crate) fn render(dir: &std::path::Path, mtm: MainThreadMarker) -> Vec<String
         failures.push(format!("vella: Continue with Vella installed sent {advanced:?}"));
     }
 
-    // Arsenal (public edition): Add Arsenal (Homebrew here) by default, its line and the eight kinds; Continue with Add
-    // installs and waits; installed, Use it turns it on, and Not now turns it off again. The real bundle on this Mac
-    // gives the icon (read only).
+    // Arsenal (public edition): Not now by default when it is not installed (Morgan item 7, 3 Dec), its line and the
+    // eight kinds; Continue with Add (picked) installs and waits; installed, Use it turns it on, and Not now turns it off
+    // again. The real bundle on this Mac gives the icon (read only).
     let arsenal_app = ArsenalApp { path: "/Applications/Arsenal.app".into(), version: "1.0.2".into() };
     let missing = ArsenalSetup { found: None, brew: true, install: T3Install::Idle, on: false };
     w.set_arsenal(&missing);
     let p = &w.arsenal_page;
-    let ok = w.current() == PageKind::Builtin(SetupStep::Arsenal) && p.add.is_selected() && !p.not_now.is_selected() && p.add.label() == "Add Arsenal"
+    let ok = w.current() == PageKind::Builtin(SetupStep::Arsenal) && !p.add.is_selected() && p.not_now.is_selected() && p.add.label() == "Add Arsenal"
         && p.status.stringValue().to_string() == "70 MB" && p.kinds.len() == 8 && p.spinner.isHidden();
     shot(&w, "10-arsenal-missing", ok, &mut failures);
+    w.choose_arsenal(true);
     let waited = w.advance();
     if waited != Advance::Wait(vec![UiAction::InstallArsenal]) || w.current() != PageKind::Builtin(SetupStep::Arsenal) {
         failures.push(format!("arsenal: Continue with Add sent {waited:?}"));
@@ -452,7 +473,7 @@ pub(crate) fn render(dir: &std::path::Path, mtm: MainThreadMarker) -> Vec<String
             ready_row("microphone", "Microphone", if matches!(mic, ReadyState::Problem { .. }) { "" } else { "MacBook Pro Microphone" }, "mic.fill", mic),
             ready_row("voice", "Voice", "Phonon S · Edwin", "speaker.wave.2.fill", voice),
             ready_row("listening", "Listening", "Parakeet", "waveform", listening),
-            ready_row("decider", "Decider", "V6 4-bit", "target", decider),
+            ready_row("decider", "Decider", "V8 4-bit", "target", decider),
             ready_row("agent", "Agent", "Claude Haiku 5.5 · OpenCode Go", "sparkles", agent),
         ] }
     };
@@ -596,4 +617,195 @@ pub(crate) fn render(dir: &std::path::Path, mtm: MainThreadMarker) -> Vec<String
         }
     }
     failures
+}
+
+// ---- t3native ---- (Heimdall T3 only lab render)
+/// Heimdall T3's Setup: the flow's order (Connect T3 Code third, no Providers) and the Connect T3 Code step not
+/// connected, connected with nothing written, and connected with Claude Code written (its command, then a picked
+/// row's), at real size into `dir` as `t3native-setup-*.png`. Returns what failed.
+#[cfg(feature = "t3native")]
+pub(crate) fn render_t3native(dir: &std::path::Path, mtm: MainThreadMarker) -> Vec<String> {
+    std::fs::create_dir_all(dir).ok();
+    let mut failures = vec![];
+    crate::identity::set(Identity { name: "Heimdall".into(), user_name: "Ada".into(), icon: Icon::Helmet });
+    let controller = super::super::Controller::new(mtm);
+    let target: Retained<AnyObject> = Retained::into_super(Retained::into_super(controller.clone()));
+    let real_home = std::env::var_os("HOME");
+    std::env::set_var("HOME", "/Users/ada");
+    // The first run copied the installed Heimdall's gaze calibration (integration review 21 Nov, the user 01:28).
+    crate::set_camera_note(Some("Calibration copied from Heimdall".into()));
+    let mut w = SetupWindow::build(&target, mtm, false);
+    let granted: Vec<_> = Permission::ALL.iter().map(|p| (*p, PermissionState::Granted)).collect();
+    w.show(&granted);
+    let builtin: Vec<SetupStep> = w.pages.iter().filter_map(|(k, _)| match k { PageKind::Builtin(s) => Some(*s), _ => None }).collect();
+    println!("t3native setup flow: {builtin:?}");
+    if builtin.get(2) != Some(&SetupStep::T3) || builtin.contains(&SetupStep::Providers) {
+        failures.push(format!("setup flow: {builtin:?}"));
+    }
+    w.go(0);
+    w.advance();
+    w.name.field.setStringValue(&ns("Ada"));
+    w.advance();
+    if w.current() != PageKind::Builtin(SetupStep::T3) { failures.push(format!("Name's Continue lands on {:?}, not Connect T3 Code", w.current())); }
+    let shot = |w: &SetupWindow, name: &str, ok: bool, failures: &mut Vec<String>| {
+        let path = dir.join(format!("t3native-setup-{name}.png"));
+        if !super::super::agent_render::capture_window(&w.window, &path) { failures.push(format!("{name}: not written")); }
+        if !ok { failures.push(format!("{name}: controls in the wrong state")); }
+        println!("{} {}", if ok { "ok  " } else { "FAIL" }, path.display());
+    };
+    let found = T3App { path: "/Applications/T3 Code (Beta).app".into(), name: "T3 Code (Beta)".into(), version: "0.1.3".into(), supports_v2: true };
+    let states = [
+        ("not-connected", T3Setup { found: Some(found.clone()), connect_allowed: false, harness_mcp: demo_harness(&[]), ..Default::default() }, false),
+        ("connected-none-written", T3Setup { found: Some(found.clone()), connect_allowed: true, harness_mcp: demo_harness(&[]), ..Default::default() }, false),
+        ("connected-claude-written", T3Setup { found: Some(found.clone()), connect_allowed: true, harness_mcp: demo_harness(&["claude"]), ..Default::default() }, true),
+        // After Connect: every harness T3 Code found has its entry, without a Write click.
+        ("connected-all-written", T3Setup { found: Some(found.clone()), connect_allowed: true, harness_mcp: demo_harness(&["claude", "codex", "grok", "antigravity", "opencode"]), ..Default::default() }, true),
+        // T3 Code finds two of the five: only theirs show.
+        ("connected-two-found", T3Setup { found: Some(found.clone()), connect_allowed: true, harness_mcp: demo_harness(&["claude", "codex"]).into_iter().filter(|h| h.written).collect(), ..Default::default() }, true),
+    ];
+    for (name, state, can_continue) in states {
+        w.set_t3(&state);
+        let p = &w.t3_page;
+        let ok = w.current() == PageKind::Builtin(SetupStep::T3) && w.next.isEnabled() == can_continue && !p.harness_band.isHidden() && !p.command_band.isHidden()
+            && p.harness_rows.iter().enumerate().all(|(i, r)| r.row.isHidden() == (i >= state.harness_mcp.len()));
+        // The command shown: the first harness not written yet.
+        let shown = super::pages::harness_shown(&state.harness_mcp, None).map(|i| state.harness_mcp[i].command.clone()).unwrap_or_default();
+        let ok = ok && p.command.stringValue().to_string() == shown;
+        shot(&w, name, ok, &mut failures);
+        if !can_continue && w.advance() != Advance::Stay { failures.push(format!("{name}: Continue moved on")); }
+    }
+    // T3 Code finds no coding agent: no card, and the line says what to do; Continue waits.
+    let none = T3Setup { found: Some(found.clone()), connect_allowed: true, note: Some("No coding agent found. Add one in T3 Code.".into()), ..Default::default() };
+    w.set_t3(&none);
+    let ok = w.t3_page.harness_band.isHidden() && !w.t3_page.note.isHidden() && !w.next.isEnabled();
+    shot(&w, "connected-none-found", ok, &mut failures);
+    w.set_t3(&states_back(&found));
+    // A click on Grok's row picks it: its command shows.
+    w.pick_harness(2);
+    let shown = w.t3_page.command.stringValue().to_string();
+    let ok = shown.starts_with("# ~/.grok/config.toml") && shown.contains("[mcp_servers.heimdall_t3]");
+    shot(&w, "grok-picked", ok, &mut failures);
+    // Write on Codex: sent, and Codex is picked.
+    let sent = w.write_harness(1);
+    if sent != Some(UiAction::WriteHarnessMcp("codex".into())) { failures.push(format!("Write sent {sent:?}")); }
+    // The Camera step says the calibration was copied.
+    match w.pages.iter().position(|(k, _)| *k == PageKind::Extra(super::CAMERA_EXTRA)) {
+        Some(i) => {
+            w.go(i);
+            let mut words = vec![];
+            super::super::t3native_render::view_words_of(&w.pages[i].1, &mut words);
+            shot(&w, "camera-calibration-copied", words.iter().any(|t| t == "Calibration copied from Heimdall"), &mut failures);
+        }
+        None => failures.push("no Camera step in Heimdall T3's Setup".into()),
+    }
+    crate::set_camera_note(None);
+    w.window.close();
+    match real_home { Some(h) => std::env::set_var("HOME", h), None => std::env::remove_var("HOME") }
+    for f in &failures { eprintln!("FAILED {f}"); }
+    failures
+}
+
+#[cfg(feature = "t3native")]
+fn states_back(found: &T3App) -> T3Setup {
+    T3Setup { found: Some(found.clone()), connect_allowed: true, harness_mcp: demo_harness(&[]), ..Default::default() }
+}
+
+#[cfg(feature = "t3native")]
+fn demo_harness(written: &[&str]) -> Vec<HarnessMcpRow> {
+    super::super::t3native_render::demo_harness_rows(written)
+}
+
+// ---- public-t3 (t3pub/edition, 28 Nov) ----
+/// The relay-only public edition's Setup offscreen at real size (`heimdall-ui-demo --public-t3 <dir>`): the flow (no
+/// Providers, Connect T3 Code third, the public steps kept), Connect T3 Code in every state a stranger meets (T3 Code
+/// missing, installing, found, waiting for T3's answer, no agent account, connected), and the update's one-page Setup
+/// (Done, no Back, no dots). Returns what failed.
+#[cfg(all(feature = "public", feature = "relay-only"))]
+pub(crate) fn render_public_t3(dir: &std::path::Path, mtm: MainThreadMarker) -> Vec<String> {
+    std::fs::create_dir_all(dir).ok();
+    let mut failures = vec![];
+    crate::identity::set(Identity { name: "Heimdall".into(), user_name: "Ada".into(), icon: Icon::Helmet });
+    let controller = super::super::Controller::new(mtm);
+    let target: Retained<AnyObject> = Retained::into_super(Retained::into_super(controller.clone()));
+    let mut w = SetupWindow::build(&target, mtm, true);
+    let granted: Vec<_> = Permission::ALL.iter().map(|p| (*p, PermissionState::Granted)).collect();
+    w.show(&granted);
+    let builtin: Vec<SetupStep> = w.pages.iter().filter_map(|(k, _)| match k { PageKind::Builtin(s) => Some(*s), _ => None }).collect();
+    println!("public relay-only setup flow: {builtin:?}");
+    if builtin.get(2) != Some(&SetupStep::T3) || builtin.contains(&SetupStep::Providers)
+        || builtin.contains(&SetupStep::Arsenal)
+        || ![SetupStep::Harnesses, SetupStep::Models].iter().all(|s| builtin.contains(s)) {
+        failures.push(format!("setup flow: {builtin:?}"));
+    }
+    w.go(0);
+    w.advance();
+    w.name.field.setStringValue(&ns("Ada"));
+    w.advance();
+    if w.current() != PageKind::Builtin(SetupStep::T3) { failures.push(format!("Name's Continue lands on {:?}, not Connect T3 Code", w.current())); }
+    let shot = |w: &SetupWindow, name: &str, ok: bool, failures: &mut Vec<String>| {
+        let path = dir.join(format!("public-t3-setup-{name}.png"));
+        if !super::super::agent_render::capture_window(&w.window, &path) { failures.push(format!("{name}: not written")); }
+        if !ok { failures.push(format!("{name}: controls in the wrong state")); }
+        println!("{} {}", if ok { "ok  " } else { "FAIL" }, path.display());
+    };
+    let cli = "/Applications/Heimdall Alpha.app/Contents/MacOS/heimdall-emergency";
+    let rows = |written: &[&str]| -> Vec<HarnessMcpRow> {
+        [("claude", "Claude Code", format!("claude mcp add --scope user heimdall -- '{cli}' mcp")),
+         ("codex", "Codex", format!("# ~/.codex/config.toml\n[mcp_servers.heimdall]\ncommand = \"{cli}\"\nargs = [\"mcp\"]\nenv_vars = [\"T3CODE_THREAD_ID\"]")),
+         ("grok", "Grok", format!("# ~/.grok/config.toml\n[mcp_servers.heimdall]\ncommand = \"{cli}\"\nargs = [\"mcp\"]\nenabled = true"))]
+            .into_iter().map(|(id, label, command)| HarnessMcpRow { id: id.into(), label: label.into(), written: written.contains(&id), command }).collect()
+    };
+    let found = T3App { path: "/Users/ada/Applications/T3 Code (Beta).app".into(), name: "T3 Code (Beta)".into(), version: "0.1.13".into(), supports_v2: true };
+    let no_account = "Sign in to Claude Code, Codex, Grok or Antigravity in T3 Code. Heimdall keeps listening meanwhile.";
+    // (name, state, Continue enabled, the Open T3 Code row shown)
+    let states = [
+        ("t3-missing", T3Setup { found: None, harness_mcp: rows(&[]), ..Default::default() }, true, false),
+        ("t3-installing", T3Setup { found: None, install: T3Install::Working("Downloading T3 Code… 41%".into()), harness_mcp: rows(&[]), ..Default::default() }, false, false),
+        ("t3-install-failed", T3Setup { found: None, install: T3Install::Failed("No connection".into()), harness_mcp: rows(&[]), ..Default::default() }, true, false),
+        ("t3-found", T3Setup { found: Some(found.clone()), harness_mcp: rows(&[]), ..Default::default() }, true, false),
+        ("pairing-unreadable", T3Setup { found: Some(found.clone()), harness_mcp: rows(&[]),
+            note: Some("This version can\u{2019}t read the old T3 Code connection. Connect again.".into()), ..Default::default() }, true, false),
+        ("waiting-for-t3", T3Setup { found: Some(found.clone()), connect_allowed: true, harness_mcp: rows(&["claude"]), unanswered: true,
+            note: Some("Waiting for T3 Code to answer. Keep it open.".into()), ..Default::default() }, true, true),
+        ("no-agent-account", T3Setup { found: Some(found.clone()), connect_allowed: true, harness_mcp: rows(&[]),
+            note: Some(no_account.into()), no_account: Some(no_account.into()), ..Default::default() }, true, true),
+        ("connected", T3Setup { found: Some(found.clone()), connect_allowed: true, harness_mcp: rows(&["claude"]), ..Default::default() }, true, false),
+    ];
+    let words_of = |w: &SetupWindow| { let mut out = vec![]; page_words(&w.pages[w.current].1, &mut out); out };
+    for (name, state, can_continue, account) in states.clone() {
+        w.set_t3(&state);
+        let p = &w.t3_page;
+        let words = words_of(&w);
+        let ok = w.current() == PageKind::Builtin(SetupStep::T3) && w.next.isEnabled() == can_continue && p.account.row.isHidden() != account
+            && !words.iter().any(|t| t.contains("Heimdall T3") || t.contains("heimdall_t3"))
+            && (name != "no-agent-account" || words.iter().any(|t| t == no_account))
+            && w.primary_title() == if name == "connected" || !can_continue { w.primary_title() } else { "Continue Without Agent".into() };
+        shot(&w, name, ok, &mut failures);
+        if !can_continue && w.advance() != Advance::Stay { failures.push(format!("{name}: Continue moved on")); }
+    }
+    // No agent account: Continue goes on to the next step (never a dead end), and Open T3 Code is there.
+    let state = |n: &str| states.iter().find(|s| s.0 == n).expect("a state").1.clone();
+    w.set_t3(&state("no-agent-account"));
+    if !matches!(w.advance(), Advance::Next(_)) { failures.push("no-agent-account: Continue did not move on".into()); }
+    // The update's Setup: Connect T3 Code alone, Done, no Back and no dots; Done closes it.
+    w.set_update_only(true);
+    for (name, n, button) in [("update-connected", "connected", "Done"), ("update-no-agent-account", "no-agent-account", "Not Now"), ("update-t3-missing", "t3-missing", "Not Now")] {
+        w.set_t3(&state(n));
+        let ok = w.current() == PageKind::Builtin(SetupStep::T3) && w.back.isHidden() && w.dots.isHidden() && w.primary_title() == button && w.next.isEnabled();
+        shot(&w, name, ok, &mut failures);
+    }
+    if !matches!(w.advance(), Advance::Close(_)) { failures.push("update: Done did not close Setup".into()); }
+    w.set_update_only(false);
+    if w.dots.isHidden() { failures.push("the whole tour again: dots still hidden".into()); }
+    w.window.close();
+    for f in &failures { eprintln!("FAILED {f}"); }
+    failures
+}
+
+/// Every button title and text field under `v` (the public renders' word checks).
+#[cfg(all(feature = "public", feature = "relay-only"))]
+fn page_words(v: &objc2_app_kit::NSView, out: &mut Vec<String>) {
+    if let Some(b) = v.downcast_ref::<objc2_app_kit::NSButton>() { out.push(b.attributedTitle().string().to_string()); }
+    if let Some(t) = v.downcast_ref::<objc2_app_kit::NSTextField>() { out.push(t.stringValue().to_string()); }
+    for s in v.subviews().iter() { page_words(&s, out); }
 }

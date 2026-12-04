@@ -27,6 +27,8 @@ fn standing(i: &str) -> bool {
 
 /// The loop guard's stop, one finished Failure entry (`crates/agent/runtime/loop-guard.json`'s notice).
 pub const LOOP_STOPPED: &str = "Agent stopped a repeating loop";
+/// The row for a reply in which the agent chose to stay quiet (bug note 2026-11-21T20-24-03: never the word NO_REPLY).
+pub const SILENT_LABEL: &str = "Agent · stayed quiet";
 
 /// One row of the window.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -274,7 +276,8 @@ pub fn display(row: &Row) -> Option<Display> {
         }
         AgentLiveKind::Thinking => d(if e.finished { "Thinking" } else { "Thinking…" }.into(), Tone::Tertiary, e.text.clone(), Tone::Dim),
         // The agent chose not to answer: one quiet line, as Pi recorded it.
-        AgentLiveKind::Reply if e.finished && crate::agent_debug::is_silent(&e.text) => d("Agent · NO_REPLY".into(), Tone::Tertiary, String::new(), Tone::Tertiary),
+        // Bug note 2026-11-21T20-24-03: the protocol word itself is never shown to the user.
+        AgentLiveKind::Reply if e.finished && crate::agent_debug::is_silent(&e.text) => d(SILENT_LABEL.into(), Tone::Tertiary, String::new(), Tone::Tertiary),
         AgentLiveKind::Reply => d("Agent".into(), Tone::Primary, e.text.clone(), Tone::Primary),
         AgentLiveKind::ToolCall => d(tool(), Tone::Blue, tool_args(&e.text), Tone::Secondary),
         AgentLiveKind::ToolResult => {
@@ -486,7 +489,7 @@ pub fn failure_copy(text: &str) -> (&'static str, Option<String>) {
 /// nothing — the full text stays in the journal.
 pub fn tool_failure(name: Option<&str>, text: &str) -> String {
     let name = name.unwrap_or("");
-    let name = name.strip_prefix("mcp__heimdall__").unwrap_or(name);
+    let name = name.strip_prefix("mcp__heimdall_t3__").or_else(|| name.strip_prefix("mcp__heimdall__")).unwrap_or(name);
     const HEIMDALL: [&str; 7] = ["speak", "screen_frames", "timeline_search", "island_notice", "ask", "ask_close", "reload_me"];
     if !(HEIMDALL.contains(&name) || name.starts_with("t3_") || name == "fast_read") {
         return text.to_string();
@@ -506,7 +509,7 @@ pub fn tool_failure(name: Option<&str>, text: &str) -> String {
 
 /// Heimdall's tools as words.
 pub fn tool_name(name: &str) -> String {
-    let name = name.strip_prefix("mcp__heimdall__").unwrap_or(name);
+    let name = name.strip_prefix("mcp__heimdall_t3__").or_else(|| name.strip_prefix("mcp__heimdall__")).unwrap_or(name);
     match name {
         "speak" => "Speak".into(),
         "fast_read" => "Fast read".into(),
@@ -784,6 +787,17 @@ mod tests {
         e.finished = true;
         e.timestamp_ms = time;
         e
+    }
+
+    /// Bug note 2026-11-21T20-24-03: the user saw "NO_REPLY" and asked why Heimdall said it. A quiet reply's row never shows
+    /// the protocol word, however the agent wrote it.
+    #[test]
+    fn a_quiet_reply_never_shows_the_word_no_reply() {
+        for text in ["NO_REPLY", "\n\nNO_REPLY", "NO_REPLY."] {
+            let shown = display(&Row::Live(finished_entry("q-0", text, 1))).unwrap();
+            assert_eq!(shown.heading, SILENT_LABEL);
+            assert!(!shown.heading.contains("NO_REPLY") && !shown.body.contains("NO_REPLY"), "{shown:?}");
+        }
     }
 
     #[test]

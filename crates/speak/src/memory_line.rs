@@ -179,6 +179,25 @@ impl Policy {
     /// `resident`: Jarvis is loaded (or still finishing a line before he gives way). `quiet_for`: how long nothing
     /// has been spoken; None while a line is being spoken.
     pub fn decide(&mut self, sample: &Sample, resident: bool, quiet_for: Option<Duration>, now: Instant) -> Action {
+        self.decide_exiting(sample, resident, false, quiet_for, now)
+    }
+    /// `decide`, with `exiting`: his own stopped worker has not exited yet, so the memory in use still holds his
+    /// size. Not resident and not held, his size is taken off the reading before a hold is considered: counted, it
+    /// held his own reload (16 Nov 11:53, a 4 min hold logged in the same millisecond as the kill; 21:26, 2 min). A
+    /// declared need or pressure still holds him; a hold already under way, and a give-way, go on as before.
+    pub fn decide_exiting(&mut self, sample: &Sample, resident: bool, exiting: bool, quiet_for: Option<Duration>, now: Instant) -> Action {
+        if !(exiting && !resident && self.held.is_none()) {
+            return self.decide_on(sample, resident, quiet_for, now);
+        }
+        let own = Sample { used: sample.used.saturating_sub(self.jarvis_bytes()), ..sample.clone() };
+        let action = self.decide_on(&own, resident, quiet_for, now);
+        // A hold still found says what the Mac really reads, so the log and the island never show the lowered figure.
+        if let (Some(_), Some(real)) = (&self.held, over_line(sample)) {
+            self.held = Some(real);
+        }
+        action
+    }
+    fn decide_on(&mut self, sample: &Sample, resident: bool, quiet_for: Option<Duration>, now: Instant) -> Action {
         self.measure(sample, resident, now);
         if self.held.is_some() {
             self.held_need = self.held_need.max(sample.need);
@@ -301,11 +320,13 @@ pub struct Gate {
     /// A failed reading is logged once; the sidecar's own guard still protects memory (it fails closed).
     pub failing: Option<String>,
     clock: Box<dyn Fn() -> Instant + Send>,
+    /// The last reading was taken while his own stopped worker was leaving: the next tick reads afresh.
+    stale: bool,
 }
 
 impl Gate {
     pub fn new(source: Box<dyn Source>) -> Self {
-        Self { source, policy: Policy::default(), sampled: None, failing: None, clock: Box::new(Instant::now) }
+        Self { source, policy: Policy::default(), sampled: None, failing: None, clock: Box::new(Instant::now), stale: false }
     }
     /// Tests: the time the gate's holds are counted in.
     pub fn with_clock(mut self, clock: Box<dyn Fn() -> Instant + Send>) -> Self {
@@ -320,7 +341,18 @@ impl Gate {
         Self::new(Box::new(Native { needs: Needs::new(data.join(NEEDS_DIR)) }))
     }
     pub fn tick(&mut self, resident: bool, quiet_for: Option<Duration>, now: Instant) -> Action {
-        let fresh = self.sampled.as_ref().is_some_and(|(at, _)| now.duration_since(*at) < SAMPLE_EVERY);
+        self.tick_exiting(resident, false, quiet_for, now)
+    }
+    /// `tick`, with `exiting` (`Policy::decide_exiting`). A reading taken while his stopped worker is still leaving is
+    /// not kept: the first tick after it has exited reads memory afresh.
+    pub fn tick_exiting(&mut self, resident: bool, exiting: bool, quiet_for: Option<Duration>, now: Instant) -> Action {
+        let action = self.tick_sampled(resident, exiting, quiet_for, now);
+        // Kept for the log (`last`), but read afresh at the next tick.
+        self.stale |= exiting;
+        action
+    }
+    fn tick_sampled(&mut self, resident: bool, exiting: bool, quiet_for: Option<Duration>, now: Instant) -> Action {
+        let fresh = !std::mem::take(&mut self.stale) && self.sampled.as_ref().is_some_and(|(at, _)| now.duration_since(*at) < SAMPLE_EVERY);
         if !fresh {
             match self.source.sample() {
                 Ok(sample) => {
@@ -336,7 +368,7 @@ impl Gate {
             }
         }
         let sample = self.sampled.as_ref().map(|(_, s)| s.clone()).unwrap_or_default();
-        self.policy.decide(&sample, resident, quiet_for, now)
+        self.policy.decide_exiting(&sample, resident, exiting, quiet_for, now)
     }
     /// The last reading, for the log.
     pub fn last(&self) -> Option<&Sample> {

@@ -244,6 +244,9 @@ impl Config {
 struct Paths {
     pid: PathBuf,
     cache: PathBuf,
+    /// The weights' hub (`models::engine_hub`): the server runs with `HF_HUB_CACHE` set to it, so a model it prepares
+    /// or downloads lands in Heimdall's folder, never in ~/.cache/huggingface.
+    hub: PathBuf,
     lock: PathBuf,
     log: PathBuf,
 }
@@ -253,6 +256,7 @@ impl Paths {
         Self {
             pid: root.join("splash.pid"),
             cache: root.join("prefix-cache"),
+            hub: models::engine_hub(data),
             lock: root.join("lifecycle.lock"),
             log,
         }
@@ -455,6 +459,12 @@ pub(crate) fn existing_model(data:&Path)->Result<Option<(String,String)>> {
         .find(|(m,q)|matches_configuration(&owner,&config,&m.id,&q.quant).unwrap_or(false))
         .map(|(m,q)|(m.id.clone(),q.quant.clone())))
 }
+/// `serve` with its arguments and the weights' hub (`HF_HUB_CACHE`, `Paths::hub`).
+fn serve_command(config: &Config, model: &str, quant: &str, paths: &Paths) -> Result<Command> {
+    let mut command = Command::new(config.executable());
+    command.args(config.args(model, quant, &paths.cache)?).env("HF_HUB_CACHE", &paths.hub);
+    Ok(command)
+}
 fn launch(config: &Config, model: &str, quant: &str, paths: &Paths) -> Result<Running> {
     let _lock = Lock::acquire(&paths.lock)?;
     if let Some(process) = find_owner(paths)? {
@@ -490,9 +500,8 @@ fn launch(config: &Config, model: &str, quant: &str, paths: &Paths) -> Result<Ru
         "=== Heimdall engine start {:?}",
         std::time::SystemTime::now()
     )?;
-    let mut command = Command::new(config.executable());
+    let mut command = serve_command(config, model, quant, paths)?;
     command
-        .args(config.args(model, quant, &paths.cache)?)
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);

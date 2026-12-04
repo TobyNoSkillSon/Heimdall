@@ -76,13 +76,13 @@ fn every_heimdall_tool_the_prompt_names_is_in_the_contract() {
     // The phone skills' command words moved with the phone skills to the owner's private layer (private_layer.rs).
     // Since 14 Nov the general set has `heimdall-controls`, `heimdall-setup` and `about-heimdall`: a word the contract
     // itself defines (a `settings` key, an argument, a value) is an argument, not a tool.
-    let contract = agent::mcp_contract::tools().to_string();
+    let contract = agent::mcp_contract::templates().to_string(); // hidden older names count (20 Nov)
     let unknown: Vec<_> = named
         .iter()
         .filter(|n| !names.contains(n) && !not_tools.contains(&n.as_str()) && !skill_names.contains(n) && !contract.contains(&format!("\"{n}\"")))
         .collect();
     assert!(unknown.is_empty(), "prompt names tools missing from the contract: {unknown:?}");
-    for core in ["speak", "island_notice", "ask", "ask_close", "fast_read", "screen_frames", "timeline_search", "delegate_task", "task_cancel", "t3_thread_list", "t3_thread_read", "t3_thread_send", "t3_call", "t3_tools", "reload_me"] {
+    for core in ["speak", "island_notice", "ask", "ask_close", "fast_read", "look", "timeline_search", "delegate_task", "task_cancel", "t3_thread_list", "t3_thread_read", "t3_thread_send", "t3_call", "t3_tools", "reload_me"] {
         assert!(named.iter().any(|n| n == core), "prompt never names `{core}`");
     }
     for drawing in ["point", "look", "drawing_mode"] {
@@ -139,7 +139,7 @@ fn prompt_keeps_the_18_oct_corrections() {
     // Asked to speak faster, it shortened its sentences; asked to list something, it said it had. (The 18 Oct
     // "acknowledge with Noted" went on 19 Oct: the user, "you give me like a very, very short speech comments".)
     assert!(flat.contains("How you sound (speed, voice) is {user}'s setting") && flat.contains("Never just shorten sentences"));
-    assert!(flat.contains("never claim something is listed or done unless a tool did it"));
+    assert!(flat.contains("**Done**: sent, installed, moved, switched or stopped") && flat.contains("Read the target, not your own message") /* answer audit 28 Nov: "say only what is true" merged into Check or answer */);
     // It looked at the screen in the same batch that switched apps.
     assert!(flat.contains("Never `look` in the batch that changes the screen: open, then look."));
 }
@@ -152,6 +152,28 @@ fn prompt_offers_to_fix_a_problem_owner_describes_to_others() {
     let flat = squash(PROMPT);
     assert!(flat.contains("a problem with their Mac or tools you could fix), `ask` one short question"), "the offer covers their Mac's problems");
     assert!(flat.contains("Talk you see only as context counts too: offer it on your next turn, once."));
+}
+
+/// Bug notes 2026-11-21T20-24-33 and 20-25-31 (the user, 20:24: "why do we get every single time the user's wake
+/// instruction?"): the rules relay messages no longer repeat are each stated once in the prompt the relay and Pi share.
+#[test]
+fn the_rules_messages_no_longer_repeat_are_in_the_prompt_once() {
+    let flat = squash(PROMPT);
+    let wake = section("Messages that wake you");
+    for (rule, home) in [
+        ("act on {user}'s latest request to you in them, if there is one; everyone else is context", &wake),
+        ("a wake instruction there replaces this default", &wake),
+        ("A notice saying {user} already heard about a task: tell only what is new, or nothing about it", &wake),
+        ("Notices and T3 updates too: when nothing in one needs {user} to hear from you, your whole reply is `NO_REPLY`", &flat),
+        ("a finished task with nothing open closes itself when its result reaches you (no `task_cancel` needed)", &flat),
+        ("a message reopens it", &flat),
+    ] {
+        assert!(home.contains(rule), "{rule}");
+        assert_eq!(flat.matches(rule).count(), 1, "once: {rule}");
+    }
+    // The relay prompt carries Heimdall's prompt whole, so the relay gets them too.
+    let relay = squash(agent::relay_prompt::TEMPLATE);
+    assert!(relay.contains("## Messages that wake you") && relay.contains("(no `task_cancel` needed)"));
 }
 
 /// "your final response will be actually the speaking response … we will also have to have like a very
@@ -195,9 +217,9 @@ fn safety_and_every_turn_rules_stay_in_the_prompt() {
         "No task quits, kills, restarts or pauses the running Heimdall",
         "When a T3 call returns CONFIRM_REQUIRED, `ask` exactly its question",
         "Never poll",
-        "a \"done\" is a claim",
+        "A task's or a log's claim is not your check: say whose it is",
         // Lane S: tasks close themselves when their result arrives; a send reopens them.
-        "Only live work stays in T3: a finished task closes itself when its result reaches you (its notice says so); a message reopens it.",
+        "Only live work stays in T3: a finished task with nothing open closes itself when its result reaches you (no `task_cancel` needed); a message reopens it.",
         "Their clicks, ticks and approvals on islands and plan lists arrive as notices: act on them",
         "read the editable `models` skill before choosing a target",
         "Never edit instruction files (`AGENTS.md`, `CLAUDE.md`) yourself",
@@ -213,6 +235,26 @@ fn safety_and_every_turn_rules_stay_in_the_prompt() {
     }
     let setup = general_skills().into_iter().find(|(n, _)| n == "heimdall-setup").expect("public/heimdall-setup").1;
     assert!(flat.contains("your own setup") && setup.contains("\n# Your own setup\n"), "the prompt's \"your own setup\" is the heimdall-setup skill");
+}
+
+/// Drama 3's delivery tags: the voice takes the known tags, used sparingly and never in round
+/// parentheses; the reply rule's "no tags" carves them out. The tags named are exactly the voice's own list.
+#[test]
+fn prompt_documents_the_delivery_tags_and_their_limits() {
+    let flat = squash(PROMPT);
+    assert!(flat.contains("Your voice takes delivery tags, in `speak` and your final reply"));
+    assert!(flat.contains("at most one per line you say, only when the line truly calls for it, never on numbers, paths, links, errors or status lines"));
+    assert!(flat.contains("Never write stage directions in round parentheses: they are read aloud"));
+    assert!(flat.contains("The line must read cleanly without the tag"));
+    assert!(flat.contains("The one exception: a delivery tag for your voice (Talking while you work)."));
+    let talking = &flat[flat.find("## Talking while you work").unwrap()..flat.find("## Handling a request").unwrap()];
+    let reply = &flat[flat.find("## Your reply").unwrap()..flat.find("## Talking while you work").unwrap()];
+    assert!(reply.find("emojis or tags").unwrap() < reply.find("The one exception").unwrap(), "the carve-out follows the rule");
+    for tag in ["[sighs]", "[laughs]", "[pause]", "[gasps]", "[clears throat]", "[hesitates]", "[coughs]", "<whisper>", "<slow>", "<emphasis>"] {
+        assert!(talking.contains(&format!("`{tag}`")), "{tag}");
+    }
+    let named = talking.matches("`[").count() - 1 + talking.matches("`<").count();
+    assert_eq!(named, 7 + 3, "every tag named is one the voice knows (the style example aside)");
 }
 
 #[test]
@@ -320,7 +362,24 @@ fn prompt_stays_short_for_a_small_fast_model() {
     // 15 Nov night pass (bug note 2026-11-14T11-58-47; the user 19:03: "You shouldn't be less reactive because we are on
     // the call", 19:04: "it's sometimes, and you decide when"): the call paragraph answers aloud and `speak` `now`,
     // 3315 -> 3341 by exactly its words.
-    assert!(words <= 3341, "prompt grew to {words} words");
+    // 16 Nov night pass (pages must not change while he looks at them): an open viewer marks a newer
+    // version instead of reloading, one sentence, 3341 -> 3358 by exactly its words.
+    // 15 Nov night pass, Goals rework (the user, 20:52: "you don't propose it, you just actually just add it when I say
+    // something"): the plan line says Goals take only what the user points at, +3 words -> 3361.
+    // 18 Nov night pass (bug note 2026-11-17T17-30-45; the user, 17:30: "You should never give me sources like that…
+    // unless I ask"): the reply rules leave out ids and source lists, +9 words -> 3370.
+    // 21 Nov (the user, 20:05: wire Drama 3's emotion tags into the speech and the prompt): the delivery-tag rule in
+    // "Talking while you work" and its carve-out in "Your reply", 3367 -> 3480 by exactly their words.
+    // 22 Nov night pass (bug notes 2026-11-21T20-24-33/20-25-31; the user, 20:24: "why would we say this so many times?"):
+    // "Messages that wake you" states once what every relay message repeated (the standing wake instruction, the
+    // already-heard rule) and the close line drops "its notice says so", 3480 -> 3545 by exactly their words.
+    // 28 Nov (answer audit, the user 09:53: "apply the rules… and if it helped then we definitely do it"): "Check or answer"
+    // replaces "Other work's status", a question stays a question, a bare "fine" answers no card, the page's one-line
+    // answer; partly paid for by merging rules said twice (done is a claim, a part missing, the silence and table
+    // rules), 3513 -> 3720, the wording the replay test passed (Assistant/Research/heimdall-answer-audit-2026-11-28/replay-v2).
+    // 1 Dec (review 1201 #6): the launch-agent and transcript-prune grants in "Ask before anything that changes their
+    // system" (the ask tool's grant description carries the detail), paid for by the quick-decision example; held to 3720.
+    assert!(words <= 3720, "prompt grew to {words} words");
     // The public prompt's own history, until the two forks became the one general prompt above (14 Nov):
     // 27 Oct: the same Vella paragraph in the public prompt, 1998 -> 2061 by exactly its words.
     // 27 Oct (decision 18): "Bugs in Heimdall" replaces the bug-notes skill pointer, 2061 -> 2224 by exactly its words.
@@ -451,7 +510,7 @@ fn prompt_carries_arsenal_routing_and_reading_owner() {
     // Since 14 Nov the one general task prompt (the public edition's) carries the general rule for every user, and the
     // report time limit stays out of it.
     assert!(squash(WORKER).contains("Done means checked the way {user} will meet it") && !squash(WORKER).contains("in under 2.5 minutes"));
-    assert!(flat.contains("Open the decisive evidence yourself"));
+    assert!(flat.contains("open the decisive evidence yourself"));
 }
 
 #[test]
@@ -495,7 +554,8 @@ fn section(heading: &str) -> String {
 #[test]
 fn prompt_relays_and_hands_diagnosis_to_a_task() {
     let s = section("Relay, do not investigate");
-    assert!(s.contains("answer at once with what you know and give the digging to a task"), "{s}");
+    // Answer audit 28 Nov: at most the one read "Check or answer" asks for, then the digging goes to a task.
+    assert!(s.contains("answer with what you know, after at most the one read \"Check or answer\" asks for, and give the digging to a task"), "{s}");
     assert!(s.contains("never run a chain of reads, greps or diagnostic commands yourself"), "{s}");
     assert!(s.contains("A rule they give you applies from that moment"), "{s}");
 }
@@ -549,6 +609,7 @@ fn tasks_stay_open_until_owner_has_seen_the_result() {
     // reported. Lane S: the task closes itself then, and a message to it reopens it with its
     // context, so a result the user rejects later still goes back to the same worker (the 19 Oct case).
     assert!(s.contains("Only live work stays in T3") && s.contains("closes itself when its result reaches you"), "{s}");
+    assert!(!s.contains("notice says so"), "the notice no longer says it closed (bug note 2026-11-21T20-25-31): {s}");
     assert!(s.contains("A message to it later reopens it") && s.contains("needs no `task_cancel`"), "{s}");
 }
 
@@ -621,9 +682,17 @@ fn summaries_are_history_and_compactions_keep_only_open_items() {
 /// at 19:19 that thread said nothing of the kind was running.
 #[test]
 fn another_threads_status_is_checked_before_it_is_reported() {
-    let s = section("Other work's status");
-    assert!(s.contains("Before you tell {user} what a thread or task is doing, also unprompted, check it with one call (`task_status`, or `t3_thread_read` for several)"), "{s}");
-    assert!(s.contains("If you cannot, say when you last knew (\"as of 19:04\"), never that it is current"), "{s}");
+    // Answer audit 28 Nov 2026 (Assistant/Research/heimdall-answer-audit-2026-11-28): "Other work's status" became
+    // "Check or answer": most answers stay instant; one read first for now, done, their words, yourself, current facts.
+    let s = section("Check or answer");
+    assert!(s.contains("Most answers need no tool"), "{s}");
+    assert!(s.contains("One cheap read comes first, in your first step"), "{s}");
+    assert!(s.contains("one read, never a chain"), "{s}");
+    assert!(s.contains("**Now**: what a thread, task, account, process or setting is doing, also unprompted (`task_status`, `t3_thread_read`, `settings`, the process list)"), "{s}");
+    assert!(s.contains("if you cannot read, say when you last knew (\"as of 19:04\")"), "{s}");
+    assert!(s.contains("**Done**") && s.contains("\"moving\" is not moved") && s.contains("**Their words**") && s.contains("**Yourself**") && s.contains("**Current facts**"), "{s}");
+    assert!(s.contains("the web is a task's"), "{s}");
+    assert!(s.contains("\"Are you sure?\" means open the evidence again"), "{s}");
     for tool in ["task_status", "t3_thread_read"] {
         assert!(contract_names().iter().any(|n| n == tool), "{tool}");
     }
@@ -714,10 +783,10 @@ fn the_public_prompts_name_real_tools_and_carry_nothing_of_owners() {
         .collect();
     let skill_names: Vec<_> = general_skills().into_iter().map(|(n, _)| n).collect();
     // A word the contract itself defines (a `settings` key, an argument, a value) is an argument, not a tool.
-    let contract = agent::mcp_contract::tools().to_string();
+    let contract = agent::mcp_contract::templates().to_string(); // hidden older names count (20 Nov)
     let unknown: Vec<_> = named.iter().filter(|n| !names.iter().any(|m| m == *n) && !not_tools.contains(n) && !skill_names.iter().any(|s| s == *n) && !contract.contains(&format!("\"{n}\""))).collect();
     assert!(unknown.is_empty(), "public prompt names tools missing from the contract: {unknown:?}");
-    for core in ["speak", "island_notice", "ask", "ask_close", "fast_read", "screen_frames", "timeline_search", "delegate_task", "task_cancel", "t3_thread_list", "t3_thread_read", "t3_thread_send", "t3_call", "t3_tools", "reload_me", "point", "look", "drawing_mode", "schedule_wake", "islands_put", "plan_edit", "refresh_plan", "name_voice"] {
+    for core in ["speak", "island_notice", "ask", "ask_close", "fast_read", "look", "timeline_search", "delegate_task", "task_cancel", "t3_thread_list", "t3_thread_read", "t3_thread_send", "t3_call", "t3_tools", "reload_me", "point", "look", "drawing_mode", "schedule_wake", "islands_put", "plan_edit", "refresh_plan", "name_voice"] {
         assert!(named.contains(&core), "public prompt never names `{core}`");
     }
     assert!(PROMPT.contains(agent::tool_log::PROMPT_PLACEHOLDER));

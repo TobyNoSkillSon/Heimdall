@@ -58,11 +58,13 @@ pub fn run(out: &str, page: &str, plain: &str) {
     let plain = PathBuf::from(plain).canonicalize().expect("plain file");
     let lines: Lines = Rc::default();
     clear_folder();
-    let shared = crate::model::share::shareable(&page, &Paths::shares()).expect("shareable");
+    let scope = super::viewer::viewer_read_scope(&page);
+    let shared = crate::model::share::shareable_in(&page, &Paths::shares(), Some(&scope)).expect("shareable");
     let bundled = match &shared {
-        Shared::Bundled { path, inlined } => {
+        Shared::Bundled { path, inlined, left_out } => {
             let alone = std::fs::read_dir(path.parent().unwrap()).map(|d| d.count()).unwrap_or(0);
-            log(&lines, format!("bundle: {} files inlined, {} bytes, alone in its folder: {}", inlined, std::fs::metadata(path).map(|m| m.len()).unwrap_or(0), alone == 1));
+            let left = std::fs::read_to_string(path).map(|h| crate::model::share::left_local(&h)).unwrap_or_default();
+            log(&lines, format!("bundle: {} files inlined, {} bytes, alone in its folder: {}, too big: {}, local loads left: {:?}", inlined, std::fs::metadata(path).map(|m| m.len()).unwrap_or(0), alone == 1, left_out.len(), left));
             path.clone()
         }
         Shared::AsIs(_) => {
@@ -260,3 +262,102 @@ fn plain_checks(out: PathBuf, lines: Lines, plain: PathBuf) {
         drag(&c, &h, &lines, "plain", Box::new(move || finish(&out, &l2)));
     });
 }
+
+// ---- night1203 islands (bug note 2026-12-02T11-09-23) ----
+// The island's copy button did not put the report on the clipboard (2 Dec). The share check above
+// presses the handle in code (`press`/`released`), past the window's hit test; this one clicks it as AppKit would.
+//   FLOATING_ISLANDS_DIR=<lab dir> FloatingIslands --share-click-check <out dir> <page.html>
+// A real viewer island on the page (offscreen); mouse down and up made at the handle's centre and handed to the view
+// the window's hit test finds there (a window never ordered in drops events in `sendEvent`). Three clicks: cold (no
+// hover, nothing built yet), right after the page changes on disk (the viewer reloads; the copy is stale), and after
+// a hover. Each reads the lab pasteboard back (never the user's). Lines go to `<out>/click-report.txt`; exit 1 on a miss.
+
+/// The view the window's hit test finds at a window point, and the click handed to it.
+fn click_at(c: &Ctl, p: CGPoint) -> String {
+    let ev = |t: NSEventType| {
+        NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            t, p, NSEventModifierFlags::empty(), sys::uptime(), c.panel.windowNumber(), None, 0, 1, if t == NSEventType::LeftMouseUp { 0.0 } else { 1.0 },
+        )
+    };
+    let (Some(down), Some(up), Some(cv)) = (ev(NSEventType::LeftMouseDown), ev(NSEventType::LeftMouseUp), c.panel.contentView()) else {
+        return "no event".into();
+    };
+    let frame_view = unsafe { cv.superview() }.unwrap_or(cv.clone());
+    let Some(hit) = frame_view.hitTest(frame_view.convertPoint_fromView(p, None)) else { return "nothing hit".into() };
+    let name = objc2::runtime::AnyObject::class(&*hit).name().to_string_lossy().into_owned();
+    unsafe {
+        let _: () = msg_send![&*hit, mouseDown: &*down];
+        let _: () = msg_send![&*hit, mouseUp: &*up];
+    }
+    name
+}
+
+pub fn run_click(out: &str, page: &str) {
+    if std::env::var("FLOATING_ISLANDS_DIR").is_err() {
+        println!("share-click-check: needs FLOATING_ISLANDS_DIR");
+        std::process::exit(2);
+    }
+    let out = PathBuf::from(out);
+    let _ = std::fs::create_dir_all(&out);
+    let page = PathBuf::from(page).canonicalize().expect("page");
+    let lines: Lines = Rc::default();
+    clear_folder();
+    put("click-view", jobj! {"preset": "viewer", "title": "Report", "path": page.to_string_lossy(), "expanded": true});
+    let misses = Rc::new(std::cell::Cell::new(0));
+    let steps: Vec<(&'static str, bool, bool)> = vec![("cold", false, false), ("after the page changed", true, false), ("after a hover", false, true)];
+    click_steps(Rc::new(steps), 0, out, page, lines, misses);
+}
+
+fn click_steps(steps: Rc<Vec<(&'static str, bool, bool)>>, i: usize, out: PathBuf, page: PathBuf, lines: Lines, misses: Rc<std::cell::Cell<u32>>) {
+    if i >= steps.len() {
+        log(&lines, format!("click checks: {} of {} copied", steps.len() as u32 - misses.get(), steps.len()));
+        let _ = std::fs::write(out.join("click-report.txt"), lines.borrow().join("\n") + "\n");
+        clear_folder();
+        if misses.get() > 0 {
+            std::process::exit(1);
+        }
+        super::terminate()
+    }
+    let (tag, touch, hover) = steps[i];
+    if touch {
+        // The same bytes written again: a new modification time, as when a task edits the report under the open viewer.
+        if let Ok(b) = std::fs::read(&page) {
+            let _ = std::fs::write(&page, b);
+        }
+    }
+    sys::after(2.5, move || {
+        let Some(c) = app().ctl("click-view") else {
+            log(&lines, "island: FAILED (no viewer island)".into());
+            misses.set(misses.get() + 1);
+            let n = steps.len();
+            return click_steps(steps, n, out, page, lines, misses);
+        };
+        let Some(h) = c.shown_share() else {
+            log(&lines, format!("{tag}: FAILED (no handle on the open viewer)"));
+            misses.set(misses.get() + 1);
+            return click_steps(steps, i + 1, out, page, lines, misses);
+        };
+        if hover {
+            c.share_hover(true);
+        }
+        let (c2, h2) = (c.clone(), h.clone());
+        sys::after(if hover { 0.6 } else { 0.0 }, move || {
+            let (c, h) = (c2, h2);
+            share::write_file(&share::pasteboard(), Path::new("/dev/null"));
+            let f = h.frame_in_view(c.shape.frame());
+            let p = c.view.convertPoint_toView(CGPoint::new(f.mid_x(), f.mid_y()), None);
+            let hit = click_at(&c, p);
+            sys::after(1.5, move || {
+                let got = share::read_files(&share::pasteboard());
+                let ok = got.len() == 1 && got[0] != Path::new("/dev/null") && got[0].exists();
+                if !ok {
+                    misses.set(misses.get() + 1);
+                }
+                log(&lines, format!("{tag}: {} (hit {hit}), lab pasteboard holds {:?}", if ok { "copied" } else { "FAILED" }, got));
+                c.share_hover(false);
+                click_steps(steps, i + 1, out, page, lines, misses);
+            });
+        });
+    });
+}
+// ---- end night1203 islands ----

@@ -139,7 +139,10 @@ pub(super) fn session_stats_ui(x:agent::view::SessionStats,window_tokens:Option<
         compactions:x.compactions,last_compaction_ms:x.last_compaction_ms,tool_calls:x.tool_calls,tool_failures:x.tool_failures,failed_edits:x.failed_edits,errors:x.errors,last_error_ms:x.last_error_ms,window_tokens}
 }
 /// The live provider session Heimdall has delivered to, if any (dry runs never touch it).
+/// ---- public-t3 ---- The relay-only public edition never opens alpha.2's spool: SQLite rewrites its files even for a
+/// read (the VM's update run, 28 Nov), and alpha.2 put back must find them as it left them.
 pub(super) fn live_session(data:&Path)->Option<String>{
+    if crate::edition::PUBLIC&&crate::edition::RELAY_ONLY{return None;}
     let spool=data.join("pi-spool.sqlite");if !spool.is_file()||!spool_has_deliveries(&spool).ok()?{return None;}
     let c=rusqlite::Connection::open_with_flags(spool,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
     c.query_row("SELECT value FROM meta WHERE key='session'",[],|r|r.get::<_,String>(0)).ok()
@@ -148,6 +151,27 @@ pub(super) fn live_session(data:&Path)->Option<String>{
 #[cfg(test)]
 mod budget_tests {
     use super::*;
+    /// ---- public-t3 ---- alpha.2's spool as a quit leaves it (a real WAL database, changes not checkpointed): looking
+    /// for the live session changes no byte of it in the relay-only public edition.
+    #[test]
+    fn public_t3_alpha2_spool_keeps_every_byte() {
+        let t=tempfile::tempdir().unwrap();
+        let (from,data)=(t.path().join("from"),t.path().join("data"));
+        std::fs::create_dir_all(&from).unwrap();std::fs::create_dir_all(&data).unwrap();
+        let c=rusqlite::Connection::open(from.join("pi-spool.sqlite")).unwrap();
+        c.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE deliveries(state TEXT); CREATE TABLE meta(key TEXT, value TEXT);
+            INSERT INTO deliveries VALUES('sent'); INSERT INTO meta VALUES('session','s1');").unwrap();
+        let names=["pi-spool.sqlite","pi-spool.sqlite-wal","pi-spool.sqlite-shm"];
+        for n in names {std::fs::copy(from.join(n),data.join(n)).unwrap();}
+        let files=||names.map(|n|std::fs::read(data.join(n)).ok());
+        let before=files();
+        let found=live_session(&data);
+        if crate::edition::PUBLIC&&crate::edition::RELAY_ONLY {
+            assert_eq!(found,None);assert!(before==files(),"alpha.2's spool changed");
+        } else {
+            assert_eq!(found.as_deref(),Some("s1"));assert!(before!=files(),"opening it does rewrite its files, so this fixture can tell");
+        }
+    }
     /// Bug note 2026-10-28T19-41-00 (every untouched model runs its whole window): the Debug Agent window's figure is
     /// the budget requests really stay inside, not a 128K stand-in for an untouched slider.
     #[test]

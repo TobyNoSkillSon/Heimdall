@@ -47,12 +47,16 @@ pub fn status() -> Vec<(Permission, PermissionState)> {
     ]
 }
 
-/// Records the grants in `states` for `granted_once`. Only the installed app calls it (lab and test runs would record
+/// Records the grants in `states` for `granted_once`, and ends that permission's "asked at launch" (`prompted`: a
+/// later loss is a new one, review 22 Nov S12). Only the installed app calls it (lab and test runs would record
 /// their own process's grants).
 pub fn remember_grants(states: &[(Permission, PermissionState)]) {
     let defaults = NSUserDefaults::standardUserDefaults();
     for (p, s) in states {
-        if *s == PermissionState::Granted && !defaults.boolForKey(&granted_key(*p)) { defaults.setBool_forKey(true, &granted_key(*p)); }
+        if *s != PermissionState::Granted { continue; }
+        if !defaults.boolForKey(&granted_key(*p)) { defaults.setBool_forKey(true, &granted_key(*p)); }
+        let asked = prompted_key(*p);
+        if defaults.stringForKey(&asked).is_some() { defaults.removeObjectForKey(&asked); }
     }
 }
 
@@ -110,12 +114,7 @@ pub(super) fn request_all(request_system_audio: impl Fn() + Send + Sync + 'stati
         dispatch2::DispatchQueue::main().exec_async(move || {
             request_system_audio();
             if pending.contains(&Permission::ScreenRecording) { objc2_core_graphics::CGRequestScreenCaptureAccess(); }
-            if pending.contains(&Permission::Accessibility) {
-                let key = NSString::from_str("AXTrustedCheckOptionPrompt");
-                let yes = NSNumber::numberWithBool(true);
-                let options = NSDictionary::from_slices(&[&*key], &[&*yes]);
-                unsafe { AXIsProcessTrustedWithOptions(&*options as *const _ as *const std::ffi::c_void) };
-            }
+            if pending.contains(&Permission::Accessibility) { ax_prompt(); }
             IN_FLIGHT.store(false, Ordering::Release);
             super::with_state(move |s| {
                 s.poll_permissions();
@@ -141,10 +140,19 @@ pub(super) fn request_all(request_system_audio: impl Fn() + Send + Sync + 'stati
 /// and Screen Recording (`CGRequestScreenCaptureAccess`, which macOS shows only to a build it has no answer for). The
 /// once-only ledger is not consulted: it remembers Setup's ask, not this build's grant. When the microphone answers,
 /// the states are read again and the app hears `PermissionsChanged`.
-pub fn request_at_launch(mic: bool, screen: bool) {
+/// `accessibility`: Accessibility's own prompt (`AXIsProcessTrustedWithOptions`, prompt on), which also lists the app
+/// in System Settings (bug note 2026-11-21T19-24-49). Each prompt raised is recorded for this build (`prompted`).
+pub fn request_at_launch(mic: bool, screen: bool, accessibility: bool) {
     super::with_state(move |s| {
         if s.options.fake_permissions || s.options.render_dir.is_some() { return; }
-        if screen && !objc2_core_graphics::CGPreflightScreenCaptureAccess() { objc2_core_graphics::CGRequestScreenCaptureAccess(); }
+        if screen && !objc2_core_graphics::CGPreflightScreenCaptureAccess() {
+            record_prompted(Permission::ScreenRecording);
+            objc2_core_graphics::CGRequestScreenCaptureAccess();
+        }
+        if accessibility && !unsafe { AXIsProcessTrusted() } {
+            record_prompted(Permission::Accessibility);
+            ax_prompt();
+        }
         let Some(audio) = (unsafe { AVMediaTypeAudio }) else { return };
         if mic && microphone() == PermissionState::NotDetermined {
             let block = RcBlock::new(move |_granted: Bool| {
@@ -155,8 +163,45 @@ pub fn request_at_launch(mic: bool, screen: bool) {
     });
 }
 
-/// Opens the permission's Privacy pane for any unresolved grant.
+// ---- n1122/misc: macOS's own prompts at launch (bug note 2026-11-21T19-24-49) ----
+
+/// Accessibility's own macOS prompt: it lists the app under Privacy & Security ▸ Accessibility and offers the button.
+fn ax_prompt() {
+    let key = NSString::from_str("AXTrustedCheckOptionPrompt");
+    let yes = NSNumber::numberWithBool(true);
+    let options = NSDictionary::from_slices(&[&*key], &[&*yes]);
+    unsafe { AXIsProcessTrustedWithOptions(&*options as *const _ as *const std::ffi::c_void) };
+}
+
+fn prompted_key(p: Permission) -> objc2::rc::Retained<NSString> { NSString::from_str(&format!("permissionPrompted.{}", p.title())) }
+
+/// This build's identity: the version and the executable's modification time (a new install is a new build).
+pub fn build_id() -> String { super::draw::system::build_id() }
+
+/// The build that last raised each permission's launch prompt (`launch_permissions::launch_prompts`).
+pub fn prompted() -> Vec<(Permission, String)> {
+    let defaults = NSUserDefaults::standardUserDefaults();
+    Permission::ALL.into_iter().filter_map(|p| defaults.stringForKey(&prompted_key(p)).map(|b| (p, b.to_string()))).collect()
+}
+
+fn record_prompted(p: Permission) {
+    let defaults = NSUserDefaults::standardUserDefaults();
+    // SAFETY: an NSString is a property-list value NSUserDefaults stores.
+    unsafe { defaults.setObject_forKey(Some(&*NSString::from_str(&build_id())), &prompted_key(p)) };
+    defaults.synchronize();
+}
+
+// ---- end n1122/misc ----
+
+/// Opens the permission's Privacy pane for any unresolved grant. Screen Recording and Accessibility ask macOS first:
+/// that lists the app in the pane, so the user clicks its switch instead of '+' (bug note 2026-11-21T19-24-49). Only his
+/// click on an Open Settings control comes here, so no prompt is raised unasked.
 pub fn open_system_settings(permission: Permission) {
+    match permission {
+        Permission::ScreenRecording if !objc2_core_graphics::CGPreflightScreenCaptureAccess() => { objc2_core_graphics::CGRequestScreenCaptureAccess(); }
+        Permission::Accessibility if !unsafe { AXIsProcessTrusted() } => ax_prompt(),
+        _ => {}
+    }
     let anchor = match permission {
         Permission::Microphone => "Privacy_Microphone",
         Permission::SystemAudio => "Privacy_AudioCapture",
@@ -166,5 +211,44 @@ pub fn open_system_settings(permission: Permission) {
     let url = format!("x-apple.systempreferences:com.apple.preference.security?{anchor}");
     if let Some(url) = NSURL::URLWithString(&NSString::from_str(&url)) {
         NSWorkspace::sharedWorkspace().openURL(&url);
+    }
+}
+
+// ---- Camera and gaze (personal edition, night 1120; docs/personal/gaze.md) ----
+/// The camera's grant (Setup's Camera step; never prompts).
+#[cfg(not(feature = "public"))]
+pub fn camera() -> PermissionState {
+    let Some(video) = (unsafe { objc2_av_foundation::AVMediaTypeVideo }) else { return PermissionState::NotDetermined };
+    match unsafe { AVCaptureDevice::authorizationStatusForMediaType(video) } {
+        AVAuthorizationStatus::Authorized => PermissionState::Granted,
+        AVAuthorizationStatus::Denied | AVAuthorizationStatus::Restricted => PermissionState::Denied,
+        _ => PermissionState::NotDetermined,
+    }
+}
+/// Asks macOS for the camera (Setup's Camera step, with the user there to answer); `done` runs on the main thread. A
+/// refused grant opens its Privacy pane instead, since macOS asks only once.
+#[cfg(not(feature = "public"))]
+pub fn request_camera(done: impl Fn(bool) + 'static) {
+    match camera() {
+        PermissionState::Granted => done(true),
+        PermissionState::NotDetermined => {
+            let Some(video) = (unsafe { objc2_av_foundation::AVMediaTypeVideo }) else { return done(false) };
+            let held = std::sync::Mutex::new(Some(Box::new(done) as Box<dyn Fn(bool)>));
+            let block = RcBlock::new(move |granted: Bool| {
+                let once = super::MainOnly(held.lock().ok().and_then(|mut f| f.take()));
+                let granted = granted.as_bool();
+                dispatch2::DispatchQueue::main().exec_async(move || {
+                    let once = once;
+                    if let Some(f) = once.0 { f(granted) }
+                });
+            });
+            unsafe { AVCaptureDevice::requestAccessForMediaType_completionHandler(video, &block) };
+        }
+        _ => {
+            if let Some(url) = NSURL::URLWithString(&NSString::from_str("x-apple.systempreferences:com.apple.preference.security?Privacy_Camera")) {
+                NSWorkspace::sharedWorkspace().openURL(&url);
+            }
+            done(false);
+        }
     }
 }

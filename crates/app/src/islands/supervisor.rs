@@ -140,6 +140,16 @@ pub fn web_roots(home: &std::path::Path) -> String {
     REPORT_DIRS.iter().map(|d| home.join(d).to_string_lossy().into_owned()).filter(|p| !p.contains(':')).collect::<Vec<_>>().join(":")
 }
 
+/// The folder whose local pages the helper's viewer lets read files anywhere inside it
+/// (`islands::mac::viewer::read_scope`, bug note 2026-11-19T13-05-15): Heimdall's home, the Vault, so a listening page
+/// plays clips from sibling folders. The helper refuses a folder that would open too much (the user's home, `/`).
+pub const READ_ROOT_ENV: &str = "FLOATING_ISLANDS_READ_ROOT";
+
+pub fn read_root(home: &std::path::Path) -> String {
+    if !home.is_absolute() || home.parent().is_none() { return String::new() }
+    home.to_string_lossy().into_owned()
+}
+
 /// The helper's arguments: no lifetime limit, and quit when `parent` (this Heimdall) exits.
 pub fn helper_args(parent: u32) -> Vec<String> {
     vec!["--max-hours".into(), "0".into(), "--parent-pid".into(), parent.to_string()]
@@ -151,6 +161,7 @@ impl Launcher for Native {
         c.args(helper_args(std::process::id())).stdin(std::process::Stdio::null());
         match &self.dir { Some(d) => { c.env("FLOATING_ISLANDS_DIR", d); } None => { c.env_remove("FLOATING_ISLANDS_DIR"); } }
         c.env(WEB_ROOTS_ENV, web_roots(&heimdall_home::home_dir()));
+        c.env(READ_ROOT_ENV, read_root(&heimdall_home::home_dir()));
         let child = c.spawn().with_context(|| format!("launch {}", self.exe.display()))?;
         let pid = child.id() as i32;
         self.children.lock().unwrap_or_else(|e| e.into_inner()).push(child);
@@ -193,6 +204,15 @@ mod tests {
         assert!(!web_roots(std::path::Path::new("/Users/x/Work")).split(':').any(|p| p == "/Users/x/Work"));
         assert_eq!(web_roots(std::path::Path::new("Vault")), "");
         assert_eq!(web_roots(std::path::Path::new("/")), "");
+    }
+
+    /// Bug note 2026-11-19T13-05-15: the helper's viewer lets Vault pages read the Vault, never `/` or a relative path.
+    #[test]
+    fn the_helper_lets_vault_pages_read_the_vault() {
+        assert_eq!(READ_ROOT_ENV, "FLOATING_ISLANDS_READ_ROOT");
+        assert_eq!(read_root(std::path::Path::new("/Users/x/Vault")), "/Users/x/Vault");
+        assert_eq!(read_root(std::path::Path::new("/")), "");
+        assert_eq!(read_root(std::path::Path::new("Vault")), "");
     }
 
     use std::sync::mpsc;

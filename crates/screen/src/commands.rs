@@ -862,7 +862,7 @@ mod tests {
             ("Take a look at it.", "take a look"),
             ("Take a screenshot again.", "take a screenshot"),
             ("Yo, look at this.", "look at this"),
-            ("Oh shit, yeah, Fosta found it. Look at this.", "look at this"),
+            ("Oh shit, yeah, Morgen found it. Look at this.", "look at this"),
             ("Hello, take a screenshot.", "take a screenshot"),
             ("Uh look at this.", "look at this"),
             ("Hey, take a screenshot.", "take a screenshot"),

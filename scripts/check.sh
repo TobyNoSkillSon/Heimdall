@@ -7,6 +7,8 @@
 #   scripts/check.sh                   ready to install: every test above, the signed personal candidate and its verify,
 #                                      then the model tests one at a time under the GPU lock (scripts/model_tests.py);
 #                                      sources must be committed (scripts/bundle.sh)
+#   scripts/check.sh --models          only the model tests, as the full check runs them (after a full check that could not
+#                                      take the GPU lock)
 #   scripts/check.sh --status          the run in progress in this worktree, or the last one's result
 #
 # One run per worktree at a time: a second one stops at once and names the running one and its log (no waiting).
@@ -14,10 +16,8 @@
 # per step, `times`, `failed`, each nextest run's JUnit report (<step>.junit.xml, every test's time) and `result`;
 # nothing is overwritten or truncated.
 #
-# Every step runs at nice 19 with two build jobs in all (the user's rule; one per lane when the full run builds the candidate
-# beside the tests); when the Mac is on power and nobody has touched it for 10 minutes, builds use every core instead
-# (nice 19 changes nothing on an idle Mac), and the public edition's build and the doctests run beside the suite.
-# HEIMDALL_JOBS overrides.
+# Every step runs at normal priority with every core, and the public edition's build and the doctests run beside the
+# suite (no nice and no job caps unless he asks). HEIMDALL_JOBS overrides.
 #
 # Tests run under cargo-nextest (all test binaries at once, one process per test) with TMPDIR on a private RAM disk:
 # the archive journal commits with F_FULLFSYNC, which costs milliseconds per commit on the SSD and, with every test
@@ -31,7 +31,7 @@ export PATH="$HOME/.cargo/bin:$PATH" CC=/usr/bin/clang CXX=/usr/bin/clang++
 # The selected Xcode (xcode-select), never the Command Line Tools by default: the speakers compiler lock
 # (crates/speakers/native/build-lock.json) names Xcode's clang, and xcrun metal is Xcode's (2 Nov).
 MODE="${1:-full}" BASE="${2:-main}"
-case "$MODE" in full|--tests|--change|--status) ;; *) echo 'Usage: scripts/check.sh [--change [BASE] | --tests | --status]' >&2; exit 2 ;; esac
+case "$MODE" in full|--tests|--change|--models|--status) ;; *) echo 'Usage: scripts/check.sh [--change [BASE] | --tests | --models | --status]' >&2; exit 2 ;; esac
 LOCK="${HEIMDALL_CHECK_LOCK:-$(git rev-parse --absolute-git-dir)/heimdall-check.lock}"   # override: tests only
 
 if [[ "$MODE" == --status ]]; then
@@ -39,10 +39,10 @@ if [[ "$MODE" == --status ]]; then
   if [[ -e target/check/latest ]]; then echo "last: $(cat target/check/latest/result 2>/dev/null || echo 'no result (stopped early)') ($(readlink target/check/latest))"; else echo 'no run yet'; fi
   exit 0
 fi
-# Take this worktree's lock (released by the kernel when the run ends, however it ends), at nice 19.
+# Take this worktree's lock (released by the kernel when the run ends, however it ends).
 if [[ -z "${HEIMDALL_CHECK_LOCKED:-}" ]]; then
   set +e
-  lockf -k -s -t 0 "$LOCK" env HEIMDALL_CHECK_LOCKED=1 nice -n 19 "$SELF" "$@"
+  lockf -k -s -t 0 "$LOCK" env HEIMDALL_CHECK_LOCKED=1 "$SELF" "$@"
   status=$?
   if (( status == 75 )); then
     echo "Another check is running in this worktree: $(cat "$LOCK.info" 2>/dev/null). Wait for it to finish; its result (scripts/check.sh --status) names its mode and commit, and only a full run on the commit you install clears an install." >&2
@@ -105,15 +105,10 @@ if [[ ! -e "$TEST_TARGET" ]]; then
   fi
 fi
 
-# Build jobs: two while the user may be using the Mac; every core when it is on power and idle for 10 minutes.
-# (Pipes read to the end: an early-exiting reader would kill the writer with SIGPIPE, and pipefail would stop the run.)
-idle_s="$(ioreg -c IOHIDSystem | awk '/HIDIdleTime/ && !n {print int($NF/1000000000); n=1}')"
+# Build jobs: every core, in each lane ("Why the fuck do we have priorities?"; no caps unless he asks).
 if [[ -n "${HEIMDALL_JOBS:-}" ]]; then JOBS="$HEIMDALL_JOBS" WHY="HEIMDALL_JOBS"
-elif [[ "$(pmset -g batt)" == *"AC Power"* ]] && (( ${idle_s:-0} >= 600 )); then JOBS="$(sysctl -n hw.ncpu)" WHY="on power, idle ${idle_s} s"
-else JOBS=2 WHY="Mac in use or on battery"; fi
-# Two jobs are two in all: the full run's test and candidate lanes build at the same time, so each gets one.
+else JOBS="$(sysctl -n hw.ncpu)" WHY="every core"; fi
 LANE_JOBS=$JOBS
-if [[ "$MODE" == full ]] && (( JOBS <= 2 )); then LANE_JOBS=1; fi
 export CARGO_BUILD_JOBS="$LANE_JOBS"
 echo "jobs: $JOBS ($WHY), $LANE_JOBS per lane; nice: $(ps -o nice= -p $$ | tr -d ' ')" >> "$RUN/times"
 
@@ -172,18 +167,52 @@ script_tests() {
   step release-verify-rules python3 -B scripts/test_verify_release_candidate.py || status=1   # Floating Islands bundle content (night 1022)
   step public-bundle-rules python3 -B scripts/test_check_public_bundle.py || status=1   # no build-machine paths (VM finding P-03)
   step public-split-rules python3 -B scripts/test_check_public_split.py || status=1   # private text never in the public layer (14 Nov)
+  [[ ! -f scripts/test_public_overlay.py ]] || step public-overlay-rules python3 -B scripts/test_public_overlay.py || status=1   # the public install guide and Install sections (4 Dec)
   step affected-crates python3 -B scripts/test_affected_crates.py || status=1
   step dialog-watch python3 -B scripts/test_dialog_watch.py || status=1   # system dialogs during unattended runs (14 Nov)
   step check-lock python3 -B scripts/test_check_lock.py || status=1
+  step gpu-lock python3 -B scripts/test_gpu_lock_stale.py || status=1
   step install-watchdog zsh scripts/test_install_watchdog.sh || status=1   # stale marks never roll back (incident 12 Nov 15:47)
+  step move-heimdall bash scripts/test_move_heimdall.sh || status=1   # t3native: the one-folder move (manifest, verify, refusals)
+  [[ ! -f scripts/test_switchover_to_t3.sh ]] || step switchover bash scripts/test_switchover_to_t3.sh || status=1   # t3native: the switchover copy, lab only (lab/t3native/switchover.md)
+  [[ ! -f scripts/test_rename_t3_data.sh ]] || step rename-t3-data bash scripts/test_rename_t3_data.sh || status=1   # the rename of 4 Dec: status, dry run, rollback on fake homes
+  [[ -f lab/rename-1204/test_runbook.sh ]] && { step rename-runbook zsh lab/rename-1204/test_runbook.sh || status=1; }   # the rename install's blocks in fake homes
   step model-test-selection python3 -B scripts/test_model_tests.py || status=1   # the full check's model step
-  step bundle-models python3 -B scripts/test_bundle_models.py || status=1   # clones and the Drama engine stamp (14 Nov)
+  step speaker-fetch python3 -B crates/speakers/scripts/test_fetch_models.py || status=1   # models only; test data on request (Morgan item 11)
+  step bundle-models python3 -B scripts/test_bundle_models.py && python3 -B scripts/test_pinned_models.py || status=1   # pinned models (30 Nov)   # clones and the Drama engine stamp (14 Nov)
   return $status
 }
 # The public edition's gates, built with its feature (docs/editions.md); the suite is the personal edition. t3 for its
 # task default, which names no vendor in the public edition (`workers::catalog_default`).
 PUBLIC=(-p app -p agent -p listen -p t3 --no-default-features --features app/public)
 PUBLIC_TESTS='test(edition) | test(the_public) | test(the_prompt_s_worked) | test(the_prompt_names) | test(installed_tests) | test(relay_prompt) | test(one_general_prompt) | test(every_skill_in_the_repository) | test(the_release_check) | test(no_general_skill_names)'
+# ---- t3native ---- The third edition, Heimdall T3 (docs/editions.md), built with its feature: every test of the crates
+# its feature reaches (the app's `t3native` fans out to each of them). Tests that cannot hold there are ignored in that
+# build only, each with its reason (`cfg_attr(feature = "t3native", ignore = …)`).
+T3NATIVE=(-p app -p agent -p t3 -p ui -p keychain -p heimdall-home -p heimdall-emergency -p heimdall-journal --features app/t3native)
+T3NATIVE_CRATES='app|agent|t3|ui|keychain|heimdall-home|heimdall-emergency|heimdall-journal'
+# The public source release has no Heimdall T3 (its sources and the personal modules it builds are not part of it):
+# its steps run only where crates/app/t3native is present.
+T3N_SOURCE=0; [[ -d crates/app/t3native ]] && T3N_SOURCE=1
+# ---- end t3native ----
+# ---- public-t3 (t3pub/edition, 28 Nov) ---- The public edition as it ships from 0.2: `public` + `relay-only`
+# (docs/editions.md, "The parts of t3native"), the same gates as `public-edition` plus the relay-only and alpha.2
+# migration tests (`public_t3`, `alpha2` in their names), and its bundle rule (scripts/test_check_public_bundle.py).
+PUBLIC_RELAY=(-p app -p agent -p t3 -p ui -p heimdall-emergency -p heimdall-journal --no-default-features --features app/public,app/relay-only)
+PUBLIC_RELAY_TESTS="$PUBLIC_TESTS | test(public_t3) | test(alpha2) | test(relay_only)"
+PUBLIC_RELAY_CRATES='app|agent|t3|ui|heimdall-emergency|heimdall-journal'
+# Every edition's real app binary, type-checked without `cfg(test)` (28 Nov: a production call to a function left under
+# `#[cfg(test)]` passed every test build and no app could be built).
+app_bins() {
+  local f status=0
+  for f in "" "--features app/t3native" "--no-default-features --features app/public" "--no-default-features --features app/public,app/relay-only"; do
+    [[ "$f" != *t3native* ]] || (( T3N_SOURCE )) || continue
+    echo "== app binary: ${f:-default features}"
+    "${TESTENV[@]}" cargo check -p app --bin heimdall $f || status=1
+  done
+  return $status
+}
+# ---- end public-t3 ----
 # With spare cores (more than two jobs), the doctests and the public edition's build run while the suite runs: they
 # start once the suite's nextest has built and starts its tests (cargo locks the target folder, so earlier they would
 # only queue behind it, or hold it back), and the public build takes half the jobs. A step this skipped (the suite
@@ -219,6 +248,9 @@ run_tests() {
     step doctests "${TESTENV[@]}" cargo test --workspace --exclude splash --doc || status=1
   fi
   nextest public-edition "${PUBLIC[@]}" -E "$PUBLIC_TESTS" || status=1
+  if (( T3N_SOURCE )); then nextest t3native-edition "${T3NATIVE[@]}" --no-fail-fast --final-status-level slow || status=1; fi   # t3native
+  nextest public-relay-edition "${PUBLIC_RELAY[@]}" -E "$PUBLIC_RELAY_TESTS" --no-fail-fast || status=1   # public-t3
+  step app-bins app_bins || status=1   # public-t3
   wait "$scripts" || status=1
   return $status
 }
@@ -230,9 +262,11 @@ run_change() {
   echo "affected: $(echo $crates)" >>"$RUN/times"
   if [[ "$crates" == ALL ]]; then wait "$scripts" || status=1; run_tests || status=1; return $status; fi
   if [[ -n "$crates" ]]; then
-    local packages=() rest=() splash=0 name public=0
+    local packages=() rest=() splash=0 name public=0 t3n=0 pubrelay=0
     for name in $crates; do if [[ "$name" == splash ]]; then splash=1; else packages+=(-p "$name"); rest+=("$name"); fi; done
     [[ " ${rest[*]:-} " =~ \ (app|agent|listen|t3)\  ]] && public=1
+    (( T3N_SOURCE )) && [[ " ${rest[*]:-} " =~ \ ($T3NATIVE_CRATES)\  ]] && t3n=1   # t3native
+    [[ " ${rest[*]:-} " =~ \ ($PUBLIC_RELAY_CRATES)\  ]] && pubrelay=1   # public-t3
     # Doctests exist only in libraries (app is a binary).
     local libs=() lib
     for lib in $(cargo metadata --no-deps --offline --format-version 1 | python3 -c 'import json,sys; print(" ".join(p["name"] for p in json.load(sys.stdin)["packages"] if any("lib" in t["kind"] for t in p["targets"])))'); do
@@ -246,13 +280,16 @@ run_change() {
     fi
     if (( splash )); then nextest splash-tests -p splash --no-fail-fast --final-status-level slow || status=1; fi
     if (( public )); then nextest public-edition "${PUBLIC[@]}" -E "$PUBLIC_TESTS" || status=1; fi
+    if (( t3n )); then nextest t3native-edition "${T3NATIVE[@]}" --no-fail-fast --final-status-level slow || status=1; fi   # t3native
+    if (( pubrelay )); then nextest public-relay-edition "${PUBLIC_RELAY[@]}" -E "$PUBLIC_RELAY_TESTS" --no-fail-fast || status=1; step app-bins app_bins || status=1; fi   # public-t3
   fi
   wait "$scripts" || status=1
   return $status
 }
 # The model tests (`#[ignore = "model: ..."]`, scripts/model_tests.py): the default suite runs no model inference, and
 # the full check runs every one of them, after both lanes, one at a time, under the GPU lock every agent on this Mac
-# shares (Assistant/Temp/gpu-lock: created with the holder's name, polled every 2 minutes while someone else holds it).
+# shares (Assistant/Temp/gpu-lock: created with the holder's name, polled every 2 minutes while someone else holds it;
+# a lock whose holder pid is dead is removed straight away, by scripts/gpu_lock_stale.sh).
 # Stopped if swap grows by more than 512 MB (the user's rules: one heavy GPU job at a time; no swap growth).
 VAULT_TEMP="$(cd "$(git rev-parse --git-common-dir)/.." && pwd)/../../Assistant/Temp"
 [[ -d "$VAULT_TEMP" ]] || VAULT_TEMP="$PWD/target"   # a checkout outside the user's Vault
@@ -265,8 +302,10 @@ model_tests() {
     || { echo model-tests >>"$RUN/failed"; return 1; }
   if [[ -z "$filter$splash" ]]; then echo "model-tests: none marked" >>"$RUN/times"; return 0; fi
   until ( set -o noclobber; echo "check.sh pid $$ ($PWD, $(date '+%H:%M:%S'), $RUN)" > "$GPU_LOCK" ) 2>/dev/null; do
+    # A holder that died (a killed scorer, a crashed check) frees it at once, instead of after an hour.
+    if scripts/gpu_lock_stale.sh "$GPU_LOCK" 2>>"$RUN/times"; then continue; fi
     if (( waited >= ${HEIMDALL_GPU_WAIT_S:-3600} )); then
-      echo "model-tests: GPU lock $GPU_LOCK still held after $waited s by: $(cat "$GPU_LOCK" 2>/dev/null)" >>"$RUN/times"
+      echo "model-tests: GPU lock $GPU_LOCK still held after $waited s by: $(cat "$GPU_LOCK" "$GPU_LOCK/owner.json" 2>/dev/null)" >>"$RUN/times"
       echo model-tests >>"$RUN/failed"; return 1
     fi
     sleep 120; waited=$((waited + 120))
@@ -296,20 +335,33 @@ run_candidate() {
 }
 
 START=$(now)
-if [[ "$MODE" == --change ]]; then run_change & TESTS=$!; else run_tests & TESTS=$!; fi
+touch "$RUN/.started"
+# --models: only the model tests, as the full check runs them (to rerun them after a full check they could not finish).
+TESTS=""
+if [[ "$MODE" == --change ]]; then run_change & TESTS=$!; elif [[ "$MODE" != --models ]]; then run_tests & TESTS=$!; fi
 CANDIDATE=""
 if [[ "$MODE" == full ]]; then run_candidate & CANDIDATE=$!; fi
 STATUS=0
-wait "$TESTS" || STATUS=1
+if [[ -n "$TESTS" ]]; then wait "$TESTS" || STATUS=1; fi
 if [[ -n "$CANDIDATE" ]]; then wait "$CANDIDATE" || STATUS=1; fi
-if [[ "$MODE" == full ]]; then model_tests || STATUS=1; fi
+if [[ "$MODE" == full || "$MODE" == --models ]]; then model_tests || STATUS=1; fi
 
 cat "$RUN/times"
-grep -h -E '^ +Summary' "$RUN"/*tests.log "$RUN"/public-edition.log "$RUN"/model-tests*.log 2>/dev/null || true
+grep -h -E '^ +Summary' "$RUN"/*tests.log "$RUN"/public-edition.log "$RUN"/t3native-edition.log "$RUN"/public-relay-edition.log "$RUN"/model-tests*.log 2>/dev/null || true
 if [[ -s "$RUN/candidate-verify.log" ]]; then
   tail -1 "$RUN/candidate-verify.log" | python3 -c 'import json,sys; r=json.loads(sys.stdin.read()); print("candidate", r["source_commit"][:7], "verified; tree sha256", r["bundle_tree_sha256"][:16])' 2>/dev/null || true
 fi
 echo "total: $(since "$START") (logs: $RUN)" | tee -a "$RUN/times"
+# The shared test target only grows (17 Nov: 45 GB written by one day's checks; 51 GB of incremental caches pruned by
+# hand that morning). Every run ends by dropping the incremental caches it did not touch: an untouched crate needs
+# none for this commit, and a later change to it compiles that crate once without one. The test binaries and
+# fingerprints stay, so the next check of the same commit rebuilds nothing.
+if [[ -d "$TEST_TARGET/debug/incremental" ]]; then
+  before_kb=$(du -sk "$TEST_TARGET/debug/incremental" 2>/dev/null | cut -f1)
+  find "$TEST_TARGET/debug/incremental" -mindepth 1 -maxdepth 1 -type d ! -newer "$RUN/.started" -exec rm -rf {} + 2>/dev/null || true
+  after_kb=$(du -sk "$TEST_TARGET/debug/incremental" 2>/dev/null | cut -f1)
+  echo "incremental caches pruned: $(( (${before_kb:-0} - ${after_kb:-0}) / 1024 )) MB" | tee -a "$RUN/times"
+fi
 if (( STATUS )) || [[ -s "$RUN/failed" ]]; then
   while read -r name; do echo "--- $name failed; end of $RUN/$name.log"; tail -30 "$RUN/$name.log"; done <"$RUN/failed"
   echo "FAILED: $(tr '\n' ' ' <"$RUN/failed" 2>/dev/null) (${MODE#--}, $COMMIT$DIRTY)" >"$RUN/result"

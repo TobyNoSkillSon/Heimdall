@@ -24,7 +24,7 @@ built-in agent; without them in your list, through the CLI the message names (`<
    only when the user talks to you or must act". When your first message says Heimdall already said the quota
    sentence aloud, don't repeat it. `emergency_status` names your harness and thread, the quota's reset when it is
    known, and Heimdall's next check, which is not the reset.
-2. **Answer what arrives.** Each message headed `[For Heimdall, …]` is something that would have woken Heimdall: the
+2. **Answer what arrives.** Each message headed `[For Heimdall, …]`, and each voice turn (bare transcript lines), is something that would have woken Heimdall: the
    user's words (said, typed or clicked), a task result, a T3 question, a scheduled wake, the user's Stop. Answer it
    as Heimdall would. Your final reply is spoken and shown like his; `NO_REPLY` keeps quiet. Images arrive as file
    paths.

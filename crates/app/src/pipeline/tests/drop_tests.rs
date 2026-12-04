@@ -66,6 +66,7 @@ fn alone_count(a: &Pipeline) -> usize {
 }
 
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
 fn dropped_during_speech_rides_his_turn_as_one_wake() {
     let (t, mut a, mic) = rig(true);
     let shot = png(t.path());
@@ -84,6 +85,7 @@ fn dropped_during_speech_rides_his_turn_as_one_wake() {
 }
 
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
 fn dropped_then_speaking_joins_the_words_that_follow() {
     let (t, mut a, mic) = rig(true);
     let shot = png(t.path());
@@ -98,6 +100,7 @@ fn dropped_then_speaking_joins_the_words_that_follow() {
 }
 
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
 fn dropped_with_no_speech_goes_alone_as_his_typed_message() {
     let (t, mut a, _mic) = rig(true);
     let shot = png(t.path());
@@ -123,6 +126,7 @@ fn guest_text(text: &str) -> ui::UiAction {
 /// spoken words grant listening; a drop authorises nothing, joined to his turn or alone. The agent is started by an
 /// earlier line, and the mock Pi holds the run open (`hold-turn-compaction`) so it cannot settle before the check.
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
 fn a_dropped_listen_to_never_grants_listening() {
     for alone in [false, true] {
         let (_t, mut a, mic) = rig(true);
@@ -158,6 +162,7 @@ fn send_with_drop(a: &mut Pipeline, text: &str, shot: &std::path::Path) {
 }
 
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
 fn a_drop_attached_in_the_pull_down_goes_with_his_typed_words_as_one_message() {
     let (t, mut a, _mic) = rig(true);
     let shot = png(t.path());
@@ -173,6 +178,7 @@ fn a_drop_attached_in_the_pull_down_goes_with_his_typed_words_as_one_message() {
 
 /// Review of 30 Oct: a message sent with a drop keeps its place before what he types next.
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
 fn a_message_with_a_drop_reaches_the_agent_before_his_next_typed_one() {
     let (t, mut a, _mic) = rig(true);
     let shot = png(t.path());
@@ -187,6 +193,7 @@ fn a_message_with_a_drop_reaches_the_agent_before_his_next_typed_one() {
 }
 
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
 fn a_drop_sent_from_the_pull_down_with_no_words_goes_like_a_notch_drop() {
     let (t, mut a, _mic) = rig(true);
     let shot = png(t.path());
@@ -199,6 +206,7 @@ fn a_drop_sent_from_the_pull_down_with_no_words_goes_like_a_notch_drop() {
 /// counted, exactly as a notch drop does (emergency_tests' `relay_mode_holds_a_notch_drop_alone_…`), and starts no
 /// turn of Pi's.
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
 fn relay_mode_relays_a_pull_down_drop_with_his_words_and_its_image() {
     let t = tempfile::tempdir().unwrap();
     let settings = Settings { dry_run: false, agent_relay: true, ..Default::default() };

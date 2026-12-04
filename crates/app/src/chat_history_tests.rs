@@ -76,6 +76,7 @@ fn kinds(rows: &[ChatEntry]) -> Vec<ChatKind> {
 }
 
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "reads Pi's session file; Heimdall T3 reads its journal (record.rs tests)")]
 fn todays_conversation_is_owners_words_the_replies_and_compact_actions_only() {
     let d = tempfile::tempdir().unwrap();
     let voice = [
@@ -140,6 +141,7 @@ fn the_public_wording_reads_as_the_same_conversation() {
 }
 
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "reads Pi's session file; Heimdall T3 reads its journal (record.rs tests)")]
 fn the_reader_tails_the_session_file_and_rereads_it_when_it_is_rewritten() {
     let d = tempfile::tempdir().unwrap();
     let entries = session();
@@ -190,6 +192,28 @@ fn a_withdrawn_reply_is_marked_unheard_and_a_cut_never_undoes_it() {
     h.heimdall("Fifth one.", at(5), Heard::Whole);
     h.marks("[Heimdall notice: unheard-speech:cut:4]\nSomeone on the call started talking, so you stopped before he heard: Fifth one.");
     assert!(matches!(&h.rows(0)[4].kind, ChatKind::Heimdall { heard: Heard::Cut, .. }));
+}
+
+/// Drama 3's delivery tags (21 Nov) are for the voice alone: the chat row (the Mac's panel and the phone's chat) reads
+/// the reply without them, and a mark by the island's words still finds it.
+#[test]
+fn a_tagged_reply_reads_clean_and_is_still_marked() {
+    let mut h = History::default();
+    h.heimdall("[dry, faintly amused] Fine. [sighs] I'll rebuild it <whisper>tonight</whisper>.", at(1), Heard::Whole);
+    assert!(matches!(&h.rows(0)[0].kind, ChatKind::Heimdall { text, .. } if text == "Fine. I'll rebuild it tonight."));
+    assert!(h.mark("Fine. I'll rebuild it tonight.", Heard::Never, 0));
+    assert!(matches!(&h.rows(0)[0].kind, ChatKind::Heimdall { heard: Heard::Never, .. }));
+}
+
+/// Review 22 Nov S10: a long reply's next mirrored part starts mid-line, so a bracket there is no style note.
+#[test]
+fn a_mirrored_continuation_keeps_its_first_bracket() {
+    let mut h = History::default();
+    h.relay("[Heimdall notice: emergency-cover:t:mirror:7:0]\n[Relay agent] The style used was\n[part 1 of 2]", at(1));
+    h.relay("[Heimdall notice: emergency-cover:t:mirror:7:1]\n [calm] all along.\n[part 2 of 2]", at(1));
+    let rows = h.rows(0);
+    let all: String = rows.iter().filter_map(|r| if let ChatKind::Heimdall { text, .. } = &r.kind { Some(text.as_str()) } else { None }).collect();
+    assert!(all.contains("[calm] all along."), "{all}");
 }
 
 /// The same words in a later run are a new reply; in the same run (a `speak` line the final reply repeats), once.
@@ -246,6 +270,7 @@ fn a_held_reply_dropped_unsaid_is_marked_never_heard() {
 /// Bug note 2026-10-28T19-12-56: in relay mode the island skipped every typed message and relay reply (held and
 /// mirrored context, never user or assistant messages) and showed words to friends a trigger forced as the user's turn.
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "reads Pi's session file; Heimdall T3 reads its journal (record.rs tests)")]
 fn relay_mode_shows_typed_messages_and_relay_replies_but_not_a_forced_wake_the_relay_left_unanswered() {
     let d = tempfile::tempdir().unwrap();
     let ctx = |ms: u64, text: String| json!({"type":"custom_message","customType":"heimdall_context","display":true,"timestamp":iso(ms),"content":text});
@@ -394,6 +419,7 @@ fn ids(rows: &[ChatRow]) -> Vec<String> {
 /// Every row has an id, the same when the day is read again from scratch (a restart, a rewritten file), and the
 /// phone gets exactly the Mac panel's rows.
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "reads Pi's session file; Heimdall T3 reads its journal (record.rs tests)")]
 fn row_ids_are_stable_across_rebuilds_and_the_rows_are_the_mac_panels() {
     let d = tempfile::tempdir().unwrap();
     let voice = [(at(1), "mic:shure", "User", "Heimdall, how much RAM", "wait"), (at(1) + 4_000, "mic:shure", "User", "is free?", "send")];
@@ -452,6 +478,7 @@ fn the_diff_is_upserts_and_removals_by_id_and_a_new_day_a_snapshot() {
 /// phone (`phone_typed`).
 #[cfg(feature = "phone")]
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "reads Pi's session file; Heimdall T3 reads its journal (record.rs tests)")]
 fn the_phones_lines_are_in_the_conversation() {
     let d = tempfile::tempdir().unwrap();
     from_phone_at("echo-phone-typed-1", "from the phone, typed", at(3));
@@ -514,6 +541,7 @@ fn session_row_ids_do_not_depend_on_their_place() {
 /// Finding 4: a phone-typed row stays `phone_typed` once decided, after the phone's list forgot it and after a
 /// restart (the marks are kept for the day in the data folder).
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "reads Pi's session file; Heimdall T3 reads its journal (record.rs tests)")]
 fn a_phone_typed_row_stays_phone_typed() {
     let d = tempfile::tempdir().unwrap();
     let words = "typed on the phone, finding four";
@@ -552,4 +580,25 @@ fn a_row_rolled_out_of_the_window_is_not_removed_and_the_live_chat_is_capped() {
     let kept = snap["rows"].as_array().unwrap().len();
     assert!(kept < 300 && snap.to_string().len() <= crate::remote::CHAT_BYTES + 4_096, "{kept} rows, {} bytes", snap.to_string().len());
     assert_eq!(snap["older"].as_u64(), Some((300 - kept) as u64 + 2));
+}
+
+/// 16 Nov (the user on the phone: "it only updates when you resend it"): a spoken line the decider sent appears in the chat
+/// at once, not when the agent's answer grows the session file.
+#[test]
+fn a_sent_spoken_line_shows_before_the_session_file_grows() {
+    let d = tempfile::tempdir().unwrap();
+    write_day(d.path(), &[], &[]);
+    let mut l = Live { history: History::default(), session: None, offset: 0, partial: vec![], day: 0, sent: vec![] };
+    l.refresh(d.path(), at(10));
+    assert!(l.history.rows(l.day).is_empty());
+    // The line is archived and decided; the session file stays as it was (the agent is still working).
+    let db = rusqlite::Connection::open(d.path().join("archive/heimdall.sqlite")).unwrap();
+    db.execute("INSERT INTO utterances(session,id,wall_ms,source_id,source,speaker,text,decision) VALUES (1,'p1',?1,'phone:airpods:7','x','User','we are testing the phone path',?2)",
+        rusqlite::params![at(11) as i64, json!({"outcome": "send"}).to_string()]).unwrap();
+    assert!(!l.refresh(d.path(), at(12)), "before: nothing told the reader to look");
+    assert!(l.history.rows(l.day).is_empty(), "before: the line is not shown yet");
+    voice_decided(at(12));
+    assert!(l.refresh(d.path(), at(12)));
+    let rows = l.history.rows(l.day);
+    assert!(rows.iter().any(|e| matches!(&e.kind, ChatKind::User(t) if t.contains("testing the phone path"))), "{rows:?}");
 }

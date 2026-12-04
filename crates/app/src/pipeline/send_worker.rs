@@ -833,6 +833,7 @@ impl Pipeline {
         if permit.check().is_ok() {
             result?;
             self.dispatched_through = self.dispatched_through.max(through);
+            self.hotkeys.sent(capture::host_now_ns()); // the wake key just after confirms it (bug note 2026-11-21T20-13-04)
             self.pending_text.clear();
             // The line this run answers: the island's Stop labels it (pipeline/hotkeys.rs).
             self.tools.speech_policy.line_woke(observation);
@@ -968,6 +969,9 @@ impl Pipeline {
                 serde_json::json!({"schema":1,"error":format!("{e:#}"),"prompt":prompt,"context":snapshot.turns,"pending":snapshot.pending})
             }
         };
+        // Persona mode: the decider never wakes the agent (`persona_on`); the line stays context.
+        let persona_held = trigger.is_some() && self.persona_on();
+        if persona_held { trigger = None; }
         let would_wake = trigger.is_some() && !self.own_audio(&source);
         record["trigger"] = serde_json::json!(trigger);
         let held_by_gate = d1_gate.as_ref().and_then(|g| g["gate"].as_str().map(str::to_owned)).filter(|g| g != "near_tie");
@@ -975,6 +979,8 @@ impl Pipeline {
         if card != crate::bridge::questions::CardState::None { record["question_card"] = serde_json::json!(format!("{card:?}").to_lowercase()); }
         record["outcome"] = serde_json::json!(if would_wake {
             "send"
+        } else if persona_held {
+            "held_persona"
         } else if let (Some(gate), true) = (held_by_gate.as_deref(), record["choice"] == "send") {
             // Night pass 1022: d1 said send, the gate kept it as context.
             match gate { "not_user" => "held_not_user", "no_user_voice" => "held_no_user_voice", _ => "held_in_call" }
@@ -1000,6 +1006,11 @@ impl Pipeline {
             record["agent_audio_spans"] = serde_json::json!(audio_spans);
         }
         self.index.decision(&observation.id, &record)?;
+        // ---- t3native: journal (verdict) ----
+        #[cfg(feature = "relay-only")]
+        heimdall_journal::hook::verdict(&observation.id, &record);
+        // 16 Nov: the chat (Mac panel and phone) shows his line now, not when the agent's answer is written.
+        crate::chat_history::voice_decided(agent::now_ms());
         // His line to someone else makes the call audio around it a live conversation (night 1115, `call_line`). Any
         // line of his that did not wake Heimdall counts, not only `not_for_heimdall`: short talk with an unnamed friend
         // is often `wait` (night 1115 review S2). A stream with him silent, or talking only to Heimdall, stays app audio.
@@ -1045,10 +1056,14 @@ impl Pipeline {
         } else {
             heimdall_voice::Support::Voice
         };
-        if would_wake && self.primary_mic(&source) && self.owner_line(&source, &observation.id) && !in_call && !heimdall_heard {
+        // Night 1130 (voice identity): the phone's live microphone too, so its own set of his voice can form (a phone
+        // line is his only once verified, mic_voice.rs); and a line his print could not verify counts like one it
+        // judged not his (`Held`: never his print, only toward a set for that microphone).
+        let not_verified = !self.owner_line(&source, &observation.id) && !matches!(self.line_voice(&observation.id), Some(super::mic_voice::Line::Guest(_)));
+        if would_wake && self.voice_judged(&source) && self.owner_line(&source, &observation.id) && !in_call && !heimdall_heard {
             self.user_voice_heard(&turn.audio.samples, heimdall_voice::Sample::Wake { device, support });
-        } else if self.line_voice(&observation.id) == Some(&super::mic_voice::Line::Unknown) && support == heimdall_voice::Support::Addressed
-            && self.primary_mic(&source) && !in_call && !heimdall_heard {
+        } else if not_verified && self.user_source(&source) && support == heimdall_voice::Support::Addressed
+            && self.voice_judged(&source) && !in_call && !heimdall_heard {
             // A line addressing Heimdall by name that d1 would have sent but his print did not match: it only counts
             // toward a set of his voice on this microphone (agreeing ones: his microphone changed), never as a sample
             // of his print. Talk through the speakers rarely addresses Heimdall by name (review 30 Oct).

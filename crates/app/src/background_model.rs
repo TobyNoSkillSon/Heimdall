@@ -68,6 +68,19 @@ impl BackgroundModel {
     }
 }
 
+/// API means API everywhere (Morgan item 6, 3 Dec): an API model chosen for the agent (Setup's provider tile, a first
+/// key, a custom OpenAI-compatible endpoint, the menu's pick) while no background model is chosen yet (the public
+/// edition's blank start) runs the background jobs too, so they are never left on "No model". A background model
+/// already chosen is never changed. Returns whether it changed `next`.
+pub fn follow_agent(next: &mut crate::settings::Settings) -> bool {
+    if !next.background_model.is_none() || next.agent_relay {
+        return false;
+    }
+    let Some(chosen) = next.agent_model.api().and_then(|(provider, id)| BackgroundModel::from_ui(provider, id)) else { return false };
+    next.background_model = chosen;
+    true
+}
+
 /// A model's thinking level for background jobs, as the settings file keeps it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackgroundEffort {
@@ -122,8 +135,12 @@ pub fn reads_own_model(task: Task) -> bool {
     match task { Task::Islands | Task::Plan | Task::Goals | Task::VoiceNames | Task::DayTimeline | Task::Suggestions => true }
 }
 
-/// Whether `task` runs a tool loop (the suggester's searches): never on T3 (`background_call::t3::NoToolsOnT3`).
+/// Whether `task` runs a tool loop (the suggester's searches), which never goes to a T3 instance
+/// (`background_call::t3::NoToolsOnT3`). ---- t3native ---- Heimdall T3 runs Suggestions on T3 as two stateless calls
+/// with its searches between them (`suggester::t3`), so there it is a task like the others; the personal
+/// edition keeps it on its API or local model.
 pub fn tool_task(task: Task) -> bool {
+    if crate::edition::RELAY_ONLY { return false; }
     match task { Task::Suggestions => true, Task::Islands | Task::Plan | Task::Goals | Task::VoiceNames | Task::DayTimeline => false }
 }
 
@@ -534,6 +551,17 @@ mod tests {
         publish(&BackgroundModel::default(), &[]);
         publish_tasks(&default_task_models());
     }
+    #[test]
+    fn suggestions_is_the_users_switch_in_every_edition() {
+        // Suggestions runs in Heimdall T3 too (`suggester::t3`), on its switch like everywhere else.
+        publish(&BackgroundModel::default(), &[]);
+        assert!(enabled(Task::Suggestions));
+        assert_eq!(tool_task(Task::Suggestions), !crate::edition::RELAY_ONLY, "a tool loop off T3 only outside Heimdall T3");
+        assert!(enabled(Task::Islands));
+        publish(&BackgroundModel::default(), &[Task::Suggestions.key().to_owned()]);
+        assert!(!enabled(Task::Suggestions));
+        publish(&BackgroundModel::default(), &[]);
+    }
     /// Review 30 Oct: per-task models were saved but only Islands read one. Every task's job reads `task_endpoint` with
     /// its own task, never the shared `endpoint()`.
     #[test]
@@ -549,6 +577,7 @@ mod tests {
         assert!(Task::ALL.into_iter().all(reads_own_model));
     }
     #[test]
+    #[cfg_attr(feature = "relay-only", ignore = "the engine, provider and API-key settings Heimdall T3 removes or pins (Settings::t3native_normalize, settings_tool::T3_NOT_HERE)")]
     fn a_settings_file_without_the_field_loads_haiku_with_every_task_on() {
         let s: crate::settings::Settings = serde_json::from_str("{}").unwrap();
         assert_eq!(s.background_model, BackgroundModel::default());

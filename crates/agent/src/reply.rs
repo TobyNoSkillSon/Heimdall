@@ -6,11 +6,13 @@
 //! all pure and decided here so the app and the harness simulator run the same code:
 //!
 //! - Silent: a final text that is empty, or whose first or last word is [`SILENT`] (`NO_REPLY`), or that begins
-//!   with the earlier convention "No request" followed by punctuation, says nothing and shows nothing.
+//!   with the earlier convention "No request" followed by punctuation, says nothing and shows nothing. One exception
+//!   ([`answer`]): a whole answer with the token tacked on after it is that answer, never a reason for staying quiet.
 //! - No double-speaking: within one run (Pi's run, from one settlement to the next, steered input included), a
 //!   sentence `speak` or an earlier reply of the run already said is not said again by a final reply; only its
 //!   other sentences are said. A sentence counts as said when its words appear in that order inside one spoken
-//!   line (re-split or trimmed: "On it, the tests pass." covers "The tests pass."). A final reply made entirely of
+//!   line (re-split or trimmed: "On it, the tests pass." covers "The tests pass."); one under four words only as a
+//!   whole sentence or comma clause there ("there is no rollback" never covers "No."). A final reply made entirely of
 //!   sentences already spoken says nothing more.
 //! - Every finished reply of a run is said: Pi keeps one run across steering, so the user's second question while the
 //!   first answer streams makes two replies, each reported when its model turn ends (`crate::harness`).
@@ -62,6 +64,7 @@ impl Replies {
     /// A model turn ended with this final text and Pi's `stopReason`; the next turn starts with nothing `speak`-said,
     /// and the run remembers what this one said until it settles.
     pub fn finish(&mut self, text: &str, stop_reason: &str) -> Final {
+        let text = answer(text);
         let said = std::mem::take(&mut self.said);
         let spoken_lines = (!said.is_empty()).then(|| said.join("\n"));
         if !finished(stop_reason) || is_silent(text) {
@@ -82,15 +85,55 @@ pub fn finished(stop_reason: &str) -> bool {
     matches!(stop_reason, "stop" | "length" | "")
 }
 
+/// An answer shorter than this that ends in [`SILENT`] is a reason for staying quiet, not an answer.
+const ANSWER_MIN: usize = 60;
+/// `text` without a [`SILENT`] tacked on after a whole answer: on a line of its own, or glued to the answer's last
+/// sentence mark. Both real shapes are from 21 Nov (relay runs 102, 107 and 163): the answer was silenced, or the
+/// token was read aloud. A token that follows its sentence on the same line keeps the reply silent.
+pub fn answer(text: &str) -> &str {
+    let text = text.trim();
+    let Some(before) = text.strip_suffix(SILENT) else { return text };
+    let real = before.trim_end();
+    let gap = &before[real.len()..];
+    let tacked_on = gap.contains('\n') || (gap.is_empty() && real.ends_with(['.', '?', '!']));
+    if tacked_on && real.chars().count() >= ANSWER_MIN && !real.contains(SILENT) && !quiet_reason(real, &crate::identity::user()) { real } else { text }
+}
+/// Whether the text before a tacked-on [`SILENT`] says why nothing is said (re-review R5: "He's talking with Natalia
+/// … so I stay out." is never said in front of them): it is about not answering, or it is about the user (`user`:
+/// his name) in the third person. An answer speaks to him, as the three real ones of 21 Nov do.
+fn quiet_reason(text: &str, user: &str) -> bool {
+    const ABOUT_SILENCE: [&str; 21] = [
+        "i stay out", "i'll stay out", "staying out", "i stay quiet", "i'll stay quiet", "staying quiet", "i stay silent", "i'll stay silent", "staying silent",
+        "addressed to me", "not addressed", "not for me", "isn't for me", "not meant for me", "not talking to me", "not directed at me", "i won't reply", "i won't respond",
+        "no need to reply", "no need to respond", "nie do mnie",
+    ];
+    const HE: [&str; 5] = ["he", "he's", "him", "his", "himself"];
+    const YOU: [&str; 7] = ["you", "your", "you're", "you've", "you'll", "you'd", "yours"];
+    let low = text.to_lowercase().replace('\u{2019}', "'");
+    if ABOUT_SILENCE.iter().any(|p| low.contains(p)) {
+        return true;
+    }
+    let name = user.to_lowercase();
+    let named = |w: &str| HE.contains(&w) || (!name.is_empty() && (w == name || w.strip_suffix("'s") == Some(name.as_str())));
+    let words: Vec<&str> = low.split(|c: char| !(c.is_alphanumeric() || c == '\'')).filter(|w| !w.is_empty()).collect();
+    words.first().is_some_and(|w| named(w)) || (!words.iter().any(|w| YOU.contains(w)) && words.iter().any(|w| named(w)))
+}
 /// Whether a final text is the silent reply (see the module rules).
 pub fn is_silent(text: &str) -> bool {
+    let text = answer(text);
     let words: Vec<&str> = text
         .split_whitespace()
         .map(|w| w.trim_matches(|c: char| !(c.is_alphanumeric() || c == '_')))
         .filter(|w| !w.is_empty())
         .collect();
     let (Some(first), Some(last)) = (words.first(), words.last()) else { return true };
-    if *first == SILENT || *last == SILENT {
+    // "NO_REPLYNO_REPLY" (relay run 144, 21 Nov): the token written twice with nothing between.
+    let silent = |word: &str| word.replace(SILENT, "").is_empty();
+    if silent(first) || silent(last) {
+        return true;
+    }
+    // Glued to a sentence mark and no answer (`answer`): silent as on a line of its own, the token never read aloud.
+    if text.trim().strip_suffix(SILENT).is_some_and(|before| before.ends_with(['.', '?', '!'])) {
         return true;
     }
     // Earlier sessions ended false wakes with "No request." (and sometimes a reason after it); the conversation
@@ -102,7 +145,8 @@ pub fn is_silent(text: &str) -> bool {
 
 /// `text` without the sentences already said this turn, keeping its lines and paragraphs. `None` when nothing is
 /// left to say. A sentence was said when its words, in order and adjacent, appear inside one said line, whatever
-/// the sentence breaks and marks there.
+/// the sentence breaks and marks there. One under [`SHORT_WORDS`] was said only as a whole sentence or comma clause
+/// there, and a bare yes or no that opens what is left to say always stays (re-review R3: "No. Wait until …").
 pub fn unsaid(text: &str, said: &[String]) -> Option<String> {
     let text = text.trim();
     if text.is_empty() {
@@ -113,13 +157,27 @@ pub fn unsaid(text: &str, said: &[String]) -> Option<String> {
     }
     // Each said line as its words, padded so a containment test matches whole words only.
     let known: Vec<String> = said.iter().map(|s| format!(" {} ", s.lines().map(key).collect::<Vec<_>>().join(" "))).collect();
+    let clauses: std::collections::HashSet<String> = said.iter().flat_map(|s| s.lines()).flat_map(|line| sentences(split_marker(line).1))
+        .flat_map(|s| s.split([',', ';', ':', '\u{2014}']).map(key).chain([key(&s)]).collect::<Vec<_>>()).collect();
+    let was_said = |k: &str| {
+        if k.split(' ').count() < SHORT_WORDS { clauses.contains(k) } else { known.iter().any(|line| line.contains(&format!(" {k} "))) }
+    };
     let mut out: Vec<String> = vec![];
-    for line in text.lines() {
+    // A yes or no the text opens with, kept if anything follows it.
+    let mut lead: Option<String> = None;
+    for (n, line) in text.lines().enumerate() {
         let (marker, body) = split_marker(line);
-        let kept: Vec<String> = sentences(body).into_iter().filter(|s| {
-            let k = key(s);
-            !k.is_empty() && !known.iter().any(|line| line.contains(&format!(" {k} ")))
-        }).collect();
+        let mut kept: Vec<String> = vec![];
+        for (i, s) in sentences(body).into_iter().enumerate() {
+            let k = key(&s);
+            if k.is_empty() { continue; }
+            if was_said(&k) {
+                if n == 0 && i == 0 && YES_NO.contains(&k.as_str()) { lead = Some(s); }
+                continue;
+            }
+            kept.extend(lead.take());
+            kept.push(s);
+        }
         if !kept.is_empty() {
             out.push(format!("{marker}{}", kept.join(" ")));
         } else if line.trim().is_empty() && out.last().is_some_and(|l| !l.is_empty()) {
@@ -132,12 +190,18 @@ pub fn unsaid(text: &str, said: &[String]) -> Option<String> {
     (!out.is_empty()).then(|| out.join("\n"))
 }
 
-/// The reply as the voice should say it, on one line: list markers and markdown dropped, and every line but the last
+/// A sentence of fewer words than this is never matched inside another (`unsaid`).
+const SHORT_WORDS: usize = 4;
+/// The bare answers that open a reply.
+const YES_NO: [&str; 4] = ["yes", "no", "tak", "nie"];
+
+/// The reply as the voice should say it, on one line: what is never said left out (`speakable`: source lists, link
+/// targets, addresses, paths, hashes and ids, code), list markers and markdown dropped, and every line but the last
 /// closed with `.`, `?` or `!` so list items and short lines are said as separate sentences ("- Latency map" and
 /// "- Island polish" become "Latency map. Island polish"). A plain one-line reply passes through unchanged.
 pub fn for_speech(text: &str) -> String {
     let mut out: Vec<String> = vec![];
-    for line in text.lines() {
+    for line in crate::speakable::clean(text).lines.iter() {
         let plain = strip_marker(line).replace("**", "").replace("__", "").replace('`', "");
         let plain = plain.trim();
         if plain.is_empty() || plain.chars().all(|c| "|-:=+ ".contains(c)) {
@@ -168,7 +232,20 @@ fn close(line: &mut String) {
 /// `pl` when the text carries Polish letters, else `en` (the `speak` tool's two languages; the final reply has no
 /// language field).
 pub fn language(text: &str) -> &'static str {
-    if text.chars().any(|c| "ąćęłńśźżĄĆĘŁŃŚŹŻ".contains(c)) { "pl" } else { "en" }
+    if polish(text) { "pl" } else { "en" }
+}
+/// Text voiced in Polish: enough of its words are Polish. A word counts when it carries a Polish letter or is a common
+/// Polish word that is not also English; Polish when they are at least a third of the words of two letters or more.
+/// One Polish name or unit in an English reply ("in Poznań", "10,813 złotych") stays English (night 1122: five T3
+/// replies labelled Polish for one word, and "$20" in such a reply would be said "20 dolarów").
+/// The same rule as `speak::drama3::polish`.
+pub fn polish(text: &str) -> bool {
+    const LETTERS: &str = "ąćęłńśźżĄĆĘŁŃŚŹŻ";
+    const WORDS: &[&str] = &["w", "z", "na", "nie", "jest", "się", "że", "dla", "jak", "ale", "tak", "od", "czy", "już", "mam", "ten", "są", "oraz", "jestem", "też", "albo", "gdzie", "kiedy", "teraz"];
+    let words: Vec<String> = text.split(|c: char| !c.is_alphabetic()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect();
+    let counted = words.iter().filter(|w| w.chars().count() >= 2).count();
+    let polish = words.iter().filter(|w| w.chars().any(|c| LETTERS.contains(c)) || WORDS.contains(&w.as_str())).count();
+    polish > 0 && polish * 3 >= counted.max(1)
 }
 
 /// A line without its list, heading or quote marker.
@@ -329,6 +406,69 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_with_the_silent_token_tacked_on_is_still_the_answer() {
+        // Relay runs 102, 163 (own line), 107 (glued) and 144 (the token twice), as written on 21 Nov.
+        let answered = "Got it, Outlier is out too. One important catch on Upwork: they strictly enforce one account per person for life.";
+        for written in [format!("{answered}\n\nNO_REPLY"), format!("{answered}NO_REPLY")] {
+            assert_eq!(answer(&written), answered);
+            assert!(!is_silent(&written));
+            let f = Replies::default().finish(&written, "stop");
+            assert_eq!((f.say.as_deref(), f.shown.as_deref()), (Some(answered), Some(answered)));
+        }
+        assert!(is_silent("NO_REPLYNO_REPLY"));
+        assert!(is_silent("Not for me.\n\nNO_REPLY"), "a short reason stays quiet");
+        assert!(is_silent("Not for me.NO_REPLY"), "and so does one glued to the token");
+        assert!(is_silent(&format!("{answered} NO_REPLY")), "on the same line stays quiet");
+    }
+
+    /// Re-review R5, its own string: a long reason for staying quiet is never spoken in front of whoever is there.
+    #[test]
+    fn a_long_reason_for_staying_quiet_stays_quiet() {
+        let reason = "He's talking with Natalia about dinner and none of it is addressed to me, so I stay out.";
+        for reason in [
+            reason,
+            "He is on the phone with the accountant about the invoices from October and the missing receipt.",
+            "That sentence was meant for Natalia in the kitchen, it is not for me and the plan needs nothing from it.",
+            "The talk is between him and Dave about the flat, the deposit and which day the keys are handed over.",
+        ] {
+            for written in [format!("{reason}\n\nNO_REPLY"), format!("{reason}NO_REPLY")] {
+                assert!(is_silent(&written), "{written}");
+                assert_eq!(Replies::default().finish(&written, "stop"), Final::default(), "{written}");
+            }
+        }
+        assert!(quiet_reason("User's on a call with the bank, the mortgage advisor is reading out the rates to everyone.", "User"));
+        // Runs 102, 107 and 163 were answers, and an answer may mention another man.
+        for said in [
+            "Got it, Outlier is out too. One important catch on Upwork: they strictly enforce one account per person for life.",
+            "That makes way more sense, especially for Useme and Upwork. Anything else you want to reshape before we rewrite the CV?",
+            "Neither one is actively running, and I left that one open so you don't lose the form. Say the word if you want me to close it too.",
+            "Dave wrote back at nine: he can take the keys on Friday, and he asks if you still want the parking place.",
+        ] {
+            assert_eq!(answer(&format!("{said}\n\nNO_REPLY")), said);
+        }
+    }
+
+    /// Re-review R3: the words of a short answer standing inside an earlier one never take it away.
+    #[test]
+    fn a_second_answer_keeps_its_leading_no_or_yes() {
+        let first = "Not tonight: there is no rollback yet, and yes the check is still running, not at all done.".to_owned();
+        for second in [
+            "No. Wait until the check passes and the rollback is saved.",
+            "Yes. The check will be through at four, I think.",
+            "Not at all. The two lanes share nothing.",
+        ] {
+            assert_eq!(unsaid(second, &[first.clone()]).as_deref(), Some(second));
+            let mut r = Replies::default();
+            r.finish(&first, "stop");
+            assert_eq!(r.finish(second, "stop").say.as_deref(), Some(second));
+        }
+        // The earlier answer opened with the same word: the new one still does.
+        let said = ["No. The build is red.".to_owned()];
+        assert_eq!(unsaid("No. Wait until four o'clock.", &said).as_deref(), Some("No. Wait until four o'clock."));
+        assert_eq!(unsaid("No. The build is red.", &said), None, "all of it was said");
+    }
+
+    #[test]
     fn a_silent_end_after_speaking_says_nothing_more_and_shows_the_spoken_lines() {
         let mut r = Replies::default();
         r.said("Noted. The animations are slow.");
@@ -368,11 +508,21 @@ mod tests {
     fn speech_form_closes_every_line_and_drops_markup() {
         assert_eq!(for_speech("Two fixes first:\n- Latency map\n- **Island** polish\n1. Bug note tool\n2) `vault` JSON"),
             "Two fixes first. Latency map. Island polish. Bug note tool. vault JSON");
-        assert_eq!(for_speech("## Result\nDone!\n| a | b |\n|---|---|\nIs that all?"), "Result. Done! | a | b |. Is that all?");
+        assert_eq!(for_speech("## Result\nDone!\n| a | b |\n|---|---|\nIs that all?"), "Result. Done! a, b. Is that all?");
         assert_eq!(for_speech("Plain sentence."), "Plain sentence.");
         assert_eq!(for_speech("fixture reply"), "fixture reply", "one plain line passes through");
         assert_eq!(for_speech("Pi 1.2.0 is pinned\n"), "Pi 1.2.0 is pinned");
         assert_eq!(for_speech("Next steps:"), "Next steps.");
+    }
+
+    /// Bug note 2026-11-17T17-30-45 (17:29): the reply's "Sources:" line with five markdown links was read aloud, and
+    /// after three Jarvis takes failed on it the lighter voice read the URLs. The voice says the answer only.
+    #[test]
+    fn a_source_list_is_never_said() {
+        let reply = "The IDEAS institute is co-founding a European AI lab, ELAI, with twenty million zloty from the state.\n\nSources: [wnp.pl on ELAI](https://www.wnp.pl/rynki/instytut-ideas-wspoltworzy-superlaboratorium-ai-z-najlepszymi-osrodkami-w-europie,1120633.html), [Bankier on the 20 million](https://www.bankier.pl/wiadomosc/ideas.html), [Science in Poland on the grant applications](https://scienceinpoland.pap.pl/en/news/ideas), [Polskie Radio on the institute's launch](https://www.polskieradio.pl/395/ideas), [itwiz.pl](https://itwiz.pl/ideas/)";
+        let said = for_speech(reply);
+        assert_eq!(said, "The IDEAS institute is co-founding a European AI lab, ELAI, with twenty million zloty from the state.");
+        assert!(!said.contains("http") && !said.contains("Sources") && !said.contains("]("), "{said}");
     }
 
     #[test]
@@ -380,5 +530,11 @@ mod tests {
         assert_eq!(language("Zbudowałem nową wersję."), "pl");
         assert_eq!(language("The build is green."), "en");
         assert_eq!(language("Ok, gotowe"), "en", "no Polish letters: English");
+        // Night 1122: one Polish name or unit in an English reply no longer makes the whole reply Polish.
+        assert_eq!(language("I found three offices in Poznań that hire juniors."), "en");
+        assert_eq!(language("Poland's 2026 unregistered limit is 10,813 złotych."), "en");
+        assert_eq!(language("Mam 12 $ i 5 zł oraz 3,100 słów."), "pl");
+        assert_eq!(language("To jest bardzo dobra wiadomość dla ciebie."), "pl");
+        assert_eq!(language("Kosztuje 100–300 zł o 15:00."), "pl");
     }
 }

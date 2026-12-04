@@ -8,6 +8,7 @@
 //! - Who answers: a background job on the background model (Haiku 5.5 by default), through `background_call`: the
 //!   one-hour prompt cache, the $0.50 limit a run, the usage in the ledger. Its tools are read-only: `search_files`
 //!   (Spotlight, under his home, Library caches out) and `search_timeline` (the archive). It has no web access.
+//!   On a T3 instance (Heimdall T3) the same searches run between two stateless T3 calls (`t3`).
 //! - Output: `submit_suggestion` with `suggest: false` (silence) or one card of one to three questions.
 //!   `verify` checks it in code. Every path it cites must come from a search in the same run, and a card that proposes
 //!   contacting anyone is refused.
@@ -683,7 +684,7 @@ pub fn card(id: &str, s: &Suggestion, expires_ms: u64) -> ui::agent_notice::Agen
                     header: None,
                     text: q.text.clone(),
                     multi_select: q.multi_select,
-                    allow_other: true, field: None,
+                    allow_other: true, context: None, field: None,
                     options: q.options.iter().map(|o| AskOption::label(o)).collect(),
                 })
                 .collect(),
@@ -750,7 +751,7 @@ pub fn handoff(s: &Suggestion, answers: &[ui::agent_notice::QuestionAnswer], sho
         out.push_str(&format!("Notes: {}\n", s.handoff));
     }
     if during_call {
-        out.push_str(&format!("{} is on a call: answer as usual; speech waits for a pause in the others' talk unless it matters now.\n", capitalised(&user)));
+        out.push_str(&format!("{} is on a call: answer as usual; speech is said at once, as off a call.\n", capitalised(&user)));
     }
     out.push_str(&format!("Talk before the card (oldest first):\n{transcript}"));
     out
@@ -824,10 +825,48 @@ pub fn search_timeline(db: &Path, words: &str) -> Result<String> {
         .join("\n"))
 }
 
+/// Where a run's searches go: the Mac (`Paths`), or a fake in tests.
+pub trait Search {
+    /// Spotlight's paths for `words`.
+    fn files(&self, words: &str) -> Result<Vec<String>>;
+    /// The archive's matching lines; `None` when there is no archive.
+    fn timeline(&self, words: &str) -> Option<Result<String>>;
+}
+
+impl Search for Paths {
+    fn files(&self, words: &str) -> Result<Vec<String>> { search_files(words, &self.home, &self.data) }
+    fn timeline(&self, words: &str) -> Option<Result<String>> { self.archive.as_ref().map(|db| search_timeline(db, words)) }
+}
+
+/// One search as the model reads its result, the same on the tool loop and on T3 (`t3`): the paths a file search
+/// returned are added to `seen`, the only paths a card may cite.
+pub fn run_search(name: &str, words: &str, s: &dyn Search, seen: &mut Vec<String>) -> String {
+    match name {
+        SEARCH_FILES => match s.files(words) {
+            Ok(found) if found.is_empty() => "No files found.".into(),
+            Ok(found) => {
+                let text = found.join("\n");
+                seen.extend(found);
+                text
+            }
+            Err(err) => format!("Search failed: {err:#}"),
+        },
+        SEARCH_TIMELINE => match s.timeline(words) {
+            Some(r) => r.unwrap_or_else(|err| format!("Search failed: {err:#}")),
+            None => "The archive is not available.".into(),
+        },
+        other => format!("Unknown tool {other}."),
+    }
+}
+
 /// One run on `e` (`background_model::endpoint`): the model's answer, its searches run here, the answer checked by
 /// `verify`. Blocking, like the other background jobs: call it from a thread outside the async runtime.
+/// On a T3 instance the run is two stateless T3 calls with the searches run here between them (`t3`).
 pub fn ask(e: &Endpoint, prompt: Prompt, paths: &Paths) -> Result<Verdict> {
     let model = e.model.clone().unwrap_or_else(crate::background_model::anthropic_model);
+    if ui::t3_instance(e.provider).is_some() {
+        return t3::run(&model, &prompt, paths, &mut |c| background_call::ask_blocking(e, c));
+    }
     let c = call(&model, prompt);
     let seen: RefCell<Vec<String>> = RefCell::new(vec![]);
     let searches = std::cell::Cell::new(0usize);
@@ -839,22 +878,7 @@ pub fn ask(e: &Endpoint, prompt: Prompt, paths: &Paths) -> Result<Verdict> {
             }
             searches.set(searches.get() + 1);
         }
-        match name {
-            SEARCH_FILES => match search_files(words, &paths.home, &paths.data) {
-                Ok(found) if found.is_empty() => "No files found.".into(),
-                Ok(found) => {
-                    let text = found.join("\n");
-                    seen.borrow_mut().extend(found);
-                    text
-                }
-                Err(err) => format!("Search failed: {err:#}"),
-            },
-            SEARCH_TIMELINE => match &paths.archive {
-                Some(db) => search_timeline(db, words).unwrap_or_else(|err| format!("Search failed: {err:#}")),
-                None => "The archive is not available.".into(),
-            },
-            other => format!("Unknown tool {other}."),
-        }
+        run_search(name, words, paths, &mut seen.borrow_mut())
     };
     let answer = background_call::ask_tools_blocking(e, &c, &tools(), SUBMIT, MAX_ROUNDS, &mut run)?;
     verify(&answer.text, &seen.into_inner())
@@ -912,6 +936,9 @@ pub fn export(log: &str) -> Vec<Value> {
     }
     cards.into_iter().map(|(_, row)| row).collect()
 }
+
+#[path = "suggester_t3.rs"]
+pub mod t3;
 
 #[cfg(test)]
 #[path = "suggester_tests.rs"]

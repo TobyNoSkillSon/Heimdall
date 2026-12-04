@@ -1,10 +1,14 @@
 //! The island file format, shared by the app and the `islands` CLI (Swift: `IslandModel`).
 //! One JSON object per island in `<root>/islands/<id>.json`; clicks go to `<root>/responses/<id>-<ms>-<pid>-<n>.json`.
 
+// The Crew island.
+pub mod crew;
 pub mod due;
 pub mod file;
 pub mod flash;
 pub mod goals;
+// A job card's header: its motion and its provider mark as a link to the thread (23 Nov).
+pub mod header;
 pub mod geometry;
 pub mod glance;
 pub mod html;
@@ -14,8 +18,17 @@ pub mod jsonfmt;
 pub mod layout;
 pub mod onesys;
 pub mod plan;
+pub mod provider;
+// The left islands' pictures: Scheduled's week, Settled's mosaic, Goals' momentum (bug note 2026-11-17T17-25-02).
+pub mod runway;
 pub mod share;
+// What a shared copy may take along, and its build off the main thread (review 22 Nov, B4 and S11).
+pub mod share_bounds;
+pub mod share_build;
+// night1203 islands (bug note 2026-12-02T11-09-23): what a click on the handle puts on the clipboard.
+pub mod share_copy;
 pub mod settled;
+pub mod tidy;
 pub mod time;
 pub mod timeline;
 pub mod toggle;
@@ -24,6 +37,10 @@ pub mod viewer_kind;
 pub mod page_pinch;
 // The viewer island resizes like a window (night 1107, bug note 2026-11-07T01-40-23).
 pub mod viewer_size;
+// A page does not change under the user: an open viewer marks a change instead of reloading (night 1116).
+pub mod viewer_refresh;
+// What a viewer island actually showed, for `islands_view`'s answer (night 1120).
+pub mod viewer_loaded;
 pub mod zoom;
 
 pub use due::Due;

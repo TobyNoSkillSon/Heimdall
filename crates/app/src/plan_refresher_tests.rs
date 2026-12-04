@@ -168,6 +168,7 @@ fn items(root: &Root, id: &str) -> Vec<Value> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(feature = "relay-only", ignore = "reads Pi's session file; Heimdall T3 reads its journal (record.rs tests)")]
 async fn a_pass_applies_the_answer_keeps_ids_and_unknown_keys_and_reports_the_diff() {
     let (url, fake) = serve().await;
     *fake.mode.lock().unwrap() = Mode::Answer(answer_proposing());
@@ -255,6 +256,7 @@ async fn a_date_time_becomes_the_proposal_s_due_time_and_a_word_or_past_time_is_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(feature = "relay-only", ignore = "reads Pi's session file; Heimdall T3 reads its journal (record.rs tests)")]
 async fn nothing_new_skips_the_model_and_new_conversation_runs_it_again() {
     let (url, fake) = serve().await;
     *fake.mode.lock().unwrap() = Mode::Answer(answer_proposing());
@@ -297,6 +299,7 @@ async fn a_malformed_answer_changes_nothing_and_waits_for_something_new() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(feature = "relay-only", ignore = "reads Pi's session file; Heimdall T3 reads its journal (record.rs tests)")]
 /// A server error costs nothing: the next tick retries the same input. A timeout may have been a paid runaway answer
 /// (128K of output takes minutes): counted at its worst case and sent again only with something new (item 28).
 async fn a_timeout_or_server_error_changes_nothing_and_the_next_tick_retries() {
@@ -337,6 +340,7 @@ async fn without_a_key_no_request_is_made() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(feature = "relay-only", ignore = "reads Pi's session file; Heimdall T3 reads its journal (record.rs tests)")]
 async fn requests_during_a_pass_coalesce_into_one_follow_up() {
     let (url, fake) = serve().await;
     *fake.mode.lock().unwrap() = Mode::Slow(Duration::from_millis(600), answer_proposing());
@@ -595,6 +599,50 @@ fn a_rebuilt_island_keeps_other_writers_parts_and_drops_a_broken_picture() {
     assert!(job_patch(&after, &u).is_empty(), "an unchanged island is not rewritten");
 }
 
+/// Bug note 2026-11-22T23-51-34: the build island read "100% · Waiting for Heimdall T3 to quit" long after that install,
+/// while the crewmate was packaging a model. The island agent's update had only a `now` step, and every key it left out
+/// was kept. A wait that is no question to the user now ends when work is under way and the update does not restate it.
+#[test]
+fn a_stale_install_wait_and_full_bar_go_when_the_work_moves_on() {
+    let o = json!({"title": "Heimdall T3 build", "state": "waiting", "stage": "Waiting", "summary": "Waiting for Heimdall T3 to quit",
+        "progress": 1.0, "icon": "hammer", "kv": [{"label": "Build", "value": "9c10938e"}], "steps": [{"title": "Install", "state": "now"}]});
+    let o = o.as_object().unwrap();
+    let job = job("task-heimdall-t3-install", Some("mcp:d6f3af54"), Value::Object(o.clone()));
+    let u = job_update(&json!({"steps": [{"title": "Package the gaze model", "state": "now"}]}), &job, &[], "");
+    let p = job_patch(o, &u);
+    assert_eq!(p["state"], "running", "nothing waits any more");
+    assert!(p.contains_key("stage") && p["stage"].is_null() && p.contains_key("summary") && p["summary"].is_null(), "{p:?}");
+    assert!(p.contains_key("progress") && p["progress"].is_null(), "no 100% on work that is not done: {p:?}");
+    assert!(!p.contains_key("icon") && !p.contains_key("kv") && !p.contains_key("title"), "lasting keys stay: {p:?}");
+    let mut after = o.clone();
+    crate::islands::files::merge(&mut after, &p);
+    assert_eq!(after["steps"], json!([{"title": "Package the gaze model", "state": "now"}]));
+    // A new stage or summary the update gives is kept; a wait it restates stays.
+    let u = job_update(&json!({"stage": "Packaging", "steps": [{"title": "Package the gaze model", "state": "now"}]}), &job, &[], "");
+    assert_eq!(job_patch(o, &u)["stage"], "Packaging");
+    let u = job_update(&json!({"state": "waiting", "steps": [{"title": "Install", "state": "now"}]}), &job, &[], "");
+    let p = job_patch(o, &u);
+    assert!(!p.contains_key("state") && !p.contains_key("summary"), "a restated wait stays: {p:?}");
+    // A question to the user is the binding's to end, not the refresher's.
+    let mut asked = o.clone();
+    asked.insert("attention".into(), json!("question"));
+    let u = job_update(&json!({"steps": [{"title": "Package the gaze model", "state": "now"}]}), &job, &[], "");
+    let p = job_patch(&asked, &u);
+    assert!(!p.contains_key("state") && !p.contains_key("summary"), "{p:?}");
+    // Review 23 Nov: so are an approval prompt and a secret or sign-in card (the binding marks them "waiting"), and any
+    // other marker it sets: they stay, so the island does not flicker.
+    for marker in ["waiting", "approval", "secret"] {
+        let mut card = o.clone();
+        card.insert("attention".into(), json!(marker));
+        card.insert("stage".into(), json!(if marker == "waiting" { "Needs approval" } else { "Needs you" }));
+        let p = job_patch(&card, &u);
+        assert!(!p.contains_key("state") && !p.contains_key("summary") && !p.contains_key("stage"), "{marker}: {p:?}");
+    }
+    // An update with no step under way changes nothing of the wait.
+    let u = job_update(&json!({"facts": [{"label": "Build", "value": "9c10938e"}]}), &job, &[], "");
+    assert!(!job_patch(o, &u).contains_key("summary"));
+}
+
 #[test]
 fn a_tick_owner_made_during_the_pass_wins_and_missing_lists_are_created() {
     let dir = tempfile::tempdir().unwrap();
@@ -733,6 +781,7 @@ async fn owner_s_old_settled_list_survives_the_first_pass() {
 
 /// Review finding 2: the refresher's own notice (and bookkeeping entries) are not "something new".
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(feature = "relay-only", ignore = "reads Pi's session file; Heimdall T3 reads its journal (record.rs tests)")]
 async fn the_refresher_s_own_notice_does_not_trigger_the_next_pass() {
     let (url, fake) = serve().await;
     *fake.mode.lock().unwrap() = Mode::Answer(answer_proposing());
@@ -786,6 +835,7 @@ async fn an_unchanged_session_file_is_not_read() {
 /// Review finding 2: model passes stay at least the gap apart (5 min live: 12 an hour at most), however often
 /// changes and requests arrive; requests inside the gap coalesce into one pass when it ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(feature = "relay-only", ignore = "reads Pi's session file; Heimdall T3 reads its journal (record.rs tests)")]
 async fn model_passes_stay_a_gap_apart_and_requests_inside_it_coalesce() {
     let (url, fake) = serve().await;
     *fake.mode.lock().unwrap() = Mode::Answer(answer_proposing());
@@ -1087,6 +1137,7 @@ fn a_proposal_already_made_or_in_the_record_is_not_proposed_twice() {
 /// Lane 5 review: Pi's context edits apply (history repair drops or replaces entries the agent no longer sees), and a
 /// session past the ceiling loses its oldest lines, never its newest.
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "reads Pi's session file; Heimdall T3 reads its journal (record.rs tests)")]
 fn the_session_is_read_as_the_agent_sees_it_within_the_ceiling() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("s.jsonl");
@@ -1155,6 +1206,7 @@ fn the_refresher_request_stays_far_under_the_grammar_limits() {
 /// Item 28: the refresher's prompt keeps a byte-identical cached prefix from pass to pass. The clock moved to the
 /// end; the conversation goes in whole `CHUNK_LINES` chunks, each complete chunk unchanged when the session grows.
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "reads Pi's session file; Heimdall T3 reads its journal (record.rs tests)")]
 fn the_prompt_cache_prefix_survives_a_new_clock_and_a_growing_conversation() {
     let l = lab("http://127.0.0.1:9", None, Duration::from_secs(1));
     seed(&l.root);
@@ -1192,6 +1244,7 @@ fn the_prompt_cache_prefix_survives_a_new_clock_and_a_growing_conversation() {
 
 /// A conversation over the ceiling loses whole chunks from the front, so the chunks that stay are unchanged.
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "reads Pi's session file; Heimdall T3 reads its journal (record.rs tests)")]
 fn trimming_the_oldest_lines_keeps_chunk_boundaries() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("s.jsonl");
@@ -1213,6 +1266,7 @@ fn trimming_the_oldest_lines_keeps_chunk_boundaries() {
 
 /// Over the $0.50 limit the pass is skipped without a call, and waits for something new.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(feature = "relay-only", ignore = "reads Pi's session file; Heimdall T3 reads its journal (record.rs tests)")]
 async fn a_pass_over_the_limit_is_skipped_and_not_retried_on_the_same_input() {
     let (url, fake) = serve().await;
     *fake.mode.lock().unwrap() = Mode::Answer(answer_proposing());
@@ -1232,6 +1286,7 @@ async fn a_pass_over_the_limit_is_skipped_and_not_retried_on_the_same_input() {
 /// Review finding (item 28): a paid run without an answer (cut off, at the limit, refused) is not resent on the
 /// same input; the next pass waits for something new.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(feature = "relay-only", ignore = "reads Pi's session file; Heimdall T3 reads its journal (record.rs tests)")]
 async fn a_cut_off_run_is_paid_for_once() {
     let (url, fake) = serve().await;
     *fake.mode.lock().unwrap() = Mode::Raw(json!({"content": [{"type": "thinking", "thinking": "", "signature": "s"}], "stop_reason": "max_tokens",
@@ -1288,6 +1343,7 @@ fn owner(text: &str) -> Value {
 /// bound island whose state moved wait for the slow lane, longer while the user is quiet, and a waiting change is served once
 /// the lane opens without anything new arriving.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(feature = "relay-only", ignore = "reads Pi's session file; Heimdall T3 reads its journal (record.rs tests)")]
 async fn only_owners_words_run_a_pass_at_once_and_other_changes_wait_for_their_lane() {
     let (url, fake) = serve().await;
     let l = lab(&url, Some("k"), Duration::from_secs(10));
@@ -1336,6 +1392,7 @@ async fn only_owners_words_run_a_pass_at_once_and_other_changes_wait_for_their_l
 /// passes that drop an old item or the item it proposed remove and withdraw nothing, and passes that suggest the
 /// proposal again do not make it twice. Passes here are set off by notices.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(feature = "relay-only", ignore = "reads Pi's session file; Heimdall T3 reads its journal (record.rs tests)")]
 async fn a_proposal_stays_when_later_passes_drop_it_and_is_not_made_twice_when_they_repeat_it() {
     let (url, fake) = serve().await;
     let l = lab(&url, Some("k"), Duration::from_secs(10));
@@ -1394,6 +1451,7 @@ fn a_pass_log_names_what_moved() {
 /// Replaces `a_young_item_owner_asks_to_remove_goes_at_once`: what the user says no to is gone at once and stays gone,
 /// whether the later pass is set off by his words or by `refresh_plan`; a new suggestion still gets through.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(feature = "relay-only", ignore = "reads Pi's session file; Heimdall T3 reads its journal (record.rs tests)")]
 async fn a_proposal_owner_declined_is_not_proposed_again_by_a_pass_he_or_refresh_plan_sets_off() {
     let (url, fake) = serve().await;
     let l = lab(&url, Some("k"), Duration::from_secs(10));
@@ -1427,6 +1485,7 @@ async fn a_proposal_owner_declined_is_not_proposed_again_by_a_pass_he_or_refresh
 /// Review of night 1027: the user's words were the hash of all his lines in the window, so a compaction that summarised
 /// older ones looked like the user speaking: a fast pass, and the quiet clock reset. Only his newest line counts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(feature = "relay-only", ignore = "reads Pi's session file; Heimdall T3 reads its journal (record.rs tests)")]
 async fn a_compaction_is_not_owner_speaking() {
     let (url, fake) = serve().await;
     let l = lab(&url, Some("k"), Duration::from_secs(10));
@@ -1450,6 +1509,7 @@ async fn a_compaction_is_not_owner_speaking() {
 
 /// Review of night 1027: a network error lost a `refresh_plan` request, so the retry waited for the slow lane.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(feature = "relay-only", ignore = "reads Pi's session file; Heimdall T3 reads its journal (record.rs tests)")]
 async fn a_request_survives_a_network_error() {
     let (url, fake) = serve().await;
     let l = lab(&url, Some("k"), Duration::from_secs(10));
@@ -1533,6 +1593,7 @@ fn fixture(heads: &[(String, String)], body: &Value) -> Value {
 /// new key.
 /// `LUNA_CACHE_FIXTURES=<dir>` writes both requests there (synthetic lab content, credential scrubbed).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(feature = "relay-only", ignore = "reads Pi's session file; Heimdall T3 reads its journal (record.rs tests)")]
 async fn luna_passes_share_one_cache_identity_and_a_byte_identical_prefix_on_the_chatgpt_route() {
     use crate::background_call::Wire;
     let (url, got) = serve_responses().await;
@@ -1660,4 +1721,104 @@ async fn a_pass_never_writes_or_sends_to_do_or_goals() {
     std::fs::write(l.root.file("todo"), todo.replace("false", "true")).unwrap();
     assert_eq!(pass(&l.cfg, &shared).await.unwrap(), None);
     assert_eq!(fake.hits.load(Ordering::SeqCst), 1, "no pass for Goals' or To do's churn");
+}
+
+// ---- n1122/misc: the refresher's input under T3's cap (bug note 2026-11-21T19-15-58-2) ----
+
+/// 21 Nov: a conversation near `CONVERSATION_CEILING` plus the night note and islands made a 170,627-character T3
+/// message, refused whole. On a T3 instance the oldest conversation lines go until the message fits; the night note,
+/// the islands and the newest lines stay, and the gathered conversation itself is left as it was (validation reads it).
+/// Off T3 the prompt is as it was.
+#[test]
+fn a_t3_pass_drops_its_oldest_lines_to_fit_t3s_cap() {
+    use crate::background_call::t3::{t3_len, LAUNCH_MAX_CHARS};
+    let conversation: Vec<String> = (0..4_000).map(|k| format!("Incoming: line {k} {}", "w".repeat(70))).collect();
+    let note = ("night-note.md".to_owned(), "n".repeat(15_000));
+    let mut g = Gathered { fingerprint: Fingerprint::default(), stat: SessionStat::default(), lists: [Vec::new()], jobs: Vec::new(),
+        summary: Some("the summary".into()), conversation: conversation.clone(), pictures: Vec::new(), note: Some(note) };
+    let now = chrono::Local::now();
+    let t3 = Endpoint { base: "t3://claudeAgent".into(), model: Some("claude-haiku-5-5".into()), ..Endpoint::default() };
+    let measure = |p: &crate::background_call::Prompt| t3_len(&crate::background_call::t3::message(&call("claude-haiku-5-5", SYSTEM, p.clone())));
+    assert!(measure(&user_prompt_at(&g, now)) > 300_000, "well over the cap");
+    let p = t3_fitted_prompt(&mut g, &t3, now);
+    let text = p.text();
+    assert!(measure(&p) <= LAUNCH_MAX_CHARS, "{}", measure(&p));
+    assert!(text.contains("Incoming: line 3999 ") && !text.contains("Incoming: line 0 "), "newest kept, oldest out");
+    assert!(text.contains("<night_pass_note") && text.contains("the summary") && text.contains("Rewrite the lists"), "the rest stays");
+    assert!(!text.contains("characters cut here"), "trimmed by lines, not by the generic cut");
+    assert_eq!(g.conversation, conversation, "the gathered conversation is untouched");
+    let api = Endpoint { base: "https://api.anthropic.com".into(), ..Endpoint::default() };
+    assert_eq!(t3_fitted_prompt(&mut g, &api, now), user_prompt_at(&g, now), "off T3: as it was");
+}
+
+// ---- fix1203 misc ----
+
+/// Bug note 2026-12-03T18-42-27 (3 Dec 17:37-18:50): every T3 pass read and rendered ~300,000 characters of
+/// conversation (up to `CONVERSATION_CEILING`) and then left ~880 lines out to fit T3's 120,000. On a T3 instance the
+/// conversation is read newest first and only up to the room the rules leave, in T3's units; the newest line stays.
+#[test]
+#[cfg_attr(feature = "relay-only", ignore = "reads Pi's session file; the relay-only app reads its journal (record.rs tests)")]
+fn a_t3_pass_reads_only_the_newest_conversation_that_fits_t3s_cap() {
+    use crate::background_call::t3::{t3_len, FIT_MAX_CHARS};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.jsonl");
+    let mut parent = serde_json::Value::Null;
+    let mut text = String::new();
+    // 800 lines of ~500 characters, an emoji in each (two UTF-16 units, four bytes): 400 kB, over both ceilings.
+    for n in 0..800 {
+        let id = format!("m{n}");
+        text.push_str(&format!("{}\n", json!({"type":"message","id":id,"parentId":parent,"message":{"role":"user","content":format!("line {n} \u{1F600} {}", "x".repeat(500))}})));
+        parent = json!(id);
+    }
+    std::fs::write(&path, &text).unwrap();
+    let budget = t3_conversation_budget();
+    assert!(budget < FIT_MAX_CHARS && budget > FIT_MAX_CHARS / 2, "the rules take their room: {budget}");
+    let (_, out, _) = read_session_within(&path, text.len() as u64, Some(budget)).unwrap();
+    let units: usize = out.iter().map(|l| t3_len(l) + 1).sum();
+    assert!(units <= budget, "{units} over {budget}");
+    assert!(units + 600 > budget, "as much as fits: {units} of {budget}");
+    assert!(out.last().unwrap().starts_with("Incoming: line 799 "), "newest kept");
+    // Off T3 the ceiling stays the old one, by lines in chunks (the prompt cache's).
+    let (_, api, _) = read_session(&path, text.len() as u64).unwrap();
+    let api_bytes: usize = api.iter().map(|l| l.len() + 1).sum();
+    assert!(api.len() > out.len() && api_bytes > units + 50_000, "off T3: {} lines, T3: {}", api.len(), out.len());
+}
+
+/// Bug note 2026-12-03T18-42-27: the fit leaves out exactly the oldest lines the rest of the message has no room for,
+/// in one cut: the message ends within one line of the fit's limit, never far under it.
+#[test]
+fn a_t3_fit_cuts_once_to_just_under_the_limit() {
+    use crate::background_call::t3::{t3_len, FIT_MAX_CHARS};
+    let conversation: Vec<String> = (0..4_000).map(|k| format!("Incoming: line {k} {}", "w".repeat(70))).collect();
+    let mut g = Gathered { fingerprint: Fingerprint::default(), stat: SessionStat::default(), lists: [Vec::new()], jobs: Vec::new(),
+        summary: None, conversation: conversation.clone(), pictures: Vec::new(), note: Some(("night-note.md".to_owned(), "n".repeat(15_000))) };
+    let now = chrono::Local::now();
+    let t3 = Endpoint { base: "t3://claudeAgent".into(), model: Some("claude-haiku-5-5".into()), ..Endpoint::default() };
+    let measure = |p: &crate::background_call::Prompt| t3_len(&crate::background_call::t3::message(&call("claude-haiku-5-5", SYSTEM, p.clone())));
+    let p = measure(&t3_fitted_prompt(&mut g, &t3, now));
+    assert!(p <= FIT_MAX_CHARS && p + 100 > FIT_MAX_CHARS, "{p}");
+    assert_eq!(g.conversation, conversation);
+}
+// ---- end fix1203 misc ----
+
+// ---- fix1203 review ----
+/// The newest line alone longer than T3's room (a pasted log) left the pass with no conversation at all: it keeps the
+/// line's head, cut to fit, in both the read and the fit.
+#[test]
+fn a_newest_line_over_t3s_cap_is_cut_to_fit_never_dropped() {
+    use crate::background_call::t3::{t3_len, FIT_MAX_CHARS};
+    let long = format!("Incoming: the newest \u{1F600} {}", "z".repeat(200_000));
+    let cut = fit_line(&long, 1_000);
+    assert!(t3_len(&cut) <= 1_000 && t3_len(&cut) > 950 && cut.starts_with("Incoming: the newest \u{1F600} ") && cut.ends_with("[cut to fit]"), "{}", t3_len(&cut));
+    assert_eq!(fit_line("short", 1_000), "short");
+    let conversation = vec!["Incoming: older".to_owned(), long];
+    let mut g = Gathered { fingerprint: Fingerprint::default(), stat: SessionStat::default(), lists: [Vec::new()], jobs: Vec::new(),
+        summary: None, conversation: conversation.clone(), pictures: Vec::new(), note: None };
+    let now = chrono::Local::now();
+    let t3 = Endpoint { base: "t3://claudeAgent".into(), model: Some("claude-haiku-5-5".into()), ..Endpoint::default() };
+    let measure = |p: &crate::background_call::Prompt| t3_len(&crate::background_call::t3::message(&call("claude-haiku-5-5", SYSTEM, p.clone())));
+    let p = t3_fitted_prompt(&mut g, &t3, now);
+    assert!(measure(&p) <= FIT_MAX_CHARS, "{}", measure(&p));
+    assert!(p.text().contains("Incoming: the newest") && p.text().contains("[cut to fit]"), "the newest line's head is kept");
+    assert_eq!(g.conversation, conversation, "the gathered conversation is untouched");
 }

@@ -248,8 +248,9 @@ struct VideoPlan {
 fn displays(db: &Connection, pieces: &[Piece]) -> Result<Vec<(u32, i64)>> {
     let mut counts = BTreeMap::<u32, i64>::new();
     for p in pieces {
-        let mut stmt = db.prepare_cached("SELECT s.display,count(v.host_ns) FROM video_segments s LEFT JOIN video_samples v ON v.segment=s.id AND v.host_ns<?3 AND v.end_ns>?2 WHERE s.session=?1 AND s.end_ns>?2 AND s.start_ns<?3 GROUP BY s.display")?;
-        for row in stmt.query_map(params![p.session, p.host_from as i64, p.host_to as i64], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, i64>(1)?)))? {
+        let mut stmt = db.prepare_cached("SELECT s.display,count(v.host_ns) FROM video_segments s LEFT JOIN video_samples v ON v.segment=s.id AND v.host_ns<?3 AND v.end_ns>?2 WHERE s.session=?1 AND s.end_ns>?2 AND s.start_ns<?3 AND s.display<>?4 GROUP BY s.display")?;
+        // The camera's footage is not a display of the screen recording.
+        for row in stmt.query_map(params![p.session, p.host_from as i64, p.host_to as i64, crate::video::CAMERA_DISPLAY], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, i64>(1)?)))? {
             let (d, n) = row?;
             *counts.entry(d).or_default() += n;
         }

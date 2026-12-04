@@ -18,6 +18,7 @@ mod diagnostics;
 mod inference_engine;
 mod index;
 mod mcp_timeline;
+mod image_text; // incoming images' OCR at arrival and their search hits (bug note 2026-11-26T02-52-21)
 mod background_probe;
 // The lab comparison harness reads lab/timeline-diet/ (not in the public source): `--features lab-timeline`.
 #[cfg(all(test, feature = "lab-timeline"))]
@@ -51,8 +52,21 @@ mod island_agent;
 mod islands;
 mod chat_history;
 mod plan_refresher;
+mod listener_guard; // ---- t3native ---- Heimdall T3 opens no microphone while another Heimdall listens
+mod record; // ---- t3native ---- Heimdall T3: the conversation record its readers use instead of Pi's session
+mod alpha2_relay; // public-t3: the first launch over an alpha.2 profile (the old agent's conversation into the journal)
 mod pi_session; // the Pi session as Pi builds context: the plan refresher and the Goals shadow read it
 mod goals; // Background Tasks ▸ Goals: the shadow that keeps Goals true (docs/goals.md)
+// ---- t3native: journal ---- (relay-only: Heimdall T3 and the public edition from 0.2)
+#[cfg(feature = "relay-only")]
+mod journal_t3n; // the relay-only agent's journal: hooks installed, relay and crew threads captured (crates/journal)
+#[cfg(any(not(feature = "public"), feature = "relay-only"))]
+mod claude_cli; // the `claude` CLI and an account's environment: personas and the relay-only account sign-in
+#[cfg(feature = "relay-only")]
+mod account_watch; // The Claude accounts' sign-in, login expiry and subscription ends (docs/claude-relay.md, Relay outage)
+#[cfg(feature = "relay-only")]
+mod harness_t3n; // Heimdall T3's harness engine on each pass for the relay and crew threads (t3::harness)
+// ---- end t3native ----
 mod voice_namer;
 mod voice_suggest;
 mod suggester; // the in-conversation suggester: one card, Haiku, the log
@@ -65,11 +79,22 @@ mod day_timeline; // Background Tasks ▸ Day Timeline: the left island of where
 mod setup_wizard; // Setup's actions: first launch, home folder, providers, T3 Code consent and install
 mod emergency_recovery; // The recovery cards: what can take over when the agent's account fails, and the offer to go back
 mod emergency_local; // Nothing can cover: the island offers the local engine (docs/claude-relay.md)
+mod dns_clear; // fix1203 review: the one-tap clear of a Mac DNS cache stuck on a failure
 mod relay_catalog; // Agent ▸ Model ▸ Claude Code subscription's models and accounts, from T3's live catalog
+mod custom_opencode; // ---- pub1204 custom ---- the Custom provider in Heimdall T3: an OpenAI-compatible URL through OpenCode in T3 Code
 mod emergency; // Emergency mode: the agent failed, a T3 thread covers (docs/emergency.md)
 mod harness_autonomy; // every agent harness back in its no-prompt mode at each start (docs/harness-autonomy.md)
-mod resource_watch; // swap past 2 GB tells the agent once; GPU time per part of Heimdall in a `gpu:` line
+#[cfg(not(feature = "public"))] // review 1203 #2: personal only (not part of this source release)
+mod transcript_prune; // ---- night1201 system ---- the daily prune of archived transcripts, off until the user's click
+mod resource_watch; // swap growth and surges warn the agent; GPU time per part of Heimdall in a `gpu:` line
+mod swap_guard; // a swap surge pauses the crew's runaway process (bug note 2026-12-02T03-17-44)
 mod home_change; // the home folder: fixed at start, changed by the setup wizard (docs/home.md)
+mod relocate; // Move to Applications: a public copy run from outside Applications offers to move itself (Morgan item 9)
+mod t3native_folder; // t3native: the one folder: paths rewritten after a move, voice weights found (docs/t3native/one-folder.md)
+#[cfg(feature = "t3-coexist")]
+mod t3native_gaze; // ---- t3native ---- the installed Heimdall's gaze calibration copied on Heimdall T3's first run
+mod t3native_daily; // ---- t3native ---- Heimdall T3 takes the phone and the deny-list hook while no other Heimdall runs
+mod t3native_secrets; // ---- t3native ---- the switchover's Keychain handover (`--import-installed-secrets`, `--secrets-status`)
 mod updates; // in-app updates, public edition only (docs/updates.md)
 mod model_store; // first-run model downloads into <data>/models, public edition (docs/models.md)
 #[cfg(feature = "phone")]
@@ -90,8 +115,20 @@ mod presence; // night1114: where the user is on every delivery, and one notice 
 mod phone_listen; // night1113: Heimdall opens a listening window on the phone after an unprompted reply; "not now" closes it
 #[cfg(feature = "phone")]
 mod bridge_supervisor; // the phone bridge as Heimdall's child, restarted when it exits (docs/remote.md)
+mod mcp_lab; // `--mcp-lab`: Heimdall's MCP server on a lab profile for an outside agent's test (MCP rebuild, 20 Nov)
 #[cfg(feature = "phone")]
 mod remote_lab; // `--remote-lab`: that endpoint on a lab profile with a scripted agent (docs/remote.md)
+// Seeing's camera and gaze sense (personal edition only; not part of this source release).
+#[cfg(all(feature = "camera", not(feature = "public")))]
+mod camera;
+// ---- hands (n1122/gestures) ---- Heimdall T3's hand bar on the same camera (personal edition only).
+#[cfg(all(feature = "t3native", feature = "camera", not(feature = "public")))]
+mod hand_bar; // (Heimdall T3 only)
+#[cfg(feature = "t3native")]
+mod hand_ask; // (Heimdall T3 only)
+// ---- end hands ----
+#[cfg(all(feature = "camera", not(feature = "public")))]
+mod gaze_tools; // the attention mark on screenshots and the agent's `gaze` tool
 #[cfg(feature = "phone")]
 mod remote_reports; // `phone_show`: a Mac report or image on the phone, over the bridge (docs/remote.md, `report`)
 #[cfg(feature = "phone")]
@@ -101,6 +138,14 @@ mod remote_reports_md; // lane T (night 1111): `phone_show` renders a Markdown f
 mod phone_off;
 #[cfg(not(feature = "phone"))]
 use phone_off::{phone_listen, phone_mic, remote, remote_jobs, remote_listen, remote_presence, remote_settings};
+#[cfg(not(feature = "public"))]
+mod loki; // Loki, Heimdall's private mode (personal edition only)
+/// The public edition has no persona mode: what shared code asks of it (night1126, the public check).
+#[cfg(feature = "public")]
+mod persona { pub fn live() -> bool { false } }
+#[cfg(not(feature = "public"))]
+mod persona; // persona agents (personal edition only): the user talks with a persona's own session, Heimdall steps aside
+mod forget; // Forgetting a window of the archive: the agent's forget_range, `--forget-range`, the app's requests (docs/archive.md)
 mod setup_cli; // `Heimdall setup`: a coding agent sets Heimdall up through the window's actions (docs/setup.md)
 #[cfg(test)]
 mod serde_order_tests {
@@ -150,6 +195,8 @@ struct Args {
     remote_lab: bool,
     #[cfg(feature = "phone")]
     remote_port: Option<u16>,
+    mcp_lab: bool,
+    lab_minutes: Option<u64>,
 }
 fn args() -> Result<Args> {
     let mut a = Args {
@@ -170,6 +217,8 @@ fn args() -> Result<Args> {
             }
             #[cfg(feature = "phone")]
             "--remote-lab" => a.remote_lab = true,
+            "--mcp-lab" => a.mcp_lab = true,
+            "--minutes" => a.lab_minutes = Some(it.next().context("--minutes needs a number")?.parse()?),
             #[cfg(feature = "phone")]
             "--remote-port" => a.remote_port = Some(it.next().context("--remote-port needs a port")?.parse()?),
             "--ui" => a.ui = true,
@@ -206,7 +255,7 @@ fn args() -> Result<Args> {
                 a.settings_only = true;
             }
             "--help" => {
-                println!("Heimdall: menu-bar app (dry-run by default).\n  --replay WAV_OR_DIR [--source mic|discord|app|mixed] [--ui] [--realtime] [--streams 1..8] [--macmon PATH] [--data-dir DIR]\n  --idle-seconds 10..60 [--data-dir DIR] (no capture or permissions)\n  --models DIR\n  --set-dry-run true|false | --free-space-floor-gib N (minimum 1)\nReplay always forces dry-run and an isolated data directory.");
+                println!("Heimdall: menu-bar app (dry-run by default).\n  --replay WAV_OR_DIR [--source mic|discord|app|mixed] [--ui] [--realtime] [--streams 1..8] [--macmon PATH] [--data-dir DIR]\n  --idle-seconds 10..60 [--data-dir DIR] (no capture or permissions)\n  --models DIR\n  --mcp-lab --data-dir DIR [--minutes N] (the MCP server on a lab profile for an outside agent; docs/agent-guide.md)\n  --set-dry-run true|false | --free-space-floor-gib N (minimum 1)\nReplay always forces dry-run and an isolated data directory.");
                 std::process::exit(0);
             }
             _ => bail!("unknown argument: {v}"),
@@ -237,9 +286,26 @@ fn main() -> Result<()> {
     // This edition's pointer and profile, for this process and every child (docs/home.md); still single-threaded.
     std::env::set_var("HEIMDALL_BUNDLE_ID", edition::BUNDLE_ID);
     diagnostics::raise_open_file_limit();
+    // ---- t3native ---- the switchover's Keychain handover: before anything else touches the Keychain (its own store
+    // turns prompts off for the process, and the handover's reads must be able to ask).
+    if let Some(status) = t3native_secrets::mode() { std::process::exit(status); }
     // Pi's per-request key command for a Console sign-in: prints the current token and exits, nothing else.
     if let Some(status) = agent::console::token_mode() { std::process::exit(status); }
     if night_runtime::child_mode()? { return Ok(()); }
+    // ---- t3native ---- `--listener-check`: which edition this is, its MCP server name and whether it would open the
+    // microphone now (`listener_guard`: another Heimdall using a microphone). Reads Core Audio only; opens nothing.
+    if edition::COEXIST && std::env::args().nth(1).as_deref() == Some("--listener-check") {   // F25: Heimdall T3 only
+        println!("{}", listener_guard::report());
+        return Ok(());
+    }
+    // ---- t3native ---- `--calibration-import`: the first run's gaze calibration import on this profile, one JSON line
+    // (lab runs: `HEIMDALL_DATA` and `HEIMDALL_T3_CALIBRATION_FROM` name lab folders; the installed one is never read).
+    #[cfg(feature = "t3-coexist")]
+    if std::env::args().nth(1).as_deref() == Some("--calibration-import") {
+        let data = std::env::var_os("HEIMDALL_DATA").map(std::path::PathBuf::from).context("--calibration-import needs HEIMDALL_DATA (a lab folder)")?;
+        println!("{}", t3native_gaze::report(&data));
+        return Ok(());
+    }
     // Scheduled wakes from local agents outside the app (agent::wakes, selfwake night 21 Oct): writes one wake into the
     // data dir's schedule, prints one line and exits; the running app fires it within one heartbeat (docs/mcp.md).
     if std::env::args().nth(1).as_deref() == Some("--schedule-wake") {
@@ -284,6 +350,17 @@ fn main() -> Result<()> {
             Err(e) => { eprintln!("{e:#}"); std::process::exit(2); }
         }
     }
+    // night1130 persona-threads: `--persona-check` (one hidden `claude -p` turn of a persona) is gone with the hidden
+    // sessions; a persona's turn is a turn of his visible T3 thread (persona/thread.rs).
+    // ---- t3native ---- `--relay-choices`: each enabled T3 instance and whether its small check passed
+    // (emergency_outage.rs). Changes nothing; the checks' threads are archived.
+    #[cfg(feature = "relay-only")]
+    if std::env::args().nth(1).as_deref() == Some("--relay-choices") {
+        match settings::default_data().and_then(|d| emergency::outage::choices_cli(&d)) {
+            Ok(text) => { println!("{text}"); return Ok(()); }
+            Err(e) => { eprintln!("relay choices: {e:#}"); std::process::exit(2); }
+        }
+    }
     // One small real call on the background model (background_probe.rs).
     if std::env::args().nth(1).as_deref() == Some("--background-probe") {
         let raw = std::env::args().nth(2).as_deref() == Some("raw");
@@ -299,6 +376,23 @@ fn main() -> Result<()> {
             Err(e) => { eprintln!("{e:#}"); std::process::exit(2); }
         }
     }
+    // The islands journal (islands/journal.rs): every island state and click, exported as JSON lines; read-only.
+    if std::env::args().nth(1).as_deref() == Some("--islands-journal") {
+        let rest: Vec<String> = std::env::args().skip(2).collect();
+        match islands::journal::cli(&rest, settings::default_data) {
+            Ok(line) => { eprintln!("{line}"); return Ok(()); }
+            Err(e) => { eprintln!("{e:#}"); std::process::exit(2); }
+        }
+    }
+    // Forgetting a window of the archive (forget.rs, docs/archive.md "Forget a range"): a lab store in this process, the
+    // real profile only through the running app (`--via-app`). Prints counts and exits.
+    if std::env::args().nth(1).as_deref() == Some("--forget-range") {
+        let rest: Vec<String> = std::env::args().skip(2).collect();
+        match forget::cli(&rest) {
+            Ok(text) => { println!("{text}"); return Ok(()); }
+            Err(e) => { eprintln!("{e:#}"); std::process::exit(2); }
+        }
+    }
     // `Heimdall setup …` (docs/setup.md): a coding agent drives Setup through the running app; prints and exits.
     if std::env::args().nth(1).as_deref() == Some("setup") {
         let rest: Vec<String> = std::env::args().skip(2).collect();
@@ -310,7 +404,11 @@ fn main() -> Result<()> {
     // The app on a profile: a home move asked for last run happens now, before anything opens the data folder, and
     // the folders go to every child. Offline modes keep their isolated folders and never move anything.
     let live_app = a.replay.is_none() && a.idle.is_none() && !a.settings_only && !a.night_replay_smoke
-        && !a.night_lab_worker && a.lab_scenario.is_none() && !a.remote_lab;
+        && !a.night_lab_worker && a.lab_scenario.is_none() && !a.remote_lab && !a.mcp_lab;
+    // Move to Applications (public edition; Morgan item 9, 3 Dec): a copy run from Downloads or a build's dist folder
+    // can never use the Keychain (crates/keychain, rule 1), so before anything else starts the app offers to move
+    // itself there. Move copies it, opens the copy and exits here; Not now or a failed move keep this copy running.
+    relocate::at_launch(edition::PUBLIC, live_app, a.data.is_some());
     // Secrets (crates/keychain, 14 Nov): an offline mode or an explicit --data-dir never reads the login Keychain.
     keychain_notice::isolate(live_app, a.data.as_deref());
     let home_moved = if live_app { home_change::start(a.data.as_deref()) } else { None };
@@ -329,6 +427,13 @@ fn main() -> Result<()> {
         let data = isolated_data(a.data, "remote-lab")?;
         let model_root = a.models.clone().map(Ok).unwrap_or_else(models)?;
         return remote_lab::run(&data, &model_root, remote::port(Some(a.remote_port.unwrap_or(remote_lab::PORT))));
+    }
+    // MCP rebuild (20 Nov): the MCP server on an isolated profile for an outside agent's end-to-end test (mcp_lab.rs):
+    // no window, audio, capture stream, hotkey, Keychain or T3.
+    if a.mcp_lab {
+        ensure!(a.data.is_some(), "--mcp-lab needs an explicit isolated --data-dir");
+        let data = isolated_data(a.data, "mcp-lab")?;
+        return mcp_lab::run(&data, a.lab_minutes.unwrap_or(60));
     }
     diagnostics::startup_record(&a)?;
     if live_app {
@@ -405,7 +510,21 @@ fn main() -> Result<()> {
         );
     }
     let data = a.data.unwrap_or(settings::default_data()?);
+    // ---- t3native ---- after a switchover Heimdall T3 keeps the installed Heimdall's names toward the outside (its MCP
+    // server `heimdall`, its relay thread and titles, T3 consent): before anything names them (`takeover`).
+    if crate::edition::COEXIST && heimdall_emergency::takeover::adopt(&data) { eprintln!("switchover: Heimdall T3 stands in for the installed Heimdall (MCP server heimdall, its relay thread)"); }
     let settings = Settings::load_and_migrate(&data.join("settings.json"))?;
+    // ---- rename (pub1204/rename) ---- the first start of the renamed app (Heimdall.app, data folder renamed now): its
+    // Launch at Login item, when on, is registered again for this bundle path (`pipeline::refresh_login`).
+    if edition::T3_IDENTITY && home_change::renamed_now() && settings.launch_at_login {
+        match pipeline::refresh_login() {
+            Ok(()) => eprintln!("data folder rename: Launch at Login registered again for this bundle"),
+            Err(e) => eprintln!("data folder rename: Launch at Login could not be registered again: {e:#}"),
+        }
+    }
+    // ---- public-t3 ---- the relay-only public edition over an alpha.2 profile: Pi's conversation into the journal, before
+    // the journal's writer opens; alpha.2's files untouched (alpha2_relay.rs).
+    if edition::PUBLIC && edition::RELAY_ONLY { alpha2_relay::at_launch(&data); }
     // The names before anything reads them: the decider, the agent's first prompt, the recognizer, the UI.
     identity::publish(&settings.identity);
     // The agent runtime now ships inside the app; earlier builds' downloaded copies go once.
@@ -466,14 +585,22 @@ fn main() -> Result<()> {
     // Control Apps (night1111 computer control): the computer tool's switches, known before the agent starts.
     heimdall_computer::gate::set_enabled(settings.computer_control);
     heimdall_computer::gate::set_clicks(settings.computer_clicks);
+    // The work screen's helper keeps its state files (for putting windows back after a crash) and its run log here.
+    heimdall_computer::workscreen::set_data_dir(data.join("workscreen"));
     islands::display::set(settings.islands_display_lock()); // Islands Display (night 1107)
     islands::live::start(&data, settings.floating_islands_off, settings.islands_hidden, &tools);
     // A first provider connection selects its default model through the same queue as the user's clicks.
     tools.api.set_actions(tx.clone());
-    // Swap past 2 GB tells the agent once; the GPU time of each part of Heimdall, every 10 busy minutes.
-    resource_watch::start(tools.clone());
+    // Swap growth tells the agent, a surge at once and paused when the crew started it; the GPU time of each part of
+    // Heimdall, every 10 busy minutes.
+    resource_watch::start(tools.clone(), data.clone());
     // Claude Code, T3, Codex, OpenCode and Grok in their no-prompt modes; whatever an update changed is set back.
     harness_autonomy::start(&data, settings.harness_autonomy, true);
+    // ---- night1201 system ---- the daily transcript prune's watcher: runs only once the user's click turned it on.
+    // Personal: it checks copies in one user's own archive (grants are in every edition since 4 Dec; this grant is
+    // not), and the public edition compiles it out (it names the owner's archive tool).
+    #[cfg(not(feature = "public"))]
+    if heimdall_emergency::grants::ENABLED { transcript_prune::start(&data); }
     let pipeline_tools = tools.clone();
     // The top of the recovery ladder: a real freeze of the live loop or the UI thread relaunches Heimdall, and Quit
     // always ends (watchdog.rs).
@@ -520,15 +647,28 @@ fn main() -> Result<()> {
     };
     *tools.mcp_actions.menu.lock().unwrap() = Some(labelled("agent tool", menu.clone()));
     // The phone endpoint (remote.rs, personal edition): turns from the phone's bridge, island events back.
+    // ---- t3native ---- Heimdall T3 starts the phone once no other Heimdall runs (t3native_daily.rs): the bridge folder
+    // and its pairing are shared, and only one Heimdall drives the phone. The other editions start it at once, as before.
     #[cfg(feature = "phone")]
-    remote::start_live(&callback_data, tools.clone(), labelled("phone", menu));
+    {
+        let phone = labelled("phone", menu);
+        let (phone_data, phone_tools) = (callback_data.clone(), tools.clone());
+        let start_phone = move || {
+            remote::start_live(&phone_data, phone_tools, phone);
+            bridge_supervisor::start_live(&phone_data);
+            presence::start_live(); // night1114: the bridge's presence on every delivery (changes: remote_presence.rs)
+        };
+        // ---- t3native ---- round 3 review (sol B8): the phone's bridge is let go while another Heimdall is back, and
+        // taken again once it has quit (`t3native_daily::watch_phone`).
+        if edition::COEXIST { t3native_daily::watch_phone(start_phone, bridge_supervisor::pause_live, bridge_supervisor::resume_live); } else { start_phone(); }
+    }
     #[cfg(not(feature = "phone"))]
     let _ = (&labelled, menu);
     // ---- end every event ----
-    #[cfg(feature = "phone")]
-    bridge_supervisor::start_live(&callback_data);
-    #[cfg(feature = "phone")]
-    presence::start_live(); // night1114: the bridge's presence on every delivery (changes: remote_presence.rs)
+    // ---- night1203 review-fixes ---- the gaze marker shows in his streams only while every recording leaves it out
+    // (review 1203 #4).
+    #[cfg(target_os = "macos")]
+    ui::set_gaze_capture_check(screen::gaze_window_excluded);
     let options = ui::Options { system_profile: Some(callback_data.join("system.json")), friends: friends::ENABLED, ..ui::Options::default() };
     ui::run(options, live_action_callback(tools, tx, u, beats, callback_data));
 }

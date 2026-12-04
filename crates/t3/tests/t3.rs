@@ -204,7 +204,7 @@ async fn resource(State(s): State<Arc<Fake>>) -> Json<Value> {
     Json(json!({"resource":format!("{}/mcp",s.origin.lock().unwrap())}))
 }
 async fn register(Json(v): Json<Value>) -> Json<Value> {
-    assert_eq!(v["client_name"], "Heimdall");
+    assert_eq!(v["client_name"], t3::client::CLIENT_NAME);
     Json(json!({"client_id":"client"}))
 }
 async fn token(Form(v): Form<HashMap<String, String>>) -> Json<Value> {
@@ -422,10 +422,14 @@ async fn owned_boundary_full_access_replay_and_utf16_reply() {
     l.start(&w, &p).await;
     l.start(&w, &p).await;
     assert_eq!(l.s.calls.lock().unwrap().iter().filter(|(n, _)| n == "t3_thread_launch").count(), 1);
-    // task_status with an id is the latest reply, whole, in one call (tool-output, 19 Oct).
-    let reply = w.execute("task_status", json!({"taskId":"owned-thread"}), "read", &p).await.unwrap();
+    // task_status with an id and detail is the latest reply, whole, in one call (tool-output, 19 Oct).
+    let reply = w.execute("task_status", json!({"taskId":"owned-thread","detail":true}), "read", &p).await.unwrap();
     assert!(reply.starts_with("'Test' · working") && reply.contains("[task owned-thread]"), "{reply}");
     assert!(reply.ends_with(&format!("\nLatest reply:\n{}", l.s.text)), "reply not whole");
+    // MCP audit (f): without detail, its first 800 characters and how much more there is.
+    let short = w.execute("task_status", json!({"taskId":"owned-thread"}), "read-short", &p).await.unwrap();
+    let preview: String = l.s.text.chars().take(800).collect();
+    assert!(short.ends_with(&format!("\nLatest reply:\n{preview}\n… 5,200 more characters; task_status with detail true for the whole reply")), "{short}");
     gate.store(false, Ordering::Release);
     gate.store(true, Ordering::Release);
     assert!(w.execute("t3_thread_send", json!({"threadId":"owned-thread","message":"private"}), "off", &p).await.is_err());
@@ -439,6 +443,9 @@ async fn event_wait_resolves_without_polling_and_watcher_deduplicates_terminal()
     l.start(&w, &gate.permit().unwrap()).await;
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     l.s.pending.store(true, Ordering::Release);
+    // T3 counts a question and an approval; the approval's card waits in the activity (no card is no approval: bug
+    // notes 2026-11-17T10-49-51, 18-55-03).
+    *l.s.activity.lock().unwrap() = Some(vec![json!({"itemId":"card-1","runId":"run-1","position":0,"type":"approval_request","status":"waiting","text":""})]);
     let watch = tokio::spawn(w.clone().watch(gate.clone(), stop_rx));
     let start = std::time::Instant::now();
     loop {
@@ -483,7 +490,7 @@ async fn event_wait_resolves_without_polling_and_watcher_deduplicates_terminal()
     // The finished notice carries the reply whole (tool-output, 19 Oct): no t3_worker_read needed to see it.
     let outbox = rusqlite::Connection::open(l.dir.path().join("actions.db")).unwrap();
     let notice: String = outbox.query_row("SELECT text FROM outbox WHERE id LIKE 'terminal:%'", [], |r| r.get(0)).unwrap();
-    assert_eq!(notice, format!("Task 'Test' (owned-thread) completed. Final reply:\n\n{}\n\n{}", l.s.text, &t3::text::silence_rule()));
+    assert_eq!(notice, format!("Task 'Test' (owned-thread) completed. Final reply:\n\n{}", l.s.text));
     let question: String = outbox.query_row("SELECT text FROM outbox WHERE id LIKE 'question:%'", [], |r| r.get(0)).unwrap();
     assert_eq!(question, "Task 'Test' (owned-thread) asks [request q-1]:\nWhat should I do? [question q]");
     let questions: i64 = db
@@ -748,7 +755,7 @@ async fn task_status_returns_the_latest_reply_whole_and_continues_a_huge_one() {
     let w = l.workers();
     let p = Arc::new(DeliveryGate::new(true)).permit().unwrap();
     l.start(&w, &p).await;
-    let first = w.execute("task_status", json!({"taskId":"owned-thread"}), "r1", &p).await.unwrap();
+    let first = w.execute("task_status", json!({"taskId":"owned-thread","detail":true}), "r1", &p).await.unwrap();
     let (head, rest) = first.split_once("\nLatest reply:\n").unwrap();
     assert!(head.starts_with("'Test' · working"), "{head}");
     let (body, more) = rest.rsplit_once("\nMore: t3_thread_read ").expect("a continuation");

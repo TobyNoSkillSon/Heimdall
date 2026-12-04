@@ -391,11 +391,13 @@ async fn pass(cfg: &Config, shared: &Shared) -> Result<Option<String>> {
     let deferred = shared.deferred.lock().unwrap().clone();
     let look = |base: Option<Seen>| {
         let cfg = cfg.clone();
-        tokio::task::spawn_blocking(move || gather(&cfg, base.as_ref()))
+        // Bug note 2026-12-03T18-42-27: on T3 the conversation is read only up to what T3's cap leaves room for.
+        let t3 = endpoint.base.starts_with("t3://");
+        tokio::task::spawn_blocking(move || gather_for(&cfg, base.as_ref(), t3))
     };
     // Nothing new since the last look (the session file, the note, the islands and threads as seen then). A change
     // already waiting for its lane is read again only once its lane is open.
-    let gathered = match look(deferred.clone().or_else(|| last.clone())).await?? {
+    let mut gathered = match look(deferred.clone().or_else(|| last.clone())).await?? {
         Some(g) => g,
         None if deferred.is_some() && (requested || shared.lane_open()) => match look(None).await?? { Some(g) => g, None => return Ok(None) },
         None => return Ok(None),
@@ -417,7 +419,7 @@ async fn pass(cfg: &Config, shared: &Shared) -> Result<Option<String>> {
     }
     *shared.deferred.lock().unwrap() = None;
     eprintln!("Plan refresher: pass for {}", changed_parts(last.as_ref().map(|l| &l.fp), &gathered.fingerprint, requested));
-    let prompt = user_prompt(&gathered);
+    let prompt = t3_fitted_prompt(&mut gathered, &endpoint, chrono::Local::now());
     shared.calls.fetch_add(1, Ordering::AcqRel);
     *shared.last_call.lock().unwrap() = Some(std::time::Instant::now());
     // A failed call (network, timeout, server error) leaves the fingerprint alone: the next tick tries again.
@@ -483,12 +485,17 @@ struct Gathered {
 
 /// What a pass reads. `None` when the session file (by size and mtime), the night note and the islands are as `last`
 /// saw them: the session is not read then.
-fn gather(cfg: &Config, last: Option<&Seen>) -> Result<Option<Gathered>> {
+#[cfg(test)]
+fn gather(cfg: &Config, last: Option<&Seen>) -> Result<Option<Gathered>> { gather_for(cfg, last, false) }
+/// `gather`, with the conversation read for a T3 instance (`t3`): its newest lines up to `t3_conversation_budget`.
+fn gather_for(cfg: &Config, last: Option<&Seen>, t3: bool) -> Result<Option<Gathered>> {
     let reopened = lists::reopen_closed(&cfg.islands)?;
     if !reopened.is_empty() { eprintln!("Plan refresher: showed the closed lists {reopened:?} again"); }
     let session = session_path(&cfg.data);
     let meta = std::fs::metadata(&session).ok();
-    let session_len = meta.as_ref().map_or(0, |m| m.len());
+    // ---- t3native ---- Heimdall T3 reads its own record (`crate::record`); its length is the record's cursor.
+    // Review 20 Nov, F04: the record's change token (every landed append), not its newest time.
+    let session_len = if crate::edition::RELAY_ONLY { crate::record::generation() } else { meta.as_ref().map_or(0, |m| m.len()) };
     let stat = SessionStat(session.clone(), session_len, meta.and_then(|m| m.modified().ok()));
     let note_path = newest_note(&cfg.notes);
     let note_meta = note_path.as_ref().and_then(|p| std::fs::metadata(p).ok());
@@ -504,7 +511,7 @@ fn gather(cfg: &Config, last: Option<&Seen>) -> Result<Option<Gathered>> {
         return Ok(None);
     }
     let (lists, jobs) = plan_of(&all);
-    let (summary, conversation, newest_owner) = read_session(&session, session_len).unwrap_or_else(|e| {
+    let (summary, conversation, newest_owner) = read_session_within(&session, session_len, t3.then(t3_conversation_budget)).unwrap_or_else(|e| {
         eprintln!("Plan refresher: session unreadable: {e:#}");
         (None, Vec::new(), None)
     });
@@ -621,13 +628,38 @@ fn islands_hash(all: &[(String, Map<String, Value>)]) -> u64 {
     h.finish()
 }
 
+/// ---- t3native ---- How many of the newest conversation records the plan refresher reads in Heimdall T3.
+const PLAN_RECENT: usize = 2_000;
+
 /// The agent's current session as plain lines, oldest first, with the latest compaction summary (whole): what Pi
 /// sends the model (`buildContextEntries`), read from the file as it is.
-fn read_session(path: &Path, len: u64) -> Result<(Option<String>, Vec<String>, Option<String>)> {
+#[cfg(test)]
+fn read_session(path: &Path, len: u64) -> Result<(Option<String>, Vec<String>, Option<String>)> { read_session_within(path, len, None) }
+/// `read_session`; with `t3_units`, only the newest lines whose T3 length (UTF-16 units, one more for each line's end)
+/// fits it, rendered newest first and no further (bug note 2026-12-03T18-42-27: every T3 pass rendered ~300,000
+/// characters and then left ~880 lines out to fit 120,000).
+fn read_session_within(path: &Path, len: u64, t3_units: Option<usize>) -> Result<(Option<String>, Vec<String>, Option<String>)> {
     if len == 0 { return Ok((None, Vec::new(), None)) }
-    let entries = crate::pi_session::entries(path, len)?;
+    // Review 20 Nov, F07: a bounded tail of the conversation, never a whole 20,000-record read each pass.
+    let entries = if crate::edition::RELAY_ONLY { crate::record::recent(PLAN_RECENT) } else { crate::pi_session::entries(path, len)? };
     let newest_owner = newest_owner(&entries);
     let (summary, context) = active_context(&entries);
+    if let Some(cap) = t3_units {
+        let mut kept = Vec::new();
+        let mut used = 0;
+        'newest: for e in context.iter().rev() {
+            for line in render_entry(e).into_iter().rev() {
+                let n = crate::background_call::t3::t3_len(&line) + 1;
+                // ---- fix1203 review ---- the newest line alone over the cap: its head, cut to fit, never nothing.
+                if used + n > cap && kept.is_empty() && cap > MIN_FIT_UNITS { kept.push(fit_line(&line, cap - 1)); break 'newest }
+                if used + n > cap { break 'newest }
+                used += n;
+                kept.push(line);
+            }
+        }
+        kept.reverse();
+        return Ok((summary, kept, newest_owner));
+    }
     let mut out: Vec<String> = context.iter().flat_map(|e| render_entry(e)).collect();
     let mut used: usize = out.iter().map(|t| t.len() + 1).sum();
     let mut cut = 0;
@@ -767,6 +799,7 @@ pub fn request_body_for(model: &str, system: &str, prompt: impl Into<crate::back
     crate::background_call::prepare(&call(model, system, prompt.into())).map(|p| p.body).unwrap_or(Value::Null)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn user_prompt(g: &Gathered) -> crate::background_call::Prompt { user_prompt_at(g, chrono::Local::now()) }
 
 /// The prompt as a pass at `now` sends it (the replay eval sets the recording's clock). Stable first, for the prompt
@@ -830,6 +863,88 @@ fn user_prompt_at(g: &Gathered, now: chrono::DateTime<chrono::Local>) -> crate::
     prompt.push(p);
     prompt
 }
+
+// ---- n1122/misc: the refresher's input under T3's cap (bug note 2026-11-21T19-15-58-2) ----
+
+/// The pass's prompt, on a T3 instance fitted under T3's cap on a launch message: the oldest conversation lines go
+/// first, then the compaction summary; the night note, the islands, the lists and the newest lines stay. On 21 Nov a
+/// 170,627-character message (a conversation near `CONVERSATION_CEILING` plus the note and islands) was refused whole
+/// and the pass stopped. `background_t3::fit` is the guard under it if this is still not enough. Other endpoints get
+/// the prompt as it is (`CONVERSATION_CEILING` is their budget).
+fn t3_fitted_prompt(g: &mut Gathered, e: &Endpoint, now: chrono::DateTime<chrono::Local>) -> crate::background_call::Prompt {
+    use crate::background_call::t3::{t3_len, FIT_MAX_CHARS, LAUNCH_MAX_CHARS};
+    let whole = user_prompt_at(g, now);
+    if !e.base.starts_with("t3://") { return whole }
+    let model = e.model.clone().unwrap_or_else(crate::background_model::anthropic_model);
+    let len = |p: &crate::background_call::Prompt| t3_len(&crate::background_call::t3::message(&call(&model, SYSTEM, p.clone())));
+    let n = len(&whole);
+    if n <= LAUNCH_MAX_CHARS { return whole }
+    let gathered = std::mem::take(&mut g.conversation);
+    let summary = g.summary.clone();
+    // ---- fix1203 review ---- the newest line alone over the room the rest leaves: its head, cut to fit, so the pass
+    // still sees what was said last (it kept no conversation at all).
+    let mut conversation = gathered.clone();
+    if let Some(last) = conversation.last_mut() {
+        let room = FIT_MAX_CHARS.saturating_sub(len(&user_prompt_at(g, now)));
+        if t3_len(last) + 1 > room && room > MIN_FIT_UNITS { *last = fit_line(last, room - 1); }
+    }
+    // ---- fix1203 misc ---- (bug note 2026-12-03T18-42-27) The room the rest of the message leaves, measured once
+    // without the conversation: the newest lines that fit it in one cut, so the prompt is built once more, not once
+    // per round of cuts. The rounds below stay as the guard.
+    let mut cut = {
+        let rest = len(&user_prompt_at(g, now));
+        let mut room = FIT_MAX_CHARS.saturating_sub(rest);
+        let mut keep = conversation.len();
+        while keep > 0 && t3_len(&conversation[keep - 1]) + 1 <= room { room -= t3_len(&conversation[keep - 1]) + 1; keep -= 1; }
+        keep
+    };
+    g.conversation = conversation[cut..].to_vec();
+    let mut prompt = user_prompt_at(g, now);
+    let mut over = len(&prompt).saturating_sub(FIT_MAX_CHARS);
+    // ---- end fix1203 misc ----
+    while over > 0 && cut < conversation.len() {
+        let mut removed = 0;
+        while removed < over && cut < conversation.len() { removed += t3_len(&conversation[cut]) + 1; cut += 1; }
+        g.conversation = conversation[cut..].to_vec();
+        prompt = user_prompt_at(g, now);
+        over = len(&prompt).saturating_sub(FIT_MAX_CHARS);
+    }
+    if over > 0 && g.summary.is_some() {
+        g.summary = None;
+        prompt = user_prompt_at(g, now);
+    }
+    eprintln!("Plan refresher: the message was {n} characters, over T3's {LAUNCH_MAX_CHARS}; the {cut} oldest conversation lines{} left out, {} now",
+        if g.summary.is_none() && summary.is_some() { " and the compaction summary" } else { "" }, len(&prompt));
+    g.conversation = gathered;
+    g.summary = summary;
+    prompt
+}
+// ---- fix1203 review ----
+/// Below this room a cut line says nothing: it is left out as before.
+const MIN_FIT_UNITS: usize = 200;
+/// `line` within `units` T3 units (UTF-16): its head and a marker, whole characters only.
+fn fit_line(line: &str, units: usize) -> String {
+    use crate::background_call::t3::t3_len;
+    const MARK: &str = " … [cut to fit]";
+    if t3_len(line) <= units { return line.to_owned() }
+    let room = units.saturating_sub(t3_len(MARK));
+    let mut used = 0;
+    let head: String = line.chars().take_while(|c| { used += c.len_utf16(); used <= room }).collect();
+    format!("{head}{MARK}")
+}
+// ---- end fix1203 review ----
+
+// ---- end n1122/misc ----
+
+// ---- fix1203 misc ----
+/// What a T3 pass reads of the conversation, in T3's units: T3's cap less the message without any input (the rules,
+/// the schema, the wrapper). The night note, islands and lists still take their room in `t3_fitted_prompt`.
+fn t3_conversation_budget() -> usize {
+    use crate::background_call::t3::{message, t3_len, FIT_MAX_CHARS};
+    let empty = call(&crate::background_model::anthropic_model(), SYSTEM, crate::background_call::Prompt::default());
+    FIT_MAX_CHARS.saturating_sub(t3_len(&message(&empty)))
+}
+// ---- end fix1203 misc ----
 
 /// One run on the background model; returns the answer with its usage. Errors never carry the key.
 async fn call_model(e: &Endpoint, prompt: &crate::background_call::Prompt) -> Result<crate::background_call::Answer> { call_model_with(e, SYSTEM, prompt).await }
@@ -1118,14 +1233,41 @@ fn job_patch(o: &Map<String, Value>, u: &JobUpdate) -> Map<String, Value> {
     if let Some(s) = &u.state { p.insert("state".into(), json!(s)); }
     if let Some(s) = &u.stage { p.insert("stage".into(), json!(s)); }
     if let Some(s) = &u.summary { p.insert("summary".into(), json!(s)); }
+    // Bug note 2026-11-22T23-51-34: an install's "100% · Waiting for Heimdall T3 to quit" outlived the install, because
+    // a key an update leaves out is kept. A wait that is not a question to the user ends when the update shows work under
+    // way (a `now` step) and does not restate it: the waiting state becomes running, and the wait's own stage and
+    // summary go unless the update gives new ones.
+    let o_str = |k: &str| o.get(k).and_then(Value::as_str).unwrap_or("");
+    let wait_text = |s: &str| s.trim_start().to_lowercase().starts_with("waiting");
+    let working = u.steps.as_ref().is_some_and(|s| s.iter().any(|(_, m)| m == "now"));
+    let was_waiting = o_str("state") == "waiting";
+    // Review 23 Nov: any wait the binding marked (a question, an approval prompt, a secret or sign-in card: its
+    // `attention`) is the binding's to end; only an unmarked, stale wait is cleared here.
+    let marked = !o_str("attention").is_empty() || o.get("attention").is_some_and(|a| !a.is_null() && !a.is_string());
+    let wait_over = working && !marked && u.state.as_deref() != Some("waiting")
+        && (was_waiting || wait_text(o_str("stage")) || wait_text(o_str("summary")));
+    if wait_over {
+        if was_waiting && u.state.is_none() { p.insert("state".into(), json!("running")); }
+        for k in ["stage", "summary"] {
+            let restated = if k == "stage" { u.stage.is_some() } else { u.summary.is_some() };
+            if !restated && (was_waiting || wait_text(o_str(k))) && o.contains_key(k) { p.insert(k.into(), Value::Null); }
+        }
+    }
     if let Some(steps) = &u.steps {
         p.insert("steps".into(), Value::Array(steps.iter().map(|(t, m)| json!({"title": t, "state": m})).collect()));
     }
     if let Some(facts) = &u.facts {
         p.insert("kv".into(), Value::Array(facts.iter().map(|(l, v)| json!({"label": l, "value": v})).collect()));
     }
-    let state = u.state.as_deref().or(o.get("state").and_then(Value::as_str)).unwrap_or("running");
+    let state = p.get("state").and_then(Value::as_str).or(u.state.as_deref()).or(o.get("state").and_then(Value::as_str)).unwrap_or("running");
     let progress = u.progress.as_ref().filter(|_| state == "running");
+    // Bug note 2026-11-22T23-51-34: a full bar on work that is not done, or a bar from a wait that just ended, is
+    // stale unless the update counts again; whoever set it.
+    let full = o.get("progress").and_then(Value::as_f64).is_some_and(|v| v >= 1.0) && state != "done";
+    if progress.is_none() && o.get("progress").is_some_and(|v| !v.is_null()) && (full || wait_over) {
+        p.insert("progress".into(), Value::Null);
+        if o.get(OWN_PROGRESS).is_some() { p.insert(OWN_PROGRESS.into(), Value::Null); }
+    }
     match progress {
         Some((d, t, _)) => {
             let v = json!(((d / t) * 1000.0).round() / 1000.0);

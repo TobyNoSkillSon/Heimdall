@@ -39,6 +39,7 @@ fn turns(session: &Path, words: &str) -> Result<usize> {
     Ok(heimdall_archive::Journal::open_read_only(session)?.records()?.iter().filter(|e| e.kind == "agent_send" && e.payload.to_string().contains(words)).count())
 }
 #[test]
+#[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
 fn a_scheduled_wake_starts_one_turn_right_after_a_start_and_never_again_after_a_relaunch() -> Result<()> {
     let d = tempfile::tempdir()?;
     let data = d.path().join("data");

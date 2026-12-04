@@ -502,7 +502,7 @@
 
     /// Personal Keychain names never change (existing items keep working).
     #[test]
-    #[cfg(not(feature = "public"))]
+    #[cfg(not(any(feature = "public", feature = "t3-identity")))]
     fn keychain_names_of_the_personal_edition_are_unchanged() {
         let names: Vec<&str> = PROVIDERS.iter().map(|p| p.keychain_service).collect();
         assert_eq!(names, ["Heimdall API provider: ChatGPT", "Heimdall API provider: OpenCode Go", "Heimdall API provider: Anthropic",

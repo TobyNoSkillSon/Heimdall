@@ -62,7 +62,7 @@ pub fn keyed(y: f64, width: f64, h: f64) -> Retained<CALayer> {
     let l = layer();
     l.setAnchorPoint(pt(0.0, 0.0));
     l.setFrame(cgr(Rect::new(0.0, y, width, h)));
-    set_bg(&l, &black());
+    set_bg(&l, &island_fill());
     l
 }
 
@@ -375,8 +375,14 @@ pub fn empty_sign(symbol: &str, root: &CALayer, y: f64, w: f64, scale: f64, body
 fn todo_graphic(items: &[PlanItem], root: &CALayer, y0: f64, w: f64, scale: f64, body: &mut Body) -> f64 {
     let open: Vec<&PlanItem> = items.iter().filter(|i| !i.done).collect();
     let count = |g: &str| open.iter().filter(|i| i.group.as_deref().unwrap_or("discussed") == g).count();
-    let groups = [("running", "Running", running_color()), ("waiting", "Waiting on you", waiting_color()), ("discussed", "Discussed", discussed_color())];
-    let counts: Vec<usize> = groups.iter().map(|g| count(g.0)).collect();
+    let bands = [(count("running"), running_color()), (count("waiting"), waiting_color()), (count("discussed"), discussed_color())];
+    share_graphic("todo", &bands, root, y0, w, scale, body)
+}
+
+/// One track split by count into coloured bands, in the rows' order, then a dot and count for each band that has
+/// any (To do, Crew). Keyed `graphic`, its signature `name` and the counts.
+pub fn share_graphic(name: &str, bands: &[(usize, Retained<NSColor>)], root: &CALayer, y0: f64, w: f64, scale: f64, body: &mut Body) -> f64 {
+    let counts: Vec<usize> = bands.iter().map(|b| b.0).collect();
     let total: usize = counts.iter().sum();
     let g = keyed(y0, w, 0.0);
     let t = track(w);
@@ -384,12 +390,12 @@ fn todo_graphic(items: &[PlanItem], root: &CALayer, y0: f64, w: f64, scale: f64,
     let shown = counts.iter().filter(|c| **c > 0).count();
     let avail = w - gap * (shown.max(1) - 1) as f64;
     let mut x = 0.0;
-    for (k, c) in counts.iter().enumerate() {
+    for (c, color) in bands {
         if *c == 0 {
             continue;
         }
         let sw = avail * *c as f64 / total as f64;
-        t.addSublayer(&boxed(x, 0.0, sw, TRACK_H, &groups[k].2, 0.0));
+        t.addSublayer(&boxed(x, 0.0, sw, TRACK_H, color, 0.0));
         x += sw + gap;
     }
     g.addSublayer(&t);
@@ -398,18 +404,18 @@ fn todo_graphic(items: &[PlanItem], root: &CALayer, y0: f64, w: f64, scale: f64,
         let ly = TRACK_H + 8.0;
         let mut lx = 0.0;
         let mut lh: f64 = 0.0;
-        for (k, c) in counts.iter().enumerate() {
+        for (c, color) in bands {
             if *c == 0 {
                 continue;
             }
-            lx += legend_item(&g, lx, ly, &groups[k].2, false, Some(*c), "", w, scale) + 12.0;
+            lx += legend_item(&g, lx, ly, color, false, Some(*c), "", w, scale) + 12.0;
             lh = lh.max(line_height(&legend_count_font()));
         }
         h = ly + lh;
     }
     g.setBounds(cgr(Rect::new(0.0, 0.0, w, h)));
     root.addSublayer(&g);
-    body.rows.insert("graphic".into(), (g, format!("todo\u{1}{counts:?}")));
+    body.rows.insert("graphic".into(), (g, format!("{name}\u{1}{counts:?}")));
     y0 + h
 }
 

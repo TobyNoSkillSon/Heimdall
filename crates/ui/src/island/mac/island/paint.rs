@@ -222,7 +222,7 @@ fn raster_key(content: &Content, key: u64, size: (f64, f64)) -> u64 {
         // A panel is drawn to its slot's size, which its content does not hold: two step chips of one look but
         // different widths shared one raster, and the open tab's white chip ran past the card's edge (found while
         // rendering bug note 2026-10-28T19-45-55's card).
-        Content::Panel { .. } => key ^ size.0.to_bits().rotate_left(17) ^ size.1.to_bits().rotate_left(43),
+        Content::Panel { .. } | Content::Glow { .. } => key ^ size.0.to_bits().rotate_left(17) ^ size.1.to_bits().rotate_left(43),
         _ => key,
     }
 }
@@ -501,7 +501,7 @@ impl Tree {
         if let Body::Image { sharp, blurred, has_blur } = &mut sl.body {
             // A panel is drawn to its slot's size, which its key does not hold: one that grows under the same id (the
             // composer making room for a drop, 30 Oct) needs the raster of its new size, or it keeps its old height.
-            let key = if matches!(&*s.content, Content::Panel { .. }) { raster_key(&s.content, s.key, s.size) } else { s.key };
+            let key = if matches!(&*s.content, Content::Panel { .. } | Content::Glow { .. }) { raster_key(&s.content, s.key, s.size) } else { s.key };
             if sl.key != key {
                 let r = self.rasters.get(s, scale);
                 set_image(sharp, r.as_ref().map(|r| &*r.image));

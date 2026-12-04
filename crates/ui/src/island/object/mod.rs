@@ -38,9 +38,13 @@ mod heard_exit_tests;
 #[cfg(test)]
 mod notch_tests;
 #[cfg(test)]
+mod display_scaling_tests;
+#[cfg(test)]
 mod switch_tests;
 #[cfg(test)]
 mod vella_tests;
+#[cfg(test)]
+mod persona_tests;
 #[cfg(test)]
 mod emergency_tests;
 #[cfg(test)]
@@ -49,14 +53,18 @@ mod busy_tests;
 mod countdown_tests;
 #[cfg(test)]
 mod stuck_reply_tests;
+// ---- hands (n1122/gestures) ----
+#[cfg(test)]
+mod hand_bar_tests;
+// ---- end hands ----
 
 use std::sync::Arc;
 
 pub use engine::Island;
 pub use geom::{Display, Point, Rect, Shape};
-pub use layout::{question_fits_one_line, composer_placeholder, SECRET_PLACEHOLDER, SECRET_EMPTY_PLACEHOLDER, note_max_w, reply_max_w, Class, Ear, Glyph, Lip, NoteView, QLook, ReaderFace, Scene, CHUNK_SIDE, NOTE_PIN_GAP, REPLY_CUT, VEIL_INTO};
+pub use layout::{question_fits_one_line, composer_placeholder, SECRET_PLACEHOLDER, SECRET_GLOW, SECRET_GLOW_SPREAD, SECRET_EMPTY_PLACEHOLDER, note_max_w, reply_max_w, Class, Ear, Glyph, Lip, NoteView, PersonaHead, QLook, ReaderFace, Scene, CHUNK_SIDE, NOTE_PIN_GAP, REPLY_CUT, VEIL_INTO};
 pub use measure::{Approx, Font, Fuzz, FuzzWidth, Measure};
-pub use scene::{rubber, BUSY_READ, EMERGENCY_SYMBOL, MAX_TURN_NOTES, NOTE_UNATTENDED, NUDGE_COALESCE, NUDGE_QUEUE, NUDGE_SECONDS, NUDGE_WOBBLE, PULL_OUT, RESTART_READ};
+pub use scene::{rubber, HAND_MOMENT, BUSY_READ, EMERGENCY_SYMBOL, MAX_TURN_NOTES, NOTE_UNATTENDED, NUDGE_COALESCE, NUDGE_QUEUE, NUDGE_SECONDS, NUDGE_WOBBLE, PULL_OUT, RESTART_READ};
 
 use crate::agent_notice::{AgentNotice, AgentNoticeAction};
 use crate::island::{Activity, CommandCue, HealthControl, HealthCue, IslandReport};
@@ -145,6 +153,11 @@ pub enum Content {
     /// A rounded rectangle (a question card's option row, tile, chip, key cap or Send), filled and/or ringed (`ring`:
     /// colour and width).
     Panel { fill: Rgba, ring: Option<(Rgba, f64)>, radius: f64 },
+    /// G1122 [secret glow]: a soft light round a rounded rectangle (the locked composer, "the entire
+    /// thing just starts glowing so that we know that it's special"). The slot is the rectangle grown by `spread` on
+    /// every side; the shape itself (corner `radius`) gets a hairline rim and a faint wash in `color`, the halo is the
+    /// rim's blur outside it. Static: it fades in and out with the motion, never pulses.
+    Glow { color: Rgba, radius: f64, spread: f64 },
     /// A native text field (typed text: the Other row, the composer). Drawn by the window as a real field, placed on
     /// the slot's rect; what the user types goes to `owner` (`Target::AskOther`, `Target::Composer`). `text` is what the
     /// model holds for it (the Other row's answer, empty when none): the window shows it whenever the model changes
@@ -160,6 +173,11 @@ pub enum Content {
     Ring { left_milli: u16, d: f64 },
     /// A 2 × 9 pt red tick (the reader's focus lead-in).
     Tick,
+    // ---- hands (n1122/gestures) ----
+    /// The hand bar's slider: a capsule track, filled to `percent`; `None`: nothing to show, the track alone. `watch`:
+    /// watch-only, the fill grey.
+    Slider { percent: Option<u8>, watch: bool },
+    // ---- end hands ----
     /// The 36 × 5 pt grabber on a lip band.
     Grabber { hot: bool },
     /// The bottom of a scrolling body fading to black while more of it is below (`on`); nothing at its end.
@@ -408,6 +426,8 @@ pub enum Target {
     ReplyCopy,
     /// The pulled-down reply's pin (night 1022): the reply leaves the notch as a floating document island.
     ReplyPin,
+    /// Persona mode's Back, in the pulled-down panel's header: the mode ends (`island::persona`).
+    PersonaBack,
     DrawUndo,
     DrawClear,
     DrawClose,
@@ -452,6 +472,10 @@ pub enum Output {
     /// (`text`, empty when none) and its notes (ids) as a floating document island (`UiAction::PullOut`). A note's own
     /// pin, or an earlier notice's row, sends that note alone.
     PullOut { text: String, notes: Vec<String> },
+    /// Persona mode's Back was pressed (`UiAction::PersonaEnd`).
+    PersonaBack,
+    /// The user sent the composer in persona mode: his words go to the persona (`UiAction::PersonaTyped`).
+    PersonaTyped(String),
 }
 
 /// Everything that can happen to the island (lab/testing/TOOLING.md §1.3).
@@ -462,12 +486,17 @@ pub enum Event {
     Speaking(bool),
     /// The sentence being spoken now (`None`: the stream ended; the words go with the voice's grace).
     SpokenText(Option<String>),
+    /// Whether the sentence about to show (the next `SpokenText`) is the live persona's own line, not Heimdall's: only
+    /// his lines wear his disc and name (fresh review 23 Nov: Heimdall's own announcement and failure lines did too).
+    SpokenByPersona(bool),
     /// The last reply as written (line breaks kept): what pulling the notch down shows.
     LastReply(String),
     /// That reply never reached the user: it leaves the pull-down (no-op once a later reply replaced it).
     WithdrawReply(String),
     /// The conversation around the last turn, oldest first (`crate::island::chat`): shown when the user pulls it down.
     Chat(Vec<crate::island::chat::ChatEntry>),
+    /// Persona mode (`island::persona`): the persona's view, or `None` when the mode ended.
+    Persona(Option<crate::island::persona::PersonaView>),
     /// The playing voice's loudness, 0–1 (NaN and out-of-range values are clamped).
     SpeechLevel(f32),
     /// The user's speech was delivered to the agent.
@@ -566,6 +595,12 @@ pub enum Event {
     /// The user started (`on`) or stopped dictating to Vella (docs/vella.md): its mark shows with a few words, then rests
     /// in the left ear beside Vella's shortcut (`keys`) until he stops; then the token goes with one motion.
     Vella { on: bool, keys: Option<String> },
+    // ---- hands (g1122/hand-motions) ----
+    /// His left hand up or down: armed, the raised hand rests in the ears.
+    HandBar(crate::island::hand_bar::HandBar),
+    /// A hand motion's result, for `HAND_MOMENT`.
+    HandAction(crate::island::hand_bar::HandAction),
+    // ---- end hands ----
 }
 
 /// What `Event::Switch` turns. Listening sits in the left ear and Seeing in the right, in the moment and the token.

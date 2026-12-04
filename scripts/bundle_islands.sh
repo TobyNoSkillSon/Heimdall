@@ -17,7 +17,7 @@ cd "$(dirname "$0")/.."
 if [[ -n "${ISLANDS_BIN:-}" ]]; then BIN="$ISLANDS_BIN"
 else
   export PATH="$HOME/.cargo/bin:$PATH" CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
-  CC="${CC:-/usr/bin/clang}" nice -n 19 cargo build --release -p islands --bins -j "${CARGO_BUILD_JOBS:-2}"
+  CC="${CC:-/usr/bin/clang}" cargo build --release -p islands --bins ${CARGO_BUILD_JOBS:+-j "$CARGO_BUILD_JOBS"}
   BIN="$CARGO_TARGET_DIR/release"
 fi
 HELPER="$BUNDLE/Contents/Helpers/FloatingIslands.app"
@@ -41,6 +41,13 @@ cat > "$HELPER/Contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 plutil -lint "$HELPER/Contents/Info.plist"
+# The providers' marks on job islands (Claude, Codex, Antigravity; crates/islands/src/mac/provider.rs) are the
+# providers' own logos: the personal editions only (Heimdall, Heimdall T3), never the public one, which draws the
+# neutral mark (lab/islands-redesign/NOTES.md).
+if [[ "$APP_ID" == dev.heimdall.app || "$APP_ID" == dev.heimdall.t3app ]]; then
+  mkdir -p "$HELPER/Contents/Resources/providers"
+  cp assets/personal/providers/* "$HELPER/Contents/Resources/providers/"
+fi
 # The helper is its own bundle (its identifier matches its Info.plist); the CLI is plain nested code like
 # heimdall-speakers-worker. scripts/verify_release_candidate.py checks both.
 codesign --force --sign "$IDENTITY" --identifier "$HELPER_ID" "$HELPER"

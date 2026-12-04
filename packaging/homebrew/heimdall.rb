@@ -1,9 +1,9 @@
-cask "heimdall-alpha" do
-  version "0.1.0-alpha.2"
-  sha256 "e5a7ea3337575d795a75652bbe4589f16ba620f8c1a3dcdf1ea428d937711f76"
+cask "heimdall" do
+  version "0.2.0"
+  sha256 "3e5cb474bb37d1226003b235dda79b66822364e91d2e44a739882511121ffc37"
 
   url "https://github.com/TobyNoSkillSon/Heimdall/releases/download/v#{version}/Heimdall-Alpha-#{version}-arm64.zip"
-  name "Heimdall Alpha"
+  name "Heimdall"
   desc "Voice assistant that sees and hears your screen"
   homepage "https://github.com/TobyNoSkillSon/Heimdall"
 

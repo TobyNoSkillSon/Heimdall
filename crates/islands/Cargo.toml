@@ -38,3 +38,8 @@ objc2-core-media = "0.3"
 block2 = { workspace = true }
 
 [dev-dependencies]
+
+# The viewer's pinch through a real island window's event path: AppKit on the main thread, so its own main.
+[[test]]
+name = "viewer_gestures"
+harness = false

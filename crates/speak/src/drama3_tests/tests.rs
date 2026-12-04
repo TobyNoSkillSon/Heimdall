@@ -593,6 +593,12 @@ for line in sys.stdin:
         );
         assert_eq!(normalize("[sad]<break/>"), "");
     }
+    /// Night 1122: an English reply naming one Polish place keeps English unit words (it was "20 dolarów").
+    #[test]
+    fn one_polish_name_keeps_english_units() {
+        assert_eq!(spell_symbols("The office in Poznań pays $20 an hour."), "The office in Poznań pays 20 dollars an hour.");
+        assert_eq!(spell_symbols("To jest $5 dla ciebie w Poznaniu."), "To jest 5 dolarów dla ciebie w Poznaniu.");
+    }
     /// The same table as `test_sidecar.py` `test_symbols_are_spelled`.
     #[test]
     fn symbols_are_spelled_as_said() {
@@ -845,6 +851,10 @@ fn fallback_causes_group_the_logged_reasons() {
         ("Too many open files (os error 24)", "fd_exhausted"),
         ("sidecar load: channel is empty and sending half is closed", "load_failed"),
         ("sidecar exited exit status: 19: no reason given", "sidecar_crash"),
+        // A worker dying mid-line closes its output; which wait saw it decides std's words. `try_recv` says "receiving
+        // on a closed channel", which was classed "other" (flaky a_voice_chosen_mid_line_is_a_switch_not_a_crash).
+        ("Drama 3 disconnected: receiving on a closed channel", "sidecar_crash"),
+        ("Drama 3 disconnected: channel is empty and sending half is closed", "sidecar_crash"),
         // A memory exit is memory in the log too, as the retry policy treats it (`memory_reason`).
         ("sidecar exited exit status: 73", "memory"),
         ("Drama 3 load deadline", "timeout"),
@@ -1487,4 +1497,75 @@ fn english_sentences_say_house_numbers_after_polish_names_in_english() {
     ] {
         assert_eq!(english_house_numbers(unchanged), unchanged, "{unchanged}");
     }
+}
+
+/// Voice-drop sweep 19 Nov, class "memory, own worker" (16 Nov 11:53 and 21:26): his reload was held for memory in
+/// the same millisecond his own timed-out worker was killed, while it still held its memory. The memory tick starts no
+/// hold while a worker of his own is leaving; another service's worker leaving does not count as his.
+#[test]
+fn the_memory_tick_holds_no_reload_while_his_own_worker_leaves() {
+    let (_dir, s) = sidecar("import json,sys\nprint(json.dumps({'event':'ready'}),flush=True)\nfor line in sys.stdin: pass\n");
+    let (reading, _later) = memory_gate(&s, 92, 1);
+    let own = std::process::Command::new("/bin/sleep").arg("1").spawn().unwrap();
+    let pid = own.id() as libc::pid_t;
+    reap_detached_for(pid, owner(&s.pid));
+    assert!(s.own_worker_exiting());
+    s.memory_tick();
+    assert_eq!(s.memory_held(), None, "92 GB with his own worker leaving: no hold");
+    assert!(reaped_within(pid, Duration::from_secs(5)));
+    assert!(!s.own_worker_exiting());
+    // Gone: memory is read afresh, 66 GB, and he may load.
+    reading.lock().unwrap().used = 66 << 30;
+    s.memory_tick();
+    assert_eq!(s.memory_held(), None);
+    // Another service's (or an unowned) worker leaving is no reason to skip the hold.
+    let (_dir2, other) = sidecar("import json,sys\nprint(json.dumps({'event':'ready'}),flush=True)\nfor line in sys.stdin: pass\n");
+    let (_reading2, _later2) = memory_gate(&other, 92, 1);
+    let theirs = std::process::Command::new("/bin/sleep").arg("1").spawn().unwrap();
+    reap_detached_for(theirs.id() as libc::pid_t, owner(&s.pid));
+    assert!(!other.own_worker_exiting());
+    other.memory_tick();
+    assert!(other.memory_held().is_some(), "92 GB + Jarvis passes 105 GB: held as before");
+    drop((own, theirs));
+}
+
+/// Voice-drop sweep 19 Nov, class "text never spoken": 17 Nov 17:29 this reply reached the voice with its source line;
+/// Jarvis stalled on the addresses for 64.7 s and the lighter voice read "Sources https www.wnp.pl rynki instytut ideas
+/// …". Every voice's text (`normalize`, and `strip_tags` for the written form) leaves addresses out, whoever wrote it.
+#[test]
+fn addresses_are_never_said_by_any_voice() {
+    let reply = "IDEAS is a Polish AI research institute set up in 2024; it now co-runs a European AI lab with twenty million zloty behind it. Sources: [wnp.pl on ELAI](https://www.wnp.pl/rynki/instytut-ideas-wspoltworzy-superlaboratorium-ai-z-najlepszymi-osrodkami-w-europie,1120633.html), [Bankier on the 20 million](https://www.bankier.pl/wiadomosc/ideas-20-mln.html), [itwiz.pl](https://itwiz.pl/ideas-ncbr/)";
+    for said in [normalize(reply), strip_tags(reply)] {
+        let low = said.to_lowercase();
+        for gone in ["https", "www", "html", "rynki", "wiadomosc", "sources", "bankier"] {
+            assert!(!low.contains(gone), "{gone} in {said}");
+        }
+        assert!(said.starts_with("IDEAS is a Polish AI research institute"), "{said}");
+    }
+    // 16 Nov 21:47, plain and without the scheme; a "Sources:" heading left empty goes with them.
+    for line in ["Sources: https://huggingface.co/ACE-Step/acestep-v15-sft https://huggingface.co/ACE-Step/acestep-1.5",
+                 "Sources: huggingface.co/ACE-Step/acestep-v15-sft, huggingface.co/ACE-Step/acestep-1.5.",
+                 "See www.example.org and <https://example.com/x> for more."] {
+        let said = normalize(&format!("It is the newer one. {line}"));
+        assert!(!said.contains("http") && !said.contains("huggingface") && !said.contains("example"), "{said}");
+        assert!(said.starts_with("It is the newer one."), "{said}");
+    }
+    assert_eq!(without_addresses("It is up at https://tobynoskillson.com/heimdall. Open it."), "It is up at . Open it.");
+    // What people say stays: names with a dot, slashes that are no address, a source named in words.
+    for kept in ["Post it on X.com, and the page is on T3.codes.", "It runs 24/7 at 60 km/h and/or more.",
+                 "Source: the training worker's report says version seven is faster."] {
+        assert_eq!(without_addresses(kept), kept);
+    }
+}
+
+/// Night pass 28 Nov voice-drop sweep: "Warszawa" in an English reply was said and heard "Washoa" (six rejected takes
+/// at 09:59). An English line takes the English name, so the voice says it and the word check expects it; a Polish line
+/// keeps its own word.
+#[test]
+fn warszawa_in_an_english_line_is_said_warsaw() {
+    assert_eq!(spell_symbols("Put Warszawa from January and a LinkedIn link on the CV."), "Put Warsaw from January and a LinkedIn link on the CV.");
+    assert_eq!(spell_symbols("Do you want it back as Warszawa from January?"), "Do you want it back as Warsaw from January?");
+    assert_eq!(spell_symbols("The office is in Kraków."), "The office is in Kraków.", "only Warsaw has an English name to take");
+    assert_eq!(spell_symbols("Mieszkam w Warszawie i pracuję zdalnie."), "Mieszkam w Warszawie i pracuję zdalnie.");
+    assert_eq!(spell_symbols("Warszawianka is a song."), "Warszawianka is a song.", "whole words only");
 }

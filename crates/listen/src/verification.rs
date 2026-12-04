@@ -69,6 +69,18 @@ pub struct VerificationWorker {
     factory: Arc<Mutex<Factory>>,
     slot: Arc<ThreadSlot>,
 }
+/// Why a request's result cannot be used: the host cancelled it, or its deadline passed. A deadline is named as the
+/// client's own wait names it, so the host judges both the same way (night 1122, 01:04: the worker saw the deadline
+/// first, said "cancelled or expired", and an unheard take was retaken as a word-check rejection).
+fn stale(cancelled: bool, now: Instant, deadline: Instant) -> Option<&'static str> {
+    if cancelled {
+        Some("verification cancelled or expired")
+    } else if now >= deadline {
+        Some("verification deadline")
+    } else {
+        None
+    }
+}
 fn background() -> Result<()> {
     #[cfg(target_os = "macos")]
     ensure!(
@@ -188,10 +200,10 @@ impl VerificationWorker {
                         state.active = Some(request.cancelled.clone());
                         drop(state);
                         let started = Instant::now();
-                        let result = if request.cancelled.load(Ordering::Acquire)
-                            || started >= request.deadline
+                        let result = if let Some(reason) =
+                            stale(request.cancelled.load(Ordering::Acquire), started, request.deadline)
                         {
-                            Err("verification cancelled or expired".into())
+                            Err(reason.into())
                         } else {
                             pool(|| model.transcribe(&request.samples, 0))
                                 .map(|transcript| VerifiedTranscript {
@@ -205,16 +217,16 @@ impl VerificationWorker {
                         state = owner.state.lock().unwrap();
                         state.busy = false;
                         state.active = None;
-                        let valid = state.enabled
-                            && state.generation == request.generation
-                            && !request.cancelled.load(Ordering::Acquire)
-                            && Instant::now() < request.deadline;
+                        let cancelled = !state.enabled
+                            || state.generation != request.generation
+                            || request.cancelled.load(Ordering::Acquire);
                         drop(state);
-                        let _ = request.reply.try_send(if valid {
-                            result
-                        } else {
-                            Err("verification cancelled or expired".into())
-                        });
+                        let _ = request.reply.try_send(
+                            match stale(cancelled, Instant::now(), request.deadline) {
+                                Some(reason) => Err(reason.into()),
+                                None => result,
+                            },
+                        );
                     }
                     pool(|| drop(model));
                     Ok(())
@@ -366,10 +378,8 @@ impl VerificationClient {
             }
             match rx.recv_timeout(Duration::from_millis(5)) {
                 Ok(result) => {
-                    ensure!(
-                        !cancel() && queued.elapsed() < timeout,
-                        "verification cancelled or expired"
-                    );
+                    ensure!(!cancel(), "verification cancelled or expired");
+                    ensure!(queued.elapsed() < timeout, "verification deadline");
                     return result.map_err(anyhow::Error::msg);
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -489,6 +499,16 @@ mod tests {
         events.join().unwrap();
         live = Arc::try_unwrap(shared).ok().unwrap();
         live.shutdown();
+    }
+    /// Night 1122, 01:04: the worker's expiry was no "deadline", so the host retook a take nobody had heard.
+    #[test]
+    fn an_expired_request_is_a_deadline_and_a_cancelled_one_is_not() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(1);
+        assert_eq!(stale(false, now, now), Some("verification deadline"));
+        assert_eq!(stale(false, now, later), None);
+        assert_eq!(stale(true, now, now), Some("verification cancelled or expired"), "a cancel stays a failure");
+        assert_eq!(stale(true, now, later), Some("verification cancelled or expired"));
     }
     #[test]
     fn a_request_that_expires_during_load_is_never_decoded() {

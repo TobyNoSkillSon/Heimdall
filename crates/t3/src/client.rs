@@ -39,7 +39,35 @@ pub trait CredentialStore: Send + Sync {
 pub struct Keychain;
 /// The Keychain service of the T3 pairing credential. The public edition has its own, so it can never read the
 /// personal app's pairing on the same Mac; the personal name never changes.
-pub const KEYCHAIN_SERVICE: &str = if cfg!(feature = "public") { "com.tobynoskillson.heimdall.t3" } else { "dev.heimdall.t3" };
+/// The pairing's label in T3's Connections.
+const PAIRING_LABEL: &str = "Heimdall connection";
+/// How this app names itself to T3 (pairing label and OAuth client). ---- rename (pub1204/rename) ---- The t3 edition is
+/// plain Heimdall since 4 Dec (it said "Heimdall T3" only without a switchover marker; with one it already said this).
+pub const CLIENT_NAME: &str = "Heimdall";
+/// ---- t3native ---- The pairing's label and client name now: after a switchover Heimdall T3 names itself as the
+/// installed Heimdall did (`heimdall_emergency::takeover`), so a renewed pairing reads the same in T3's Connections.
+fn pairing_label() -> &'static str {
+    if cfg!(feature = "t3-coexist") && heimdall_emergency::takeover::active() { "Heimdall connection" } else { PAIRING_LABEL }
+}
+fn client_name() -> &'static str {
+    if cfg!(feature = "t3-coexist") && heimdall_emergency::takeover::active() { "Heimdall" } else { CLIENT_NAME }
+}
+pub const KEYCHAIN_SERVICE: &str = if cfg!(feature = "t3-identity") { "dev.heimdall.t3app.t3" } else if cfg!(feature = "public") { "com.tobynoskillson.heimdall.t3" } else { "dev.heimdall.t3" };
+// ---- public-t3 (t3pub/edition, 28 Nov) ----
+/// The user's Connect click over a pairing this build cannot read (`keychain::Cause::Unreadable`: the public app is
+/// ad-hoc signed, so every update is another app to the Keychain). Automatic pairing never follows a store that cannot
+/// answer; the click is the consent for one attempt, taken by the first client that connects (`Client::try_pair`).
+static PAIR_OVER_UNREADABLE: AtomicBool = AtomicBool::new(false);
+/// Why the last such attempt did not pair (cleared by the next click and by success).
+static PAIR_FAILED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+pub fn pair_over_unreadable() {
+    *PAIR_FAILED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    PAIR_OVER_UNREADABLE.store(true, Ordering::Release);
+}
+pub fn pair_failed() -> Option<String> {
+    PAIR_FAILED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+// ---- end public-t3 ----
 /// The pairing goes through `keychain` (the installed app's Keychain without a prompt or a wait; a test's or lab run's
 /// isolated store; nothing for a bare build). Any failure there is `T3_UNAVAILABLE`, which every caller already handles
 /// quietly, and never a reason to pair again (`needs_pairing`): 13 Nov, a bare binary's read of this item raised the
@@ -83,7 +111,24 @@ pub struct Client {
     /// Heimdall's data folder: each `t3_thread_launch` records its first message's digest there first, so Heimdall's
     /// Claude permission hook answers that thread's prompts (`heimdall_emergency::approvals`). None: nothing recorded.
     launches: Option<PathBuf>,
+    /// The last port T3's runtime file named (0: none yet), and Heimdall's own copy of it on disk (`runtime_cache`):
+    /// when T3's file is missing while T3 Code still runs, the port is probed instead (P0 23 Nov 23:19).
+    last_port: AtomicU64,
+    runtime_cache: Option<PathBuf>,
+    /// The TCP ports a running T3 Code process listens on (the second fallback); `lsof` by default.
+    port_finder: Arc<dyn Fn() -> Vec<u16> + Send + Sync>,
+    /// No fallback search before this time (ms): the last one found no T3 (`NOT_FOUND_MS`).
+    not_found_until: AtomicU64,
 }
+/// How long a fallback search that found no T3 is remembered: every call meanwhile reports T3 unavailable at once
+/// instead of running `lsof` and probing again under the connect lock (review 24 Nov).
+const NOT_FOUND_MS: u64 = 30_000;
+/// `lsof` gets this long; it is killed after it.
+const LSOF_TIMEOUT: Duration = Duration::from_secs(2);
+/// A fallback probe of one port gets this long (a loopback T3 answers in milliseconds).
+const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Heimdall's copy of the last good T3 runtime record (port and environment), in its data folder.
+pub const RUNTIME_CACHE: &str = "t3-runtime-cache.json";
 /// After a failed automatic connection, wait this long before trying again (a click retries at once).
 const PAIR_BACKOFF_MS: u64 = 10 * 60 * 1000;
 /// Renew the 30-day OAuth session this close to its expiry.
@@ -106,11 +151,27 @@ impl Client {
             pair_after: AtomicU64::new(0),
             consent: Arc::new(AtomicBool::new(true)),
             launches: None,
+            last_port: AtomicU64::new(0),
+            runtime_cache: None,
+            port_finder: Arc::new(Vec::new),
+            not_found_until: AtomicU64::new(0),
         })
     }
-    /// Record every launch's first message under this data folder (see `launches`).
+    /// Record every launch's first message under this data folder (see `launches`); the folder also keeps the copy of
+    /// T3's last runtime record (`RUNTIME_CACHE`).
     pub fn with_launch_record(mut self, data: PathBuf) -> Self {
+        self.runtime_cache = Some(data.join(RUNTIME_CACHE));
         self.launches = Some(data);
+        self
+    }
+    /// Keep the copy of T3's last runtime record at this path (see `last_port`).
+    pub fn with_runtime_cache(mut self, path: PathBuf) -> Self {
+        self.runtime_cache = Some(path);
+        self
+    }
+    /// Find a running T3 Code's listening ports with this instead of `lsof` (tests).
+    pub fn with_port_finder(mut self, finder: Arc<dyn Fn() -> Vec<u16> + Send + Sync>) -> Self {
+        self.port_finder = finder;
         self
     }
     /// Connect through this T3 CLI without a browser approval (see `pair`).
@@ -129,31 +190,110 @@ impl Client {
             PathBuf::from(&home).join(".t3/userdata/server-runtime.json"),
             credentials,
         )?
-        .with_cli(PathBuf::from(home).join(".t3/bin/t3")))
+        .with_cli(PathBuf::from(home).join(".t3/bin/t3"))
+        .with_port_finder(Arc::new(t3_listening_ports)))
     }
     async fn discover(&self) -> Result<(String, String)> {
-        let bytes = tokio::fs::read(&self.runtime)
-            .await
-            .context("T3_UNAVAILABLE: open T3 Code; discovery file is unavailable")?;
-        ensure!(bytes.len() < 65536, "T3 discovery file exceeds bound");
-        let runtime: Value =
-            serde_json::from_slice(&bytes).context("T3 discovery file is invalid")?;
-        let port = runtime["port"]
-            .as_u64()
-            .filter(|p| (1..=65535).contains(p))
-            .context("T3 discovery port is invalid")?;
+        let read = tokio::fs::read(&self.runtime).await;
+        let port = match read {
+            Ok(bytes) => {
+                ensure!(bytes.len() < 65536, "T3 discovery file exceeds bound");
+                let runtime: Value =
+                    serde_json::from_slice(&bytes).context("T3 discovery file is invalid")?;
+                runtime["port"]
+                    .as_u64()
+                    .filter(|p| (1..=65535).contains(p))
+                    .context("T3 discovery port is invalid")?
+            }
+            // P0 23 Nov 23:19: T3's runtime file vanished while T3 Code kept serving on its port, and every call said
+            // "open T3 Code". A missing file is only a missing hint: the running T3 is looked for before giving up.
+            Err(e) => {
+                return match self.discover_without_file().await {
+                    Some(found) => Ok(found),
+                    None => Err(anyhow::Error::new(e)
+                        .context("T3_UNAVAILABLE: open T3 Code; discovery file is unavailable")),
+                }
+            }
+        };
         let origin = format!("http://127.0.0.1:{port}");
         let env = self.public(&origin, "/.well-known/t3/environment").await?;
         let id = env["environmentId"]
             .as_str()
             .context("T3 discovery lacks environment identity")?;
+        self.remember_port(port, id);
         Ok((origin, id.into()))
     }
+    /// Keeps the port T3's file named, in memory and in Heimdall's copy (written only when it changes).
+    fn remember_port(&self, port: u64, environment: &str) {
+        if self.last_port.swap(port, Ordering::AcqRel) == port {
+            return;
+        }
+        if let Some(path) = &self.runtime_cache {
+            let body = json!({"port": port, "environmentId": environment, "saved_ms": crate::now_ms()});
+            if let Err(e) = std::fs::write(path, body.to_string()) {
+                eprintln!("T3 runtime copy not saved: {e:#}");
+            }
+        }
+    }
+    /// T3's runtime file is missing: the last port it named (this run's, else Heimdall's copy from an earlier run),
+    /// then the ports a running T3 Code process listens on, each probed for T3's environment. Which one answered is
+    /// logged. With a stored pairing, only a server of its environment counts (review 24 Nov: another T3 Code, such as
+    /// a second channel or a dev server, answering first would otherwise be taken for this one).
+    async fn discover_without_file(&self) -> Option<(String, String)> {
+        if crate::now_ms() < self.not_found_until.load(Ordering::Acquire) {
+            return None;
+        }
+        let found = self.search_without_file().await;
+        let until = if found.is_some() { 0 } else { crate::now_ms() + NOT_FOUND_MS };
+        self.not_found_until.store(until, Ordering::Release);
+        found
+    }
+    async fn search_without_file(&self) -> Option<(String, String)> {
+        let paired = self.credentials.load().ok().flatten().map(|c| c.environment);
+        let cached = Some(self.last_port.load(Ordering::Acquire))
+            .filter(|p| *p != 0)
+            .or_else(|| {
+                let bytes = std::fs::read(self.runtime_cache.as_ref()?).ok()?;
+                serde_json::from_slice::<Value>(&bytes).ok()?["port"].as_u64()
+            })
+            .filter(|p| (1..=65535).contains(p));
+        if let Some(port) = cached {
+            if let Some(found) = self.probe_port(port, paired.as_deref()).await {
+                eprintln!("T3 discovery: {} is missing; T3 answered on its last known port {port} (fallback: cached port)", self.runtime.display());
+                return Some(found);
+            }
+        }
+        let finder = self.port_finder.clone();
+        let ports = tokio::task::spawn_blocking(move || finder()).await.unwrap_or_default();
+        for port in ports.into_iter().filter(|p| Some(u64::from(*p)) != cached) {
+            if let Some(found) = self.probe_port(u64::from(port), paired.as_deref()).await {
+                eprintln!("T3 discovery: {} is missing; the running T3 Code answered on port {port} (fallback: T3 Code process)", self.runtime.display());
+                return Some(found);
+            }
+        }
+        eprintln!("T3 discovery: {} is missing and no running T3 Code answered (cached port {cached:?})", self.runtime.display());
+        None
+    }
+    /// T3 on `port`, when it answers with an environment id (`environment`'s, when one is given).
+    async fn probe_port(&self, port: u64, environment: Option<&str>) -> Option<(String, String)> {
+        let origin = format!("http://127.0.0.1:{port}");
+        let env = self.public_within(&origin, "/.well-known/t3/environment", PROBE_TIMEOUT).await.ok()?;
+        let id = env["environmentId"].as_str()?.to_owned();
+        if environment.is_some_and(|e| e != id) {
+            eprintln!("T3 discovery: port {port} is another T3 environment; skipped");
+            return None;
+        }
+        self.last_port.store(port, Ordering::Release);
+        Some((origin, id))
+    }
     async fn public(&self, origin: &str, path: &str) -> Result<Value> {
+        self.public_within(origin, path, Duration::from_secs(5)).await
+    }
+    async fn public_within(&self, origin: &str, path: &str, timeout: Duration) -> Result<Value> {
         let r = self
             .http
             .get(format!("{origin}{path}"))
-            .timeout(Duration::from_secs(5))
+            .timeout(timeout)
             .send()
             .await
             .map_err(|_| anyhow::anyhow!("T3_UNAVAILABLE: open T3 Code and retry"))?;
@@ -206,7 +346,7 @@ impl Client {
     /// A store that cannot answer (a blocked Keychain) is not a missing credential: pairing again would only add
     /// another connection in T3 and fail to save it.
     fn needs_pairing(&self, environment: Option<&str>) -> bool {
-        let Ok(stored) = self.credentials.load() else { return false };
+        let Ok(stored) = self.credentials.load() else { return PAIR_OVER_UNREADABLE.load(Ordering::Acquire) };
         stored.is_none_or(|c| {
                 c.expires_ms <= crate::now_ms() + RENEW_MS
                     || environment.is_some_and(|e| e != c.environment)
@@ -216,16 +356,20 @@ impl Client {
     /// A credential T3 rejected (401: revoked in Settings → Connections) is the user's decision, so it is never
     /// replaced automatically; his Connect T3 click pairs again.
     async fn try_pair(&self, origin: &str, environment: &str) -> bool {
+        // ---- public-t3 ---- the user's click: one attempt, past the backoff and an earlier refusal. Never set elsewhere.
+        let clicked = PAIR_OVER_UNREADABLE.swap(false, Ordering::AcqRel);
         if self.cli.is_none()
-            || self.auth_required.load(Ordering::Acquire)
-            || self.revoked()
-            || crate::now_ms() < self.pair_after.load(Ordering::Acquire)
+            || (!clicked && (self.auth_required.load(Ordering::Acquire)
+                || self.revoked()
+                || crate::now_ms() < self.pair_after.load(Ordering::Acquire)))
         {
+            if clicked { *PAIR_FAILED.lock().unwrap_or_else(|e| e.into_inner()) = Some("open T3 Code once, then Connect again".into()); }
             return false;
         }
         match self.pair(origin, environment).await {
             Ok(()) => true,
             Err(e) => {
+                if clicked { *PAIR_FAILED.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("{e:#}")); }
                 eprintln!("T3 automatic connection failed: {e:#}");
                 self.pair_after.store(crate::now_ms() + PAIR_BACKOFF_MS, Ordering::Release);
                 false
@@ -242,7 +386,7 @@ impl Client {
         let home = self.runtime.parent().and_then(|p| p.parent()).context("T3 data directory unknown")?;
         let mut command = tokio::process::Command::new(cli);
         command
-            .args(["auth", "pairing", "create", "--json", "--ttl", "5m", "--label", "Heimdall connection"])
+            .args(["auth", "pairing", "create", "--json", "--ttl", "5m", "--label", pairing_label()])
             .args(["--scope", "orchestration:read", "--scope", "orchestration:operate"])
             .args(["--scope", "settings:write", "--scope", "source-control:write"])
             .env("T3CODE_HOME", home)
@@ -267,7 +411,7 @@ impl Client {
         let decision = format!("{origin}/oauth/mcp/decision");
         let redirect = "http://127.0.0.1/callback".to_string();
         let registration = self.http.post(register)
-            .json(&json!({"client_name":"Heimdall","redirect_uris":[redirect],"token_endpoint_auth_method":"none"}))
+            .json(&json!({"client_name":client_name(),"redirect_uris":[redirect],"token_endpoint_auth_method":"none"}))
             .timeout(Duration::from_secs(10)).send().await
             .map_err(|_| anyhow::anyhow!("T3 OAuth registration failed"))?;
         ensure!(registration.status().is_success(), "T3 OAuth registration rejected");
@@ -453,6 +597,9 @@ impl Client {
             anyhow::bail!("T3_TOOL_FAILED: {}", bounded_text(&text, 1500));
         }
         self.record_launched(name, &envelope["structuredContent"]);
+        let mut envelope = envelope;
+        // Bug notes 2026-11-21T20-08-01, 2026-11-20T18-17-04: a thread waiting on its own work is no wait on the user.
+        if let Some(v) = envelope.get_mut("structuredContent") { crate::threads::settle_result(name, v) }
         Ok(envelope)
     }
     /// A `t3_thread_launch` (Heimdall's tasks, the relay thread, a launch through `t3_call`) records its first message
@@ -483,6 +630,15 @@ impl Client {
         if let Some(data) = &self.launches {
             if let Err(e) = heimdall_emergency::approvals::record_threads(data, threads) {
                 eprintln!("T3 threads not recorded for the approval hook: {e}");
+            }
+        }
+    }
+    /// Records T3 thread ids as Heimdall's relay threads (`approvals::RELAYS`): the app's swap guard never pauses what
+    /// the relay itself runs (bug note 2026-12-02T03-17-44). Without a data folder nothing happens.
+    pub fn record_relays(&self, threads: &[&str]) {
+        if let Some(data) = &self.launches {
+            if let Err(e) = heimdall_emergency::approvals::record_relays(data, threads) {
+                eprintln!("T3 relay threads not recorded for the swap guard: {e}");
             }
         }
     }
@@ -526,7 +682,11 @@ impl Client {
                 // A deadline the caller chose ran out (`T3_TIMEOUT`): the connection itself is fine, and it is shared
                 // (a background call's short wait must never drop the main agent's connection). Only a real transport
                 // or protocol failure reconnects.
-                if !e.to_string().starts_with(TIMEOUT) { self.invalidate().await; }
+                // A refused request (`T3_RPC_ERROR`: invalid arguments, a message over T3's length limit) came back as
+                // a well-formed answer on a working connection: dropping it forced a rediscovery for nothing (P0 23 Nov
+                // 23:19, when the rediscovery then found T3's runtime file gone).
+                let e_text = e.to_string();
+                if !e_text.starts_with(TIMEOUT) && !e_text.starts_with("T3_RPC_ERROR") { self.invalidate().await; }
                 return Err(e);
             }
         };
@@ -537,14 +697,18 @@ impl Client {
         );
         if let Some(v) = envelope.get("structuredContent") {
             self.record_launched(name, v);
-            return Ok(v.clone());
+            let mut v = v.clone();
+            // Bug notes 2026-11-21T20-08-01, 2026-11-20T18-17-04: a thread waiting on its own work is no wait on the user.
+            crate::threads::settle_result(name, &mut v);
+            return Ok(v);
         }
         for c in envelope["content"]
             .as_array()
             .context("T3 result has no content")?
         {
             if c["type"] == "text" {
-                if let Ok(v) = serde_json::from_str::<Value>(c["text"].as_str().unwrap_or("")) {
+                if let Ok(mut v) = serde_json::from_str::<Value>(c["text"].as_str().unwrap_or("")) {
+                    crate::threads::settle_result(name, &mut v);
                     self.record_launched(name, &v);
                     return Ok(v);
                 }
@@ -673,7 +837,7 @@ impl Client {
             "http://127.0.0.1:{}/callback",
             listener.local_addr()?.port()
         );
-        let registration=self.http.post(register).json(&json!({"client_name":"Heimdall","redirect_uris":[redirect],"token_endpoint_auth_method":"none"})).timeout(Duration::from_secs(10)).send().await.map_err(|_|anyhow::anyhow!("T3 OAuth registration failed; retry Connect T3"))?;
+        let registration=self.http.post(register).json(&json!({"client_name":client_name(),"redirect_uris":[redirect],"token_endpoint_auth_method":"none"})).timeout(Duration::from_secs(10)).send().await.map_err(|_|anyhow::anyhow!("T3 OAuth registration failed; retry Connect T3"))?;
         ensure!(
             registration.status().is_success(),
             "T3 OAuth registration rejected; check T3 Connections"
@@ -719,6 +883,62 @@ impl Client {
         drop(_connection);
         self.ensure_connected().await
     }
+}
+/// The loopback TCP ports T3 Code's own processes listen on (`lsof`; T3's CLI is not asked: its state commands read the
+/// same runtime file, and with no live record they change T3's state locally and clear that file on exit).
+/// `-b` keeps `lsof` off kernel calls that can block (a stuck network mount), and it is killed after `LSOF_TIMEOUT`.
+pub fn t3_listening_ports() -> Vec<u16> {
+    let mut lsof = std::process::Command::new("/usr/sbin/lsof");
+    lsof.args(["-b", "-nP", "-iTCP", "-sTCP:LISTEN", "-Fpcn"]);
+    output_within(lsof, LSOF_TIMEOUT).map(|o| t3_ports_in(&String::from_utf8_lossy(&o))).unwrap_or_default()
+}
+/// `command`'s standard output, or None when it cannot start or runs past `timeout` (it is then killed).
+fn output_within(mut command: std::process::Command, timeout: Duration) -> Option<Vec<u8>> {
+    let mut child = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    // Read meanwhile, so a full pipe never stalls it.
+    let reader = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut stdout, &mut out);
+        out
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return reader.join().ok(),
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                eprintln!("T3 discovery: {:?} gave no answer within {} ms and was stopped", command.get_program(), timeout.as_millis());
+                return None;
+            }
+        }
+    }
+}
+/// The loopback ports in `lsof -F pcn` output whose process is T3 Code ("T3 Code", "T3 Code (Beta)", …).
+pub fn t3_ports_in(lsof: &str) -> Vec<u16> {
+    let mut ports = Vec::new();
+    let mut t3 = false;
+    for line in lsof.lines() {
+        match line.split_at_checked(1) {
+            Some(("p", _)) => t3 = false,
+            Some(("c", c)) => t3 = c.starts_with("T3 Code") || c.starts_with("T3\\x20Code"),
+            Some(("n", n)) if t3 => {
+                let Some((host, port)) = n.rsplit_once(':') else { continue };
+                if matches!(host, "127.0.0.1" | "localhost" | "*" | "[::1]") {
+                    if let Ok(p) = port.parse::<u16>() { if !ports.contains(&p) { ports.push(p); } }
+                }
+            }
+            _ => {}
+        }
+    }
+    ports
 }
 fn endpoint(v: &Value, key: &str, origin: &str) -> Result<String> {
     let u = Url::parse(v[key].as_str().context("T3 OAuth endpoint missing")?)?;
@@ -872,6 +1092,23 @@ mod tests {
         fn save(&self, _: &Credential) -> Result<()> { panic!("the consent gate saved a credential") }
     }
 
+    /// ---- public-t3 ---- A pairing this build cannot read is never paired over by itself; the user's Connect click
+    /// allows it once.
+    #[test]
+    fn public_t3_an_unreadable_pairing_is_paired_over_only_after_a_connect_click() {
+        struct Unreadable;
+        impl CredentialStore for Unreadable {
+            fn load(&self) -> Result<Option<Credential>> { anyhow::bail!("T3_UNAVAILABLE: unreadable") }
+            fn save(&self, _: &Credential) -> Result<()> { Ok(()) }
+        }
+        let client = Client::new(std::env::temp_dir().join("none/server-runtime.json"), Arc::new(Unreadable)).unwrap();
+        assert!(!client.needs_pairing(Some("env")), "never by itself");
+        super::pair_over_unreadable();
+        assert!(client.needs_pairing(Some("env")), "after the click");
+        assert!(super::PAIR_OVER_UNREADABLE.swap(false, Ordering::AcqRel));
+        assert!(!client.needs_pairing(Some("env")), "one attempt");
+    }
+
     #[tokio::test]
     async fn t3_consent_gate_blocks_every_connection_until_allowed() {
         let dir = std::env::temp_dir().join(format!("t3-consent-{}", std::process::id()));
@@ -911,14 +1148,144 @@ mod deadline_tests {
         let result = match req["method"].as_str().unwrap_or("") {
             "initialize" => { inits.fetch_add(1, Ordering::SeqCst); json!({"protocolVersion": PROTOCOL, "capabilities": {}}) }
             "notifications/initialized" => return axum::http::StatusCode::ACCEPTED.into_response(),
-            "tools/list" => json!({"tools": [{"name": "slow"}, {"name": "fast"}]}),
+            "tools/list" => json!({"tools": [{"name": "slow"}, {"name": "fast"}, {"name": "t3_thread_send"}]}),
             "tools/call" => {
+                if req["params"]["name"] == "t3_thread_send" {
+                    return axum::Json(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32602, "message": "Invalid parameters for tool 't3_thread_send': Expected a value with a length of at most 120000"}})).into_response();
+                }
                 if req["params"]["name"] == "slow" { tokio::time::sleep(Duration::from_millis(600)).await; }
                 json!({"structuredContent": {"ok": true}, "content": []})
             }
             other => panic!("unexpected {other}"),
         };
         axum::Json(json!({"jsonrpc": "2.0", "id": id, "result": result})).into_response()
+    }
+    /// A fake T3 on a free loopback port: its port and its `initialize` count.
+    async fn fake_t3() -> (u16, Arc<AtomicUsize>) { fake_t3_in("e1").await }
+    /// A fake T3 serving environment `environment`.
+    async fn fake_t3_in(environment: &'static str) -> (u16, Arc<AtomicUsize>) {
+        let inits = Arc::new(AtomicUsize::new(0));
+        let app = axum::Router::new()
+            .route("/.well-known/t3/environment", axum::routing::get(move || async move { axum::Json(json!({"environmentId": environment})) }))
+            .route("/mcp", axum::routing::post(mcp))
+            .with_state(inits.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (port, inits)
+    }
+    fn credential() -> Arc<Memory> {
+        Arc::new(Memory(std::sync::Mutex::new(Some(Credential { token: "t".into(), expires_ms: crate::now_ms() + 30 * 24 * 3_600_000, environment: "e1".into(), revoked: false }))))
+    }
+    /// P0 23 Nov 23:19: T3 refused a relay message as too long. That answer came on a working connection, so it is
+    /// kept: dropping it sent every caller to rediscover T3 through its runtime file (which was gone).
+    #[tokio::test]
+    async fn a_refused_request_keeps_the_connection() {
+        let (port, inits) = fake_t3().await;
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path().join("server-runtime.json");
+        std::fs::write(&runtime, json!({"port": port}).to_string()).unwrap();
+        let client = Client::new(runtime.clone(), credential()).unwrap();
+        assert_eq!(client.call("fast", json!({})).await.unwrap(), json!({"ok": true}));
+        let err = client.call("t3_thread_send", json!({"message": "x"})).await.unwrap_err().to_string();
+        assert!(err.starts_with("T3_RPC_ERROR") && err.contains("length of at most"), "{err}");
+        assert!(client.transport.lock().await.is_some(), "the connection is kept");
+        std::fs::remove_file(&runtime).unwrap();
+        assert_eq!(client.call("fast", json!({})).await.unwrap(), json!({"ok": true}), "no rediscovery needed");
+        assert_eq!(inits.load(Ordering::SeqCst), 1);
+    }
+    /// P0 23 Nov 23:19: T3's runtime file vanished while T3 Code kept serving. Heimdall finds it again on the port it
+    /// last knew (this run's, then its own copy on disk from an earlier run), then on the ports a running T3 Code
+    /// listens on; only with none of them answering is T3 unavailable.
+    #[tokio::test]
+    async fn a_missing_runtime_file_falls_back_to_the_running_t3() {
+        let (port, inits) = fake_t3().await;
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path().join("server-runtime.json");
+        let cache = dir.path().join(RUNTIME_CACHE);
+        // 1. The file is read once: Heimdall keeps its own copy of the port.
+        std::fs::write(&runtime, json!({"port": port}).to_string()).unwrap();
+        let client = Client::new(runtime.clone(), credential()).unwrap().with_runtime_cache(cache.clone());
+        assert_eq!(client.call("fast", json!({})).await.unwrap(), json!({"ok": true}));
+        let saved: Value = serde_json::from_slice(&std::fs::read(&cache).unwrap()).unwrap();
+        assert_eq!((saved["port"].as_u64(), saved["environmentId"].as_str()), (Some(u64::from(port)), Some("e1")));
+        // 2. The file disappears and the connection drops: the port this run knew answers.
+        std::fs::remove_file(&runtime).unwrap();
+        client.invalidate().await;
+        assert_eq!(client.call("fast", json!({})).await.unwrap(), json!({"ok": true}), "found on the last known port");
+        // 3. A new start with no file: Heimdall's copy on disk.
+        let fresh = Client::new(runtime.clone(), credential()).unwrap().with_runtime_cache(cache.clone());
+        assert_eq!(fresh.call("fast", json!({})).await.unwrap(), json!({"ok": true}), "found through the copy");
+        // 4. A stale copy: the running T3 Code's listening port.
+        std::fs::write(&cache, json!({"port": 9}).to_string()).unwrap();
+        let by_process = Client::new(runtime.clone(), credential()).unwrap().with_runtime_cache(cache.clone())
+            .with_port_finder(Arc::new(move || vec![9, port]));
+        assert_eq!(by_process.call("fast", json!({})).await.unwrap(), json!({"ok": true}), "found by the process's port");
+        assert_eq!(inits.load(Ordering::SeqCst), 4);
+        // 5. Nothing answers: unavailable, as before.
+        let none = Client::new(runtime, credential()).unwrap().with_runtime_cache(cache).with_port_finder(Arc::new(|| vec![9]));
+        let err = none.call("fast", json!({})).await.unwrap_err().to_string();
+        assert!(err.starts_with("T3_UNAVAILABLE") && err.contains("discovery file is unavailable"), "{err}");
+    }
+    /// Review 24 Nov: with the runtime file gone, a T3 server of another environment (a second T3 Code) is skipped,
+    /// on the cached port and among the process's ports alike; the paired environment's server is the one used.
+    #[tokio::test]
+    async fn the_fallback_skips_a_t3_of_another_environment() {
+        let (theirs, their_inits) = fake_t3_in("e2").await;
+        let (ours, our_inits) = fake_t3().await;
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path().join("server-runtime.json");
+        let cache = dir.path().join(RUNTIME_CACHE);
+        // The cached port is the other environment's, and the process list names it first.
+        std::fs::write(&cache, json!({"port": theirs, "environmentId": "e2"}).to_string()).unwrap();
+        let client = Client::new(runtime.clone(), credential()).unwrap().with_runtime_cache(cache.clone())
+            .with_port_finder(Arc::new(move || vec![theirs, ours]));
+        assert_eq!(client.call("fast", json!({})).await.unwrap(), json!({"ok": true}));
+        assert_eq!((their_inits.load(Ordering::SeqCst), our_inits.load(Ordering::SeqCst)), (0, 1), "the paired environment's T3 was used");
+        // Only the other environment answers: unavailable, never connected to it.
+        let only_theirs = Client::new(runtime, credential()).unwrap().with_runtime_cache(cache).with_port_finder(Arc::new(move || vec![theirs]));
+        let err = only_theirs.call("fast", json!({})).await.unwrap_err().to_string();
+        assert!(err.starts_with("T3_UNAVAILABLE"), "{err}");
+        assert_eq!(their_inits.load(Ordering::SeqCst), 0);
+    }
+    /// Review 24 Nov: a fallback search that found no T3 is remembered for `NOT_FOUND_MS`: calls meanwhile do not run
+    /// the port search again; after it, they do.
+    #[tokio::test]
+    async fn a_fallback_that_found_nothing_is_remembered_for_a_while() {
+        let dir = tempfile::tempdir().unwrap();
+        let searches = Arc::new(AtomicUsize::new(0));
+        let counted = searches.clone();
+        let client = Client::new(dir.path().join("server-runtime.json"), credential()).unwrap()
+            .with_port_finder(Arc::new(move || { counted.fetch_add(1, Ordering::SeqCst); vec![9] }));
+        for _ in 0..3 {
+            let err = client.call("fast", json!({})).await.unwrap_err().to_string();
+            assert!(err.starts_with("T3_UNAVAILABLE"), "{err}");
+        }
+        assert_eq!(searches.load(Ordering::SeqCst), 1, "searched once");
+        let until = client.not_found_until.load(Ordering::SeqCst);
+        assert!(until > crate::now_ms() + NOT_FOUND_MS - 5_000 && until <= crate::now_ms() + NOT_FOUND_MS);
+        // The time passes: the next call searches again.
+        client.not_found_until.store(crate::now_ms() - 1, Ordering::SeqCst);
+        assert!(client.call("fast", json!({})).await.is_err());
+        assert_eq!(searches.load(Ordering::SeqCst), 2);
+    }
+    /// A port search that hangs is stopped at its timeout; a quick one returns its output.
+    #[test]
+    fn a_hanging_port_search_is_killed_at_its_timeout() {
+        let begun = std::time::Instant::now();
+        let mut sleep = std::process::Command::new("/bin/sleep");
+        sleep.arg("5");
+        assert_eq!(output_within(sleep, Duration::from_millis(300)), None);
+        assert!(begun.elapsed() < Duration::from_secs(2), "{:?}", begun.elapsed());
+        let mut echo = std::process::Command::new("/bin/echo");
+        echo.arg("p1");
+        assert_eq!(output_within(echo, Duration::from_secs(2)).as_deref(), Some(&b"p1\n"[..]));
+    }
+    #[test]
+    fn t3_codes_listening_ports_are_read_from_lsof() {
+        let out = "p85655\ncT3 Code (Beta)\nf27\nn127.0.0.1:3773\nf28\nn*:3774\nf29\nn10.0.0.2:9000\np1\ncnode\nf3\nn127.0.0.1:8080\np2\ncT3\\x20Code\nf4\nn127.0.0.1:3775\n";
+        assert_eq!(t3_ports_in(out), vec![3773, 3774, 3775]);
+        assert!(t3_ports_in("").is_empty());
     }
     #[tokio::test]
     async fn a_deadline_that_runs_out_keeps_the_shared_connection() {
@@ -947,7 +1314,14 @@ mod deadline_tests {
 #[cfg(test)]
 mod keychain_name_tests {
     #[test]
-    #[cfg(not(feature = "public"))]
+    #[cfg(feature = "t3-identity")]
+    fn heimdall_t3_has_its_own_t3_pairing() {
+        assert_eq!(super::KEYCHAIN_SERVICE, "dev.heimdall.t3app.t3");
+        assert_eq!((super::pairing_label(), super::client_name()), ("Heimdall connection", "Heimdall"));
+        heimdall_emergency::takeover::scoped(true, || assert_eq!((super::pairing_label(), super::client_name()), ("Heimdall connection", "Heimdall")));
+    }
+    #[test]
+    #[cfg(not(any(feature = "public", feature = "t3-identity")))]
     fn keychain_name_of_the_personal_edition_is_unchanged() {
         assert_eq!(super::KEYCHAIN_SERVICE, "dev.heimdall.t3");
     }
