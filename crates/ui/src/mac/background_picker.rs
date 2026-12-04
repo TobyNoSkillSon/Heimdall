@@ -216,6 +216,21 @@ fn t3_providers(t3: &[T3Instance], selected: &(String, String)) -> Vec<Provider>
     out
 }
 
+/// ---- pub1204 custom ---- The Custom provider's row (docs/custom-provider.md): an OpenAI-compatible URL and key, which
+/// the app hands to OpenCode in T3 Code; its models then come back in T3's list like any T3 model. It opens the connect
+/// panel of `CUSTOM_PROVIDER_ID` (`connectProvider:`, tagged with its index in the providers).
+pub(crate) const CUSTOM_ROW: &str = "Custom Provider\u{2026}";
+/// The provider whose connect panel the row opens (`agent::provider::CUSTOM`).
+pub(crate) const CUSTOM_PROVIDER_ID: &str = "openai-compatible";
+
+/// ---- custom1204 ---- Whether a picker ends with Custom Provider…, and the connect panel's index in `api.providers`:
+/// the relay-only app's Background Tasks pickers, the shared one and each task's: the endpoint serves the main agent and
+/// the background tasks alike. Agent and Model adds its own row under its "nothing yet" row (`t3native_menu::agent_menu`).
+pub(crate) fn custom_provider_row(api: &ApiProviders, scope: Scope, t3native: bool) -> Option<usize> {
+    if !t3native || scope == Scope::Agent { return None; }
+    api.providers.iter().position(|p| p.id == CUSTOM_PROVIDER_ID)
+}
+
 /// A Custom group's row id beside its OpenCode instance's ("t3:opencode" → "t3:opencode#custom").
 pub(crate) fn custom_row_id(route: &str) -> String { format!("{route}#custom") }
 
@@ -503,6 +518,13 @@ pub(crate) fn build(api: &ApiProviders, engine: &EngineStatus, t3: &[T3Instance]
             rows.thinking.push(thinking);
         }
         rows.providers.push(ProviderRow { id: p.id.clone(), item, disclosure, models: from..rows.models.len() });
+    }
+    // ---- custom1204 ---- Custom Provider…, under a line: the endpoint's models then join this list.
+    if let Some(index) = custom_provider_row(api, scope, crate::RELAY_ONLY) {
+        sub.addItem(&NSMenuItem::separatorItem(mtm));
+        let item = menu_item(CUSTOM_ROW, Some("server.rack"), Some(sel!(connectProvider:)), "", target, mtm);
+        item.setTag(index as isize);
+        sub.addItem(&item);
     }
     // [providers] No Add Provider here (all provider work lives in Agent ▸ Model): this row opens Agent ▸ Model under
     // the menu bar item.
@@ -1151,6 +1173,32 @@ mod agent_picker_tests {
         for p in background.iter().filter(|p| p.id.starts_with(T3_PROVIDER_PREFIX)) {
             let agent = shape.iter().find(|a| a.id == p.id).unwrap_or_else(|| panic!("{} missing from the agent's picker", p.id));
             assert_eq!((&agent.icon, &agent.models), (&p.icon, &p.models), "{}", p.id);
+        }
+    }
+
+    #[test]
+    fn background_pickers_offer_custom_provider_like_the_agent_picker() {
+        let custom = |id: &str| ApiProviderRow { id: id.into(), name: "Custom".into(), icon: "custom".into(), console_url: String::new(), auth: ProviderAuth::Missing,
+            notice: None, sign_in: false, custom_url: true, key_required: false, endpoint: None, group: ProviderGroup::ApiKey, key_fallback: false };
+        let api = ApiProviders { providers: vec![custom("openrouter"), custom(CUSTOM_PROVIDER_ID)], ..Default::default() };
+        assert_eq!(custom_provider_row(&api, Scope::Shared, true), Some(1), "the shared Background Tasks picker opens the Custom panel");
+        assert_eq!(custom_provider_row(&api, Scope::Task(BackgroundTask::Islands), true), Some(1), "and each task's own picker");
+        assert_eq!(custom_provider_row(&api, Scope::Agent, true), None, "Agent and Model adds its own row");
+        assert_eq!(custom_provider_row(&api, Scope::Shared, false), None, "the Pi editions connect it in Agent ▸ Model");
+        assert_eq!(custom_provider_row(&ApiProviders::default(), Scope::Shared, true), None, "no Custom provider, no row");
+    }
+
+    #[test]
+    fn a_splash_endpoints_model_is_a_choice_in_every_picker() {
+        // T3's OpenCode instance after the paste of http://127.0.0.1:8124/v1 (Splash serving Qwen4).
+        let qwen = "heimdall-custom/unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M";
+        let t3 = vec![instance("claudeAgent", "Claude", "claudeAgent", &[("claude-opus-5-5", "Claude Opus 5.5")]),
+            instance("opencode", "OpenCode", "opencode", &[("opencode-go/glm-5.3-flash", "GLM-5.3-Flash"), (qwen, "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M")])];
+        for scope in [Scope::Shared, Scope::Task(BackgroundTask::Islands), Scope::Agent] {
+            let shape = scope.shape(&ApiProviders::default(), &EngineStatus::default(), &t3, &Settings::default());
+            let custom = shape.iter().find(|p| p.id == "t3:opencode#custom").unwrap_or_else(|| panic!("{scope:?}: no Custom group"));
+            assert_eq!((custom.route.as_str(), custom.models[0].id.as_str(), custom.models[0].name.as_str()), ("t3:opencode", qwen, "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M"), "{scope:?}");
+            assert!(custom.reason.is_none() && custom.models[0].reason.is_none(), "{scope:?}: it can be chosen");
         }
     }
 

@@ -21,7 +21,7 @@ both through OpenCode, which T3 Code runs as one of its providers. Nothing in Op
 
 ## Connect (the relay-only app)
 
-Agent and Model ▸ Custom Provider… opens the connect panel: the base URL (for example `https://api.example.com/v1` or
+Agent and Model ▸ Custom Provider…, or Custom Provider… at the foot of Background Tasks ▸ Model and of each task's own picker, opens the connect panel: the base URL (for example `https://api.example.com/v1` or
 `http://localhost:8080/v1`) and an optional key. Connect then:
 
 1. Checks the URL: `https://`, or plain `http://` only for this Mac (`localhost`, `127.0.0.0/8`, `::1`). A URL with a
@@ -43,13 +43,21 @@ Agent and Model ▸ Custom Provider… opens the connect panel: the base URL (fo
      `settings: {baseURL, apiKey}`.
    - OpenCode 1: `provider.heimdall-custom` with `npm: "@ai-sdk/openai-compatible"` and `options: {baseURL, apiKey}`.
      OpenCode 2 also reads this shape.
+   - If the file has an `enabled_providers` allowlist, `heimdall-custom` joins it, and it leaves `disabled_providers`.
+     Without that, OpenCode loads only the providers the allowlist names and T3 never sees the endpoint's models. No
+     allowlist is created where there was none. Disconnect takes it out of the allowlist again.
 7. Turns on T3 Code's OpenCode instance in `~/.t3/userdata/settings.json` (`providerInstances.opencode`,
    `enabled: true`, `config.binaryPath`), leaving every other instance and setting alone. T3 Code reloads that file by
    itself, and leaves OpenCode off until something turns it on.
 8. On OpenCode 2, runs `opencode reload`, so a running server reads the new provider.
 
+A coding agent can do the same without the panel: `Heimdall setup --provider custom --custom-url <base URL>`
+(`--custom-key-env VAR` for a key) runs these same steps in the relay-only app.
+
 T3 Code then lists the models as `heimdall-custom/<model>` under OpenCode. They appear in Agent and Model and in
-Background Tasks ▸ Model like any other T3 model. Connecting never switches either one by itself.
+Background Tasks ▸ Model like any other T3 model. Connecting never switches either one by itself. A background job on
+such a model is launched with no `options`: these models list no effort option in T3, and T3 refuses an option a model
+does not have.
 
 A relay running on OpenCode needs Heimdall's MCP entry in OpenCode's settings. OpenCode is one of the harnesses Setup's
 Connect T3 Code step writes (`harness::MCP_HARNESSES`), and the relay writes it before it moves there. OpenCode's MCP

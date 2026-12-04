@@ -255,6 +255,10 @@ fn selection(instance: &str, model: &str, effort: &str) -> Value {
     let option = k.as_ref().and_then(|k| k.option.clone()).unwrap_or_else(|| if instance.to_ascii_lowercase().contains("codex") { "reasoningEffort".into() } else { "effort".into() });
     let (listed, default) = k.as_ref().map_or((vec![], None), |k| (k.model.efforts.clone(), k.model.default_effort.clone()));
     let mut s = json!({"instanceId": instance, "model": model});
+    // ---- custom1204 ---- A model T3 lists with no effort option (a Custom endpoint's model through OpenCode, whose
+    // options are `agent` and maybe `variant`) gets none: T3 refuses an option the model does not have ("rejected
+    // options: Unknown option effort; supported options: agent"), so every job on it failed.
+    if k.as_ref().is_some_and(|k| k.option.is_none()) { return s; }
     if let Some(e) = pick_effort(effort, &listed, default.as_deref()) { s["options"] = json!({ option: e }); }
     s
 }

@@ -238,6 +238,30 @@ fn opencode_gets_one_provider_in_its_own_shape_and_keeps_the_rest() {
 }
 
 #[test]
+fn opencodes_provider_allowlist_lets_the_provider_in_and_out() {
+    // An OpenCode file that allows only OpenCode Go: `opencode models` then left heimdall-custom out.
+    let models = vec!["qwen".to_string()];
+    let old = json!({"enabled_providers": ["opencode-go"], "disabled_providers": ["heimdall-custom", "openai"], "model": "opencode-go/glm"});
+    for generation in [Generation::V1, Generation::V2] {
+        let on = with_provider(old.clone(), generation, "http://127.0.0.1:8123/v1", &models, None);
+        assert_eq!(on["enabled_providers"], json!(["opencode-go", "heimdall-custom"]), "{generation:?}: joins the allowlist");
+        assert_eq!(on["disabled_providers"], json!(["openai"]), "{generation:?}: leaves the blocklist, the rest stays");
+        let again = with_provider(on.clone(), generation, "http://127.0.0.1:8123/v1", &models, None);
+        assert_eq!(again, on, "{generation:?}: a second connect changes nothing");
+        let off = without_provider(on);
+        assert_eq!(off["enabled_providers"], json!(["opencode-go"]), "{generation:?}: leaves the allowlist on disconnect");
+        assert_eq!(off["model"], "opencode-go/glm");
+    }
+    // No allowlist: none is made (OpenCode then loads every provider).
+    let none = with_provider(json!({}), Generation::V1, "http://127.0.0.1:8123/v1", &models, None);
+    assert!(none.get("enabled_providers").is_none() && none.get("disabled_providers").is_none());
+    // An allowlist of only this provider goes with it: an empty one would load nothing.
+    let only = with_provider(json!({"enabled_providers": []}), Generation::V1, "http://127.0.0.1:8123/v1", &models, None);
+    assert_eq!(only["enabled_providers"], json!(["heimdall-custom"]));
+    assert!(without_provider(only).get("enabled_providers").is_none());
+}
+
+#[test]
 fn t3_codes_opencode_instance_is_turned_on_and_nothing_else_moves() {
     let bin = Path::new("/Users/u/.opencode/bin/opencode");
     let (v, id) = with_opencode_enabled(json!({"providerInstances": {"claudeAgent": {"driver": "claudeAgent", "enabled": true}}, "x": 1}), bin);
@@ -356,6 +380,25 @@ fn a_commented_opencode_file_is_backed_up_and_its_settings_kept() {
 }
 
 #[test]
+fn an_agents_setup_of_a_custom_server_reaches_opencode_and_t3_like_a_paste() {
+    // `Heimdall setup --provider custom --custom-url …` in the relay-only app (it kept only the Keychain items).
+    if !ROUTED { return; }
+    let server = good();
+    let (_d, env) = home();
+    let host = FakeHost::default();
+    crate::setup_cli::connect_custom(agent::provider::CUSTOM, &server.base, "", &env, &host).unwrap();
+    assert_eq!(host.saved.lock().unwrap().clone(), Some((server.base.clone(), None)), "the Keychain keeps the URL");
+    let (opencode, _) = read_settings(&opencode_config(&env.home)).unwrap();
+    assert!(opencode["providers"][PROVIDER_ID]["models"]["qwen3-coder"].is_object(), "OpenCode has the endpoint's models: {opencode}");
+    let (t3, _) = read_settings(&t3_settings(&env.home)).unwrap();
+    assert_eq!(t3["providerInstances"][T3_INSTANCE]["enabled"], true, "T3's OpenCode instance is on");
+    // A dead endpoint stops it with nothing written.
+    let (_d2, env2) = home();
+    assert!(crate::setup_cli::connect_custom(agent::provider::CUSTOM, "http://127.0.0.1:9/v1", "", &env2, &host).is_err());
+    assert!(!opencode_config(&env2.home).exists());
+}
+
+#[test]
 fn connect_needs_t3_code_set_up() {
     let server = good();
     let (_d, env) = home();
@@ -376,4 +419,24 @@ fn only_the_t3_edition_routes_the_custom_provider() {
     assert_eq!(routes(agent::provider::CUSTOM), crate::edition::RELAY_ONLY);
     assert!(!routes(agent::provider::CUSTOM_ANTHROPIC));
     assert!(!routes(agent::provider::ANTHROPIC));
+}
+
+/// ---- custom1204 ---- Lab: the fixed connect on this Mac's real OpenCode and T3 settings, for a build that is not
+/// installed yet. Opt-in: `HEIMDALL_LAB_CUSTOM_URL=http://127.0.0.1:8124/v1 cargo test … lab_connect_this_mac -- --ignored`.
+/// The Keychain step is skipped (the installed app's `Heimdall setup --provider custom` keeps the URL there, signed as
+/// the app, so the app never asks for Keychain access); OpenCode is found and reloaded for real.
+#[test]
+#[ignore = "lab: writes this Mac's real OpenCode and T3 settings"]
+fn lab_connect_this_mac() {
+    struct NoKeychain;
+    impl Host for NoKeychain {
+        fn save_endpoint(&self, _base: &str, _key: Option<&str>) -> Result<(), String> { Ok(()) }
+        fn forget_endpoint(&self) -> Result<(), String> { Ok(()) }
+        fn opencode(&self, env: &Env, t3: Option<&Path>) -> Result<(PathBuf, Generation), String> { Real.opencode(env, t3) }
+        fn reload(&self, binary: &Path, generation: Generation) -> Option<String> { Real.reload(binary, generation) }
+    }
+    let url = std::env::var("HEIMDALL_LAB_CUSTOM_URL").expect("HEIMDALL_LAB_CUSTOM_URL");
+    let env = Env { home: PathBuf::from(std::env::var("HOME").unwrap()), data: PathBuf::from(std::env::var("HEIMDALL_LAB_DATA").expect("HEIMDALL_LAB_DATA")) };
+    let done = connect(&env, &url, "", &NoKeychain).unwrap();
+    for l in &done.lines { println!("{l}"); }
 }

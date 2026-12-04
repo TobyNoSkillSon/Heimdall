@@ -20,13 +20,8 @@ use crate::model::{RelayAccount, RelayModel, Settings};
 pub(crate) const AUTOMATIC_PLACE: &str = "T3 Code";
 /// The one row while T3 Code has listed nothing (not connected, or its list not here yet).
 pub(crate) const NOTHING_YET: &str = "No T3 models yet";
-/// ---- pub1204 custom ---- The Custom provider's row (docs/custom-provider.md): an OpenAI-compatible URL and key, which
-/// the app hands to OpenCode in T3 Code; its models then come back in this list like any T3 model. It opens the
-/// connect panel of `CUSTOM_PROVIDER_ID` (`connectProvider:`, tagged with its index in the providers). The unified
-/// picker (pub1204/picker) replaces this row with its own Custom entry.
-pub(crate) const CUSTOM_ROW: &str = "Custom Provider\u{2026}";
-/// The provider whose connect panel the row opens (`agent::provider::CUSTOM`).
-pub(crate) const CUSTOM_PROVIDER_ID: &str = "openai-compatible";
+/// ---- pub1204 custom ---- The Custom provider's row, shared with Background Tasks' pickers (`background_picker`).
+pub(crate) use super::background_picker::{CUSTOM_PROVIDER_ID, CUSTOM_ROW};
 
 /// What the agent runs, as the Agent caption and the row's value say it: the chosen T3 model (else T3's first) and the
 /// chosen account (Automatic: "T3 Code"): "Claude Opus 5.5 · Claude code 2". Never an engine or provider.

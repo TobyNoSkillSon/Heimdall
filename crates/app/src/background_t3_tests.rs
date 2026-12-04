@@ -524,6 +524,26 @@ fn the_models_level_reaches_t3_as_options_effort() {
     assert_ne!(call::prompt_hash(&Call { effort: "max", ..job() }), call::prompt_hash(&job()));
 }
 
+/// ---- custom1204 ---- A model with no effort option in T3's list (the Custom endpoint's Qwen through OpenCode, as T3
+/// lists it) is launched with no options: T3 refused `effort` on it, so every background job failed.
+#[test]
+fn a_model_without_an_effort_option_gets_no_options() {
+    let catalog = json!({"providers": [
+        {"providerInstanceId": "opencode", "driverKind": "opencode", "displayName": "OpenCode", "canRunChildTask": true, "constraints": [], "models": [
+            {"id": "opencode-go/glm-5.3-flash", "label": "GLM-5.3-Flash", "options": [{"id": "variant", "values": ["low", "high", "max"], "default": "high"}, {"id": "agent", "values": ["build", "plan"], "default": "build"}]},
+            {"id": "heimdall-custom/unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M", "label": "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M", "options": [{"id": "agent", "values": ["build", "plan"], "default": "build"}]}]},
+        {"providerInstanceId": "claudeAgent", "driverKind": "claudeAgent", "displayName": "Claude", "canRunChildTask": true, "constraints": [], "models": [
+            {"id": "claude-haiku-5-5", "label": "Claude Haiku 5.5", "options": [{"id": "effort", "values": ["low", "medium", "high"], "default": "medium"}]}]}]});
+    let listed = publish_catalog(&catalog);
+    assert!(listed.iter().any(|i| i.instance == "opencode" && i.models.iter().any(|m| m.id.starts_with("heimdall-custom/"))), "Background Tasks lists the Custom model: {listed:?}");
+    let qwen = "heimdall-custom/unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M";
+    assert_eq!(selection("opencode", qwen, "low"), json!({"instanceId": "opencode", "model": qwen}));
+    assert_eq!(selection("opencode", "opencode-go/glm-5.3-flash", "low"), json!({"instanceId": "opencode", "model": "opencode-go/glm-5.3-flash"}));
+    // A model with an effort option keeps it; a model T3 has not listed keeps the old guess.
+    assert_eq!(selection("claudeAgent", "claude-haiku-5-5", "low")["options"], json!({"effort": "low"}));
+    assert_eq!(selection("claudeAgent", "claude-unlisted", "low")["options"], json!({"effort": "low"}));
+}
+
 /// A tool loop (deep search) runs tools in Heimdall: not on T3, said plainly, nothing launched. (The suggester on T3 is
 /// two plain calls: `suggester::t3`.)
 #[test]

@@ -427,7 +427,26 @@ pub fn with_provider(config: Value, generation: Generation, base: &str, models: 
     if !config[key].is_object() { config[key] = json!({}); }
     config[key][PROVIDER_ID] = entry;
     drop_entry(&mut config, other);
+    allow_provider(&mut config, true);
     config
+}
+
+/// ---- custom1204 ---- OpenCode's provider allowlist and blocklist: an `enabled_providers` list loads only the
+/// providers it names, and `disabled_providers` none it names, so a provider left out of one is never listed and T3
+/// never sees its models (a file that allows only `opencode-go` hid it). On connect the provider joins
+/// an allowlist that exists and leaves the blocklist; on disconnect it leaves the allowlist, and an allowlist it leaves
+/// empty goes (an empty one would load nothing). No allowlist is made where there was none.
+fn allow_provider(config: &mut Value, on: bool) {
+    let Some(map) = config.as_object_mut() else { return };
+    if let Some(list) = map.get_mut("enabled_providers").and_then(Value::as_array_mut) {
+        let listed = list.iter().any(|p| p == PROVIDER_ID);
+        if on && !listed { list.push(json!(PROVIDER_ID)); }
+        if !on { list.retain(|p| p != PROVIDER_ID); }
+        if !on && listed && list.is_empty() { map.remove("enabled_providers"); }
+    }
+    if on {
+        if let Some(list) = map.get_mut("disabled_providers").and_then(Value::as_array_mut) { list.retain(|p| p != PROVIDER_ID); }
+    }
 }
 
 /// `config` without the provider, in either shape (Disconnect).
@@ -435,6 +454,7 @@ pub fn without_provider(config: Value) -> Value {
     let mut config = if config.is_object() { config } else { return config };
     drop_entry(&mut config, "provider");
     drop_entry(&mut config, "providers");
+    allow_provider(&mut config, false);
     config
 }
 

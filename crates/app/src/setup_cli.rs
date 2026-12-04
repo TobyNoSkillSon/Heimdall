@@ -11,6 +11,19 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// ---- custom1204 ---- `--provider custom`: in the relay-only app the endpoint goes to OpenCode in T3 Code as the Custom
+/// Provider panel sends it (`custom_opencode::connect`: models listed and tested, the Keychain, OpenCode's settings,
+/// T3's OpenCode instance), so an agent's setup reaches the same place as a paste (before, this kept only the Keychain
+/// items, and neither OpenCode nor T3 heard of the endpoint). Other editions verify and keep it.
+pub fn connect_custom(kind: &str, url: &str, key: &str, env: &crate::custom_opencode::Env, host: &dyn crate::custom_opencode::Host) -> Result<(), String> {
+    if crate::custom_opencode::routes(kind) {
+        let done = crate::custom_opencode::connect(env, url, key, host)?;
+        for l in &done.lines { eprintln!("{l}"); }
+        return Ok(());
+    }
+    crate::api_providers::verify_and_save_endpoint(kind, url, key).map(|_| ())
+}
+
 // ---- the status the app keeps ----
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -520,7 +533,7 @@ pub fn run(args: &[String], data: &Path, env: impl Fn(&str) -> Option<String>) -
             Some(var) => match env(var) { Some(k) => k, None => { out(a.json, "agent", "failed", &format!("${var} is not set")); return 4; } },
             None => String::new(),
         };
-        match crate::api_providers::verify_and_save_endpoint(kind, a.custom_url.as_deref().unwrap_or_default(), &key) {
+        match connect_custom(kind, a.custom_url.as_deref().unwrap_or_default(), &key, &crate::custom_opencode::Env::current(), &crate::custom_opencode::Real) {
             Ok(_) => { out(a.json, "agent", "done", "the custom server answered and is kept"); commands.insert(0, Command::CustomConnected { provider: kind.into() }) }
             Err(why) => { out(a.json, "agent", "failed", &why); return 4; }
         }
