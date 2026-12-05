@@ -71,7 +71,7 @@ is said plainly and its task stays open.
 
 **Lighter at rest.** The menu bar icon redraws only when it changes.
 
-**The Homebrew cask is now `heimdall`.** `brew install --cask tobynoskillson/tap/heimdall`. An install under the old
+**The Homebrew cask is now `heimdall`.** `brew trust tobynoskillson/tap && brew install --cask tobynoskillson/tap/heimdall`. An install under the old
 name, `heimdall-alpha`, moves to `heimdall` at the next `brew update` (or run `brew migrate --cask heimdall-alpha`);
 the app, its folder and settings stay as they are.
 

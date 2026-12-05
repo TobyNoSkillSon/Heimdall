@@ -26,7 +26,7 @@ This page describes the public edition, Heimdall Alpha, from 0.2: its agent runs
 
 ## Install and first run
 
-1. Get the app. Either install the Homebrew cask (`brew install --cask tobynoskillson/tap/heimdall`; the cask is
+1. Get the app. Either install the Homebrew cask (`brew trust tobynoskillson/tap && brew install --cask tobynoskillson/tap/heimdall`; the cask is
    `packaging/homebrew/heimdall.rb`; an install under its old name `heimdall-alpha` moves to `heimdall` at the next
    `brew update`, and `brew upgrade --cask heimdall` upgrades it from then on), or download
    `Heimdall-Alpha-<version>-arm64.zip` from the repository's GitHub releases, unzip it and move `Heimdall Alpha.app`

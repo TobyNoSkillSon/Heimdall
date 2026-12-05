@@ -62,7 +62,7 @@ Install it, but do not open it yet:
 2. `rm -rf "$APP"` (the bundle only; the user's files live in `<home>/.heimdall` and stay), then
    `ditto "$D/app/Heimdall Alpha.app" "$APP"`, then `codesign --verify --deep --strict "$APP"`. Remove `$D`.
 
-If the user prefers Homebrew: `brew install --cask tobynoskillson/tap/heimdall` does this whole step (it checks the
+If the user prefers Homebrew: `brew trust tobynoskillson/tap && brew install --cask tobynoskillson/tap/heimdall` does this whole step (it checks the
 zip's SHA-256 and clears the flag) and does not open the app.
 
 To go back to an older version later, install that release's zip the same way: the user's files stay as they were.
@@ -240,7 +240,7 @@ Run these in order. Tell the user each thing only they can do as one plain sente
    never prompts), turns on T3 Code's OpenCode instance, adds `opencode` to `allowed_accounts` when that list is set,
    and makes the tested model the main and background model where none was chosen.
    Its models show as `heimdall-custom/<model>` under Custom in Agent and Model and in Background Tasks ▸ Model.
-5. Vella (question 11, yes): with Homebrew (`command -v brew`), `brew install --cask tobynoskillson/tap/vella`.
+5. Vella (question 11, yes): with Homebrew (`command -v brew`), `brew trust tobynoskillson/tap && brew install --cask tobynoskillson/tap/vella`.
    Without it, give the user https://tobynoskillson.com/vella.
 6. Optional permissions (question 12), one at a time:
 

@@ -52,7 +52,7 @@ server as the resource `heimdall://guide`.
 
 ## 4. Install Heimdall for a user (an agent's checklist)
 
-1. Get the app: `brew install --cask tobynoskillson/tap/heimdall`, or build it ([install.md](install.md)).
+1. Get the app: `brew trust tobynoskillson/tap && brew install --cask tobynoskillson/tap/heimdall`, or build it ([install.md](install.md)).
 2. Open it once, then drive Setup from the command line: `"/Applications/Heimdall Alpha.app/Contents/MacOS/Heimdall"
    setup --help`, then `setup --plan --defaults --json`, `setup --defaults --open-permissions --json`, `setup --wait
    --json` ([setup.md](setup.md#heimdall-setup-setup-from-a-coding-agent)).

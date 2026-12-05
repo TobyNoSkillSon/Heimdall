@@ -37,10 +37,13 @@ Claude Code, Codex, OpenCode or any agent that runs commands on your Mac will do
 answer), installs Heimdall and T3 Code, downloads and verifies the models (about 5 GB) and starts Heimdall. You
 click the macOS permission prompts. [What it runs](docs/install-by-agent.md).
 
-By hand, as a fallback: `brew install --cask tobynoskillson/tap/heimdall`, or the zip from the
+By hand, as a fallback: `brew trust tobynoskillson/tap && brew install --cask tobynoskillson/tap/heimdall`, or the zip from the
 [releases page](https://github.com/TobyNoSkillSon/Heimdall/releases), or a
 [build from source](CONTRIBUTING.md#build-from-source). Heimdall then opens its Setup window and asks the same
 questions there.
+
+Homebrew 7 loads casks only from taps you trust, so `brew trust tobynoskillson/tap` comes first, once. It is needed
+for upgrades from an older install as well.
 
 ## What it does
 
