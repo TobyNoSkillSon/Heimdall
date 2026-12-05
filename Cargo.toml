@@ -23,6 +23,16 @@ dispatch2 = "0.3"
 lto = "thin"
 codegen-units = 1
 
+# The owner's own installs and bug-fix checks ("short ones for just fixing bugs and checking whether it
+# works, and for the public release we only have the long one"): release's opt-level 3 without its cross-crate LTO and
+# single codegen unit, incremental on. scripts/bundle.sh uses it for the personal and t3 editions; the public edition
+# and `scripts/check.sh --release` keep [profile.release]. Estimated 274 s -> about 40 s for a small app change.
+[profile.fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+
 # Tests only (cargo test / nextest); release builds are untouched. Debug assertions and
 # overflow checks stay on. Unoptimized model and DSP code made the model tests 5-10x slower.
 [profile.test]

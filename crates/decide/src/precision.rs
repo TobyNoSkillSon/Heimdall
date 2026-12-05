@@ -111,6 +111,16 @@ impl DeciderModel {
     pub fn label(self) -> &'static str {
         ["Decider V6", "Decider V5", "Decider V7", "Decider V8"][self.index()]
     }
+    /// Whether the app asks this decider the `tab_switch` question over Ego Lite's open tabs (`crate::tabs`, bug note
+    /// 2026-11-07T04-49-37). False for every shipped decider, so nothing changes for them: no tab is read and the wake
+    /// request stays byte-identical. V7 and V8 did learn the question from synthetic rows (V8 4-bit 98.7% on its 233
+    /// test rows), but turning it on for one of them is the owner's call; the next decider round
+    /// trained for it declares it here.
+    pub fn reads_tabs(self) -> bool {
+        match self {
+            DeciderModel::V5 | DeciderModel::V6 | DeciderModel::V7 | DeciderModel::V8 => false,
+        }
+    }
 }
 
 /// One decider folder: a version in a precision.

@@ -5281,3 +5281,204 @@ async fn crew_change_account_sends_a_thread_less_crewmates_waiting_messages_at_o
     assert!(launch["message"].as_str().unwrap().ends_with("The message:\nRead the first scan."), "{launch}");
 }
 // ---- end night1202 persona-crew ----
+
+// ---- islands1204 ----
+/// One line of T3's provider event log for a Claude thread (`t3::session`), at now plus `offset_s`.
+fn sdk_line(offset_s: i64, dir: &str, payload: Value) -> String {
+    format!("[{}] NTIVE: {}\n", iso(offset_s), json!({"provider":"claudeAgent","kind":"protocol","event":{"direction":dir,"stage":"decoded","payload":payload}}))
+}
+fn sdk_log(l: &Lab, thread: &str, lines: &[String]) {
+    let dir = l.dir.path().join("logs/provider");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("events.{}.log", thread.replace([':', '%'], "-")));
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+    std::io::Write::write_all(&mut f, lines.concat().as_bytes()).unwrap();
+}
+
+/// Islands1204 ("We should never have islands disappearing, or tasks not notifying you when they
+/// finish"): a task's Claude session answered a background reader's notification with a `result` and at once
+/// began the next turn; T3 ended its run ten seconds later and showed nothing pending. Heimdall delivered the progress
+/// line ("Then writing the report spec.") as the result and archived the thread, cutting the turn off; the report's
+/// path never came. While the session's log shows the turn under way the task works: no notice, no archive. When the
+/// turn ends, its own final words (which T3 never recorded) are the result, and then it closes.
+#[tokio::test]
+async fn a_run_t3_ended_while_its_claude_session_still_works_is_not_the_result() {
+    let l = Lab::new().await;
+    let task = l.delegate("Atlas report").await;
+    l.item(&task, "assistant_message", "completed", "Skipping two duplicate rows. Then writing the report spec.", json!({}));
+    sdk_log(&l, &task, &[
+        sdk_line(-20, "incoming", json!({"type":"result","subtype":"success","result":"Three of the four label batches are done. Waiting on the last one."})),
+        sdk_line(-19, "incoming", json!({"type":"system","subtype":"init"})),
+        sdk_line(-19, "incoming", json!({"type":"system","subtype":"status","status":"requesting"})),
+        sdk_line(-5, "incoming", json!({"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash"}]},"parent_tool_use_id":null})),
+    ]);
+    l.end_run(&task, "completed");
+    l.pass().await;
+    l.pass().await;
+    assert!(l.deliveries().is_empty(), "mid-turn is no result: {:?}", l.deliveries());
+    assert!(!closed(&l, &task), "archiving would close the session mid-turn");
+    let status = l.call("task_status", json!({"taskId":task})).await.unwrap();
+    assert!(!status.contains("· done"), "{status}");
+    // The turn ends with the SDK's own result; T3 records nothing more.
+    sdk_log(&l, &task, &[sdk_line(3, "incoming", json!({"type":"result","subtype":"success","result":"The Atlas report is at reports/atlas-2026-12-04.html."}))]);
+    l.pass().await;
+    l.pass().await;
+    let got = l.deliveries();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].0.starts_with(&format!("terminal:{task}:")), "{got:?}");
+    assert!(got[0].1.contains("reports/atlas-2026-12-04.html") && !got[0].1.contains("Then writing the report spec"), "{}", got[0].1);
+    assert!(closed(&l, &task), "finished and told: it closes");
+}
+
+/// Islands1204: T3 closes a Claude session about 30 s after it ends the run, so the turn it opened no run for is cut
+/// off there (a live task, twice, its last check and report path lost). Heimdall
+/// tells the task to carry on, once per cut, instead of sending its last progress line out as the result; the
+/// resumed turn's reply is the result.
+#[tokio::test]
+async fn a_turn_t3_cut_off_by_closing_the_session_is_resumed_not_reported() {
+    let l = Lab::new().await;
+    let task = l.delegate("Atlas check").await;
+    l.with(&task, |t| t["runs"].as_array_mut().unwrap().last_mut().unwrap()["startedAt"] = json!(iso(-60)));
+    l.item(&task, "assistant_message", "completed", "One reader, batch 4, is still running.", json!({}));
+    sdk_log(&l, &task, &[
+        sdk_line(-40, "incoming", json!({"type":"result","subtype":"success","result":"One reader, batch 4, is still running."})),
+        sdk_line(-40, "incoming", json!({"type":"system","subtype":"init"})),
+        sdk_line(-35, "incoming", json!({"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash"}]},"parent_tool_use_id":null})),
+        sdk_line(-1, "outgoing", json!({"type":"query.close"})),
+    ]);
+    l.end_run(&task, "completed");
+    l.pass().await;
+    l.pass().await;
+    assert!(l.deliveries().is_empty(), "the progress line is no result: {:?}", l.deliveries());
+    let sends = l.calls("t3_thread_send");
+    assert_eq!(sends.len(), 1, "told to carry on, once: {sends:?}");
+    assert!(sends[0]["message"].as_str().unwrap().contains("cut off"), "{sends:?}");
+    assert!(!closed(&l, &task));
+    // The resumed turn ends with the real result.
+    l.item(&task, "assistant_message", "completed", "Four files need a fix.", json!({}));
+    l.end_run(&task, "completed");
+    l.pass().await;
+    l.pass().await;
+    let got = l.deliveries();
+    assert!(got.len() == 1 && got[0].1.contains("Four files need") && !got[0].1.contains("batch 4"), "{got:?}");
+    assert_eq!(l.calls("t3_thread_send").len(), 1, "no second resume");
+}
+
+/// Islands1204: background tasks the SDK still lists after its turn ended keep the task open even when T3 lists none
+/// (no close that would kill them); a session closed by Heimdall's own archive or quiet for `LIVE_MS` holds nothing.
+#[tokio::test]
+async fn background_work_the_session_still_holds_keeps_the_task_open() {
+    let l = Lab::new().await;
+    let task = l.delegate("Atlas search").await;
+    l.item(&task, "assistant_message", "completed", "The readers are still working.", json!({}));
+    sdk_log(&l, &task, &[
+        sdk_line(-30, "incoming", json!({"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"a1","description":"Read Atlas batch 04"}]})),
+        sdk_line(-2, "incoming", json!({"type":"result","subtype":"success","result":"The readers are still working."})),
+    ]);
+    l.end_run(&task, "completed");
+    l.pass().await;
+    l.pass().await;
+    assert!(l.deliveries().is_empty() && !closed(&l, &task), "{:?}", l.deliveries());
+    // The reader finishes and the session's next turn ends with the result.
+    sdk_log(&l, &task, &[
+        sdk_line(1, "incoming", json!({"type":"system","subtype":"background_tasks_changed","tasks":[]})),
+        sdk_line(1, "incoming", json!({"type":"system","subtype":"init"})),
+        sdk_line(2, "incoming", json!({"type":"result","subtype":"success","result":"All 384 files are read; four need a fix."})),
+    ]);
+    l.pass().await;
+    l.pass().await;
+    let got = l.deliveries();
+    assert!(got.len() == 1 && got[0].1.contains("four need a fix"), "{got:?}");
+}
+
+/// Bug note 2026-12-04T10-54-28: a crew message sent while the crewmate's turn was still starting was queued by T3
+/// as a run of its own; T3 then moved it into the running turn as a steer and marked that queued run cancelled,
+/// never started. Heimdall told the relay "T3 cancelled Heimdall's message before it started, so nothing of it ran",
+/// though it had run. A message that went into another run is followed there: no cancelled notice, and that run's
+/// result answers it.
+#[tokio::test]
+async fn a_queued_message_t3_moved_into_the_running_turn_is_not_cancelled() {
+    let l = Lab::new().await;
+    let task = l.delegate("Heimdall app").await;
+    let first = format!("run:{task}:1");
+    l.call("t3_call", json!({"tool":"t3_thread_send","args":{"threadId":task,"message":"Finish the rename first.","mode":"queue"}})).await.unwrap();
+    let queued = format!("run:{task}:2");
+    l.pass().await;
+    // T3 promotes it: the queued run is cancelled before it started, its message now belongs to the running turn.
+    l.with(&task, |t| {
+        let at = iso(0);
+        let r = t["runs"].as_array_mut().unwrap().iter_mut().find(|r| r["runId"] == queued.as_str()).unwrap();
+        r["status"] = json!("cancelled");
+        r["completedAt"] = json!(at.clone());
+        for i in t["items"].as_array_mut().unwrap().iter_mut().filter(|i| i["runId"] == queued.as_str()) {
+            i["runId"] = json!(first.clone());
+            i["updatedAt"] = json!(at.clone());
+        }
+    });
+    l.pass().await;
+    l.item_in(&task, &first, "assistant_message", "completed", "Rename finished; build staged.", json!({}));
+    l.set_run(&task, &first, "completed");
+    l.pass().await;
+    l.pass().await;
+    let got = l.deliveries();
+    assert!(!got.iter().any(|(id, text)| id.ends_with(":cancelled") || text.contains("cancelled Heimdall's message")), "{got:?}");
+    assert!(got.iter().any(|(id, text)| *id == format!("terminal:{task}:{first}:completed") && text.contains("Rename finished")), "{got:?}");
+}
+// ---- end islands1204 ----
+
+/// Bug note 2026-12-04T10-54-28 ("you're queuing messages to the work instead of actually steer them"):
+/// into a crewmate's running turn a message goes as a steer, and the line says what T3 did with it. A turn that ended
+/// meanwhile (T3 refuses the steer) gets the message as a new turn, said so.
+#[tokio::test]
+async fn a_crew_message_into_a_running_turn_is_a_steer() {
+    let l = Lab::new().await;
+    let _crew = l.crew();
+    l.call("crew_add", json!({"name":"App","role":"builds Heimdall","message":"Start the rename."})).await.unwrap();
+    let thread = l.crew_thread("App");
+    // Its first turn still runs.
+    let told = l.call("crew_tell", json!({"name":"App","message":"Finish the rename, then build."})).await.unwrap();
+    assert_eq!(told, "Told App: went into its running turn. Its result arrives as a notice.");
+    let sends = l.calls("t3_thread_send");
+    assert_eq!(sends.last().unwrap()["mode"], "steer", "{sends:?}");
+    // The turn ended between the read and the send: T3 refuses the steer; a new turn takes it.
+    l.reply(&thread, "Rename done.", "completed");
+    l.pass().await;
+    l.with(&thread, |t| {
+        let n = t["runs"].as_array().unwrap().len() + 1;
+        let run = format!("run:{thread}:{n}");
+        t["runs"].as_array_mut().unwrap().push(json!({"runId":run,"ordinal":n,"status":"running","requestedAt":iso(0),"startedAt":iso(0),"completedAt":null}));
+    });
+    let active = l.with(&thread, |t| t["runs"].as_array().unwrap().last().unwrap()["runId"].clone());
+    // Ends before the send lands.
+    l.with(&thread, |t| { let r = t["runs"].as_array_mut().unwrap().iter_mut().find(|r| r["runId"] == active).unwrap(); r["status"] = json!("completed"); r["completedAt"] = json!(iso(0)); });
+    let told = l.call("crew_tell", json!({"name":"App","message":"Now run the check."})).await.unwrap();
+    assert!(told == "Told App: started a turn in its thread. Its result arrives as a notice.", "{told}");
+}
+
+/// Islands1204 review: a task that ends waiting on the user with a background waiter (a `local_bash` task the SDK lists)
+/// is finished: its reply goes out at once, and T3 closing the idle session is no cut-off to resume. A close older
+/// than the followed run is no cut-off of it either.
+#[tokio::test]
+async fn a_background_waiter_or_an_old_close_is_not_a_cut_off() {
+    let l = Lab::new().await;
+    let task = l.delegate("Phone setup").await;
+    sdk_log(&l, &task, &[
+        // An earlier session's close mid-turn, before this run started.
+        sdk_line(-600, "incoming", json!({"type":"system","subtype":"init"})),
+        sdk_line(-599, "outgoing", json!({"type":"query.close"})),
+    ]);
+    l.with(&task, |t| t["runs"].as_array_mut().unwrap().last_mut().unwrap()["startedAt"] = json!(iso(-60)));
+    l.item(&task, "assistant_message", "completed", "Switch Developer Mode on; the Mac waits for the phone.", json!({}));
+    sdk_log(&l, &task, &[
+        sdk_line(-50, "outgoing", json!({"type":"prompt.offer"})),
+        sdk_line(-10, "incoming", json!({"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b1","task_type":"local_bash","description":"wait for the phone"}]})),
+        sdk_line(-5, "incoming", json!({"type":"result","subtype":"success","result":"Switch Developer Mode on; the Mac waits for the phone."})),
+        sdk_line(-1, "outgoing", json!({"type":"query.close"})),
+    ]);
+    l.end_run(&task, "completed");
+    l.pass().await;
+    l.pass().await;
+    let got = l.deliveries();
+    assert!(got.len() == 1 && got[0].1.contains("Developer Mode"), "{got:?}");
+    assert!(l.calls("t3_thread_send").is_empty(), "no resume: {:?}", l.calls("t3_thread_send"));
+}

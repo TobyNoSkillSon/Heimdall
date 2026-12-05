@@ -3142,6 +3142,17 @@ define_class!(
             with_state(|s| s.emit(UiAction::OpenRelayThread));
         }
 
+        /// ---- pub1204 custom ---- Connect T3 Code ▸ Your own model server: the Custom Provider panel (an
+        /// OpenAI-compatible link and key), the same one the pickers' Custom Provider… opens.
+        #[unsafe(method(setupCustom:))]
+        fn setup_custom(&self, _sender: &AnyObject) {
+            with_state(|s| {
+                if let Some(index) = s.api.providers.iter().position(|p| p.id == background_picker::CUSTOM_PROVIDER_ID) {
+                    s.show_sign_in_panel(index);
+                }
+            });
+        }
+
         // ---- t3native ----
         /// Connect T3 Code ▸ a harness row (tag: its row, `pages::HARNESS_PICK` added for a click on its name): Write
         /// sends `UiAction::WriteHarnessMcp` and picks it; a name click only picks it (its by-hand command shows).

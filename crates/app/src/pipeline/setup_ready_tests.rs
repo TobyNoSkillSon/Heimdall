@@ -27,6 +27,11 @@ fn the_agent_row_waits_for_a_real_answer() {
     assert!(matches!(agent_target(&relay, &none), Some(Err(_))));
     let listed = (vec![ui::RelayModel { id: "claude-sonnet-5-5".into(), name: "Claude Sonnet 5.5".into() }], vec![ui::RelayAccount { id: "claudeAgent".into(), name: "Claude".into() }]);
     match agent_target(&relay, &listed) { Some(Ok((_, label, m))) => { assert_eq!(m.provider, "t3:claudeAgent"); assert!(label.contains("Claude Code")) } other => panic!("{other:?}") }
+    // An OpenCode agent (the user's own server) is named as OpenCode, never "Claude Code" (VM run D, 5 Dec).
+    let custom = crate::settings::Settings { agent_relay_account: Some("opencode".into()), agent_relay_model: Some("heimdall-custom/stub-1".into()), ..relay.clone() };
+    let listed = (vec![], vec![ui::RelayAccount { id: "opencode".into(), name: "OpenCode".into() }]);
+    match agent_target(&custom, &listed) { Some(Ok((_, label, m))) => { assert_eq!(m.provider, "t3:opencode"); assert_eq!(label, "heimdall-custom/stub-1 \u{b7} OpenCode") } other => panic!("{other:?}") }
+    match agent_target(&custom, &none) { Some(Ok((_, label, _))) => assert!(label.ends_with("T3 Code"), "{label}"), other => panic!("{other:?}") }
     // This Mac's model still downloading: the agent waits for it.
     let local = crate::settings::Settings { agent_model: agent::provider::AgentModel::Local, engine_model: "qwen3.8-27b".into(), ..s };
     assert!(matches!(state(&agent_row(agent_target(&local, &none), &AgentCheck::None, true)), ui::ReadyState::Blocked { .. }));

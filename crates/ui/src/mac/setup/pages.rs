@@ -910,6 +910,9 @@ pub(super) struct T3Page {
     /// ---- public-t3 ---- Open T3 Code (the public edition): shown while T3 Code has no agent account
     /// (`T3Setup::no_account`: "Sign in to an agent in T3 Code") or does not answer (`T3Setup::silent`).
     pub account: ActRow,
+    /// ---- pub1204 custom ---- Your own model server (the relay-only edition, once T3 Code is connected): opens the
+    /// Custom Provider panel; "Connected" with the server's host once OpenCode holds one.
+    pub custom: ActRow,
     // ---- t3native ---- The agent harnesses Heimdall writes its MCP entry into, and the picked one's by-hand command.
     // Hidden while the app lists none (the personal and public editions).
     pub harness_band: Retained<Band>,
@@ -995,6 +998,10 @@ impl T3Page {
         account.icon.setImage(symbol("person.crop.circle.badge.exclamationmark", 20.0, 0.0).as_deref());
         account.icon.setContentTintColor(Some(&hex(ORANGE, 1.0)));
         account.row.setHidden(true);
+        let custom = act_row(&card, "Connect…", false, target, sel!(setupCustom:), mtm);
+        custom.icon.setImage(symbol("server.rack", 20.0, 0.0).as_deref());
+        custom.icon.setContentTintColor(Some(&t2()));
+        custom.row.setHidden(true);
         let band = Band::wrap(doc, &card, CONTENT_Y, ACTS, SIDE, mtm);
         frame.set_height(CONTENT_Y + 8.0 + 3.0 * ACT_ROW);
         // ---- t3native ---- The harness card and the command under it, placed by `sync`.
@@ -1038,7 +1045,7 @@ impl T3Page {
         let note = text(doc, "", &regular(12.5), &hex(ORANGE, 1.0), 0.0, CONTENT_Y, W, NSTextAlignment::Center, mtm);
         note.setAutoresizingMask(Mask::ViewWidthSizable);
         note.setHidden(true);
-        Self { frame, band, card, found, install, connect, account, harness_band, harness_card, harness_pick, harness_rows, harness_pickers, command_band, command_card, command, note }
+        Self { frame, band, card, found, install, connect, account, custom, harness_band, harness_card, harness_pick, harness_rows, harness_pickers, command_band, command_card, command, note }
     }
 
     /// The harness card and the command (Heimdall T3; hidden while the app lists no harness): each row's mark, name,
@@ -1136,7 +1143,21 @@ impl T3Page {
         } else {
             self.account.set_state(None, false, false, None);
         }
-        let h = stack_rows(&self.card, &[&self.found, &self.install, &self.connect, &self.account]);
+        // ---- pub1204 custom ---- the user's own model server, once T3 Code is connected (OpenCode in T3 Code runs it).
+        let custom = crate::RELAY_ONLY && done;
+        self.custom.row.setHidden(!custom);
+        match state.custom.as_deref().filter(|_| custom) {
+            Some(host) => {
+                self.custom.set_state(Some(("Connected", t1())), true, false, Some("Change…"));
+                self.custom.lay("Your own model server", Some(host));
+            }
+            None if custom => {
+                self.custom.set_state(None, false, false, Some("Connect…"));
+                self.custom.lay("Your own model server", None);
+            }
+            None => self.custom.set_state(None, false, false, None),
+        }
+        let h = stack_rows(&self.card, &[&self.found, &self.install, &self.connect, &self.account, &self.custom]);
         self.band.set_height(h);
         // ---- t3native ----
         let mut bottom = self.sync_harnesses(&state.harness_mcp, picked, CONTENT_Y + h);

@@ -20,26 +20,27 @@
 
 ## Install
 
+Your agent installs Heimdall. Give it the prompt below.
+
 > If you want to use my app, you must use my philosophy of offloading almost everything to the agent.
 
-That starts with the install. Installing Heimdall by hand was never meant to be: your agent installs it and sets it
-up. Give it this prompt.
-
 ```text
-Install Heimdall on this Mac and set it up for me. Follow
+Install Heimdall on this Mac. Follow
 https://raw.githubusercontent.com/TobyNoSkillSon/Heimdall/main/docs/install-by-agent.md step by step.
-Check the Mac first, ask me only what you can't find out yourself, download only from the official GitHub
-release and verify it before opening anything, and tell me each click only I can make, one at a time.
-You're done when Heimdall answers me out loud.
+Download only from the official GitHub release and verify it before opening anything. Ask me Setup's
+questions one at a time, write the config, and start Heimdall with no Setup window. Then run the Verify
+checklist and tell me each result.
 ```
 
-Claude Code, Codex, OpenCode or any agent that runs commands on your Mac will do. It checks the Mac, installs Heimdall
-and T3 Code, downloads and verifies the models (about 5 GB) and runs Setup. You make the macOS permission clicks and
-say one sentence. [What it runs](docs/install-by-agent.md).
+Claude Code, Codex, OpenCode or any agent that runs commands on your Mac will do. It asks you twelve short questions
+(your name, the assistant's name and voice, your microphone, your agent account and so on; "default" is always an
+answer), installs Heimdall and T3 Code, downloads and verifies the models (about 5 GB) and starts Heimdall. You
+click the macOS permission prompts. [What it runs](docs/install-by-agent.md).
 
-By hand, if you insist: `brew install --cask tobynoskillson/tap/heimdall`, or the zip from the
+By hand, as a fallback: `brew install --cask tobynoskillson/tap/heimdall`, or the zip from the
 [releases page](https://github.com/TobyNoSkillSon/Heimdall/releases), or a
-[build from source](CONTRIBUTING.md#build-from-source).
+[build from source](CONTRIBUTING.md#build-from-source). Heimdall then opens its Setup window and asks the same
+questions there.
 
 ## What it does
 

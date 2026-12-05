@@ -2043,6 +2043,7 @@ impl agent::mcp::ToolHost for Tools {
             }
         }
         anyhow::ensure!(self.enabled.load(Ordering::Acquire), "Speak Replies is off");
+        crate::setup_cli::note_reply(text.split_whitespace().count()); // agent install: `setup --verify`'s voice and turn
         let mut queue = self.queue.lock().unwrap();
         let retired = if queue.as_ref().is_some_and(|q| q.permit.check().is_err()) { queue.take() } else { None };
         let result = (|| -> Result<u64> {

@@ -26,6 +26,8 @@ pub mod asks;
 pub mod caret;
 pub mod electron;
 pub mod fake;
+/// Ego Lite's open tabs (titles and URLs) and switching between them, for the decider (bug note 2026-11-07T04-49-37).
+pub mod tabs;
 pub mod workscreen;
 #[cfg(target_os = "macos")]
 pub mod mac;

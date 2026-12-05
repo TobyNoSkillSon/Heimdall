@@ -360,11 +360,11 @@ scenario_13() {
 }
 
 # Every scenario in its own subshell at once; each exits with its failure count, printed in order afterwards.
-pids=()
+typeset -A pids   # keyed by scenario number: the public export runs 1-7 and 13 only
 SCENARIOS=({1..13})
 # A public export leaves docs/personal out: the doc's steps are then not there to run.
 [[ -f "$HERE/../docs/personal/nightly-build.md" ]] || SCENARIOS=({1..7} 13)
-for n in $SCENARIOS; do ( scenario_$n; exit $failures ) > "$ROOT/scenario-$n.out" 2>&1 & pids+=($!); done
+for n in $SCENARIOS; do ( scenario_$n; exit $failures ) > "$ROOT/scenario-$n.out" 2>&1 & pids[$n]="$!"; done
 for n in $SCENARIOS; do
   wait ${pids[$n]}; failures=$((failures + $?))
   cat "$ROOT/scenario-$n.out"

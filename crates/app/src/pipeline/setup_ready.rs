@@ -29,7 +29,10 @@ pub(crate) fn agent_target(s: &crate::settings::Settings, relay: &(Vec<ui::Relay
         let model = s.agent_relay_model.clone().or_else(|| relay.0.first().map(|m| m.id.clone()));
         let (Some(account), Some(model)) = (account, model) else { return Some(Err("T3 Code isn\u{2019}t connected yet".into())) };
         let label = relay.0.iter().find(|m| m.id == model).map_or(model.clone(), |m| m.name.clone());
-        return Some(Ok((format!("relay:{account}:{model}"), format!("{label} \u{b7} Claude Code"), BackgroundModel { provider: format!("{}{account}", ui::T3_PROVIDER_PREFIX), id: model })));
+        // VM run D, 5 Dec: `--verify` named an OpenCode agent "Claude Code"; the account's own name now, Claude's as before.
+        let via = if account.starts_with("claude") { "Claude Code".to_string() }
+            else { relay.1.iter().find(|a| a.id == account).map_or_else(|| "T3 Code".to_string(), |a| a.name.clone()) };
+        return Some(Ok((format!("relay:{account}:{model}"), format!("{label} \u{b7} {via}"), BackgroundModel { provider: format!("{}{account}", ui::T3_PROVIDER_PREFIX), id: model })));
     }
     match &s.agent_model {
         agent::provider::AgentModel::Unchosen => None,
@@ -489,8 +492,25 @@ impl Pipeline {
         for c in commands {
             crate::diagnostics::line("setup", &format!("from Heimdall setup: {c:?}"));
             match &c {
-                crate::setup_cli::Command::CustomConnected { provider } => {
+                crate::setup_cli::Command::CustomConnected { provider, instance, model } => {
                     if let Some(p) = agent::provider::provider(provider) { self.tools.api.connected_elsewhere(p); }
+                    if let Some(i) = instance { crate::setup_cli::send(&self.tools, crate::custom_opencode::allow_action(i)); }
+                    if let (Some(i), Some(m)) = (instance, model) { crate::setup_cli::send(&self.tools, ui::UiAction::AdoptCustomModel { instance: i.clone(), model: m.clone() }); }
+                    // VM run D, 5 Dec: the connect installed OpenCode after T3 Code was connected, and with no Setup page
+                    // polling nothing gave OpenCode Heimdall's MCP entry (`harness check`: "Heimdall's MCP entry
+                    // missing") or asked T3 for its catalog again (`--verify`: "T3 Code connected but not answering").
+                    #[cfg(not(test))]
+                    {
+                        crate::setup_wizard::write_missing_now(&self.data);
+                        // The connect may have created T3 Code's settings file (a T3 Code that never wrote one), which the
+                        // no-prompt pass at Connect skipped: the pass again, when the user chose it (VM run D, 5 Dec:
+                        // `harness check`: "claudeAgent launched without CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS=1").
+                        crate::harness_autonomy::start(&self.data, self.settings.harness_autonomy, false);
+                        // A catalog client first when none is connected yet (review 1205: an app relaunched before
+                        // Setup finished has neither the supervisor's nor Setup's, and the refresh did nothing).
+                        crate::setup_wizard::t3native_catalog(&self.tools);
+                        self.tools.refresh_relay_catalog();
+                    }
                 }
                 crate::setup_cli::Command::Wizard => self.ui(ui::UiUpdate::ShowSetup),
                 crate::setup_cli::Command::Arsenal if !ctx.arsenal_found => self.arsenal_after_install = true,
@@ -515,7 +535,17 @@ impl Pipeline {
     /// `<data>/setup/status.json`: the models' rows and these, for `Heimdall setup --check`.
     fn write_setup_status(&self, readiness: &ui::SetupReadiness) {
         let models = crate::model_store::global().map(|d| crate::model_store::view(&d)).unwrap_or_default();
-        let status = crate::setup_cli::Status::of(&models, readiness, !crate::setup_wizard::setup_unfinished(&self.settings));
+        let mut status = crate::setup_cli::Status::of(&models, readiness, !crate::setup_wizard::setup_unfinished(&self.settings));
+        // ---- agent install ---- what `Heimdall setup --verify` reads besides the rows.
+        let lists = self.tools.relay_catalog.lists();
+        let agent = match agent_target(&self.settings, &lists) {
+            Some(Ok((key, label, _))) => Ok(format!("{label} ({})", key.trim_start_matches("relay:"))),
+            Some(Err(why)) => Err(why),
+            None => Err("no agent model chosen".into()),
+        };
+        let t3 = crate::setup_wizard::current_t3(ui::T3Install::Idle);
+        let background = (!self.settings.background_model.is_none()).then(|| format!("{}/{}", self.settings.background_model.provider, self.settings.background_model.id));
+        status.facts = crate::setup_cli::facts(agent, t3.ready() && t3.connect_allowed, !lists.0.is_empty(), background);
         if let Err(e) = status.save(&self.data) { crate::diagnostics::line("setup", &format!("status not written: {e:#}")); }
     }
 }

@@ -102,7 +102,13 @@ fn quota_ok(m: &BackgroundModel, w: &World) -> bool {
 
 /// Whether a pick may fall back at all: only one on a cloud subscription or API. The built-in engine, Custom and Own
 /// Engine (any other provider) may be local or on the private network: never moved to the cloud (review 30 Oct).
+///
+/// ---- custom1204 allow ---- The Custom provider's models on T3 (`heimdall-custom/…` under OpenCode) are Custom too:
+/// the user's own endpoint, never moved to a cloud account. When one cannot run (its account off the allowed list, T3
+/// down) the job pauses and the agent is told (`tell_paused`), never silently run elsewhere (found live: the
+/// Custom Qwen's jobs ran on Haiku with only a log line).
 pub fn falls_back(pick: &BackgroundModel) -> bool {
+    if t3(pick).is_some() && crate::custom_opencode::is_custom_model(&pick.id) { return false }
     t3(pick).is_some() || [agent::provider::CHATGPT, agent::provider::OPENCODE_GO, agent::provider::ANTHROPIC].contains(&pick.provider.as_str())
 }
 
@@ -243,8 +249,9 @@ fn tell_paused(task: Task, pick: &BackgroundModel, now_ms: u64) {
         _ => format!("{name} cannot answer"),
     };
     let next = until.filter(|u| *u != u64::MAX).map_or(String::new(), |u| format!(" It tries again at {} and runs as soon as that works.", clock(u)));
+    let elsewhere = if falls_back(pick) { ", and no other allowed account can run it" } else { "; a Custom model is never moved to another account" };
     let text = format!(
-        "Background job {} is paused: {why}, and no other allowed account can run it.{next} {} can move it (settings background_model, item {}) or turn it off (settings background_task, item {}, false).",
+        "Background job {} is paused: {why}{elsewhere}.{next} {} can move it (settings background_model, item {}) or turn it off (settings background_task, item {}, false).",
         task.title(), agent::identity::user(), task.key(), task.key()
     );
     eprintln!("Background tasks · {}: paused, the agent is told ({why})", task.title());

@@ -184,6 +184,11 @@ impl Client {
         self.consent = consent;
         self
     }
+    /// T3's data folder (`<home>/.t3/userdata`): the one that holds this client's runtime file (islands1204: its
+    /// provider event logs, read by `session`).
+    pub fn data_dir(&self) -> Option<&std::path::Path> {
+        self.runtime.parent()
+    }
     pub fn local(credentials: Arc<dyn CredentialStore>) -> Result<Self> {
         let home = std::env::var_os("HOME").context("home directory unavailable")?;
         Ok(Self::new(
@@ -1329,5 +1334,38 @@ mod keychain_name_tests {
     #[cfg(feature = "public")]
     fn the_public_edition_t3_keychain_name_is_its_own() {
         assert_eq!(super::KEYCHAIN_SERVICE, "com.tobynoskillson.heimdall.t3");
+    }
+}
+
+/// The Custom provider's id in OpenCode (`heimdall-custom`): its models are `heimdall-custom/<model>`.
+pub const CUSTOM_PROVIDER_ID: &str = "heimdall-custom";
+
+/// ---- VM run C, 5 Dec ---- T3's `orchestrator_capabilities` with every Custom model in it. T3 answers a short list per
+/// provider unless asked to `search`; on a Mac whose OpenCode lists its own free models first, the Custom models were
+/// left out, so the relay ran OpenCode's first model instead of the chosen one and background jobs sent an option the
+/// model lacks. A second call searches for the Custom models and adds those missing.
+pub async fn capabilities_with_custom(client: &Client) -> Result<Value> {
+    let mut catalog = client.call("orchestrator_capabilities", json!({})).await?;
+    match client.call("orchestrator_capabilities", json!({"search": CUSTOM_PROVIDER_ID})).await {
+        Ok(found) => add_custom_models(&mut catalog, &found),
+        Err(e) => eprintln!("custom provider: T3's search for its models failed: {e:#}"),
+    }
+    Ok(catalog)
+}
+
+/// The Custom models (`heimdall-custom/…`) in `found` that `catalog`'s same provider instance does not list, added.
+pub fn add_custom_models(catalog: &mut Value, found: &Value) {
+    let prefix = format!("{CUSTOM_PROVIDER_ID}/");
+    for f in found["providers"].as_array().into_iter().flatten() {
+        let Some(id) = f["providerInstanceId"].as_str() else { continue };
+        let custom: Vec<&Value> = f["models"].as_array().into_iter().flatten().filter(|m| m["id"].as_str().is_some_and(|i| i.starts_with(&prefix))).collect();
+        if custom.is_empty() { continue; }
+        let Some(providers) = catalog["providers"].as_array_mut() else { continue };
+        let Some(p) = providers.iter_mut().find(|p| p["providerInstanceId"] == id) else { providers.push(f.clone()); continue };
+        if !p["models"].is_array() { p["models"] = json!([]); }
+        let models = p["models"].as_array_mut().expect("an array");
+        for m in custom {
+            if !models.iter().any(|x| x["id"] == m["id"]) { models.push(m.clone()); }
+        }
     }
 }

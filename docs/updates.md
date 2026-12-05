@@ -1,7 +1,8 @@
 # In-app updates (Heimdall Alpha)
 
-The public edition, Heimdall Alpha, updates itself from GitHub releases of `TobyNoSkillSon/Heimdall`
-(`source::REPO`). Each release carries a zip, its checksum file and an Ed25519 signature over that file; the app checks
+The public edition, Heimdall Alpha, can update itself from GitHub releases of `TobyNoSkillSon/Heimdall`
+(`source::REPO`). In this alpha the updater is off: it runs only when the app is started with `HEIMDALL_UPDATE=1`, and
+updates come through Homebrew (`brew upgrade --cask heimdall`) or a new zip. Each release carries a zip, its checksum file and an Ed25519 signature over that file; the app checks
 all of it, swaps the bundle through a helper and rolls back if the new version does not start. The personal edition
 has no updater.
 

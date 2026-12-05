@@ -22,6 +22,17 @@ def bundle_with_islands(root, identifier=verify.ISLANDS_HELPER_ID, cli=True, hel
     (app/'Contents/Info.plist').write_bytes(plistlib.dumps({'CFBundleIdentifier': identifier, 'CFBundleExecutable': 'FloatingIslands', 'LSUIElement': True}))
     return bundle
 
+class Signer(unittest.TestCase):
+    CERT = ' and anchor apple generic and certificate leaf[subject.CN] = "Apple Development: x (ABC)"'
+    def test_the_personal_candidate_beside_the_renamed_t3_edition_needs_the_same_certificate(self):
+        personal = 'designated => identifier "dev.heimdall.app"' + self.CERT
+        t3 = 'designated => identifier "dev.heimdall.t3app"' + self.CERT
+        other = 'designated => identifier "dev.heimdall.t3app" and anchor apple generic and certificate leaf[subject.CN] = "Someone else"'
+        self.assertTrue(verify.same_signer(personal, personal, 'dev.heimdall.app'))
+        self.assertTrue(verify.same_signer(personal, t3, 'dev.heimdall.t3app'))
+        self.assertFalse(verify.same_signer(personal, other, 'dev.heimdall.t3app'))
+        self.assertFalse(verify.same_signer(personal, t3, 'dev.heimdall.app'), 'a personal install must match exactly')
+
 class IslandsContent(unittest.TestCase):
     def test_the_helper_and_cli_are_checked_with_their_own_identifiers(self):
         with tempfile.TemporaryDirectory() as d:

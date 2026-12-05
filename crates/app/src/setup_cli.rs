@@ -13,15 +13,16 @@ use std::time::Duration;
 
 /// ---- custom1204 ---- `--provider custom`: in the relay-only app the endpoint goes to OpenCode in T3 Code as the Custom
 /// Provider panel sends it (`custom_opencode::connect`: models listed and tested, the Keychain, OpenCode's settings,
-/// T3's OpenCode instance), so an agent's setup reaches the same place as a paste (before, this kept only the Keychain
-/// items, and neither OpenCode nor T3 heard of the endpoint). Other editions verify and keep it.
-pub fn connect_custom(kind: &str, url: &str, key: &str, env: &crate::custom_opencode::Env, host: &dyn crate::custom_opencode::Host) -> Result<(), String> {
+/// T3's OpenCode instance), so an agent's setup reaches the same place as a paste (before, this kept only
+/// the Keychain items, and neither OpenCode nor T3 heard of the endpoint). Other editions verify and keep it.
+/// The T3 instance the endpoint now runs through (OpenCode's), for the app to add to the allowed accounts.
+pub fn connect_custom(kind: &str, url: &str, key: &str, env: &crate::custom_opencode::Env, host: &dyn crate::custom_opencode::Host) -> Result<Option<crate::custom_opencode::Connected>, String> {
     if crate::custom_opencode::routes(kind) {
         let done = crate::custom_opencode::connect(env, url, key, host)?;
         for l in &done.lines { eprintln!("{l}"); }
-        return Ok(());
+        return Ok(Some(done));
     }
-    crate::api_providers::verify_and_save_endpoint(kind, url, key).map(|_| ())
+    crate::api_providers::verify_and_save_endpoint(kind, url, key).map(|_| None)
 }
 
 // ---- the status the app keeps ----
@@ -33,6 +34,9 @@ pub struct Status {
     /// The first Setup's Start was pressed.
     pub done: bool,
     pub rows: Vec<StatusRow>,
+    /// ---- agent install ---- The rest of what `--verify` reads (`facts`).
+    #[serde(default)]
+    pub facts: Facts,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,12 +93,12 @@ impl Status {
             StatusRow { key: r.key.clone(), title: r.title.clone(), detail: r.detail.clone(), state: state.into(), why, fix }
         }));
         // Setup's last step is the user's to say: once every row is green, it needs them.
-        let rest = Status { at_ms: 0, done, rows: rows.clone() };
+        let rest = Status { at_ms: 0, done, rows: rows.clone(), facts: Facts::default() };
         if !done && rest.ready() {
             let phrase = format!("the user says \u{201c}{}, show me what you can do\u{201d} on Getting ready", ui::identity::current().name);
             rows.push(StatusRow { key: PHRASE.into(), title: "Your words".into(), detail: None, state: "needs_user".into(), why: Some(phrase), fix: None });
         }
-        Status { at_ms: agent::now_ms(), done, rows }
+        Status { at_ms: agent::now_ms(), done, rows, facts: Facts::default() }
     }
 
     /// Every row green but the last step's phrase, which only the user can say.
@@ -135,6 +139,231 @@ impl Status {
     }
 }
 
+// ---- agent install: what `--verify` reads ("the agent should also have instructions to run all
+// of the checks: whether it actually works, whether everything is correct") ----
+
+static SETUP_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LAST_REPLY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The last T3 Code install's failure (when, the words); cleared when an install starts or succeeds.
+static T3_INSTALL_FAILED: std::sync::Mutex<Option<(u64, String)>> = std::sync::Mutex::new(None);
+
+/// The app's T3 Code install ended (`Some(words)`: failed) or started again (`None`), for `--t3 connect`'s wait.
+pub fn note_t3_install(failed: Option<String>) {
+    *T3_INSTALL_FAILED.lock().unwrap_or_else(|e| e.into_inner()) = failed.map(|w| (agent::now_ms(), w));
+}
+static LAST_REPLY_WORDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// A Setup window was asked for since launch (the pipeline's `ShowSetup*`).
+pub fn note_setup_shown() { SETUP_SHOWN.store(true, std::sync::atomic::Ordering::Release) }
+/// The agent's reply went to the voice (`speak`, Speak Replies on): its words counted, never kept.
+pub fn note_reply(words: usize) {
+    LAST_REPLY_WORDS.store(words as u64, std::sync::atomic::Ordering::Release);
+    LAST_REPLY_MS.store(agent::now_ms(), std::sync::atomic::Ordering::Release);
+}
+
+/// The facts the app adds to the status for `--verify` (each heartbeat).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Facts {
+    /// A Setup window was asked for since launch.
+    pub setup_shown: bool,
+    /// macOS's answers, read by the app (the command's own process would read its terminal's).
+    pub microphone: Option<bool>,
+    pub screen_recording: Option<bool>,
+    pub accessibility: Option<bool>,
+    /// T3 Code found, new enough and Connect given; and its catalog arrived (it answers).
+    pub t3_connected: bool,
+    pub t3_answering: bool,
+    /// The last T3 Code install failed: when (ms since the epoch) and why. Review 1205: a failed install never
+    /// reached the status, so `--t3 connect` waited its whole timeout in silence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub t3_install_failed: Option<(u64, String)>,
+    /// What the main agent runs on ("<model> (<account>:<model id>)"), or why not.
+    pub agent: Option<String>,
+    pub agent_problem: Option<String>,
+    /// When the agent's last reply went to the voice (ms since the epoch) and its word count.
+    pub last_reply_ms: u64,
+    pub last_reply_words: u64,
+    /// Background Tasks ▸ Model ("t3:opencode/heimdall-custom/m"), none chosen: None.
+    pub background_model: Option<String>,
+}
+
+/// The app's facts now (`pipeline::setup_ready`); `agent`: `setup_ready::agent_target`'s answer.
+pub fn facts(agent: Result<String, String>, t3_connected: bool, t3_answering: bool, background_model: Option<String>) -> Facts {
+    let perms = if cfg!(test) { vec![] } else { ui::permissions::status() };
+    let state = |p: ui::Permission| perms.iter().find(|(q, _)| *q == p).map(|(_, s)| *s == ui::PermissionState::Granted);
+    Facts {
+        setup_shown: SETUP_SHOWN.load(std::sync::atomic::Ordering::Acquire),
+        microphone: state(ui::Permission::Microphone),
+        screen_recording: state(ui::Permission::ScreenRecording),
+        accessibility: state(ui::Permission::Accessibility),
+        t3_connected, t3_answering, agent: agent.clone().ok(), agent_problem: agent.err(),
+        t3_install_failed: T3_INSTALL_FAILED.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        last_reply_ms: LAST_REPLY_MS.load(std::sync::atomic::Ordering::Acquire),
+        last_reply_words: LAST_REPLY_WORDS.load(std::sync::atomic::Ordering::Acquire),
+        background_model,
+    }
+}
+
+/// One line of `--verify`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Item {
+    pub n: usize,
+    pub key: &'static str,
+    /// PASS, FAIL or SKIP (optional, or nothing to check).
+    pub state: &'static str,
+    pub detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fix: Option<String>,
+}
+
+/// What `--verify` measured outside the status: the test turn (`--ask`: `Some(answered within the wait)`), the custom
+/// endpoint's probe (`None`: none connected), the last background run against the picks (`None`: none to judge).
+#[derive(Clone, Debug, Default)]
+pub struct Probes {
+    pub ask: Option<Result<String, String>>,
+    pub custom: Option<Result<String, String>>,
+    pub background: Option<Result<String, String>>,
+}
+
+/// The checklist, in docs/install-by-agent.md's order. `status`: the app's, fresh; `None`: Heimdall is not running.
+pub fn verify(status: Option<&Status>, probes: &Probes) -> Vec<Item> {
+    let mut items = vec![];
+    let mut push = |key: &'static str, state: &'static str, detail: String, fix: Option<&str>| {
+        let n = items.len() + 1;
+        items.push(Item { n, key, state, detail, fix: (state == "FAIL").then(|| fix.unwrap_or("").to_owned()).filter(|f| !f.is_empty()) });
+    };
+    let Some(s) = status else {
+        push("running", "FAIL", "Heimdall isn't running".into(), Some("open \"/Applications/Heimdall Alpha.app\" and run this again"));
+        return items;
+    };
+    let f = &s.facts;
+    let row = |key: &str| s.rows.iter().find(|r| r.key == key);
+    let words = |r: &StatusRow| [r.why.clone(), r.fix.clone().map(|f| format!("fix: {f}"))].into_iter().flatten().collect::<Vec<_>>().join(" \u{b7} ");
+    match (s.done, f.setup_shown) {
+        (true, false) => push("running", "PASS", "Heimdall is running; no Setup window was opened".into(), None),
+        (true, true) => push("running", "FAIL", "Heimdall is running, but a Setup window was opened since launch".into(), Some("the settings did not count as a finished Setup: check \"setup_by_agent\": true in <home>/.heimdall/settings.json and that home.json names the home folder")),
+        (false, _) => push("running", "FAIL", "Heimdall is running, but Setup is not finished".into(), Some("write \"setup_by_agent\": true into <home>/.heimdall/settings.json before the first launch, or finish Setup in its window")),
+    }
+    let perm = |granted: Option<bool>| match granted { Some(true) => "PASS", _ => "FAIL" };
+    push("microphone", perm(f.microphone), format!("microphone access {}", if f.microphone == Some(true) { "granted" } else { "not granted" }),
+        Some("the user clicks Allow on the microphone prompt, or turns on Heimdall Alpha in System Settings > Privacy & Security > Microphone"));
+    for (key, granted, pane) in [("screen-recording", f.screen_recording, "Screen Recording"), ("accessibility", f.accessibility, "Accessibility")] {
+        if granted == Some(true) { push(key, "PASS", format!("{pane} granted"), None) } else { push(key, "SKIP", format!("{pane} not granted (optional: Heimdall then neither sees the screen nor acts in apps)"), None) }
+    }
+    match (f.t3_connected, f.t3_answering) {
+        (true, true) => push("t3", "PASS", "T3 Code connected and answering".into(), None),
+        (true, false) => push("t3", "FAIL", "T3 Code connected but not answering".into(), Some("open -a \"T3 Code\" and wait a few seconds")),
+        (false, _) => push("t3", "FAIL", "T3 Code isn't connected".into(), Some("run \"$H\" setup --t3 connect --json (installs T3 Code if missing), then open -a \"T3 Code\"")),
+    }
+    let no_agent_fix = "sign in to an agent in T3 Code (open -a \"T3 Code\"), or connect your own server: \"$H\" setup --provider custom --custom-url URL";
+    match (&f.agent, row("agent")) {
+        (Some(on), Some(r)) if r.state == "ready" => push("agent", "PASS", format!("the agent runs on {on}"), None),
+        (Some(on), r) => push("agent", "FAIL", format!("the agent would run on {on}, but {}", r.map(words).filter(|w| !w.is_empty()).unwrap_or_else(|| "its thread has not started".into())), Some(no_agent_fix)),
+        (None, _) => push("agent", "FAIL", f.agent_problem.clone().unwrap_or_else(|| "no agent model".into()), Some(no_agent_fix)),
+    }
+    match &probes.ask {
+        Some(Ok(d)) => push("turn", "PASS", d.clone(), None),
+        Some(Err(d)) => push("turn", "FAIL", d.clone(), Some("look at the agent's thread in T3 Code (Heimdall's menu > Debug Agent) and <home>/.heimdall/logs/heimdall.log")),
+        None => push("turn", "SKIP", "no test turn (run with --ask)".into(), None),
+    }
+    match &probes.custom {
+        Some(Ok(d)) => push("custom", "PASS", d.clone(), None),
+        Some(Err(d)) => push("custom", "FAIL", d.clone(), Some("is the server running and is the URL right? Connect it again: \"$H\" setup --provider custom --custom-url URL")),
+        None => push("custom", "SKIP", "no custom endpoint connected".into(), None),
+    }
+    match row("decider") {
+        Some(r) if r.state == "ready" => push("decider", "PASS", format!("{} downloaded and loaded", r.detail.clone().unwrap_or_else(|| r.title.clone())), None),
+        Some(r) => push("decider", "FAIL", format!("{}: {}", r.title, words(r)), Some("wait for the download (\"$H\" setup --wait), then check the log for \"decider:\" lines")),
+        None => push("decider", "FAIL", "no decider row yet".into(), Some("wait for the downloads: \"$H\" setup --wait")),
+    }
+    let voice_ready = row("voice").is_some_and(|r| r.state == "ready");
+    match (voice_ready, f.last_reply_ms) {
+        (true, 0) => push("voice", "PASS", "the voice is loaded; no reply spoken yet (run with --ask to hear one)".into(), None),
+        (true, at) => push("voice", "PASS", format!("the voice is loaded; the agent's last reply ({} words) was spoken {} s ago", f.last_reply_words, agent::now_ms().saturating_sub(at) / 1000), None),
+        (false, _) => push("voice", "FAIL", row("voice").map_or_else(|| "no voice row yet".into(), words), Some("check Speak Replies is on in Heimdall's menu; the voice loads after its download")),
+    }
+    match &probes.background {
+        Some(Ok(d)) => push("background", "PASS", d.clone(), None),
+        Some(Err(d)) => push("background", "FAIL", d.clone(), Some("the chosen model could not run, so the job moved or paused: check that its account is in allowed_accounts and signed in, then look for \"Background tasks\" in the log")),
+        None => push("background", "SKIP", if f.background_model.is_some() { "no background job has run yet".into() } else { "no background model chosen".into() }, None),
+    }
+    let models: Vec<&StatusRow> = s.rows.iter().filter(|r| r.key.starts_with("model:")).collect();
+    let waiting: Vec<String> = models.iter().filter(|r| r.state != "ready").map(|r| format!("{} {}", r.title, r.state)).collect();
+    if !models.is_empty() && waiting.is_empty() { push("models", "PASS", format!("{} model downloads finished, each SHA-256 checked", models.len()), None) }
+    else { push("models", "FAIL", if waiting.is_empty() { "no model rows yet".into() } else { waiting.join(", ") }, Some("wait: \"$H\" setup --wait; a failed row retries by itself")) }
+    items
+}
+
+/// The background item: the newest run in `<data>/agent/background-runs.jsonl` against the chosen models (Background
+/// Tasks ▸ Model and each task's own), from the settings. `None`: no model chosen, or no run since `since_ms`.
+pub fn background_probe(data: &Path, since_ms: u64) -> Option<Result<String, String>> {
+    let s = crate::settings::Settings::load(&data.join("settings.json")).ok()?;
+    let mut picks: Vec<(String, String)> = s.task_models.iter().map(|m| (m.provider.clone(), m.id.clone())).collect();
+    if !s.background_model.is_none() { picks.push((s.background_model.provider.clone(), s.background_model.id.clone())); }
+    if picks.is_empty() { return None }
+    let runs = std::fs::read_to_string(data.join("agent/background-runs.jsonl")).ok()?;
+    let last = runs.lines().rev().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).find(|v| v["at_ms"].as_u64().is_some_and(|t| t >= since_ms))?;
+    // A T3 run's model is "t3:<instance>/<model>" (`background_t3`); another backend's is its model id alone.
+    let (job, ran, outcome) = (last["job"].as_str().unwrap_or("?"), last["model"].as_str().unwrap_or(""), last["outcome"].as_str().unwrap_or("?"));
+    let default_t3 = format!("{}{}", ui::T3_PROVIDER_PREFIX, crate::background_fallback::CLAUDE_ACCOUNTS[0]);
+    let full = |p: &str, m: &str| format!("{}/{m}", if p == ui::T3_PROVIDER_PREFIX { default_t3.as_str() } else { p });
+    let ran_full = ran.strip_prefix("t3:/").map_or(ran.to_owned(), |rest| format!("{default_t3}/{rest}"));
+    if !picks.iter().any(|(p, m)| full(p, m) == ran_full || (!p.starts_with(ui::T3_PROVIDER_PREFIX) && m == ran)) {
+        let chosen = picks.iter().map(|(p, m)| full(p, m)).collect::<Vec<_>>().join(", ");
+        return Some(Err(format!("{job} ran on {ran}, not on the chosen {chosen} (a fallback)")));
+    }
+    if outcome != "answered" { return Some(Err(format!("{job} ran on {ran} but {outcome}"))) }
+    Some(Ok(format!("{job} ran on {ran} and answered")))
+}
+
+fn run_verify(a: &Args, data: &Path) -> i32 {
+    let now = agent::now_ms();
+    let fresh = |s: &Status| s.fresh(agent::now_ms());
+    let mut probes = Probes { custom: crate::custom_opencode::probe_saved(&heimdall_home::Env::current().user_home), ..Default::default() };
+    if a.ask && Status::load(data).is_some_and(|s| fresh(&s)) {
+        let asked = agent::now_ms();
+        probes.ask = Some(match write_request(data, &[Command::Ask { text: ASK.into() }]) {
+            Err(e) => Err(format!("the test turn was not sent: {e:#}")),
+            Ok(_) => {
+                let until = std::time::Instant::now() + Duration::from_secs(a.timeout.unwrap_or(120));
+                loop {
+                    let s = Status::load(data).filter(|s| fresh(s));
+                    match s {
+                        None => break Err("Heimdall stopped running during the test turn".into()),
+                        Some(s) if s.facts.last_reply_ms > asked => break Ok(format!("the test turn was answered and spoken ({} words) in {} s", s.facts.last_reply_words, (s.facts.last_reply_ms - asked) / 1000)),
+                        Some(_) if std::time::Instant::now() >= until => break Err(format!("no spoken answer within {} s", a.timeout.unwrap_or(120))),
+                        Some(_) => std::thread::sleep(Duration::from_secs(2)),
+                    }
+                }
+            }
+        });
+    } else if a.ask {
+        // Review 4 Dec: never skipped in silence; the turn item says why no test turn went out.
+        probes.ask = Some(Err("Heimdall isn't running, so no test turn was sent".into()));
+    }
+    probes.background = background_probe(data, now.saturating_sub(24 * 3_600_000));
+    let status = Status::load(data).filter(|s| fresh(s));
+    let items = verify(status.as_ref(), &probes);
+    for i in &items {
+        if a.json { println!("{}", serde_json::to_string(i).unwrap_or_default()); continue; }
+        println!("{} {} {}: {}", i.state, i.n, i.key, i.detail);
+        if let Some(f) = &i.fix { println!("    fix: {f}"); }
+    }
+    if items.iter().any(|i| i.state == "FAIL") { 1 } else { 0 }
+}
+/// The test turn `--verify --ask` sends.
+pub const ASK: &str = "Self-check from the installer: reply with one short sentence.";
+
+fn list_microphones(json: bool) -> i32 {
+    let devices = capture::input_devices();
+    if devices.is_empty() { out(json, "microphones", "failed", "no input device found"); return 1; }
+    for d in devices {
+        if json { println!("{}", serde_json::json!({"uid": d.uid, "name": d.name, "default": d.default})); }
+        else { println!("{}{} (uid {})", d.name, if d.default { " [default]" } else { "" }, d.uid); }
+    }
+    0
+}
+
 // ---- the requests the command sends ----
 
 /// One choice, as the command sends it. The app turns each into the window's actions (`actions_for`).
@@ -142,8 +371,19 @@ impl Status {
 #[serde(tag = "do", rename_all = "kebab-case")]
 pub enum Command {
     Provider { provider: String },
-    /// A custom server this process already verified and kept: the app's hub takes it up.
-    CustomConnected { provider: String },
+    /// A custom server this process already verified and kept: the app's hub takes it up. ---- custom1204 allow ----
+    /// `instance`: the T3 instance it runs through, which joins the allowed accounts (the user's choice).
+    CustomConnected {
+        provider: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instance: Option<String>,
+        /// ---- agent install ---- The model its test answered on (`heimdall-custom/<model>`): the agent and Background
+        /// Tasks take it where nothing is chosen (`UiAction::AdoptCustomModel`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+    },
+    /// ---- agent install ---- `--verify --ask`: one typed turn to the agent, as the Debug Agent window sends it.
+    Ask { text: String },
     DeciderPrecision { precision: String },
     Voice { name: String },
     UserName { name: String },
@@ -218,6 +458,7 @@ pub fn actions_for(c: &Command, ctx: &Context) -> Vec<ui::UiAction> {
             _ => vec![],
         },
         Command::CustomConnected { .. } => vec![],
+        Command::Ask { text } => vec![A::AgentWindow(ui::AgentWindowAction::Send { text: text.clone(), steer: false })],
         Command::DeciderPrecision { precision } => vec![A::SetDeciderPrecision(precision.clone()), A::StartModelDownloads],
         Command::Voice { name } => vec![A::SpeechVoice(ui::speech_voice::SpeechVoiceAction::SetPreset(name.clone()))],
         Command::UserName { name } => vec![A::Identity(ui::identity::IdentityAction::SetUserName(name.clone()))],
@@ -278,6 +519,8 @@ pub struct Args {
     pub open_permissions: bool,
     pub finish: bool,
     pub timeout: Option<u64>,
+    /// `--verify --ask`: send a test turn and wait for its spoken answer.
+    pub ask: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -289,6 +532,10 @@ pub enum Mode {
     Check,
     Wait,
     Wizard,
+    /// ---- agent install ---- `--verify`: the numbered self-check (`verify`).
+    Verify,
+    /// `--list-microphones`: the inputs the `microphone` setting can name.
+    Microphones,
 }
 
 // ---- public-t3 (t3pub/edition, 28 Nov) ----
@@ -299,7 +546,9 @@ pub const T3_ONLY: bool = crate::edition::PUBLIC && crate::edition::RELAY_ONLY;
 pub fn provider_value(p: String, t3_only: bool) -> Result<String> {
     if t3_only {
         if matches!(p.as_str(), "t3" | "claude-code") { return Ok("t3".into()) }
-        bail!("--provider is t3: Heimdall's agent runs in T3 Code, with an agent account signed in there")
+        // ---- agent install ---- an endpoint of the user's own, through OpenCode in T3 Code (docs/custom-provider.md).
+        if p == "custom" { return Ok(p) }
+        bail!("--provider is t3 (an agent account signed in to T3 Code) or custom (your own OpenAI-compatible server, with --custom-url)")
     }
     if !PROVIDERS.contains(&p.as_str()) { bail!("--provider is one of {}", PROVIDERS.join(", ")) }
     Ok(p)
@@ -313,7 +562,7 @@ pub fn help(t3_only: bool) -> String {
 }
 const HELP_T3_ONLY: [(&str, &str); 5] = [
     ("  --vella add|skip  --arsenal add|skip", "  --vella add|skip"),
-    ("--provider claude-code|codex|opencode-go|local|custom  --custom-url URL  --custom-kind openai|anthropic\n  --custom-key-env VAR (the variable's NAME; never a key)  --decider-precision", "--provider t3 (the agent runs in T3 Code)  --decider-precision"),
+    ("--provider claude-code|codex|opencode-go|local|custom  --custom-url URL  --custom-kind openai|anthropic\n  --custom-key-env VAR (the variable's NAME; never a key)  --decider-precision", "--provider t3|custom (t3: the agent runs in T3 Code; custom: your own OpenAI-compatible server through OpenCode\n  in T3 Code)  --custom-url URL  --custom-key-env VAR (the variable's NAME; never a key)  --decider-precision"),
     ("ask the user one question only if --defaults can't pick the provider (exit 2 says so). Run --plan", "Heimdall's agent runs in T3 Code, with an agent account the user signs in to there (Claude Code, Codex, Grok or\nAntigravity); without one, Heimdall listens and nobody answers. Run --plan"),
     ("Privacy &\nSecurity; a browser sign-in). Then", "Privacy &\nSecurity; a sign-in in T3 Code). Then"),
     ("(exit 0 all green, 2 needs the user, 4 agent failed)", "(exit 0 all green, 2 needs the user, 4 agent failed; the agent row is optional without an account)"),
@@ -333,6 +582,9 @@ pub fn parse(args: &[String]) -> Result<Args> {
             "--check" => a.mode = Mode::Check,
             "--wait" => a.mode = Mode::Wait,
             "--wizard" => a.mode = Mode::Wizard,
+            "--verify" => a.mode = Mode::Verify,
+            "--list-microphones" => a.mode = Mode::Microphones,
+            "--ask" => a.ask = true,
             "--json" => a.json = true,
             "--defaults" => a.defaults = true,
             "--provider" => {
@@ -462,6 +714,9 @@ pub const HELP: &str = "Heimdall setup: set Heimdall up from a coding agent (doc
   setup --check [--json]              Getting ready's checklist now (exit 0 all green, 2 needs the user, 4 agent failed)
   setup --wait [--timeout S] [--json] --check until green, the user is needed, or the timeout (default 1800 s)
   setup --wizard                      open the Setup window
+  setup --verify [--ask] [--json]     the numbered self-check after an install (docs/install-by-agent.md, Verify);
+                                      --ask sends one test turn and waits for its spoken answer (exit 0 all pass)
+  setup --list-microphones [--json]   the inputs the settings' `microphone` can name (uid, name, default)
 
 Flags: --provider claude-code|codex|opencode-go|local|custom  --custom-url URL  --custom-kind openai|anthropic
   --custom-key-env VAR (the variable's NAME; never a key)  --decider-precision 4|8|16  --voice NAME  --user-name TEXT
@@ -482,6 +737,7 @@ pub fn run(args: &[String], data: &Path, env: impl Fn(&str) -> Option<String>) -
         Err(e) => { eprintln!("{e:#}"); return 1; }
     };
     if a.mode == Mode::Help { println!("{}", help(T3_ONLY)); return 0; }
+    if a.mode == Mode::Microphones { return list_microphones(a.json); }
     // ---- public-t3 ---- nothing to choose there: --defaults and --plan say T3 Code.
     let default = || if T3_ONLY { Some("t3") } else { default_provider(&env) };
     let provider = a.provider.as_deref().or_else(|| if a.defaults || (T3_ONLY && a.mode == Mode::Plan) { default() } else { None });
@@ -518,6 +774,7 @@ pub fn run(args: &[String], data: &Path, env: impl Fn(&str) -> Option<String>) -
                 std::thread::sleep(Duration::from_secs(5));
             }
         }
+        Mode::Verify => return run_verify(&a, data),
         Mode::Wizard => {
             return match write_request(data, &[Command::Wizard]) {
                 Ok(_) => { out(a.json, "wizard", "done", "Setup opens in Heimdall"); 0 }
@@ -534,7 +791,14 @@ pub fn run(args: &[String], data: &Path, env: impl Fn(&str) -> Option<String>) -
             None => String::new(),
         };
         match connect_custom(kind, a.custom_url.as_deref().unwrap_or_default(), &key, &crate::custom_opencode::Env { data: data.to_path_buf(), ..crate::custom_opencode::Env::current() }, &crate::custom_opencode::Real) {
-            Ok(_) => { out(a.json, "agent", "done", "the custom server answered and is kept"); commands.insert(0, Command::CustomConnected { provider: kind.into() }) }
+            Ok(done) => {
+                let instance = done.as_ref().map(|d| d.instance.clone());
+                let model = done.as_ref().and_then(|d| crate::custom_opencode::test_pick(&d.models).map(crate::custom_opencode::Connected::slug));
+                let said = instance.as_ref().map_or(String::new(), |i| format!("; T3 Code\u{2019}s `{i}` instance runs it and is on the allowed accounts"));
+                let adopted = model.as_ref().map_or(String::new(), |m| format!("; {m} runs the agent and Background Tasks where none is chosen"));
+                out(a.json, "agent", "done", &format!("the custom server answered and is kept{said}{adopted}"));
+                commands.insert(0, Command::CustomConnected { provider: kind.into(), instance, model })
+            }
             Err(why) => { out(a.json, "agent", "failed", &why); return 4; }
         }
     }
@@ -565,12 +829,52 @@ pub fn run(args: &[String], data: &Path, env: impl Fn(&str) -> Option<String>) -
     match write_request(data, &commands) {
         Ok(_) => {
             for c in &commands { out(a.json, &step_name(c), "done", "handed to Heimdall") }
+            // VM run D, 5 Dec: `--t3 connect` returned at the hand-over, so the agent's next step (its own server) ran
+            // before T3 Code was installed. It now returns once Heimdall says T3 Code is connected (or the user must act).
+            if commands.iter().any(|c| matches!(c, Command::T3 { connect: true })) {
+                let home = heimdall_home::Env::current().user_home;
+                let start = || { crate::custom_opencode::start_t3_once(&home, Duration::ZERO); };
+                if let Some(code) = wait_for_t3(&a, data, &home, &start) { return code; }
+            }
             if provider.is_none() && a.defaults { out(a.json, "agent", "needs_user", QUESTION); return 2; }
             if matches!(provider, Some("codex" | "opencode-go")) { out(a.json, "agent", "needs_user", "approve the sign-in in the browser page Heimdall opened"); return 2; }
             if a.open_permissions { out(a.json, "permissions", "needs_user", "click Allow for the Microphone (required); Screen Recording and Accessibility in System Settings are optional"); return 2; }
             0
         }
         Err(e) => { out(a.json, "request", "failed", &format!("{e:#}")); 1 }
+    }
+}
+
+/// After a `--t3 connect` hand-over: None once Heimdall's status says T3 Code is connected and T3 Code has run on this
+/// Mac (`~/.t3/userdata`, which the own server's connect needs); Some(exit code) when the install failed or Heimdall
+/// stopped (1), or the timeout passed first (2, the user must act). Connected but never run: `start_t3` opens T3 Code
+/// once, in the background (review 1205: "connected" came back within one heartbeat on a Mac whose T3 Code had never
+/// run, and the guide's next step stopped with "T3 Code has not run on this Mac yet").
+fn wait_for_t3(a: &Args, data: &Path, user_home: &Path, start_t3: &dyn Fn()) -> Option<i32> {
+    let asked = agent::now_ms();
+    let until = std::time::Instant::now() + Duration::from_secs(a.timeout.unwrap_or(900));
+    let (mut seen_fresh, mut started) = (false, false);
+    loop {
+        let s = Status::load(data).unwrap_or_default();
+        let fresh = s.fresh(agent::now_ms());
+        if fresh && s.facts.t3_connected {
+            if user_home.join(".t3/userdata").is_dir() { out(a.json, "t3", "done", "T3 Code is installed, connected and has started"); return None; }
+            if !started { started = true; start_t3(); }
+        }
+        if let Some((_, why)) = s.facts.t3_install_failed.as_ref().filter(|(at, _)| fresh && *at >= asked) {
+            out(a.json, "t3", "failed", &format!("T3 Code could not be installed: {why}"));
+            return Some(1);
+        }
+        seen_fresh |= fresh;
+        if seen_fresh && !fresh { out(a.json, "heimdall", "failed", "Heimdall stopped running"); return Some(1); }
+        if std::time::Instant::now() >= until {
+            let words = if !seen_fresh { "Heimdall is not running: open it, then run this again".to_string() }
+                else if s.facts.t3_connected { "T3 Code has not started: open -a \"T3 Code\" once, then run this again".to_string() }
+                else { "T3 Code isn't installed and connected yet: open -a \"T3 Code\", then run this again".to_string() };
+            out(a.json, "t3", if seen_fresh { "needs_user" } else { "failed" }, &words);
+            return Some(if seen_fresh { 2 } else { 1 });
+        }
+        std::thread::sleep(if cfg!(test) { Duration::from_millis(50) } else { Duration::from_secs(2) });
     }
 }
 

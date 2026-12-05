@@ -1120,6 +1120,12 @@ fn demo_screenshot() -> Vec<u8> {
     unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new()) }.map(|d| d.to_vec()).unwrap_or_default()
 }
 
+/// The calling thread's CPU time in milliseconds.
+fn thread_cpu_ms() -> f64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    ts.tv_sec as f64 * 1000.0 + ts.tv_nsec as f64 * 1e-6
+}
 /// A reply streaming into a full window (the kept 3000 entries): each update's time on the main thread, the view
 /// following the newest text while the user is at the bottom, and standing still while he reads further up.
 fn streaming(run: &mut Run) {
@@ -1155,9 +1161,11 @@ fn streaming(run: &mut Run) {
     let mut text = String::new();
     for k in 0..120 {
         text.push_str(&format!("word{k} "));
-        let started = std::time::Instant::now();
+        // The main thread's own CPU time per update (islands1204 check: wall time missed 8 ms while a
+        // load of 27 shared the cores; bug note 2026-12-04T02-10-00: speed bounds must hold under load).
+        let started = thread_cpu_ms();
         apply(UiUpdate::AgentWindow(AgentWindowUpdate::Entries(vec![entry("streaming".into(), AgentLiveKind::Reply, text.clone(), false)])));
-        times.push(started.elapsed().as_secs_f64() * 1000.0);
+        times.push(thread_cpu_ms() - started);
     }
     let following = at_bottom().1;
     // The user scrolls up to read; the stream keeps coming.

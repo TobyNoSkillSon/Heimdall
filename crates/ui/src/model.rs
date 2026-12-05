@@ -1826,6 +1826,12 @@ pub enum UiAction {
     /// the settings tool's `allowed_accounts`).
     SetAllowedAccounts(Vec<String>),
     // ---- end night1130 accounts-routing ----
+    /// ---- custom1204 allow ---- The user chose `instance` (connecting the Custom provider turns on T3's OpenCode
+    /// instance): it joins the allowed accounts when a list is set and it is not on it; `why` is said in the line shown.
+    AllowAccount { instance: String, why: String },
+    /// ---- agent install ---- The Custom provider connected through `instance` and its test answered on `model` (a T3
+    /// id, `heimdall-custom/<model>`): the main agent and Background Tasks take it where nothing is chosen yet.
+    AdoptCustomModel { instance: String, model: String },
     /// The background fallback may end on the Anthropic API key, which is paid (`Settings::background_fallback_paid`;
     /// no menu row: the agent's `settings` tool sends it); persisted, off by default.
     SetBackgroundFallbackPaid(bool),
@@ -2307,6 +2313,9 @@ pub struct T3Setup {
     /// ---- public-t3 ---- The relay-only public edition: T3 Code answered and has no agent that can run (no account
     /// signed in). The line naming what to sign in to; Setup may go on (never a dead app). Never set in Heimdall T3.
     pub no_account: Option<String>,
+    /// ---- pub1204 custom ---- The relay-only edition: the user's own OpenAI-compatible server as OpenCode holds it
+    /// (its host), shown as a row under Connect; None until one is connected. The row opens the Custom Provider panel.
+    pub custom: Option<String>,
 }
 
 // ---- t3native ----

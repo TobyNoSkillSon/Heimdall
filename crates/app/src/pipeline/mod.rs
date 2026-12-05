@@ -6,6 +6,8 @@ mod resilience;
 pub(crate) mod mic_fallback;
 mod ack;
 mod send_worker;
+/// The decider switches Ego Lite's tab itself, for a decider that reads tabs (bug note 2026-11-07T04-49-37).
+mod tab_switch;
 /// Decider ▸ precision: the status the menu shows and the hot-swap (owner-thread half in `decider_swap`).
 mod decider;
 mod decider_swap;
@@ -783,6 +785,8 @@ impl Pipeline {
     }
     fn ui(&self, u: ui::UiUpdate) {
         crate::diagnostics::ui_record(&self.evidence, &u, self.ui.is_some());
+        // ---- agent install ---- `Heimdall setup --verify` says whether a Setup window opened since launch.
+        if matches!(u, ui::UiUpdate::ShowSetup | ui::UiUpdate::ShowSetupAt(_) | ui::UiUpdate::ShowSetupUpdate) { crate::setup_cli::note_setup_shown(); }
         #[cfg(test)]
         self.hooks.ui.lock().unwrap().push(u.clone());
         if let Some(h) = self.ui {

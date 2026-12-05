@@ -493,3 +493,29 @@ fn connect_page_writes_without_a_click_only_on_this_versions_consent() {
     assert!(!auto_write_allowed(true, true, false, true) && !auto_write_allowed(true, false, false, true), "not connected");
     assert!(!auto_write_allowed(false, false, true, true), "the personal edition has no Connect step");
 }
+
+/// ---- pub1204 custom ---- Setup's own-server row names the host and port, never the path, a key or a login.
+#[test]
+fn the_custom_row_names_only_the_servers_host() {
+    assert_eq!(custom_host("http://127.0.0.1:8766/v1"), "127.0.0.1:8766");
+    assert_eq!(custom_host("https://user:secret@example.com/v1?x=1"), "example.com");
+    assert_eq!(custom_host("llm.example.com:8080/v1"), "llm.example.com:8080");
+}
+
+/// ---- agent install ---- A fresh profile the user's agent set up keeps its home (the pointer written, as Setup's Keep),
+/// so the first launch opens no home page; a profile Setup set up, or one whose home is chosen, is left alone.
+#[test]
+fn an_agent_install_keeps_its_fresh_home() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = heimdall_home::Env { user_home: dir.path().to_path_buf(), bundle_id: heimdall_home::PUBLIC_ID.into(), data_override: None, home_override: None };
+    let fresh = heimdall_home::resolve_in(&env);
+    assert!(fresh.needs_choice());
+    let mut s = crate::settings::Settings::default();
+    assert!(!agent_keeps_home(&s, &env, &fresh), "not the agent's install: Setup asks");
+    assert!(heimdall_home::read_pointer(&env).is_none());
+    s.setup_by_agent = true;
+    assert!(agent_keeps_home(&s, &env, &fresh));
+    assert_eq!(heimdall_home::read_pointer(&env).map(|p| p.home), Some(dir.path().to_path_buf()));
+    let chosen = heimdall_home::resolve_in(&env);
+    assert!(!chosen.needs_choice() && !agent_keeps_home(&s, &env, &chosen), "chosen now: nothing more");
+}

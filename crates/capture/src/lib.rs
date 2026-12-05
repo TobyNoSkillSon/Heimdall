@@ -20,6 +20,7 @@ use std::{path::PathBuf, sync::Arc, thread::JoinHandle};
 pub use time::{host_now_ns, ClockMapper};
 // ---- t3native ---- Heimdall T3's single-listener guard (docs/editions.md).
 pub use macos::processes_using_input;
+pub use macos::input_devices;
 
 /// An app-owned raw archive adapter. Called only on the intake thread, before
 /// downmix/resampling/VAD. This permits format/retention/disk policy in app.

@@ -161,6 +161,12 @@ pub struct Settings {
     /// true, so alpha.2 and Heimdall T3 never see it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub relay_setup_done: bool,
+    /// ---- agent install ("No setup wizard after an agent install") ---- The user's coding agent
+    /// asked Setup's questions and wrote this file before the first launch (docs/install-by-agent.md). At load, a file
+    /// with it whose first greeting never went counts as a finished Setup (`adopt_agent_setup`): no Setup window, the
+    /// downloads and the microphone prompt start at launch, and the agent is greeted once it runs. Written only when true.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub setup_by_agent: bool,
     /// Setup ▸ Connect T3 Code ▸ Write was clicked: Heimdall may write its MCP entry for the agent the relay runs on
     /// (`harness_autonomy::entries_allowed`). Public only, written only when true.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -434,6 +440,16 @@ pub struct Settings {
     /// ---- t3native ---- What the file on disk said that Heimdall T3 only pins in memory (`Kept`). Never serialized.
     #[serde(skip)]
     pub t3_kept: Kept,
+    /// ---- agent install ---- Background Tasks ▸ Model was chosen: `background_model_picked`, or settings.json as read
+    /// names a model other than the relay-only app's pin (`ui::ISLANDS_DEFAULT`, which any save writes back once the
+    /// file has none), or a Custom connect adopted its model since. A Custom connect adopts its model only where this
+    /// is false. Never serialized.
+    #[serde(skip)]
+    pub background_chosen: Chosen,
+    /// ---- agent install ---- The user picked Background Tasks ▸ Model in the menu (even the pinned default itself), or
+    /// answered it in an agent install's settings.json. Written only when true.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background_model_picked: bool,
 }
 // ---- night1130 accounts-routing ----
 impl Settings {
@@ -480,6 +496,13 @@ impl Kept {
     }
 }
 // ---- end t3native ----
+/// ---- agent install ---- `Settings::background_chosen`: memory-only, and never part of two settings' equality (a file
+/// read back equals the settings that wrote it, as with `Kept`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Chosen(pub bool);
+impl PartialEq for Chosen {
+    fn eq(&self, _: &Self) -> bool { true }
+}
 impl Settings {
     /// The defaults before the edition's fixed choices (`Default` applies Heimdall T3's).
     fn base_default() -> Self {
@@ -510,6 +533,7 @@ impl Settings {
             first_run_said: None,
             t3_connect_allowed: false,
             relay_setup_done: false,
+            setup_by_agent: false,
             relay_entries_allowed: false,
             harness_autonomy: None,
             arsenal_mcp: None,
@@ -581,6 +605,8 @@ impl Settings {
             background_all_off: false,  // ---- night1130 accounts-routing ----
             swap_guard_off: false,      // ---- night1203 system ----
             t3_kept: Kept::default(), // task account failover (bug note 2026-11-06T12-26-36)
+            background_chosen: Chosen(false),
+            background_model_picked: false,
         }
     }
 }
@@ -676,8 +702,16 @@ impl Settings {
             // A file from before the plan lists and the island agent were two tasks (no `task_models`, always written
             // since): its Islands off stopped the plan refresher too, so it turns Plan Lists off as well, once.
             let before_tasks=value.get("task_models").is_none();
+            let (provider, id) = (value["background_model"]["provider"].as_str().unwrap_or(""), value["background_model"]["id"].as_str().unwrap_or(""));
+            let named = !provider.is_empty() && (provider, id) != ui::ISLANDS_DEFAULT;
+            let in_file = !provider.is_empty();
             let mut s: Self = serde_json::from_value(value).context("read settings")?;
-            let mut migrated = renamed | s.migrate() | (missing_engine && s.adopt_engine(path));
+            let agent_setup = s.adopt_agent_setup();
+            // A Background Tasks model in the agent's file is the user's answer (question 8), whatever it names (read
+            // from the file: a missing field takes the pinned default).
+            if agent_setup && in_file { s.background_model_picked = true; }
+            s.background_chosen = Chosen(named || s.background_model_picked);
+            let mut migrated = agent_setup | renamed | s.migrate() | (missing_engine && s.adopt_engine(path));
             // The public edition runs the decider its download holds (public_decider_model): an earlier file ("v6" or
             // "v7" at 4 bits) moves to V8, so an upgrade runs the decider it downloads.
             if let Some(m) = public_decider_model(s.decider_precision).filter(|m| *m != s.decider_model) {
@@ -793,6 +827,26 @@ impl Settings {
     /// The menu's folded sections.
     pub fn collapsed_sections(&self) -> Vec<ui::MenuSection> {
         self.menu_collapsed.iter().filter_map(|k| ui::MenuSection::from_key(k)).collect()
+    }
+    /// ---- agent install ---- A file the user's agent wrote (`setup_by_agent`) whose Setup never finished: Setup counts
+    /// as finished with the file's own choices, and every internal flag a finished Setup leaves is set, so the file
+    /// needs only the user's answers (docs/install-by-agent.md). Runs before `migrate`, whose one-time moves read a
+    /// missing marker as an old file (Smart Turn to Metal, which the public edition has no assets for). Once: a profile
+    /// already greeted, or set up before, is left as it is. Returns whether it changed anything.
+    pub fn adopt_agent_setup(&mut self) -> bool {
+        if !self.setup_by_agent || self.first_run_greeted.is_some_and(|g| g) || self.first_run_greeting_due { return false }
+        self.setup_requested = true;
+        self.first_run_greeted = Some(false);
+        self.first_run_greeting_due = true;
+        // Setup's Done turns the agent on and marks Connect T3 Code done (`setup_wizard`); the agent's answers name the
+        // consent (t3_connect_allowed, relay_entries_allowed) themselves.
+        self.dry_run = false;
+        self.relay_setup_done = true;
+        self.setup_step = None;
+        self.turn_backend_migrated = true;
+        self.screen_recording_migrated = true;
+        eprintln!("setup: done by the user's agent (setup_by_agent): no Setup window; downloads, the microphone prompt and the first greeting follow");
+        true
     }
     /// One-time migrations of values the app wrote as old defaults. Smart Turn: there is no UI for its backend, so
     /// a saved "cpu" from before the marker is the old default, not a choice; it becomes the Metal default once.
@@ -1968,5 +2022,52 @@ mod t3_kept_tests {
         let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved["background_model"], serde_json::json!({"provider": "t3:antigravity", "id": "gemini-4-neon"}));
         assert_eq!(saved["engine_on"], true, "the dropped engine's switch is still his");
+    }
+}
+
+// ---- agent install ----
+#[cfg(test)]
+mod agent_setup_tests {
+    use super::*;
+
+    /// "No setup wizard after an agent install." The file an agent writes from docs/install-by-agent.md
+    /// (only the user's answers and the marker) loads as a finished Setup with those answers: no Setup page at launch
+    /// (`first_launch` and `setup_unfinished`), downloads wanted, the agent on and greeted once, Smart Turn left on the
+    /// public default; a profile already greeted is never touched again.
+    #[test]
+    fn an_agent_written_file_is_a_finished_setup_with_its_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, r#"{
+          "setup_by_agent": true,
+          "identity": {"user_name": "Ann", "name": "Nova", "icon": {"kind": "symbol", "name": "sparkle"}},
+          "speech_voice": {"source": "local", "local": "phonon", "phonon_preset": "Edwin"},
+          "decider_precision": "8bit",
+          "t3_connect_allowed": true,
+          "relay_entries_allowed": true,
+          "harness_autonomy": false,
+          "background_model": {"provider": "t3:claudeAgent", "id": "claude-haiku-5-5"},
+          "allowed_accounts": ["claudeAgent", "opencode"]
+        }"#).unwrap();
+        let s = Settings::load_and_migrate(&path).unwrap();
+        assert!(!crate::setup_wizard::setup_unfinished(&s), "Setup counts as finished");
+        assert_eq!(crate::setup_wizard::first_launch(true, s.setup_requested, crate::setup_wizard::resume_step(&s), || false), None, "no Setup page (home kept)");
+        assert!(crate::setup_wizard::downloads_wanted(&s));
+        assert!(s.first_run_greeting_due && s.first_run_greeted == Some(false) && !s.dry_run && s.relay_setup_done);
+        assert_eq!((s.identity.user_name.as_str(), s.identity.name.as_str()), ("Ann", "Nova"));
+        assert_eq!(s.decider_precision, decide::precision::Precision::Int8);
+        assert!(s.t3_connect_allowed && s.relay_entries_allowed && s.harness_autonomy == Some(false));
+        assert_eq!((s.background_model.provider.as_str(), s.background_model.id.as_str()), ("t3:claudeAgent", "claude-haiku-5-5"));
+        assert_eq!(s.allowed_accounts, ["claudeAgent", "opencode"]);
+        assert_eq!(s.turn_backend, Settings::default().turn_backend, "never moved to Metal by the old-file migration");
+        // Saved whole, so the next launch reads it as it is; greeted, it is never adopted again.
+        let mut again = Settings::load(&path).unwrap();
+        assert!(again.first_run_greeting_due && again.setup_by_agent);
+        again.first_run_greeting_due = false;
+        again.first_run_greeted = Some(true);
+        assert!(!again.adopt_agent_setup());
+        // Without the marker the same answers are an unfinished Setup, as before.
+        std::fs::write(&path, r#"{"identity": {"user_name": "Ann"}, "first_run_greeted": false}"#).unwrap();
+        assert!(crate::setup_wizard::setup_unfinished(&Settings::load(&path).unwrap()));
     }
 }

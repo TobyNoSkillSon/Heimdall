@@ -363,6 +363,24 @@ fn connect_writes_opencode_and_t3_and_the_key_is_in_no_log_or_settings_file() {
     assert_eq!(host.saved.lock().unwrap().clone(), None);
 }
 
+/// VM run C, 5 Dec: a new T3 Code with no agent account has run (its data folder) but written no settings.json yet;
+/// connect creates it with only the OpenCode instance. With no data folder at all, T3 Code has not run: refused.
+#[test]
+fn connect_creates_t3s_settings_when_t3_has_run_but_written_none() {
+    let server = good();
+    let (_d, env) = home();
+    std::fs::remove_file(t3_settings(&env.home)).unwrap();
+    let done = connect(&env, &server.base, KEY, &FakeHost::default()).unwrap();
+    assert_eq!(done.instance, T3_INSTANCE);
+    let t3: Value = serde_json::from_str(&std::fs::read_to_string(t3_settings(&env.home)).unwrap()).unwrap();
+    assert_eq!(t3["providerInstances"]["opencode"]["enabled"], true);
+    assert_eq!(t3.as_object().unwrap().len(), 1, "only the instance: T3 keeps its defaults for the rest");
+    std::fs::remove_dir_all(env.home.join(".t3")).unwrap();
+    let e = connect(&env, &server.base, KEY, &FakeHost::default()).unwrap_err();
+    assert!(e.contains("open it once"), "{e}");
+    assert!(!t3_settings(&env.home).exists());
+}
+
 #[test]
 fn a_refused_key_stops_connect_with_nothing_written_and_no_key_in_the_words() {
     let server = fake(|target| match target {
@@ -406,7 +424,10 @@ fn an_agents_setup_of_a_custom_server_reaches_opencode_and_t3_like_a_paste() {
     let server = good();
     let (_d, env) = home();
     let host = FakeHost::default();
-    crate::setup_cli::connect_custom(agent::provider::CUSTOM, &server.base, "", &env, &host).unwrap();
+    agent::accounts::isolate_this_thread();
+    agent::accounts::set_allowed(Some(vec!["claudeAgent".into(), "codex".into()]));
+    assert_eq!(crate::setup_cli::connect_custom(agent::provider::CUSTOM, &server.base, "", &env, &host).unwrap().map(|d| d.instance).as_deref(), Some(T3_INSTANCE),
+        "the app hears which instance joins the allowed accounts");
     assert_eq!(host.saved.lock().unwrap().clone(), Some((server.base.clone(), None)), "the Keychain keeps the URL");
     let (opencode, _) = read_settings(&opencode_config(&env.home)).unwrap();
     assert!(opencode["providers"][PROVIDER_ID]["models"]["qwen3-coder"].is_object(), "OpenCode has the endpoint's models: {opencode}");
@@ -422,9 +443,33 @@ fn an_agents_setup_of_a_custom_server_reaches_opencode_and_t3_like_a_paste() {
 fn connect_needs_t3_code_set_up() {
     let server = good();
     let (_d, env) = home();
-    std::fs::remove_file(t3_settings(&env.home)).unwrap();
-    assert!(connect(&env, &server.base, KEY, &FakeHost::default()).unwrap_err().contains("T3 Code"));
-    assert!(server.seen.lock().unwrap().is_empty(), "nothing asked of the server");
+    std::fs::remove_dir_all(env.home.join(".t3")).unwrap();   // T3 Code never ran (a missing settings.json alone is fine)
+    let host = FakeHost::default();
+    assert!(connect(&env, &server.base, KEY, &host).unwrap_err().contains("T3 Code"));
+    assert!(host.saved.lock().unwrap().is_none(), "nothing kept in the Keychain");
+    assert!(!opencode_config(&env.home).exists(), "nothing written");
+    // A dead server says so first, before T3 Code is opened (review 1205).
+    assert!(!connect(&env, "http://127.0.0.1:9/v1", KEY, &host).unwrap_err().contains("T3 Code"));
+}
+
+/// Review 1205 / VM run D: T3 Code installed and connected but never run (no data folder): connect opens it (the
+/// host's `start_t3`) and goes on once its data folder is there; the settings file is then created.
+#[test]
+fn connect_opens_t3_code_when_it_never_ran() {
+    struct Starts(FakeHost);
+    impl Host for Starts {
+        fn save_endpoint(&self, base: &str, key: Option<&str>) -> Result<(), String> { self.0.save_endpoint(base, key) }
+        fn forget_endpoint(&self) -> Result<(), String> { self.0.forget_endpoint() }
+        fn opencode(&self, env: &Env, t3: Option<&Path>) -> Result<(PathBuf, Generation), String> { self.0.opencode(env, t3) }
+        fn reload(&self, b: &Path, g: Generation) -> Option<String> { self.0.reload(b, g) }
+        fn start_t3(&self, env: &Env) -> bool { std::fs::create_dir_all(env.home.join(".t3/userdata")).is_ok() }
+    }
+    let server = good();
+    let (_d, env) = home();
+    std::fs::remove_dir_all(env.home.join(".t3")).unwrap();
+    let done = connect(&env, &server.base, KEY, &Starts(FakeHost::default())).unwrap();
+    assert_eq!(done.instance, T3_INSTANCE);
+    assert!(t3_settings(&env.home).is_file());
 }
 
 #[test]
@@ -459,4 +504,52 @@ fn lab_connect_this_mac() {
     let env = Env { home: PathBuf::from(std::env::var("HOME").unwrap()), data: PathBuf::from(std::env::var("HEIMDALL_LAB_DATA").expect("HEIMDALL_LAB_DATA")) };
     let done = connect(&env, &url, "", &NoKeychain).unwrap();
     for l in &done.lines { println!("{l}"); }
+}
+
+/// ---- custom1204 allow ---- Found live: Background Tasks ▸ Model took the Custom Qwen, but its jobs ran on
+/// Haiku because `opencode` was not on the allowed accounts. Pasting the endpoint is the user's choice to use it: the
+/// connect says the instance joins the list and sends the app the action that adds it.
+#[test]
+fn a_custom_connect_puts_its_opencode_instance_on_the_allowed_accounts() {
+    if !ROUTED { return; }
+    let server = good();
+    let (_d, env) = home();
+    agent::accounts::isolate_this_thread();
+    agent::accounts::set_allowed(Some(vec!["claudeAgent".into(), "codex".into(), "antigravity".into()]));
+    let done = connect(&env, &server.base, "", &FakeHost::default()).unwrap();
+    assert_eq!(done.instance, T3_INSTANCE);
+    assert!(done.lines.iter().any(|l| l.contains("`opencode` joins the allowed accounts")), "said in its result: {:?}", done.lines);
+    assert_eq!(allow_action(&done.instance), ui::UiAction::AllowAccount { instance: "opencode".into(), why: ALLOW_WHY.into() });
+    // Already allowed (or every account allowed): nothing to say.
+    agent::accounts::set_allowed(None);
+    let (_d2, env2) = home();
+    assert!(!connect(&env2, &server.base, "", &FakeHost::default()).unwrap().lines.iter().any(|l| l.contains("joins the allowed")));
+    // ---- agent install ---- `setup --verify` reads the endpoint back from OpenCode's settings; the adopt action names
+    // the tested model.
+    let (base, key, models) = saved_in_opencode(&env.home).unwrap();
+    assert_eq!((base, key, models.contains(&"qwen3-coder".to_string())), (server.base.clone(), None, true));
+    assert!(probe_saved(&env.home).unwrap().is_ok());
+    assert!(saved_in_opencode(&home().1.home).is_none() && probe_saved(&home().1.home).is_none());
+    assert!(matches!(adopt_action("opencode", &done.models), Some(ui::UiAction::AdoptCustomModel { ref model, .. }) if model.starts_with("heimdall-custom/")));
+    assert!(is_custom_model("heimdall-custom/unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M") && !is_custom_model("heimdall-customer/x") && !is_custom_model("opencode-go/glm-5.3-flash"));
+}
+
+/// VM run C, 5 Dec: T3's short list per provider left the Custom models out; the search's are added to the same
+/// instance, once, and nothing else moves.
+#[test]
+fn t3s_search_adds_the_custom_models_its_short_list_left_out() {
+    let mut catalog = json!({"providers": [
+        {"providerInstanceId": "opencode", "driverKind": "opencode", "models": [{"id": "opencode/beam-free"}]},
+        {"providerInstanceId": "claudeAgent", "driverKind": "claudeAgent", "models": [{"id": "claude-haiku-5-5"}]}
+    ]});
+    let found = json!({"providers": [
+        {"providerInstanceId": "opencode", "driverKind": "opencode", "models": [{"id": "heimdall-custom/stub-1", "options": [{"id": "agent"}]}, {"id": "opencode/beam-free"}]},
+        {"providerInstanceId": "claudeAgent", "models": []}
+    ]});
+    add_custom_models(&mut catalog, &found);
+    add_custom_models(&mut catalog, &found);
+    let ids = |i: usize| catalog["providers"][i]["models"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+    assert_eq!(ids(0), ["opencode/beam-free", "heimdall-custom/stub-1"]);
+    assert_eq!(ids(1), ["claude-haiku-5-5"]);
+    assert_eq!(catalog["providers"][0]["models"][1]["options"][0]["id"], "agent", "its options come along");
 }

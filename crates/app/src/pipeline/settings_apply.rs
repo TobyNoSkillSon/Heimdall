@@ -68,7 +68,10 @@ impl Pipeline {
         self.tools.speech_voices.attach_ui(self.ui);
         self.ui(ui::UiUpdate::SpeechVoice(self.tools.speech_voices.ui_state()));
         crate::setup_wizard::load_consent(&self.settings);
-        match crate::setup_wizard::first_launch(crate::edition::PUBLIC, self.settings.setup_requested, crate::setup_wizard::resume_step(&self.settings), || heimdall_home::current().needs_choice()) {
+        // ---- agent install ---- the agent asked the home folder too: a fresh profile it set up keeps its home (the
+        // pointer, as Setup's Keep would), so no home page opens.
+        let kept = crate::setup_wizard::agent_keeps_home(&self.settings, &heimdall_home::Env::current(), &heimdall_home::current());
+        match crate::setup_wizard::first_launch(crate::edition::PUBLIC, self.settings.setup_requested, crate::setup_wizard::resume_step(&self.settings), || !kept && heimdall_home::current().needs_choice()) {
             Some(ui::SetupStep::Welcome) => self.ui(ui::UiUpdate::ShowSetup),
             Some(step) => self.ui(ui::UiUpdate::ShowSetupAt(step)),
             // ---- public-t3 ---- an alpha.2 profile after the update: Connect T3 Code alone, until it is done.

@@ -584,11 +584,42 @@ pub fn write_key_file(home: &Path, key: Option<&str>) -> Result<Option<String>, 
     Ok(Some(format!("{{file:{}}}", file.display())))
 }
 
+/// ---- agent install ---- The endpoint as OpenCode has it (either shape): its base URL, its key (from `KEY_FILE`), and
+/// its models. `None` when no Custom provider is connected.
+pub fn saved_in_opencode(home: &Path) -> Option<(String, Option<String>, Vec<String>)> {
+    let (config, _) = read_settings(&opencode_config(home)).ok()?;
+    let entry = config["provider"].get(PROVIDER_ID).or_else(|| config["providers"].get(PROVIDER_ID))?;
+    let options = entry.get("options").or_else(|| entry.get("settings"))?;
+    let base = options["baseURL"].as_str()?.to_owned();
+    let key = options["apiKey"].as_str().map(|_| std::fs::read_to_string(opencode_dir(home).join(KEY_FILE)).ok()).flatten().map(|k| k.trim().to_owned());
+    let models = entry["models"].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default();
+    Some((base, key, models))
+}
+/// `Heimdall setup --verify`'s custom item: one tiny request to the connected endpoint, as `connect` tests it. `None`:
+/// no Custom provider connected.
+pub fn probe_saved(home: &Path) -> Option<Result<String, String>> {
+    let (base, key, models) = saved_in_opencode(home)?;
+    let Some(model) = test_pick(&models) else { return Some(Err(format!("{} lists no models in OpenCode's settings", host_of(&base)))) };
+    Some(test_model(&base, key.as_deref(), model).map(|took| format!("{model} at {} answered in {} ms", host_of(&base), took.as_millis())).map_err(|f| f.words))
+}
+
+/// What a connect sends so the endpoint is used where nothing is chosen yet: its tested model (`test_pick`) as the
+/// main agent's and Background Tasks' model when they have none (`UiAction::AdoptCustomModel`; the paste is the
+/// choice to use it). `None` when it lists no model.
+pub fn adopt_action(instance: &str, models: &[String]) -> Option<ui::UiAction> {
+    test_pick(models).map(|m| ui::UiAction::AdoptCustomModel { instance: instance.to_owned(), model: Connected::slug(m) })
+}
+
 // ---------------------------------------------------------------------------------------------------------
 // T3 Code.
 
 /// T3 Code's settings file (T3 reloads it when it changes; harness.rs writes it the same way).
 pub fn t3_settings(home: &Path) -> PathBuf { home.join(".t3/userdata/settings.json") }
+
+/// T3's catalog with the Custom models in it (moved to `t3::client::capabilities_with_custom` in review 1205, so
+/// `delegate_task` reads the same list).
+pub use t3::client::{add_custom_models, capabilities_with_custom as capabilities};
+
 
 /// The binary T3's OpenCode instance names, if any.
 pub fn t3_opencode_binary(settings: &Value) -> Option<PathBuf> {
@@ -655,6 +686,27 @@ pub trait Host {
     fn opencode(&self, env: &Env, t3_binary: Option<&Path>) -> Result<(PathBuf, Generation), String>;
     /// After the settings are written: a log line when the reload failed.
     fn reload(&self, binary: &Path, generation: Generation) -> Option<String>;
+    /// T3 Code is installed but has never run (no `~/.t3/userdata`): opens it in the background and waits for its data
+    /// folder. True once the folder is there. Tests leave T3 Code alone.
+    fn start_t3(&self, _env: &Env) -> bool { false }
+}
+
+/// Opens the installed T3 Code in the background (`open -g`, no window brought forward) when its data folder is
+/// missing, and waits up to `wait` for the folder. VM run D, 5 Dec: Heimdall installs and connects T3 Code but never
+/// opened it, so a Mac whose T3 Code had never run stopped the own server with "T3 Code has not run on this Mac yet".
+pub fn start_t3_once(home: &Path, wait: Duration) -> bool {
+    let userdata = home.join(".t3/userdata");
+    if userdata.is_dir() { return true; }
+    let found = t3::install::detect(home, &t3::install::app_dirs(home));
+    let Some(app) = found.best() else { return false };
+    let opened = std::process::Command::new("/usr/bin/open").arg("-g").arg(&app.path).status().is_ok_and(|s| s.success());
+    if !opened { return false; }
+    let until = Instant::now() + wait;
+    while Instant::now() < until {
+        if userdata.is_dir() { return true; }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    userdata.is_dir()
 }
 
 /// The app's steps.
@@ -679,6 +731,7 @@ impl Host for Real {
         Ok((binary, generation))
     }
     fn reload(&self, binary: &Path, generation: Generation) -> Option<String> { reload_opencode(binary, generation) }
+    fn start_t3(&self, env: &Env) -> bool { start_t3_once(&env.home, Duration::from_secs(90)) }
 }
 
 /// What a connect did.
@@ -707,7 +760,6 @@ pub fn connect(env: &Env, url: &str, key: &str, host: &dyn Host) -> Result<Conne
     let key = key_of(key)?;
     let key = key.as_deref();
     let t3_file = t3_settings(&env.home);
-    if !t3_file.exists() { return Err("T3 Code is not set up on this Mac yet: connect T3 Code first".into()); }
     let mut lines = vec![];
     let models = list_models(&base, key).map_err(|f| f.words)?;
     lines.push(format!("custom provider: {} model{} at {base}", models.len(), if models.len() == 1 { "" } else { "s" }));
@@ -717,6 +769,12 @@ pub fn connect(env: &Env, url: &str, key: &str, host: &dyn Host) -> Result<Conne
             Err(f) if f.stops_connect() => return Err(f.words),
             Err(f) => lines.push(format!("custom provider: test on {model} failed, connected anyway: {}", f.words)),
         }
+    }
+    // VM run C, 5 Dec: T3 Code writes settings.json only once a setting differs from its defaults, so a new install
+    // with no agent account has none yet; its data folder says it has run, and the file is then created here. Never
+    // run (VM run D): opened once in the background, after the server answered (review 1205: a typo shows at once).
+    if !t3_file.exists() && !t3_file.parent().is_some_and(Path::is_dir) && !host.start_t3(env) {
+        return Err("T3 Code isn't set up on this Mac yet: connect T3 Code, open it once, then connect again".into());
     }
     host.save_endpoint(&base, key)?;
     let (t3_now, _) = read_settings(&t3_file)?;
@@ -733,6 +791,7 @@ pub fn connect(env: &Env, url: &str, key: &str, host: &dyn Host) -> Result<Conne
     let mut instance = String::new();
     heimdall_emergency::approvals::rewrite_json(&t3_file, |v| { let (v, id) = with_opencode_enabled(v, &binary); instance = id; v })?;
     lines.push(format!("custom provider: T3 Code\u{2019}s OpenCode instance `{instance}` on"));
+    if !agent::accounts::allowed(&instance) { lines.push(format!("custom provider: `{instance}` joins the allowed accounts (the paste is the choice to use it)")); }
     if let Some(line) = host.reload(&binary, generation) { lines.push(line); }
     let lines = lines.into_iter().map(|l| scrub(&l, key)).collect();
     Ok(Connected { base, models, instance, generation, lines })
@@ -760,16 +819,41 @@ pub fn disconnect(env: &Env, host: &dyn Host) -> Result<Vec<String>, String> {
 
 /// The app's Connect: `connect` on its own thread, the log lines to stderr, the panel told how it went
 /// (`UiUpdate::ProviderConnected`, which closes it or shows why).
-pub fn connect_in_background(provider: String, url: String, key: String) {
+/// ---- custom1204 allow ---- A connect that worked puts T3's OpenCode instance on the allowed accounts (`menu`:
+/// `UiAction::AllowAccount`): the paste is the user's choice to use the endpoint, so a model they then pick on it runs
+/// there instead of moving to an allowed account.
+pub fn connect_in_background(provider: String, url: String, key: String, menu: Option<crate::mcp_actions::MenuCallback>) {
     let spawned = std::thread::Builder::new().name("custom-provider".into()).spawn(move || {
         let result = match connect(&Env::current(), &url, &key, &Real) {
-            Ok(done) => { for l in &done.lines { eprintln!("{l}"); } Ok(()) }
+            Ok(done) => {
+                for l in &done.lines { eprintln!("{l}"); }
+                // An OpenCode the connect installed gets Heimdall's MCP entry now, as at Connect, and the no-prompt pass
+                // runs again for a T3 Code settings file the connect created (VM run D, 5 Dec).
+                let data = Env::current().data;
+                crate::setup_wizard::write_missing_now(&data);
+                let choice = crate::settings::Settings::load(&data.join("settings.json")).ok().and_then(|s| s.harness_autonomy);
+                crate::harness_autonomy::start(&data, choice, false);
+                match &menu {
+                    Some(m) => { m(allow_action(&done.instance)); if let Some(a) = adopt_action(&done.instance, &done.models) { m(a) } }
+                    None => eprintln!("custom provider: the menu is not running; {} not added to the allowed accounts", done.instance),
+                }
+                Ok(())
+            }
             Err(why) => { eprintln!("custom provider: not connected: {why}"); Err(why) }
         };
         ui::Ui::handle().send(ui::UiUpdate::ProviderConnected { provider, result });
     });
     if let Err(e) = spawned { eprintln!("custom provider: no thread: {e}"); }
 }
+
+/// What a connect sends so its instance joins the allowed accounts.
+pub fn allow_action(instance: &str) -> ui::UiAction {
+    ui::UiAction::AllowAccount { instance: instance.to_owned(), why: ALLOW_WHY.into() }
+}
+/// Why, in the line shown.
+pub const ALLOW_WHY: &str = "you connected the Custom provider, which runs through it";
+/// Whether `id` (a T3 model id) is one of the Custom provider's models: `heimdall-custom/<model>`.
+pub fn is_custom_model(id: &str) -> bool { id.strip_prefix(PROVIDER_ID).is_some_and(|rest| rest.starts_with('/')) }
 
 /// The app's Disconnect, on its own thread.
 pub fn disconnect_in_background() {

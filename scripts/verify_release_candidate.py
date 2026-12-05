@@ -27,6 +27,18 @@ def requirement(bundle):
     text = command(['/usr/bin/codesign', '-d', '-r-', str(bundle)])
     return next(line for line in text.splitlines() if line.startswith('designated => '))
 
+def same_signer(candidate, installed, installed_id):
+    """Whether the candidate keeps the owner's permissions: the installed app's designated requirement. Since the rename of
+    4 Dec the installed Heimdall.app is the t3 edition (`dev.heimdall.t3app`); the personal candidate then only has to
+    be signed by the same certificate, its identifier aside (islands1204 check: "installed designated requirement
+    changed" on every full check after the rename)."""
+    if candidate == installed:
+        return True
+    if installed_id != 'dev.heimdall.t3app':
+        return False
+    drop = lambda r: r.replace(' identifier "dev.heimdall.app" and', '').replace(' identifier "dev.heimdall.t3app" and', '')
+    return drop(candidate) == drop(installed) and drop(candidate) != candidate
+
 RUNTIME_SOURCES = ['package.json', 'package-lock.json', 'node-lock.json', 'heimdall.ts', 'tool-owner.cjs',
                    'loop-guard.mjs', 'loop-guard.json', 'provider-retry.mjs', 'thinking-policy.mjs', 'history-repair.mjs', 'service-tier.mjs', 'quota.mjs', 'compaction-fallback.mjs', 'arsenal.mjs']  # runtime::pin() order
 
@@ -117,7 +129,8 @@ def verify(bundle, evidence, lab=None):
     verification = command(['/usr/bin/codesign', '--verify', '--deep', '--strict', str(bundle)])
     dr = requirement(bundle)
     installed = Path.home()/'Applications/Heimdall.app'
-    assert dr == requirement(installed), 'installed designated requirement changed'
+    installed_id = command(['/usr/bin/plutil','-extract','CFBundleIdentifier','raw',str(installed/'Contents/Info.plist')])
+    assert same_signer(dr, requirement(installed), installed_id), 'installed designated requirement changed'
     plist = command(['/usr/bin/plutil','-extract','CFBundleIdentifier','raw',str(bundle/'Contents/Info.plist')])
     assert plist == 'dev.heimdall.app'
     # The user's install is the personal edition (docs/editions.md); a public build must never replace it.

@@ -273,6 +273,8 @@ fn selection(instance: &str, model: &str, effort: &str) -> Value {
     // options are `agent` and maybe `variant`) gets none: T3 refuses an option the model does not have ("rejected
     // options: Unknown option effort; supported options: agent"), so every job on it failed.
     if k.as_ref().is_some_and(|k| k.option.is_none()) { return s; }
+    // VM run C, 5 Dec: a Custom model T3's short list left out: none either (its models list no effort).
+    if k.is_none() && model.starts_with(&format!("{}/", crate::custom_opencode::PROVIDER_ID)) { return s; }
     if let Some(e) = pick_effort(effort, &listed, default.as_deref()) { s["options"] = json!({ option: e }); }
     s
 }

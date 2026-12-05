@@ -1504,6 +1504,27 @@ impl Running {
         self.em.set(|s| { s.phase = Phase::Starting; s.thread = None; s.harness = None; s.last_thread = None; s.mirrored = None; s.resume = None; });
         self.start(None).await;
     }
+    /// T3's catalog for choosing the relay's harness. `wait` (a start or move for the user's own choice, nothing failed):
+    /// a chosen account the routing cannot lead with yet (not listed, or listed as off) is asked for again, every 2 s
+    /// for up to 20 s, once a minute per account. VM run D, 5 Dec: the own server's connect had just turned T3 Code's
+    /// OpenCode instance on, T3 had not reloaded its settings when the relay started, and `routing::initial` led with
+    /// Claude (not installed) instead of the chosen OpenCode account. A failed re-ask keeps the catalog it had.
+    async fn catalog_for(&self, account: Option<&str>, wait: bool) -> Result<Value> {
+        static WAITED: Mutex<Option<(String, u64)>> = Mutex::new(None);
+        let mut catalog = self.t3.catalog().await?;
+        let Some(a) = account.filter(|_| wait) else { return Ok(catalog) };
+        if routing::can_lead(&catalog, a) { return Ok(catalog) }
+        let now = agent::now_ms();
+        if WAITED.lock().unwrap().as_ref().is_some_and(|(w, at)| w == a && now.saturating_sub(*at) < 60_000) { return Ok(catalog) }
+        *WAITED.lock().unwrap() = Some((a.to_owned(), now));
+        for _ in 0..10 {
+            tokio::time::sleep(if cfg!(test) { Duration::from_millis(50) } else { Duration::from_secs(2) }).await;
+            match self.t3.catalog().await { Ok(c) => catalog = c, Err(_) => continue }
+            if routing::can_lead(&catalog, a) { return Ok(catalog) }
+        }
+        eprintln!("emergency: the chosen account {a} cannot run in T3 now (not listed, or off)");
+        Ok(catalog)
+    }
     /// ---- t3native ---- the user picked another relay model or account (Agent ▸ Agent and Model, the phone, the `settings`
     /// tool): the covering thread itself moves ("we can use any provider that we have signed into
     /// T3 Code"), so its conversation goes on. The pick's harness is `routing::initial`'s first, from T3's live catalog
@@ -1514,7 +1535,7 @@ impl Running {
     async fn move_in_place(&mut self, s: &State) -> bool {
         let (Phase::Covering, Some(thread)) = (s.phase, s.thread.clone()) else { return false };
         let options = self.em.options.lock().unwrap().clone();
-        let Ok(catalog) = self.t3.catalog().await else { return false };
+        let Ok(catalog) = self.catalog_for(options.relay_account.as_deref(), true).await else { return false };
         let live = self.t3.quotas().await;
         let quotas = self.em.state.lock().unwrap().with_spent(live, agent::now_ms());
         let Some(h) = routing::initial(&catalog, &quotas, &options.order, options.relay_model.as_deref(), options.relay_account.as_deref()).into_iter().next() else { return false };
@@ -1554,7 +1575,7 @@ impl Running {
     async fn menu_hop(&mut self, s: &State) -> bool {
         let (Phase::Covering, Some(_), Some(from)) = (s.phase, s.thread.clone(), s.route.clone()) else { return false };
         let options = self.em.options.lock().unwrap().clone();
-        let Ok(catalog) = self.t3.catalog().await else { return false };
+        let Ok(catalog) = self.catalog_for(options.relay_account.as_deref(), true).await else { return false };
         let live = self.t3.quotas().await;
         let quotas = self.em.state.lock().unwrap().with_spent(live, agent::now_ms());
         let Some(h) = routing::initial(&catalog, &quotas, &options.order, options.relay_model.as_deref(), options.relay_account.as_deref()).into_iter().next() else { return false };
@@ -1873,7 +1894,7 @@ impl Running {
             }
             let harnesses = match list {
                 Some(list) => list,
-                None => match self.t3.catalog().await {
+                None => match self.catalog_for(options.relay_account.as_deref(), reason == Reason::Chosen && self.em.state.lock().unwrap().failed.is_none()).await {
                     Ok(catalog) => {
                         let live = self.t3.quotas().await;
                         let quotas = self.em.state.lock().unwrap().with_spent(live, agent::now_ms());
@@ -3766,7 +3787,7 @@ pub(crate) fn relay_worded(message: &str, names: &agent::identity::Names) -> Str
 pub struct T3Cover(pub Arc<t3::Client>);
 #[async_trait]
 impl CoverT3 for T3Cover {
-    async fn catalog(&self) -> Result<Value> { self.0.call("orchestrator_capabilities", json!({})).await }
+    async fn catalog(&self) -> Result<Value> { crate::custom_opencode::capabilities(&self.0).await }
     #[cfg(feature = "relay-only")]
     async fn configure(&self, thread: &str, h: &Harness) -> Result<()> {
         self.0.call("t3_thread_configure", json!({"threadId":thread,"modelSelection":{"instanceId":h.instance,"model":h.model}})).await.map(|_| ())

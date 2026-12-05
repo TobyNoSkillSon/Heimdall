@@ -26,6 +26,16 @@ pub fn first_launch(public: bool, setup_requested: bool, resume: Option<ui::Setu
     (public && needs_choice()).then_some(ui::SetupStep::Home)
 }
 
+/// ---- agent install ---- A profile the user's agent set up (`Settings::setup_by_agent`) in a fresh home keeps that
+/// home, as Setup's Keep does (`home_change::keep_in`), so no home page opens. True when the home is chosen now.
+pub fn agent_keeps_home(s: &crate::settings::Settings, env: &heimdall_home::Env, loc: &heimdall_home::Location) -> bool {
+    if !s.setup_by_agent || !loc.needs_choice() { return false }
+    match crate::home_change::keep_in(env, loc) {
+        Ok(()) => { eprintln!("setup: the agent's install keeps the home folder {}", loc.home.display()); true }
+        Err(e) => { eprintln!("setup: the agent's install could not keep the home folder: {e}"); false }
+    }
+}
+
 /// Whether Setup's recorded step is past the listening page, whose Continue starts the model downloads.
 pub(crate) fn past_listening(step: Option<&str>) -> bool {
     // ---- public-t3 ---- this edition's own order (Connect T3 Code comes before the listening page there).
@@ -211,6 +221,13 @@ pub fn confirm(
     }
 }
 
+/// ---- pub1204 custom ---- A server's base URL as Setup's row names it: its host and port, never its path or key.
+pub(crate) fn custom_host(base: &str) -> String {
+    let rest = base.split_once("://").map_or(base, |(_, r)| r);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    host.rsplit_once('@').map_or(host, |(_, h)| h).to_owned()
+}
+
 /// T3 Code as Setup shows it.
 pub fn t3_state(detection: &t3::install::Detection, connect_allowed: bool, install: ui::T3Install) -> ui::T3Setup {
     ui::T3Setup {
@@ -222,6 +239,7 @@ pub fn t3_state(detection: &t3::install::Detection, connect_allowed: bool, insta
         unanswered: false,
         note: None,
         no_account: None,
+        custom: None,
     }
 }
 
@@ -380,7 +398,7 @@ pub(crate) fn auto_write_allowed(relay_only: bool, public: bool, connected: bool
 
 /// `write_missing` for this install, once T3 Code is connected: only the installed app writes (as Write), and never
 /// while standing in for the installed Heimdall beside a running one (as the start-up pass).
-fn write_missing_now(data: &Path) {
+pub(crate) fn write_missing_now(data: &Path) {
     if cfg!(test) { return; }
     let entries = !crate::edition::PUBLIC
         || crate::settings::Settings::load(&data.join("settings.json")).is_ok_and(|s| crate::harness_autonomy::entries_allowed(true, &s));
@@ -452,6 +470,10 @@ pub(crate) fn current_t3(install: ui::T3Install) -> ui::T3Setup {
         // A harness written since (by hand, or a later Write) ends its error.
         if error.as_ref().is_some_and(|(id, _)| state.harness_mcp.iter().any(|h| &h.id == id && h.written)) { *error = None; }
         state.note = t3_note(&state, error.as_ref().map(|(_, e)| e.as_str()));
+        // ---- pub1204 custom ---- the user's own model server, as OpenCode holds it (its host).
+        if crate::custom_opencode::ROUTED && !cfg!(test) {
+            state.custom = crate::custom_opencode::saved_in_opencode(&Env::current().user_home).map(|(base, _, _)| custom_host(&base));
+        }
     }
     state
 }
@@ -894,6 +916,7 @@ pub fn action(p: &mut Pipeline, a: ui::UiAction) -> Vec<ui::UiUpdate> {
             if INSTALLING.swap(true, Ordering::AcqRel) {
                 return vec![];
             }
+            crate::setup_cli::note_t3_install(None);
             let ui_handle = p.ui;
             std::thread::Builder::new()
                 .name("t3-install".into())
@@ -911,6 +934,7 @@ pub fn action(p: &mut Pipeline, a: ui::UiAction) -> Vec<ui::UiUpdate> {
                     };
                     let result = t3::install::install(&t3::install::Https, t3::install::FEED, t3::install::arch(), &user_apps, &t3::install::official_requirement(), &progress);
                     INSTALLING.store(false, Ordering::Release);
+                    crate::setup_cli::note_t3_install(result.as_ref().err().map(|e| e.to_string()));
                     match result {
                         Ok(app) => {
                             eprintln!("setup: T3 Code installed at {}", app.display());

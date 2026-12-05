@@ -87,6 +87,14 @@ NO_BUILTIN=1; for e in "${EDITIONS[@]}"; do relay_only "$e" || NO_BUILTIN=""; do
 [[ "$MODE" != --probe || -n "$T3_ONLY" ]] || NO_BUILTIN=""
 PUBLIC_FEATURES=app/public PUBLIC_CLI_FEATURES=heimdall-emergency/public
 [[ -n "$LEGACY_AGENT" ]] || PUBLIC_FEATURES=app/public,app/relay-only PUBLIC_CLI_FEATURES=heimdall-emergency/public,heimdall-emergency/relay-only
+# Build profile: the public edition is the long, fully optimised release build; his own editions
+# (personal, t3) use the fast profile ([profile.fast] in Cargo.toml). HEIMDALL_BUILD_PROFILE=release|fast overrides.
+if [[ -n "${HEIMDALL_BUILD_PROFILE:-}" ]]; then PROFILE="$HEIMDALL_BUILD_PROFILE"
+elif [[ " ${EDITIONS[*]} " == *" public "* ]]; then PROFILE=release
+else PROFILE=fast; fi
+case "$PROFILE" in release|fast) ;; *) echo "HEIMDALL_BUILD_PROFILE must be release or fast, not $PROFILE" >&2; exit 2 ;; esac
+OUT="$CARGO_TARGET_DIR/$PROFILE"
+echo "build profile: $PROFILE (${EDITIONS[*]})" >&2
 if [[ -n "$(git status --porcelain -- crates/ui)" ]]; then
   echo "UI worker has uncommitted changes; candidate build deferred." >&2
   exit 1
@@ -105,28 +113,28 @@ SHIPPED=(-p speakers --bin heimdall-speakers-worker -p heimdall-archive --bin he
 [[ -n "$FIXTURE" || -n "$T3_ONLY" ]] || SHIPPED+=(-p app --bin heimdall)
 [[ "$MODE" != --probe ]] || SHIPPED+=(-p capture --bin heimdall-capture-probe)
 # Floating Islands (scripts/bundle_islands.sh packages what this call builds).
-SHIPPED+=(-p islands --bin FloatingIslands --bin islands); export ISLANDS_BIN="$CARGO_TARGET_DIR/release"
-cargo build --release "${SHIPPED[@]}"
-[[ -n "$NO_BUILTIN" ]] || cargo build --release -p splash --bin heimdall-splash
+SHIPPED+=(-p islands --bin FloatingIslands --bin islands); export ISLANDS_BIN="$OUT"
+cargo build --profile "$PROFILE" "${SHIPPED[@]}"
+[[ -n "$NO_BUILTIN" ]] || cargo build --profile "$PROFILE" -p splash --bin heimdall-splash
 mkdir -p dist
 [[ -e dist/.gitignore ]] || printf '*\n' > dist/.gitignore
 BINARIES="$(mktemp -d "$PWD/dist/.heimdall-binaries.XXXXXX")"
 trap 'rm -rf "$BINARIES"' EXIT
-[[ -n "$FIXTURE" || -n "$T3_ONLY" ]] || cp "$CARGO_TARGET_DIR/release/heimdall" "$BINARIES/heimdall-personal"
+[[ -n "$FIXTURE" || -n "$T3_ONLY" ]] || cp "$OUT/heimdall" "$BINARIES/heimdall-personal"
 # Each edition's CLI is built with its own features (approval grants are on in both since 4 Dec; docs/harness-autonomy.md).
-[[ -n "$T3_ONLY" ]] || cp "$CARGO_TARGET_DIR/release/heimdall-emergency" "$BINARIES/heimdall-emergency-personal"
+[[ -n "$T3_ONLY" ]] || cp "$OUT/heimdall-emergency" "$BINARIES/heimdall-emergency-personal"
 # ---- t3native ---- Heimdall T3's app and CLI, each with its feature (its MCP server is `heimdall_t3`).
 if [[ -n "$T3_ONLY" ]]; then
-  cargo build --release -p app --bin heimdall --features app/t3native
-  cp "$CARGO_TARGET_DIR/release/heimdall" "$BINARIES/heimdall-t3"
-  cargo build --release -p heimdall-emergency --bin heimdall-emergency --features heimdall-emergency/t3native
-  cp "$CARGO_TARGET_DIR/release/heimdall-emergency" "$BINARIES/heimdall-emergency-t3"
+  cargo build --profile "$PROFILE" -p app --bin heimdall --features app/t3native
+  cp "$OUT/heimdall" "$BINARIES/heimdall-t3"
+  cargo build --profile "$PROFILE" -p heimdall-emergency --bin heimdall-emergency --features heimdall-emergency/t3native
+  cp "$OUT/heimdall-emergency" "$BINARIES/heimdall-emergency-t3"
 fi
 if [[ " ${EDITIONS[*]} " == *" public "* && "$MODE" != --probe ]]; then
-  cargo build --release -p app --bin heimdall --no-default-features --features "$PUBLIC_FEATURES"
-  cp "$CARGO_TARGET_DIR/release/heimdall" "$BINARIES/heimdall-public"
-  cargo build --release -p heimdall-emergency --bin heimdall-emergency --features "$PUBLIC_CLI_FEATURES"
-  cp "$CARGO_TARGET_DIR/release/heimdall-emergency" "$BINARIES/heimdall-emergency-public"
+  cargo build --profile "$PROFILE" -p app --bin heimdall --no-default-features --features "$PUBLIC_FEATURES"
+  cp "$OUT/heimdall" "$BINARIES/heimdall-public"
+  cargo build --profile "$PROFILE" -p heimdall-emergency --bin heimdall-emergency --features "$PUBLIC_CLI_FEATURES"
+  cp "$OUT/heimdall-emergency" "$BINARIES/heimdall-emergency-public"
 fi
 [[ -z "$(git status --porcelain -- crates/ui)" && "$(git rev-parse HEAD)" == "$SOURCE_COMMIT" ]] && git diff --quiet -- crates scripts islands skills docs Cargo.toml Cargo.lock && git diff --cached --quiet -- crates scripts islands skills docs Cargo.toml Cargo.lock || { echo "Source changed during build; candidate deferred." >&2; exit 1; }
 bundle_edition() {
@@ -148,14 +156,14 @@ trap 'rm -rf "$BINARIES" "$STAGE"' EXIT
 BUNDLE="$STAGE/Heimdall.app"
 mkdir -p "$BUNDLE/Contents/MacOS" "$BUNDLE/Contents/Resources"
 if [[ "$MODE" == --probe ]]; then
-  cp "$CARGO_TARGET_DIR/release/heimdall-capture-probe" "$BUNDLE/Contents/MacOS/Heimdall"
+  cp "$OUT/heimdall-capture-probe" "$BUNDLE/Contents/MacOS/Heimdall"
 else
   cp "$BINARIES/heimdall-$EDITION" "$BUNDLE/Contents/MacOS/Heimdall"
-  cp "$CARGO_TARGET_DIR/release/heimdall-speakers-worker" "$BUNDLE/Contents/MacOS/heimdall-speakers-worker"
+  cp "$OUT/heimdall-speakers-worker" "$BUNDLE/Contents/MacOS/heimdall-speakers-worker"
   codesign --force --sign "$IDENTITY" --identifier "$BUNDLE_ID" "$BUNDLE/Contents/MacOS/heimdall-speakers-worker"
   codesign --verify --strict "$BUNDLE/Contents/MacOS/heimdall-speakers-worker"
   # Archive clips for tasks (docs/archive-clip.md): a stable path inside the installed app.
-  cp "$CARGO_TARGET_DIR/release/heimdall-clip" "$BUNDLE/Contents/MacOS/heimdall-clip"
+  cp "$OUT/heimdall-clip" "$BUNDLE/Contents/MacOS/heimdall-clip"
   codesign --force --sign "$IDENTITY" --identifier "$HELPER_ID.clip" "$BUNDLE/Contents/MacOS/heimdall-clip"
   codesign --verify --strict "$BUNDLE/Contents/MacOS/heimdall-clip"
   # Emergency mode (docs/emergency.md): the cover agent's CLI beside Heimdall's binary; the protocol it reads.
@@ -170,12 +178,12 @@ else
   fi
   # The built-in engine (docs/inference-engine.md): heimdall-splash and Splash's native engine with its notices.
   # ---- t3native ---- none in Heimdall T3, nor in the relay-only public edition (public-t3).
-  relay_only "$EDITION" || scripts/bundle_splash.sh "$BUNDLE" "$IDENTITY" "$CARGO_TARGET_DIR/release/heimdall-splash" "$HELPER_ID"
+  relay_only "$EDITION" || scripts/bundle_splash.sh "$BUNDLE" "$IDENTITY" "$OUT/heimdall-splash" "$HELPER_ID"
   # The in-app updater's install tool (docs/updates.md), public edition only: the personal app installs through the
   # night pass.
   if [[ "$EDITION" == public ]]; then
     mkdir -p "$BUNDLE/Contents/Helpers"
-    cp "$CARGO_TARGET_DIR/release/heimdall-install-tool" "$BUNDLE/Contents/Helpers/heimdall-install-tool"
+    cp "$OUT/heimdall-install-tool" "$BUNDLE/Contents/Helpers/heimdall-install-tool"
     codesign --force --sign "$IDENTITY" --identifier "$HELPER_ID.install-tool" "$BUNDLE/Contents/Helpers/heimdall-install-tool"
     codesign --verify --strict "$BUNDLE/Contents/Helpers/heimdall-install-tool"
   fi
@@ -278,7 +286,7 @@ PYCODE
   # runtime files change. Signed, sealed and verified here, before the models go in.
   # ---- t3native ---- Heimdall T3 has no built-in agent: no runtime (its agent is the T3 relay thread).
   if ! relay_only "$EDITION"; then
-  RUNTIME_TOOL="$CARGO_TARGET_DIR/release/heimdall-agent-runtime"
+  RUNTIME_TOOL="$OUT/heimdall-agent-runtime"
   RUNTIME="$BUNDLE/Contents/Resources/agent-runtime"
   AGENT_RUNTIME="$("$RUNTIME_TOOL" build "$PWD/target/agent-runtime")"
   ditto "$AGENT_RUNTIME" "$RUNTIME"

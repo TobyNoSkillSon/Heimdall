@@ -380,9 +380,12 @@ impl Pipeline {
             // Background Tasks ▸ Model: every background job's model from its next pass.
             ui::UiAction::SetBackgroundModel { provider, id } => {
                 let Some(model) = crate::background_model::BackgroundModel::from_ui(&provider, &id) else { return Ok(()) };
-                if self.settings.background_model == model { return Ok(()); }
+                // A pick, even of the model already there (the relay-only app's pinned default): chosen, and saved so.
+                self.settings.background_chosen = crate::settings::Chosen(true);
+                if self.settings.background_model == model && self.settings.background_model_picked { return Ok(()); }
                 let mut next = self.settings.clone();
                 next.background_model = model;
+                next.background_model_picked = true;
                 self.apply_menu_settings(next)?;
             }
             // Background Tasks ▸ Model ▸ a model's thinking level: that model's calls run at it from the next one (an
@@ -445,6 +448,41 @@ impl Pipeline {
                 self.apply_menu_settings(next)?;
             }
             // ---- end night1130 accounts-routing ----
+            // ---- custom1204 allow ---- The user's intent: pasting a custom endpoint IS the choice to use it;
+            // its account joins the list, so the model he then picks runs there instead of moving to Haiku.
+            ui::UiAction::AllowAccount { instance, why } => {
+                let Some(list) = agent::accounts::with_allowed(&self.settings.allowed_accounts, &instance) else { return Ok(()) };
+                let mut next = self.settings.clone();
+                next.allowed_accounts = list;
+                self.apply_menu_settings(next)?;
+                let line = format!("Allowed accounts: {instance} added ({why})");
+                crate::diagnostics::line("accounts", &line);
+                self.note_line(&line);
+            }
+            // ---- agent install ---- The paste is the choice to use the endpoint: where no model is chosen (the public
+            // edition's blank start, an agent's install with a Custom endpoint only), its tested model runs the agent and
+            // the background jobs. A model already chosen stays (a connection is not a pick, 30 Oct).
+            ui::UiAction::AdoptCustomModel { instance, model } => {
+                let mut next = self.settings.clone();
+                let mut took = vec![];
+                if next.agent_relay_model.is_none() && next.agent_relay_account.is_none() {
+                    next.agent_relay = true;
+                    next.agent_relay_model = Some(model.clone());
+                    next.agent_relay_account = Some(instance.clone());
+                    took.push("the agent");
+                }
+                // Nothing chosen: empty, or the relay-only app's in-memory pin of an unchosen model (`background_chosen`).
+                if next.background_model.is_none() || !next.background_chosen.0 {
+                    next.background_model = crate::background_model::BackgroundModel { provider: format!("{}{instance}", ui::T3_PROVIDER_PREFIX), id: model.clone() };
+                    next.background_chosen = crate::settings::Chosen(true);
+                    took.push("Background Tasks");
+                }
+                if took.is_empty() { return Ok(()); }
+                self.apply_menu_settings(next)?;
+                let line = format!("Custom provider: {} {} on {model}", took.join(" and "), if took.len() > 1 { "run" } else { "runs" });
+                crate::diagnostics::line("setup", &line);
+                self.note_line(&line);
+            }
             ui::UiAction::SetEngineThinking(level) => {
                 if !agent::provider::LOCAL_THINKING.contains(&level.as_str()) || self.settings.engine_model.is_empty() { return Ok(()); }
                 let mut next = self.settings.clone();
@@ -541,7 +579,7 @@ impl Pipeline {
             // ---- pub1204 custom ---- Heimdall T3's Custom provider: OpenCode in T3 Code takes the endpoint
             // (docs/custom-provider.md); the panel hears how it went from `custom_opencode`.
             ui::UiAction::ConnectProviderEndpoint { provider, url, key } if crate::custom_opencode::routes(&provider) => {
-                if !self.replay && !cfg!(test) { crate::custom_opencode::connect_in_background(provider, url, key); }
+                if !self.replay && !cfg!(test) { crate::custom_opencode::connect_in_background(provider, url, key, self.tools.mcp_actions.menu.lock().unwrap().clone()); }
                 return Ok(());
             }
             // [providers] An OpenAI-compatible server or the user's own local engine.

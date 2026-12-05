@@ -54,6 +54,9 @@ What the script does for you:
   (`<step>.junit.xml`). The ten newest runs are kept.
 - `target/test` and `target/release-candidate` are the build cache. Keep them.
 - Every step runs at normal priority with every core. `HEIMDALL_JOBS` overrides the job count.
+- `scripts/check.sh` is the short run for a personal install: the fast build profile, and the public edition's gates
+  only when public code changed. `scripts/check.sh --release` is the long run for a public release: every edition, and
+  the full release profile.
 - `scripts/check.sh --models` runs only the model tests, as the full check does, under the shared GPU lock. A lock
   whose holder pid is dead is removed at once.
 - Test temp files go to a private RAM disk the script creates and ejects on exit. Why: the archive journal commits

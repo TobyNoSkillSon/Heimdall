@@ -104,6 +104,20 @@ pub fn start_with_archive(
 }
 pub use tap::ask_system_audio;
 // ---- t3native ----
+/// ---- agent install ---- The inputs a saved microphone choice can name, as the menu lists them (uid, name, built in,
+/// macOS's default now), read once from Core Audio (no permission needed; `Heimdall setup --list-microphones`).
+pub fn input_devices() -> Vec<crate::InputDevice> {
+    let Ok(snapshot) = hal::snapshot() else { return vec![] };
+    let default_input = hal::property::<u32>(kAudioObjectSystemObject as u32, kAudioHardwarePropertyDefaultInputDevice, kAudioObjectPropertyScopeGlobal).ok();
+    snapshot.candidates.iter().filter_map(|c| match &c.kind {
+        crate::SourceKind::InputDevice { name, uid } => Some(crate::InputDevice {
+            uid: uid.clone(), name: name.clone(), built_in: c.built_in,
+            default: matches!(c.target, hal::Target::Mic(id) if Some(id) == default_input),
+        }),
+        _ => None,
+    }).collect()
+}
+
 /// The processes using an audio input right now, from Core Audio's process objects: (pid, bundle ID). Reads no audio,
 /// opens nothing and asks no permission. Heimdall T3's single-listener guard asks it whether another Heimdall edition
 /// is listening (docs/editions.md).

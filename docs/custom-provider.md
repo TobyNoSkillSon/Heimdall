@@ -60,7 +60,7 @@ A coding agent can do the same without the panel: `Heimdall setup --provider cus
 (`--custom-key-env VAR` for a key) runs these same steps in the relay-only app.
 
 T3 Code then lists the models as `heimdall-custom/<model>` under OpenCode. They appear in Agent and Model and in
-Background Tasks ▸ Model like any other T3 model. Connecting never switches either one by itself. A background job on
+Background Tasks ▸ Model like any other T3 model. Connecting adds T3's OpenCode instance to `allowed_accounts` when that list is set, and makes the tested model the main agent's and the background tasks' model when none is chosen. A background job on
 such a model is launched with no `options`: these models list no effort option in T3, and T3 refuses an option a model
 does not have.
 

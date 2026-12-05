@@ -1157,6 +1157,7 @@ impl Pipeline {
                 job,
                 result,
                 prompt: None,
+                tabs: None,
             })?;
             self.context.push_back(turn);
             while self.context.len() > 20 {
@@ -1172,6 +1173,7 @@ impl Pipeline {
                     "send decision backlog full; sentence retained"
                 )),
                 prompt: None,
+                tabs: None,
             })?;
         } else {
             self.inference()?.submit(job)?;

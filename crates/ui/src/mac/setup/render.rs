@@ -783,6 +783,17 @@ pub(crate) fn render_public_t3(dir: &std::path::Path, mtm: MainThreadMarker) -> 
         shot(&w, name, ok, &mut failures);
         if !can_continue && w.advance() != Advance::Stay { failures.push(format!("{name}: Continue moved on")); }
     }
+    // ---- pub1204 custom ---- Your own model server: a row under Connect in the relay-only app once T3 Code is connected,
+    // Connect… before a server and Connected with its host after; never before Connect, never in the other editions.
+    for (name, custom, connected) in [("custom-none", None, true), ("custom-connected", Some("192.168.1.20:1234"), true), ("custom-before-connect", Some("192.168.1.20:1234"), false)] {
+        w.set_t3(&T3Setup { found: Some(found.clone()), connect_allowed: connected, custom: custom.map(str::to_owned), ..Default::default() });
+        let words = words_of(&w);
+        let shown = !w.t3_page.custom.row.isHidden();
+        let ok = shown == (crate::RELAY_ONLY && connected)
+            && (!shown || words.iter().any(|t| t.starts_with("Your own model server")))
+            && (!shown || custom.is_none() || words.iter().any(|t| t.contains("192.168.1.20:1234")));
+        shot(&w, name, ok, &mut failures);
+    }
     // No agent account: Continue goes on to the next step (never a dead end), and Open T3 Code is there.
     let state = |n: &str| states.iter().find(|s| s.0 == n).expect("a state").1.clone();
     w.set_t3(&state("no-agent-account"));

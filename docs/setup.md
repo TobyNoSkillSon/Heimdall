@@ -264,13 +264,17 @@ Set up Heimdall for me. Run "/Applications/Heimdall Alpha.app/Contents/MacOS/Hei
 | `heimdall setup --check [--json]` | Getting ready's rows now |
 | `heimdall setup --wait [--timeout SECONDS] [--json]` | `--check` every 5 s until all green, a row needs the user, the agent fails, or the timeout (default 1800) |
 | `heimdall setup --finish [--timeout SECONDS]` | Once every row but the phrase is green, waits for the user to say the phrase |
+| `heimdall setup --list-microphones [--json]` | Every connected input, one per line (`--json`: an object with `uid`, `name`, `default`); the `uid` and `name` go into settings.json's `microphone` |
+| `heimdall setup --verify [--ask] [--json]` | The installing agent's checklist, one `PASS`, `FAIL` or `SKIP` line per item with a `fix:` line under each failure; exit 0 when every required item passes, 1 otherwise. `--ask` sends the agent one typed test turn and waits up to 120 s for its spoken reply ([below](#installed-by-an-agent-with-no-setup-window)) |
 | `heimdall setup --wizard` | Opens the Setup window |
 
 ### Flags
 
 | Flag | Values | Step |
 |---|---|---|
-| `--provider` | `t3` (the agent runs in T3 Code; `claude-code` means the same) | 3 |
+| `--provider` | `t3` (the agent runs in T3 Code; `claude-code` means the same), `custom` (an OpenAI-compatible endpoint through OpenCode in T3 Code; needs `--custom-url`) | 3 |
+| `--custom-url URL` | the endpoint's base URL: `https://`, or `http://` only for `localhost` and `127.0.0.1` ([custom-provider.md](custom-provider.md)) | 3 |
+| `--custom-key-env VAR` | the name of the environment variable that holds the endpoint's key (never the key itself); left out for an endpoint without a key | 3 |
 | `--decider-precision` | `4` (default), `8`, `16` | 4 |
 | `--voice NAME` | one of Phonon S's voices | 5 |
 | `--open-permissions` | | 6: Allow All; the macOS prompts appear for the user |
@@ -343,6 +347,47 @@ Heimdall's MCP server has no setup tools; an agent uses the command ([mcp.md](mc
 - `--finish` is applied only if Getting ready is all green at that moment in the app, never on the status file's word.
 
 `<data>` is Heimdall's data folder, normally `<home>/.heimdall` ([home.md](home.md)).
+
+## Installed by an agent, with no Setup window
+
+The default install ([install-by-agent.md](install-by-agent.md)): the user's coding agent asks Setup's questions in
+chat, one at a time, writes the config files itself and starts the app. The Setup window never opens.
+
+1. The agent installs the app and, before its first launch, writes the home pointer
+   (`~/Library/Application Support/com.tobynoskillson.heimdall/home.json`, `{"home": "<absolute path>"}`) and
+   `<home>/.heimdall/settings.json`, each to a temporary name and then moved over.
+2. The settings file carries `"setup_by_agent": true` and only the keys Setup's choices set: `identity`,
+   `speech_voice`, `microphone`, `decider_precision`, `t3_connect_allowed`, `relay_entries_allowed`,
+   `harness_autonomy`, `agent_relay_model`, `agent_relay_account`, `background_model` and `allowed_accounts`
+   ([settings.md](settings.md)). A key left out takes its default.
+3. At launch, `setup_by_agent` makes Heimdall treat Setup as finished: no window, the model downloads start, macOS's
+   microphone prompt appears, the internal flags Setup would have written are filled in, and the agent gets its first
+   greeting once it runs. There is no phrase to say.
+4. The agent then runs `heimdall setup --t3 connect --json` (T3 Code installed if missing, and connected), the
+   custom endpoint (`--provider custom --custom-url …`) and Vella if the user chose them, and opens the panes for the
+   optional permissions.
+5. It checks the result with `heimdall setup --verify --ask`, and `heimdall-emergency harness check` when coding agents
+   were set to work without asking.
+
+`--verify` prints its items in this order:
+
+| # | Item | Passes when |
+|---|---|---|
+| 1 | `running` | Heimdall is running and no Setup window is open |
+| 2 | `microphone` | the permission is granted |
+| 3 | `screen-recording` | granted (optional) |
+| 4 | `accessibility` | granted (optional) |
+| 5 | `t3` | T3 Code is connected and answering |
+| 6 | `agent` | an agent account or custom model can run the main agent (it names which) |
+| 7 | `turn` | with `--ask`, the test turn "Self-check from the installer: reply with one short sentence." was answered; SKIP without it |
+| 8 | `custom` | the custom endpoint answers a tiny test request; SKIP when none is set |
+| 9 | `decider` | downloaded and loaded (it names the model, such as Decider V8 4-bit) |
+| 10 | `voice` | Phonon S is loaded and the agent's reply was spoken |
+| 11 | `background` | the last background job ran on the chosen background model, not a fallback; SKIP with no background model or no job yet |
+| 12 | `models` | every first-run model is downloaded and its SHA-256 matched |
+
+Each line reads `PASS|FAIL|SKIP <n> <key>: <detail>`, with a `fix:` line under a failure; `--json` prints one object
+per line.
 
 ## After an update
 

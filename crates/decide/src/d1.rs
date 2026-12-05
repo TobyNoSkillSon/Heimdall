@@ -100,6 +100,35 @@ impl D1 {
             },
         )
     }
+    /// The `tab_switch` question for this snapshot and these tabs (`crate::tabs`).
+    pub fn tab_decision_interruptible(
+        &mut self,
+        snapshot: &crate::send::Snapshot,
+        list: &crate::tabs::TabList,
+        urgent: &std::sync::atomic::AtomicUsize,
+    ) -> Result<(crate::send::Fitted, crate::tabs::TabAnswer)> {
+        let paths = &self.paths;
+        self.state.run(
+            |gpu| {
+                if gpu {
+                    unsafe {
+                        let library = Library::new(&paths[0])?;
+                        let reset = library.get::<unsafe extern "C" fn() -> bool>(b"heimdall_d1_recreate_device\0")?;
+                        if !reset() {
+                            return Err(crate::gpu_recovery::GpuError("device still in use".into()).into());
+                        }
+                    }
+                }
+                NativeD1::load(&paths[0], &paths[1], gpu)
+            },
+            |model| {
+                let fitted = crate::tabs::fit(snapshot, list, |text| model.tokens(text))?;
+                ensure!(urgent.load(std::sync::atomic::Ordering::Acquire) == 0, "tab switch preempted");
+                let value = model.raw_request_interruptible(&fitted.request, Some(urgent))?;
+                Ok((fitted, crate::tabs::parse(&value, list.offered().len())?))
+            },
+        )
+    }
     /// Decider V5's suggest question for this snapshot (`crate::suggest`).
     pub fn suggest_decision_interruptible(
         &mut self,

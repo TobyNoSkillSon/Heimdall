@@ -1209,16 +1209,25 @@ fn every_class_is_reached() {
     }
 }
 
-/// Speed: the model tier runs well over a thousand average sequences a second on one core (TOOLING.md §1.6).
+/// The calling thread's CPU time in seconds: the work's own cost, whatever else the Mac runs.
+fn thread_cpu_s() -> f64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    ts.tv_sec as f64 + ts.tv_nsec as f64 * 1e-9
+}
+
+/// Speed: the model tier runs well over a thousand average sequences a second on one core (TOOLING.md §1.6). Timed in
+/// the thread's own CPU time (islands1204 check: 20.07 ms of wall time per sequence while the full check
+/// and a load of 27 shared the cores, 3.7 ms alone; bug note 2026-12-04T02-10-00: speed bounds must hold under load).
 #[test]
 fn the_simulator_is_fast() {
-    let started = std::time::Instant::now();
+    let started = thread_cpu_s();
     let mut frames = 0;
     let n = 300;
     for s in 0..n {
         frames += sim::run(&sim::random(90_000 + s), &Config::default()).frames;
     }
-    let per = started.elapsed().as_secs_f64() / n as f64;
+    let per = (thread_cpu_s() - started) / n as f64;
     eprintln!("simulator: {:.3} ms per random sequence, {} frames each on average", per * 1000.0, frames / n as usize);
     assert!(per < 0.02, "{per} s per sequence");
 }

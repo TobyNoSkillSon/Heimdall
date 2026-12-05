@@ -230,11 +230,28 @@ impl Live {
                 failures.push(format!("{label}: {name} never ran"));
             }
             if s.worst > limit {
-                failures.push(format!("{label}: {name} waited {:?} on the archive (limit {limit:?})", s.worst));
+                // A latency bound holds on a quiet Mac (bug note 2026-12-04T02-10-00: "or states the load it needs");
+                // islands1204 check: retire waited 2.3 s while Spotlight, bfs and the full check loaded the
+                // disk (load 27), with no lock held over 15 ms. Errors, missed calls and lock holds count at any load.
+                match busy_mac() {
+                    Some(load) => eprintln!("{label}: {name} waited {:?} (limit {limit:?}); not counted: load {load:.1} on {} cores", s.worst, cores()),
+                    None => failures.push(format!("{label}: {name} waited {:?} on the archive (limit {limit:?})", s.worst)),
+                }
             }
         }
         failures
     }
+}
+
+/// The Mac's cores.
+fn cores() -> usize {
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
+}
+/// The one-minute load average when it is at or over half the cores (the Mac is not quiet), else None.
+fn busy_mac() -> Option<f64> {
+    let mut load = [0f64; 3];
+    let n = unsafe { libc::getloadavg(load.as_mut_ptr(), 3) };
+    (n > 0 && load[0] >= cores() as f64 / 2.0).then_some(load[0])
 }
 
 fn evidence_rows(root: &Path, kind: &str) -> i64 {

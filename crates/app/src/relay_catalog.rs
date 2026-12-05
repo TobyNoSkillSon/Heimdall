@@ -102,7 +102,7 @@ impl RelayCatalog {
         let Some((client, runtime)) = self.source.lock().unwrap().clone() else { return };
         let me = self.clone();
         runtime.spawn(async move {
-            match client.call("orchestrator_capabilities", serde_json::json!({})).await {
+            match crate::custom_opencode::capabilities(&client).await {
                 Ok(catalog) => me.take(&catalog, send),
                 Err(e) => eprintln!("relay: T3's catalog unavailable: {e:#}"),
             }

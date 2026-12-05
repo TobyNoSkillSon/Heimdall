@@ -11,6 +11,8 @@ pub mod install;
 // ---- t3native ---- the journal's capture triggers (no-ops in the other editions)
 pub mod journal_triggers;
 pub mod quiet;
+/// What a task's Claude session is really doing, from T3's provider event log (islands1204).
+pub mod session;
 pub mod observer;
 pub mod orchestrator;
 pub mod text;

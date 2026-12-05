@@ -433,3 +433,35 @@ fn background_jobs_use_only_allowed_accounts() {
     assert!(crate::background_model::task_endpoint(Task::Islands).key.is_none(), "spent, and the main account not allowed: no call");
 }
 // ---- end night1130 accounts-routing ----
+
+/// ---- custom1204 allow ---- Found live: Background Tasks ▸ Model on the Custom Qwen (OpenCode in T3), with
+/// `opencode` off the allowed accounts, ran its jobs on Haiku with only a log line. A Custom model is the user's own
+/// endpoint: it never moves to a cloud account; off the list it pauses and the agent is told once, and once the
+/// instance is allowed (the connect adds it) the job runs on it.
+#[test]
+fn a_custom_pick_never_falls_back_and_its_pause_is_told() {
+    const QWEN: &str = "heimdall-custom/unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M";
+    const OPENCODE: &str = "t3:opencode";
+    assert!(!falls_back(&m(OPENCODE, QWEN)) && falls_back(&m(OPENCODE, "opencode-go/glm-5.3-flash")));
+    assert_eq!(names(&chain(&m(OPENCODE, QWEN), false, &world())), [format!("{OPENCODE}/{QWEN}")], "no cloud step");
+    agent::accounts::isolate_this_thread();
+    app_state(Arc::new(Quiet));
+    crate::background_model::publish_engine(false);
+    crate::background_model::publish_tasks(&crate::background_model::with_task_model(&[], Task::Islands, Some(m(OPENCODE, QWEN))));
+    let told = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let t = told.clone();
+    set_notice_sink(Arc::new(move |id, text| t.lock().unwrap().push((id, text))));
+    agent::accounts::set_allowed(Some(vec!["claudeAgent".into(), "codex".into(), "antigravity".into()]));
+    for _ in 0..3 {
+        let e = crate::background_model::task_endpoint(Task::Islands);
+        assert!(e.key.is_none(), "not moved to {}", e.provider);
+    }
+    assert!(routes().is_empty(), "no route to another account");
+    let got = told.lock().unwrap().clone();
+    assert_eq!(got.len(), 1, "told once: {got:?}");
+    assert!(got[0].1.contains("is not on the accounts") && got[0].1.contains("a Custom model is never moved"), "{}", got[0].1);
+    // The connect put `opencode` on the list: the job runs on its pick.
+    agent::accounts::set_allowed(Some(vec!["claudeAgent".into(), "codex".into(), "antigravity".into(), "opencode".into()]));
+    let e = crate::background_model::task_endpoint(Task::Islands);
+    assert_eq!((e.provider, e.model.as_deref(), e.key.is_some()), (OPENCODE, Some(QWEN), true));
+}

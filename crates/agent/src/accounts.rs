@@ -391,6 +391,15 @@ mod night1130_gone {
     }
     /// ---- night1201 network ---- bug note 2026-11-30T16-06-00: a drop names no dead account, even beside sign-in words.
     #[test]
+    fn the_users_own_choice_adds_its_account_once() {
+        let list = vec!["claudeAgent".to_owned(), "codex".to_owned(), "antigravity".to_owned()];
+        assert_eq!(with_allowed(&list, "opencode"), Some(vec!["claudeAgent".into(), "codex".into(), "antigravity".into(), "opencode".into()]));
+        assert_eq!(with_allowed(&list, "codex"), None, "already on it");
+        assert_eq!(with_allowed(&[], "opencode"), None, "empty: every account is allowed");
+        assert_eq!(with_allowed(&list, " "), None);
+    }
+
+    #[test]
     fn a_network_drop_is_never_an_account_gone() {
         for drop in ["API Error: Can't reach the API server (ENOTFOUND)", "getaddrinfo ENOTFOUND api.anthropic.com",
                      "OAuth token refresh failed: getaddrinfo ENOTFOUND platform.claude.com", "Request timed out."] {
@@ -471,6 +480,14 @@ pub fn allowed_in(list: Option<&[String]>, instance: &str) -> bool {
 }
 /// Whether Heimdall may pick `instance` by itself.
 pub fn allowed(instance: &str) -> bool { rules(|r| allowed_in(r.allowed.as_deref(), instance)) }
+/// ---- custom1204 allow ---- `list` with `instance` added, when it is not on it already (`None`: nothing to add; an
+/// empty list allows every account). The user's own choice of an account (connecting the Custom provider, which turns
+/// on T3's OpenCode instance) puts it on the list; Heimdall never adds one by itself.
+pub fn with_allowed(list: &[String], instance: &str) -> Option<Vec<String>> {
+    let instance = instance.trim();
+    if instance.is_empty() || allowed_in(Some(list), instance) { return None }
+    Some(list.iter().cloned().chain(std::iter::once(instance.to_owned())).collect())
+}
 
 /// The listener new records go to (the app's notice to the agent).
 pub fn set_gone_listener(l: GoneListener) { rules(|r| r.listener = Some(l)); }

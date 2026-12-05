@@ -701,6 +701,13 @@ pub trait ThreadSource: Send + Sync {
     async fn cleared(&self, _thread: &str) -> Result<Vec<String>> { Ok(vec![]) }
 }
 
+/// islands1204: T3's status of a thread, read against its Claude session (`t3::session`): "completed" while the
+/// session still works (a turn T3 opened no run for, background tasks it holds) is "running", so the job island stays
+/// at work instead of turning done and retiring. `live` is asked only for a completed, unarchived thread.
+pub fn session_status(status: String, archived: bool, live: impl FnOnce() -> bool) -> String {
+    if status == "completed" && !archived && live() { "running".into() } else { status }
+}
+
 /// The live source: the same `t3::Client` calls the agent's T3 tools make. A finished thread is followed forever
 /// (a steer can start a new run), so its sub-agents are listed again only when the thread moved, when some were
 /// recent at the last look, or every 10 minutes.
@@ -921,6 +928,9 @@ impl ThreadSource for T3Source {
         let r = c.call("t3_thread_read", json!({"threadId": thread, "view": "messages", "limit": 1, "runLimit": 3, "maxCharsPerItem": 200})).await?;
         let t = &r["thread"];
         let (run, status, pending, current) = current_state(&r);
+        // islands1204: a run T3 ended while the Claude session behind it still works (`t3::session`) is still the job:
+        // its island stays running, never done and retired (seen live twice, mid-turn).
+        let status = session_status(status, t["archived"] == true, || self.workers.session_live(thread));
         let mut view = ThreadView {
             status,
             title: t["title"].as_str().unwrap_or("").into(),
@@ -2593,6 +2603,20 @@ mod tests {
         sync_one(&root, &bindings, &src, "rel").await.unwrap();
         assert!(rx.try_recv().unwrap().image.unwrap().ends_with(".jpg"));
         assert_eq!(std::fs::read_dir(root.0.join("pictures")).unwrap().count(), 1, "the older copy went");
+    }
+
+    /// islands1204 (seen live on two islands): a thread T3 calls completed while its Claude session still
+    /// works reads running, so its island never turns done and retires mid-turn; archived or idle sessions as before.
+    #[test]
+    fn a_completed_thread_whose_session_still_works_reads_running() {
+        assert_eq!(session_status("completed".into(), false, || true), "running");
+        assert_eq!(session_status("completed".into(), false, || false), "completed");
+        assert_eq!(session_status("completed".into(), true, || panic!("archived: not asked")), "completed");
+        assert_eq!(session_status("running".into(), false, || panic!("running: not asked")), "running");
+        assert_eq!(session_status("failed".into(), false, || panic!("failed: not asked")), "failed");
+        // Running, it is not done, so the retire clock never starts.
+        let mut c = DoneClock::default();
+        assert!(!c.step(false, true, false, true, std::time::Duration::from_secs(600)));
     }
 
     #[test]

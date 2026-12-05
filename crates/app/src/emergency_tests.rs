@@ -1741,6 +1741,43 @@ fn pi_running_out_offers_accounts_the_local_model_and_waiting() {
     let _ = lab.stop.send(true);
 }
 
+/// VM run D, 5 Dec: the chosen account (the own server's OpenCode instance, just turned on) is not in T3's catalog yet
+/// when relay mode starts; the relay waits for it instead of starting on the first listed account (Claude).
+#[test]
+fn relay_mode_waits_for_a_chosen_account_t3_lists_a_moment_later() {
+    let lab = Lab::new(&[]);
+    lab.em.configure(Options { order: em::default_order(), skip_relay: false, relay_model: Some("heimdall-custom/stub-1".into()), relay_account: Some("opencode".into()) });
+    let t3 = lab.t3.clone();
+    let later = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        t3.extra.lock().unwrap().push(json!({"providerInstanceId":"opencode","driverKind":"opencode","displayName":"OpenCode","models":[{"id":"opencode/beam-free"}],"runtimeModes":["full-access"],"constraints":[]}));
+    });
+    lab.em.choose(true);
+    lab.until("launched on OpenCode", |l| l.t3.log.lock().unwrap().iter().any(|e| e == "launch:opencode"));
+    later.join().unwrap();
+    assert_eq!(launches(&lab), ["launch:opencode"], "never on Claude first");
+    let _ = lab.stop.send(true);
+}
+
+/// The same with T3 listing the chosen instance as off until it reloads (review 1205: listed is not runnable).
+#[test]
+fn relay_mode_waits_for_a_chosen_account_t3_lists_as_off_a_moment() {
+    let lab = Lab::new(&[]);
+    lab.em.configure(Options { order: em::default_order(), skip_relay: false, relay_model: Some("heimdall-custom/stub-1".into()), relay_account: Some("opencode2".into()) });
+    let entry = |constraints: Value| json!({"providerInstanceId":"opencode2","driverKind":"opencode","displayName":"OpenCode","models":[{"id":"opencode/beam-free"}],"runtimeModes":["full-access"],"constraints":constraints});
+    lab.t3.extra.lock().unwrap().push(entry(json!(["Provider instance is disabled."])));
+    let t3 = lab.t3.clone();
+    let later = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        *t3.extra.lock().unwrap() = vec![entry(json!([]))];
+    });
+    lab.em.choose(true);
+    lab.until("launched on OpenCode", |l| l.t3.log.lock().unwrap().iter().any(|e| e == "launch:opencode2"));
+    later.join().unwrap();
+    assert_eq!(launches(&lab), ["launch:opencode2"], "never on Claude first");
+    let _ = lab.stop.send(true);
+}
+
 /// Relay mode on an account that is already spent: the recovery card, never a silent skip.
 #[test]
 fn relay_mode_on_a_spent_account_offers_what_can_take_over() {

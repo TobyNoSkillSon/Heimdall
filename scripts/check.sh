@@ -4,9 +4,13 @@
 #   scripts/check.sh --change [BASE]   check my change: the tests of every crate the change can reach (scripts/
 #                                      affected_crates.py; BASE defaults to main), their doctests, the script tests
 #   scripts/check.sh --tests           every workspace test, doctest and gate; works on an uncommitted tree
-#   scripts/check.sh                   ready to install: every test above, the signed personal candidate and its verify,
-#                                      then the model tests one at a time under the GPU lock (scripts/model_tests.py);
-#                                      sources must be committed (scripts/bundle.sh)
+#   scripts/check.sh                   ready to install on the owner's Mac (the short one): every test above, except the
+#                                      public edition's gates unless public code changed since his last install (tag
+#                                      installed-t3-*), the signed personal candidate in the fast build profile and its
+#                                      verify, then the model tests one at a time under the GPU lock
+#                                      (scripts/model_tests.py); sources must be committed (scripts/bundle.sh)
+#   scripts/check.sh --release         the public release (the long one): everything above with the public edition's
+#                                      gates always, and the candidate in the full release profile (LTO, one codegen unit)
 #   scripts/check.sh --models          only the model tests, as the full check runs them (after a full check that could not
 #                                      take the GPU lock)
 #   scripts/check.sh --status          the run in progress in this worktree, or the last one's result
@@ -31,7 +35,7 @@ export PATH="$HOME/.cargo/bin:$PATH" CC=/usr/bin/clang CXX=/usr/bin/clang++
 # The selected Xcode (xcode-select), never the Command Line Tools by default: the speakers compiler lock
 # (crates/speakers/native/build-lock.json) names Xcode's clang, and xcrun metal is Xcode's (2 Nov).
 MODE="${1:-full}" BASE="${2:-main}"
-case "$MODE" in full|--tests|--change|--models|--status) ;; *) echo 'Usage: scripts/check.sh [--change [BASE] | --tests | --models | --status]' >&2; exit 2 ;; esac
+case "$MODE" in full|--release|--tests|--change|--models|--status) ;; *) echo 'Usage: scripts/check.sh [--release | --change [BASE] | --tests | --models | --status]' >&2; exit 2 ;; esac
 LOCK="${HEIMDALL_CHECK_LOCK:-$(git rev-parse --absolute-git-dir)/heimdall-check.lock}"   # override: tests only
 
 if [[ "$MODE" == --status ]]; then
@@ -53,6 +57,9 @@ command -v cargo-nextest >/dev/null || { echo 'cargo-nextest is missing (docs/co
 
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 RUN="$PWD/target/check/$STAMP-${MODE#--}"
+# "short ones for just fixing bugs and checking whether it works, and for the public release we only
+# have the long one." --release is the full run with the release profile and every edition; from here on it runs as full.
+RELEASE=0; if [[ "$MODE" == --release ]]; then RELEASE=1 MODE=full; fi
 mkdir -p "$RUN"; : >"$RUN/failed"
 ln -sfn "$RUN" target/check/latest
 echo "pid $$, ${MODE#--} since $(date '+%H:%M:%S'), log $RUN" > "$LOCK.info"
@@ -172,6 +179,7 @@ script_tests() {
   step dialog-watch python3 -B scripts/test_dialog_watch.py || status=1   # system dialogs during unattended runs (14 Nov)
   step check-lock python3 -B scripts/test_check_lock.py || status=1
   step gpu-lock python3 -B scripts/test_gpu_lock_stale.py || status=1
+  step build-profile python3 -B scripts/test_build_profile.py || status=1   # the short build for his install, the long one for a release
   step install-watchdog zsh scripts/test_install_watchdog.sh || status=1   # stale marks never roll back (incident 12 Nov 15:47)
   step move-heimdall bash scripts/test_move_heimdall.sh || status=1   # t3native: the one-folder move (manifest, verify, refusals)
   [[ ! -f scripts/test_switchover_to_t3.sh ]] || step switchover bash scripts/test_switchover_to_t3.sh || status=1   # t3native: the switchover copy, lab only (lab/t3native/switchover.md)
@@ -231,6 +239,19 @@ beside_suite() {
   return $status
 }
 ran() { grep -q "^$1: " "$RUN/times"; }
+# The public edition's gates in the short full run: only when the change since the owner's last install touches public code
+# (a `public` or `relay-only` cfg, the edition module, or the public build and split scripts). No install tag: run them.
+public_changed() {
+  local since file
+  since="$(git describe --tags --match 'installed-t3-*' --abbrev=0 HEAD 2>/dev/null)" || return 0
+  while IFS= read -r file; do
+    case "$file" in
+      crates/app/src/edition.rs|scripts/*public*|crates/app/Cargo.toml|Cargo.toml|Cargo.lock) return 0 ;;
+      *.rs) [[ -f "$file" ]] && grep -qE 'feature = "(public|relay-only)"' "$file" && return 0 ;;
+    esac
+  done < <(git diff --name-only "$since" HEAD)
+  return 1
+}
 # Every step runs even after another fails, so one run reports every failure. The script tests need no build and
 # run from the start.
 run_tests() {
@@ -239,17 +260,23 @@ run_tests() {
   # Splash (crates/splash) turns on serde_json's preserve_order (it and llguidance need template key order). Built in
   # one invocation with the rest, that feature would reorder every JSON object Heimdall writes, so Splash is tested on
   # its own, as scripts/bundle.sh builds it (`serde_order_tests` in crates/app guards the rest).
+  local public=1
+  if [[ "$MODE" == full ]] && (( ! RELEASE )) && ! public_changed; then
+    public=0; echo "public-edition: skipped (no public code changed since $(git describe --tags --match 'installed-t3-*' --abbrev=0 HEAD 2>/dev/null); scripts/check.sh --release runs it)" >>"$RUN/times"
+  fi
   step test-build "${TESTENV[@]}" cargo nextest run --workspace --exclude splash --no-run || status=1
-  if (( JOBS > 2 )); then beside_suite 1 --workspace --exclude splash & beside=$!; fi
+  if (( JOBS > 2 )); then beside_suite "$public" --workspace --exclude splash & beside=$!; fi
   nextest tests --workspace --exclude splash --no-fail-fast --final-status-level slow || status=1
   nextest splash-tests -p splash --no-fail-fast --final-status-level slow || status=1
   if [[ -n "$beside" ]]; then wait "$beside" || status=1; fi
   if ! ran doctests; then   # nextest skips doctests
     step doctests "${TESTENV[@]}" cargo test --workspace --exclude splash --doc || status=1
   fi
-  nextest public-edition "${PUBLIC[@]}" -E "$PUBLIC_TESTS" || status=1
+  if (( public )); then
+    nextest public-edition "${PUBLIC[@]}" -E "$PUBLIC_TESTS" || status=1
+    nextest public-relay-edition "${PUBLIC_RELAY[@]}" -E "$PUBLIC_RELAY_TESTS" --no-fail-fast || status=1   # public-t3
+  fi
   if (( T3N_SOURCE )); then nextest t3native-edition "${T3NATIVE[@]}" --no-fail-fast --final-status-level slow || status=1; fi   # t3native
-  nextest public-relay-edition "${PUBLIC_RELAY[@]}" -E "$PUBLIC_RELAY_TESTS" --no-fail-fast || status=1   # public-t3
   step app-bins app_bins || status=1   # public-t3
   wait "$scripts" || status=1
   return $status
@@ -329,7 +356,8 @@ model_tests() {
   return $status
 }
 run_candidate() {
-  step candidate-build env CARGO_TARGET_DIR="$CANDIDATE_TARGET" scripts/bundle.sh --edition personal &&   # The user's install (docs/editions.md)
+  local profile=fast; (( RELEASE )) && profile=release   # the short one for the user's install, the long one for a release
+  step candidate-build env CARGO_TARGET_DIR="$CANDIDATE_TARGET" HEIMDALL_BUILD_PROFILE=$profile scripts/bundle.sh --edition personal &&   # The user's install (docs/editions.md)
   step candidate-verify python3 scripts/verify_release_candidate.py \
     --evidence "dist/check-$(git rev-parse --short HEAD)-$STAMP" --lab "$RUN/candidate-lab"
 }
@@ -364,9 +392,9 @@ if [[ -d "$TEST_TARGET/debug/incremental" ]]; then
 fi
 if (( STATUS )) || [[ -s "$RUN/failed" ]]; then
   while read -r name; do echo "--- $name failed; end of $RUN/$name.log"; tail -30 "$RUN/$name.log"; done <"$RUN/failed"
-  echo "FAILED: $(tr '\n' ' ' <"$RUN/failed" 2>/dev/null) (${MODE#--}, $COMMIT$DIRTY)" >"$RUN/result"
+  echo "FAILED: $(tr '\n' ' ' <"$RUN/failed" 2>/dev/null) (${MODE#--}$( (( RELEASE )) && echo " release"), $COMMIT$DIRTY)" >"$RUN/result"
   echo 'CHECK FAILED' >&2
   exit 1
 fi
-echo "PASSED (${MODE#--}, $COMMIT$DIRTY)" >"$RUN/result"
+echo "PASSED (${MODE#--}$( (( RELEASE )) && echo " release"), $COMMIT$DIRTY)" >"$RUN/result"
 echo 'CHECK PASSED'

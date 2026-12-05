@@ -700,4 +700,82 @@
         a.action(ui::UiAction::SetAllowedAccounts(vec![])).unwrap();
         assert!(agent::accounts::allowed("claudeAgent_2"),"empty: every account");
     }
+
+    /// ---- custom1204 allow ---- Connecting the Custom provider (its OpenCode instance) adds that instance to a set list
+    /// once, enforced at once; an empty list (every account) stays empty.
+    #[test]
+    fn the_custom_connect_adds_its_account_to_the_allowed_list() {
+        agent::accounts::isolate_this_thread();
+        let (_temp,mut a)=app();
+        let allow=|i:&str| ui::UiAction::AllowAccount{instance:i.into(),why:"test".into()};
+        a.action(allow("opencode")).unwrap();
+        assert!(a.settings.allowed_accounts.is_empty(),"every account was allowed: still every account");
+        a.action(ui::UiAction::SetAllowedAccounts(vec!["claudeAgent".into(),"codex".into(),"antigravity".into()])).unwrap();
+        assert!(!agent::accounts::allowed("opencode"));
+        a.action(allow("opencode")).unwrap();
+        a.action(allow("opencode")).unwrap();
+        assert_eq!(a.settings.allowed_accounts,["claudeAgent","codex","antigravity","opencode"]);
+        assert_eq!(a.ui_settings_value().allowed_accounts,a.settings.allowed_accounts);
+        assert!(agent::accounts::allowed("opencode"),"enforced where accounts are chosen");
+    }
+
+    /// ---- agent install ---- The Custom connect's model runs the agent and Background Tasks where none is chosen (the
+    /// paste is the choice to use it); a model already chosen stays.
+    #[test]
+    fn the_custom_model_is_adopted_only_where_nothing_is_chosen() {
+        // Only where the Custom provider runs through OpenCode in T3 Code (the app sends the adoption only there; the
+        // personal edition's Background Tasks has no T3 model to hold).
+        if !crate::custom_opencode::ROUTED { return; }
+        use crate::settings::Settings;
+        let (temp,mut a)=app();
+        let file=temp.path().join("settings-under-test.json");
+        let adopt=ui::UiAction::AdoptCustomModel{instance:"opencode".into(),model:"heimdall-custom/stub-1".into()};
+        let custom=("t3:opencode","heimdall-custom/stub-1");
+        let bg=|s:&Settings|(s.background_model.provider.clone(),s.background_model.id.clone());
+        // Reviews 4 Dec: every case goes through the file, as a restart reads it (the relay-only app pins an unchosen
+        // model to `ui::ISLANDS_DEFAULT` in memory, and any save writes that pin back once the file has none).
+        let reload=|s:&Settings|{ s.save(&file).unwrap(); Settings::load(&file).unwrap() };
+        let connect=|a:&mut Pipeline,s:Settings|{ a.settings=s; a.settings.agent_relay_model=None; a.settings.agent_relay_account=None; a.action(adopt.clone()).unwrap(); };
+        // 1. A blank first run, saved by Setup and relaunched: nothing chosen, so the connect takes Background Tasks.
+        let blank=Settings::load(&temp.path().join("none.json")).unwrap();
+        let relaunched=reload(&reload(&blank));
+        assert!(!relaunched.background_chosen.0,"the written-back pin is no choice");
+        connect(&mut a,relaunched);
+        assert_eq!((a.settings.agent_relay_model.as_deref(),a.settings.agent_relay_account.as_deref(),a.settings.agent_relay),(Some(custom.1),Some("opencode"),true));
+        assert_eq!(bg(&a.settings),(custom.0.into(),custom.1.into()));
+        // ... and it holds after a restart: the adopted model is a choice now.
+        let after=reload(&a.settings);
+        assert!(after.background_chosen.0 && bg(&after)==(custom.0.into(),custom.1.into()),"{:?}",bg(&after));
+        // 2. An agent install that left question 8 out: the same.
+        std::fs::write(&file,r#"{"setup_by_agent": true, "t3_connect_allowed": true}"#).unwrap();
+        let agent=Settings::load_and_migrate(&file).unwrap();
+        assert!(!agent.background_chosen.0 && !Settings::load(&file).unwrap().background_chosen.0);
+        connect(&mut a,agent);
+        assert_eq!(bg(&a.settings),(custom.0.into(),custom.1.into()));
+        // 3. An agent install that answered question 8, even with the default itself: kept.
+        let (dp,di)=ui::ISLANDS_DEFAULT;
+        std::fs::write(&file,format!(r#"{{"setup_by_agent": true, "background_model": {{"provider": "{dp}", "id": "{di}"}}}}"#)).unwrap();
+        let answered=Settings::load_and_migrate(&file).unwrap();
+        assert!(answered.background_chosen.0 && Settings::load(&file).unwrap().background_chosen.0,"the answer survives a restart");
+        connect(&mut a,answered);
+        assert_eq!(bg(&a.settings),(dp.into(),di.into()));
+        // 4. Another model named in the file (a menu pick by an earlier build): kept, and a chosen agent model too.
+        std::fs::write(&file,r#"{"background_model": {"provider": "t3:codex", "id": "gpt-5.5"}}"#).unwrap();
+        a.settings=Settings::load(&file).unwrap();
+        a.settings.agent_relay_model=Some("claude-opus-5-5".into());
+        a.settings.agent_relay_account=Some("claudeAgent".into());
+        a.action(adopt.clone()).unwrap();
+        assert_eq!(a.settings.agent_relay_model.as_deref(),Some("claude-opus-5-5"),"a chosen model stays");
+        assert_eq!(bg(&a.settings),("t3:codex".into(),"gpt-5.5".into()));
+        // 5. A menu pick of the pinned default on a blank install: a choice that survives the restart.
+        let mut fresh=reload(&blank);
+        assert!(!fresh.background_chosen.0);
+        a.settings=std::mem::take(&mut fresh);
+        a.action(ui::UiAction::SetBackgroundModel{provider:dp.into(),id:di.into()}).unwrap();
+        assert!(a.settings.background_chosen.0 && a.settings.background_model_picked,"a pick of the model already there is a choice");
+        let picked=reload(&a.settings);
+        assert!(picked.background_chosen.0,"and is saved so");
+        connect(&mut a,picked);
+        assert_eq!(bg(&a.settings),(dp.into(),di.into()));
+    }
     // ---- end night1130 accounts-routing ----

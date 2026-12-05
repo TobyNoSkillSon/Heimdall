@@ -1,7 +1,7 @@
 //! The public edition's in-app updates (docs/updates.md), without UI: the menu and alerts live in crates/ui.
 //!
 //! Policy: on for the public edition only (`edition::PUBLIC`) and only when running from an app bundle;
-//! `HEIMDALL_UPDATE=0` turns it off. The personal edition never checks: the user's app installs through the night pass.
+//! in this alpha it is off unless `HEIMDALL_UPDATE=1` (`enabled`). The personal edition never checks: the user's app installs through the night pass.
 //! - At launch, before anything else touches the bundle: repair an interrupted swap and pick up the last update's
 //!   result for an alert.
 //! - Check at launch when due, then every 24 hours (an hourly wake-up, so a Mac that slept checks soon after waking).

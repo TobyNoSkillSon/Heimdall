@@ -163,6 +163,8 @@ pub struct Workers {
     /// night1126 crew-switchover: when each finished run's open sub-agents were last looked up in T3
     /// (`settle_dead_children`, at most once a minute per run).
     settled: Mutex<std::collections::HashMap<String, u64>>,
+    /// islands1204: the (thread, run) pairs already logged as held for a live Claude session (`session_live`).
+    live_logged: Mutex<std::collections::HashSet<String>>,
 }
 /// An approval a followed thread waits on (`Workers::approval_wait`): its run, the card's text (the command and
 /// Claude's reason) when T3 shows the card, and the `t3-thread://` link that opens the thread in T3.
@@ -386,6 +388,7 @@ impl Workers {
             crew: Mutex::new(None),
             work_scan: Mutex::new(Default::default()),
             settled: Mutex::new(Default::default()),
+            live_logged: Mutex::new(Default::default()),
         })
     }
     // ---- crewmates (crew.rs) ----
@@ -401,6 +404,17 @@ impl Workers {
     fn crewmate_of(&self, thread: &str) -> Option<String> {
         self.crew().and_then(|c| c.store.crewmate_of(thread).ok().flatten())
     }
+    // ---- islands1204 ----
+    /// `thread`'s Claude session as T3's provider event log shows it (`session`); None without such a log.
+    pub fn session(&self, thread: &str) -> Option<crate::session::Session> {
+        self.client.data_dir().and_then(|d| crate::session::read(d, thread))
+    }
+    /// Whether `thread`'s Claude session is mid-turn or holds background tasks, whatever T3's thread status says
+    /// (`session::Session::live`). Such a task is not finished: no result notice, no close, no done island.
+    pub fn session_live(&self, thread: &str) -> bool {
+        self.session(thread).is_some_and(|s| s.live(crate::now_ms()))
+    }
+    // ---- end islands1204 ----
     /// The user, 17:13: nothing reaches a crewmate except through Heimdall's crew layer. A call from the agent (or the
     /// relay, the phone) that would send into, stop, archive, reconfigure or answer for a crew thread is refused here
     /// with the crew tool to use; reads stay free.
@@ -863,7 +877,8 @@ impl Workers {
     /// given) and options checked against the live catalog. A wrong id answers with the usable models, so the next
     /// call can be right without a separate catalog read.
     async fn selection(&self, target: &Value) -> Result<(Value, String, String)> {
-        let catalog = self.client.call("orchestrator_capabilities", json!({})).await?;
+        // Review 1205: with the Custom models searched in, as the relay's catalog (T3's short list leaves them out).
+        let catalog = super::client::capabilities_with_custom(&self.client).await?;
         let providers = catalog["providers"].as_array().context("T3 capabilities lack providers")?;
         // No model named (the public edition's default target): the user's own T3 providers decide, pinned to the
         // provider picked so a model two providers offer is not ambiguous.
@@ -1495,6 +1510,8 @@ impl Workers {
         let recorded: Option<(Option<String>, String)> = self.db.lock().unwrap().query_row("SELECT run,status FROM workers WHERE thread=?", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
         let recorded = recorded.as_ref().and_then(|(r, s)| Some((r.as_deref()?, s.as_str())));
         let (_, status) = self.followed_run(id, &l.thread, l.runs.as_array().map(Vec::as_slice).unwrap_or_default(), recorded)?;
+        // islands1204: a run T3 ended while its Claude session still works is still working (`session_live`).
+        let status = if status == "completed" && l.thread["archived"] != true && self.session_live(id) { "running".to_owned() } else { status };
         let status = status.as_str();
         let open = self.open_children(id)?;
         let labels = open.commands;
@@ -1693,6 +1710,11 @@ impl Workers {
         if kept && changed.is_none_or(|c| crate::now_ms().saturating_sub(c) < KEPT_QUIET_MS) {
             return Ok(None);
         }
+        // islands1204: archiving closes the Claude session. One still mid-turn (a turn T3 shows no run for) or holding
+        // background tasks would be cut off, its final words lost, as a live task's were twice.
+        if t["archived"] != true && self.session_live(thread) {
+            return Ok(None);
+        }
         if t["archived"] != true {
             self.client.call("t3_thread_organize", json!({"threadId":thread,"action":"archive"})).await?;
         }
@@ -1832,6 +1854,10 @@ impl Workers {
         // This run's first message, and each withheld run seen: its first message and last reply, in thread order.
         let mut first: Option<i64> = None;
         let mut earlier: Vec<(String, i64, Option<String>)> = vec![];
+        // islands1204: when T3 recorded this run's last reply (ms), and whether the run is the thread's latest.
+        let mut reply_at: Option<u64> = None;
+        let mut latest: Option<bool> = None;
+        let mut run_start: Option<u64> = None;
         for _ in 0..10000 {
             permit.check()?;
             // A read of the rest of one item (`itemId`) answers `hasMore: false` whatever follows it (night pass 3,
@@ -1843,6 +1869,13 @@ impl Workers {
             }
             if last.models.is_none() {
                 last.models = agent::downgrade::served_of(&r, run);
+            }
+            if latest.is_none() {
+                latest = r["thread"]["latestRunId"].as_str().map(|l| l == run.as_str());
+            }
+            if run_start.is_none() {
+                run_start = r["recentRuns"].as_array().into_iter().flatten().find(|x| x["runId"] == run.as_str())
+                    .and_then(|x| x["startedAt"].as_str().or(x["requestedAt"].as_str())).and_then(at).map(|n| (n / 1_000_000).max(0) as u64);
             }
             let Some(item) = r["items"].as_array().and_then(|a| a.first()) else {
                 finished = true;
@@ -1875,6 +1908,7 @@ impl Workers {
                 )?;
                 if item["type"] == "assistant_message" {
                     last.reply = Some(text.clone());
+                    reply_at = item["updatedAt"].as_str().and_then(at).map(|n| (n / 1_000_000).max(0) as u64);
                 }
             } else if carried {
                 let at = match earlier.iter().position(|(r, _, _)| r == of) {
@@ -1904,6 +1938,20 @@ impl Workers {
         let before = |p: i64| first.is_none_or(|f| p < f);
         last.carried = carry.iter().filter(|c| earlier.iter().find(|(r, _, _)| r == *c).is_none_or(|(_, p, _)| before(*p))).cloned().collect();
         let replies: Vec<String> = earlier.into_iter().filter(|(_, p, _)| before(*p)).filter_map(|(_, _, reply)| reply).collect();
+        // islands1204: the session's own final words, when its turn ended after the last reply T3 recorded for this
+        // run (T3 ended the run early and dropped the rest of the turn: a report's path, seen live). Only
+        // for the thread's latest run, so a later run's result never stands in for an earlier one's.
+        // Only a completed run (a failed one's notice and its failover read its own words), and only words after the
+        // run started.
+        if latest == Some(true) && w.status == "completed" && run_start.is_some() {
+            let after = reply_at.map(|r| r + 1000).unwrap_or(0).max(run_start.unwrap_or(0));
+            if let Some(words) = self.session(&w.thread).as_ref().and_then(|s| s.result_after(after).map(str::to_owned)) {
+                if last.reply.as_deref().map(str::trim) != Some(words.trim()) {
+                    eprintln!("t3: {} run {run}: the session's final words came after T3's last reply; they are the result", w.thread);
+                    last.reply = Some(words);
+                }
+            }
+        }
         last.own = last.reply.clone();
         last.earlier = replies.clone();
         last.reply = with_earlier(&replies, last.reply);
@@ -3059,6 +3107,48 @@ impl Workers {
         let runs = r["recentRuns"].as_array().cloned().unwrap_or_default();
         // The run the thread is on: a run T3 cancelled before it started is not its state (bug note 2026-11-04T22-25-15).
         let (run, state) = self.followed_run(&w.thread, t, &runs, w.run.as_deref().map(|r| (r, w.status.as_str())))?;
+        // islands1204: T3 ended the run while the Claude session behind it still works (a turn T3 opened no run for,
+        // or background tasks the SDK holds). A live task was reported, closed and archived mid-turn twice.
+        // It reads as running until the session's turn ends; that turn's own final words then come with its notice
+        // (`collect_final`).
+        let state = if state == "completed" && t["archived"] != true && self.session_live(&w.thread) {
+            let key = format!("{}:{}", w.thread, run.as_deref().unwrap_or(""));
+            if self.live_logged.lock().unwrap().insert(key) {
+                eprintln!("t3: {} run {} ended in T3 while its Claude session still works; followed as running until the session's turn ends", w.thread, run.as_deref().unwrap_or("?"));
+            }
+            "running".to_owned()
+        } else {
+            state
+        };
+        // islands1204: T3 closes a Claude session about 30 s after it ends the run, so the turn it opened no run for
+        // was cut off there, its work unfinished and its final words never written. The task is told to carry on (a
+        // new turn on the same session), once per cut and three times at most, instead of its last progress line
+        // going out as its result. Heimdall's own stops are not cut-offs.
+        // Only Heimdall's own tasks (a watched thread is the user's; a crewmate is reached through the crew layer), and only
+        // a cut after the followed run started and within `session::LIVE_MS`: an old close is not news.
+        let started = run.as_deref().and_then(|r| runs.iter().find(|x| x["runId"] == r)).and_then(|x| x["startedAt"].as_str().or(x["requestedAt"].as_str())).and_then(at).map(|n| (n / 1_000_000).max(0) as u64);
+        if state == "completed" && t["archived"] != true && self.kind(&w.thread)? == "task" && self.crewmate_of(&w.thread).is_none() && !self.quiet(&w.thread)? {
+            let fresh = |cut: &u64| started.is_some_and(|s| *cut > s) && crate::now_ms().saturating_sub(*cut) < crate::session::LIVE_MS;
+            if let Some(cut) = self.session(&w.thread).and_then(|s| s.cut).filter(fresh) {
+                let key = format!("resume-cut:{}:{cut}", w.thread);
+                let (done, count): (bool, i64) = {
+                    let db = self.db.lock().unwrap();
+                    (
+                        db.query_row("SELECT EXISTS(SELECT 1 FROM notices WHERE id=?)", [&key], |r| r.get(0))?,
+                        db.query_row("SELECT COUNT(*) FROM notices WHERE thread=? AND kind='resume'", [&w.thread], |r| r.get(0))?,
+                    )
+                };
+                if !done && count < 3 {
+                    self.db.lock().unwrap().execute("INSERT OR IGNORE INTO notices VALUES(?1,?2,?3,'resume')", params![key, w.thread, run])?;
+                    let message = "Your last turn was cut off before it ended: T3 closed your session while you were still working. Carry on from where you stopped and finish the task; your final reply is the result.";
+                    match self.execute_inner("t3_thread_send", json!({"threadId": w.thread, "message": message}), &key, permit).await {
+                        Ok(_) => eprintln!("t3: {} was cut off mid-turn when T3 closed its session; told it to carry on", w.thread),
+                        Err(e) => eprintln!("t3: {} was cut off mid-turn; telling it to carry on failed ({e:#}); its last reply goes out", w.thread),
+                    }
+                    return Ok(());
+                }
+            }
+        }
         let kind = self.kind(&w.thread)?;
         // A watched thread after its result (`TRAIL_MS`): runs T3 started by itself continue the answer; one started by a
         // message is someone else's, and ends the following (any continuation that ended before it is reported first).
@@ -3100,6 +3190,19 @@ impl Workers {
         // Heimdall's own stop (task_cancel) stays quiet as before.
         if state == "cancelled" && !self.quiet(&w.thread)? {
             if let Some(dropped) = run.as_deref().filter(|r| runs.iter().any(|x| x["runId"] == *r && x["startedAt"].is_null()) && self.sent(&w.thread, r).unwrap_or(false)) {
+                // Bug note 2026-12-04T10-54-28: T3 cancels a queued run when it moves its message into the running turn
+                // as a steer (deferred steers; the crew_tell at 10:34:06 went into run 382 at 10:36:50 and run 383 read
+                // "cancelled", never started). The message ran: no "cancelled" notice; the run it went into answers it.
+                if let Some((into, status)) = self.promoted_into(&w.thread, dropped, &runs, t).await? {
+                    eprintln!("t3: Heimdall's message to {} queued as {dropped} went into run {into} as a steer; that run answers it", w.thread);
+                    let db = self.db.lock().unwrap();
+                    db.execute("DELETE FROM sent_runs WHERE thread=? AND run=?", params![w.thread, dropped])?;
+                    db.execute("INSERT OR IGNORE INTO sent_runs VALUES(?,?,?)", params![w.thread, into, crate::now_ms() as i64])?;
+                    db.execute("UPDATE workers SET run=?,status=? WHERE thread=?", params![into, status, w.thread])?;
+                    drop(db);
+                    self.changed.notify_one();
+                    return Ok(());
+                }
                 // The turn before it first, if it finished unreported (the message was queued behind it); once only.
                 let mut started: Vec<&Value> = runs.iter().filter(|x| x["startedAt"].is_string()).collect();
                 started.sort_by_key(|x| std::cmp::Reverse(x["ordinal"].as_i64().unwrap_or(0)));
@@ -3393,6 +3496,31 @@ impl Workers {
     }
     fn sent(&self, thread: &str, run: &str) -> Result<bool> {
         Ok(self.db.lock().unwrap().query_row("SELECT EXISTS(SELECT 1 FROM sent_runs WHERE thread=? AND run=?)", [thread, run], |r| r.get(0))?)
+    }
+    /// Bug note 2026-12-04T10-54-28: the run Heimdall's message went into when T3 cancelled the queued run `dropped`
+    /// that held it by moving it into the running turn (a steer): a message T3 marks sent by a tool, in another run,
+    /// within 3 s of the cancel. With that run's status. None: the message really went nowhere.
+    async fn promoted_into(&self, thread: &str, dropped: &str, runs: &[Value], t: &Value) -> Result<Option<(String, String)>> {
+        let Some(cancelled) = runs.iter().find(|x| x["runId"] == dropped).and_then(|x| x["completedAt"].as_str()).and_then(at) else { return Ok(None) };
+        let mut args = json!({"threadId":thread,"view":"messages","limit":100,"maxCharsPerItem":1,"runLimit":3});
+        if let Some(n) = t["itemCount"].as_i64().filter(|n| *n > 100) {
+            args["afterPosition"] = json!(n - 101);
+        }
+        let r = self.client.call("t3_thread_read", args).await?;
+        let items = r["items"].as_array().map(Vec::as_slice).unwrap_or_default();
+        // A message T3 cancelled with its run stays that run's; one it moved into the running turn does not.
+        if items.iter().any(|i| i["type"] == "user_message" && i["runId"] == dropped) {
+            return Ok(None);
+        }
+        let moved = items.iter().find(|i| {
+            i["type"] == "user_message"
+                && i["creationSource"] == "mcp"
+                && i["runId"].as_str().is_some_and(|run| run != dropped)
+                && i["updatedAt"].as_str().and_then(at).is_some_and(|u| (u - cancelled).abs() <= 3_000_000_000)
+        });
+        let Some(into) = moved.and_then(|i| i["runId"].as_str()) else { return Ok(None) };
+        let status = runs.iter().chain(r["recentRuns"].as_array().into_iter().flatten()).find(|x| x["runId"] == into).and_then(|x| x["status"].as_str()).unwrap_or("running");
+        Ok(Some((into.to_owned(), status.to_owned())))
     }
     /// The run Heimdall follows on `thread` and its state (`threads::followed_run`), with its own sends known.
     fn followed_run(&self, thread: &str, t: &Value, runs: &[Value], recorded: Option<(&str, &str)>) -> Result<(Option<String>, String)> {

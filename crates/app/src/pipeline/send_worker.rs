@@ -16,6 +16,8 @@ pub struct CompletedSend {
     pub(super) job: PendingSend,
     pub(super) result: Answer,
     pub(super) prompt: Option<serde_json::Value>,
+    /// The tab question after a "send" (`tab_switch`), asked only of a decider that reads tabs.
+    pub(super) tabs: Option<super::tab_switch::TabRound>,
 }
 struct Ticket(Arc<AtomicUsize>);
 impl Drop for Ticket {
@@ -708,6 +710,8 @@ impl InferenceOwner {
     }
     pub(super) fn submit(&self, job: PendingSend) -> Result<()> {
         let snapshot = job.snapshot.clone();
+        // A line already sent by name or "send it" never gets the tab question (`tab_switch`).
+        let explicit = job.explicit.is_some();
         self.request(
             1,
             snapshot.token_bound(),
@@ -721,19 +725,25 @@ impl InferenceOwner {
                     .as_ref()
                     .and_then(|d| d.last_send_request())
                     .map(|f| f.request.clone());
+                // Ego Lite's tabs and the tab question, only for a decider that reads tabs (none shipped yet).
+                let model = state.choice.running().map(|p| p.model).filter(|_| !explicit);
+                let tabs = super::tab_switch::round(model, &result, &super::tab_switch::EgoLite, |list| {
+                    state.decider().and_then(|d| d.tab_decision_interruptible(&snapshot, list, &urgent))
+                });
                 if !result
                     .as_ref()
                     .is_err_and(|e| e.to_string().contains("preempted"))
                 {
                     state.outcome(result.is_ok());
                 }
-                (result, prompt)
+                (result, prompt, tabs)
             },
-            move |p, (result, prompt)| {
+            move |p, (result, prompt, tabs)| {
                 p.complete_send(CompletedSend {
                     job,
                     result,
                     prompt,
+                    tabs,
                 })
             },
         )
@@ -884,6 +894,7 @@ impl Pipeline {
             job,
             result,
             prompt,
+            tabs,
         } = completed;
         let PendingSend {
             final_,
@@ -973,11 +984,36 @@ impl Pipeline {
         let persona_held = trigger.is_some() && self.persona_on();
         if persona_held { trigger = None; }
         let would_wake = trigger.is_some() && !self.own_audio(&source);
+        // A tab-reading decider picked one of Ego Lite's tabs for his line: switched, with no agent turn (tab_switch.rs).
+        let mut tab_switched = false;
+        if let Some(round) = &tabs {
+            // Only a line still waiting alone (no earlier speech riding the next wake, not already carried to the agent by
+            // a name wake or cleared by a stop), with delivery authority, on his own line.
+            let alone = snapshot.pending.len() == 1 && snapshot.pending[0].seq == snapshot.through;
+            let still_pending = self.dispatched_through < snapshot.through
+                && self.tools.send_context.lock().unwrap().has_pending_through(snapshot.through);
+            if would_wake && explicit.is_none() && !self.settings.dry_run && alone && still_pending
+                && permit.as_ref().is_some_and(|p| p.check().is_ok()) && self.owner_line(&source, &observation.id) {
+                let (handled, evidence) = super::tab_switch::act(round, &super::tab_switch::EgoLite);
+                tab_switched = handled;
+                record["tab_switch"] = evidence;
+            } else {
+                record["tab_switch"] = serde_json::json!({"outcome":"not_acted","tabs":round.list.offered().len()});
+            }
+        }
+        if tab_switched {
+            // Handled: the line never rides a later wake.
+            self.tools.send_context.lock().unwrap().handled(snapshot.through);
+            self.dispatched_through = self.dispatched_through.max(snapshot.through);
+            self.pending_text.clear();
+        }
         record["trigger"] = serde_json::json!(trigger);
         let held_by_gate = d1_gate.as_ref().and_then(|g| g["gate"].as_str().map(str::to_owned)).filter(|g| g != "near_tie");
         if let Some(gate) = d1_gate { record["d1_gate"] = gate; }
         if card != crate::bridge::questions::CardState::None { record["question_card"] = serde_json::json!(format!("{card:?}").to_lowercase()); }
-        record["outcome"] = serde_json::json!(if would_wake {
+        record["outcome"] = serde_json::json!(if tab_switched {
+            "tab_switched"
+        } else if would_wake {
             "send"
         } else if persona_held {
             "held_persona"
@@ -1031,7 +1067,7 @@ impl Pipeline {
             // picks their ack, or nothing (pipeline/ack.rs `late_ack`).
             self.late_ack(snapshot.through, decided_line.as_ref().map(Option::as_deref));
         }
-        if would_wake && explicit.is_none() {
+        if would_wake && explicit.is_none() && !tab_switched {
             // d1 sent it: for Heimdall, so it may close a card (bridge/questions.rs).
             let speaker = if self.owner_line(&source, &observation.id) { agent::Speaker::Owner } else { agent::Speaker::Other };
             let ack = self.ack_plan_for(decided_line.as_ref().map(Option::as_deref), &observation.text);

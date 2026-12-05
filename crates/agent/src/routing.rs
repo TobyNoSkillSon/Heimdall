@@ -119,13 +119,21 @@ fn order_rank(driver: &str, order: &[String]) -> Option<usize> {
     wanted.iter().position(|o| o != "*" && lower.contains(o.as_str())).or(wanted.iter().position(|o| o == "*"))
 }
 fn with_model(mut c: Candidate, model: Option<&str>) -> Harness {
-    if let Some(m) = model.filter(|m| c.models.iter().any(|x| x == m)) { c.harness.model = m.into(); }
+    if let Some(m) = model.filter(|m| c.models.iter().any(|x| x == m) || is_custom_on(m, &c.harness.driver)) { c.harness.model = m.into(); }
     c.harness
 }
+/// VM run C, 5 Dec: a Custom model (`heimdall-custom/…`, served by the user's own endpoint through OpenCode) runs on an
+/// OpenCode instance even when T3's short list left it out; it never turns into OpenCode's first model in silence.
+fn is_custom_on(model: &str, driver: &str) -> bool { model.starts_with("heimdall-custom/") && driver == "opencode" }
 
 /// Relay mode starting (no failure): the account the user picked first (`account`), else every account of the first driver
 /// in `order` that runs (Claude), ranked by the rule; then the other drivers in `order`, each ranked. Each runs
 /// `model` when its instance lists it.
+/// Whether `instance` is one the routing could lead with now: listed, on, full access, with models, routable.
+pub fn can_lead(catalog: &Value, instance: &str) -> bool {
+    candidates(catalog, &Quotas::default()).iter().any(|c| c.harness.instance == instance)
+}
+
 pub fn initial(catalog: &Value, quotas: &Quotas, order: &[String], model: Option<&str>, account: Option<&str>) -> Vec<Harness> {
     let mut all = by_order(candidates(catalog, quotas), order);
     // The account the user chose leads even when its quota is unknown; when it is exhausted it is not there (the failover
@@ -196,6 +204,20 @@ mod tests {
     }
     fn names(h: &[Harness]) -> Vec<String> { h.iter().map(|h| format!("{}/{}", h.instance, h.model)).collect() }
     fn order() -> Vec<String> { ["claude", "codex", "*"].iter().map(|s| s.to_string()).collect() }
+
+    /// VM run C, 5 Dec: the chosen Custom model runs on the chosen OpenCode account even when T3's short list shows
+    /// only OpenCode's own models; another provider's unlisted model still gives way to the instance's first.
+    #[test]
+    fn a_custom_model_is_kept_when_t3s_short_list_leaves_it_out() {
+        let mut c = catalog();
+        c["providers"].as_array_mut().unwrap().push(json!({"providerInstanceId":"opencode","driverKind":"opencode","displayName":"OpenCode","models":[{"id":"opencode/beam-free"}]}));
+        let h = initial(&c, &Quotas::new(), &order(), Some("heimdall-custom/stub-1"), Some("opencode"));
+        assert_eq!(names(&h)[0], "opencode/heimdall-custom/stub-1");
+        let h = initial(&c, &Quotas::new(), &order(), Some("claude-opus-9"), Some("opencode"));
+        assert_eq!(names(&h)[0], "opencode/opencode/beam-free", "not a Custom model: the listed one, as before");
+        let h = initial(&c, &Quotas::new(), &order(), Some("heimdall-custom/stub-1"), Some("codex"));
+        assert_eq!(names(&h)[0], "codex/gpt-6", "a Custom model only on OpenCode");
+    }
 
     #[test]
     fn the_soonest_weekly_reset_wins_then_the_five_hour_one() {

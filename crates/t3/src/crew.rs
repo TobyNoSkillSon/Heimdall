@@ -121,6 +121,18 @@ fn cut(text: &str, max: usize) -> String {
     }
     format!("{}…", &text[..end])
 }
+/// Bug note 2026-12-04T10-54-28: what T3 did with a crew message, from its send answer ("Sent to thread X (steered,
+/// running)…", `threads::compact`'s line): the line `crew_tell` gives. None: an answer it cannot read.
+fn delivered_how(sent: &str, archived: bool) -> Option<&'static str> {
+    let detail = sent.strip_prefix("Sent to thread ")?.split_once(" (")?.1.split(')').next()?;
+    Some(match detail.split(", ").next()? {
+        "steered" => "went into its running turn",
+        "queued" => "was queued behind its running turn (T3 runs it as the next turn, or moves it into this one)",
+        "started" if archived => "reopened its archived thread and started a turn",
+        "started" => "started a turn in its thread",
+        _ => return None,
+    })
+}
 fn one_line(text: &str, max: usize) -> String {
     cut(&text.split_whitespace().collect::<Vec<_>>().join(" "), max)
 }
@@ -749,15 +761,37 @@ impl Crew {
                 }
             }
             // ---- end night1126 crew-switchover ----
-            let how = if row["archived"] == true {
+            let archived = row["archived"] == true;
+            // Bug note 2026-12-04T10-54-28 ("you're queuing messages to the work instead of actually steer
+            // them"): into a running turn a message goes as a steer, never T3's automatic choice, which queued the
+            // 10:34:06 message behind a turn still starting. And the line says what T3 did, not what the thread looked
+            // like before the send ("went into its running turn" was a snapshot taken before T3 queued it).
+            let running = !archived && row["activeRunId"].is_string();
+            let mut args = json!({"threadId":thread,"message":message});
+            if running {
+                args["mode"] = json!("steer");
+            }
+            let before = w.task_row(&thread)?.and_then(|r| r.0);
+            let mut sent = w.execute_inner("t3_thread_send", args, &format!("crew-send:{id}"), permit).await;
+            if running {
+                if let Err(e) = &sent {
+                    // Only T3's own refusal (no running turn takes a steer): a lost answer or an uncertain one may
+                    // have landed, and a second send would say it twice.
+                    let text = format!("{e:#}");
+                    if !gone(&text) && text.contains("T3_TOOL_FAILED") && text.contains("thread_not_sendable") {
+                        // The turn ended meanwhile (no running turn takes a steer): the usual send starts one.
+                        eprintln!("crew: steer into {thread} refused ({}); sent the usual way", one_line(&format!("{e:#}"), 200));
+                        sent = w.execute_inner("t3_thread_send", json!({"threadId":thread,"message":message}), &format!("crew-send:{id}:auto"), permit).await;
+                    }
+                }
+            }
+            let how = sent.as_deref().ok().and_then(|s| delivered_how(s, archived)).unwrap_or(if archived {
                 "reopened its archived thread and started a turn"
-            } else if row["activeRunId"].is_string() {
+            } else if running {
                 "went into its running turn"
             } else {
                 "started a turn in its thread"
-            };
-            let before = w.task_row(&thread)?.and_then(|r| r.0);
-            let sent = w.execute_inner("t3_thread_send", json!({"threadId":thread,"message":message}), &format!("crew-send:{id}"), permit).await;
+            });
             if let Err(e) = &sent {
                 if gone(&format!("{e:#}")) {
                     self.lose(&m.name, &thread, "gone from T3")?;
@@ -766,7 +800,7 @@ impl Crew {
                     return Ok((format!("its thread {thread} was gone, so it started a new one ({new}) from its brief and history"), new, run, true));
                 }
             }
-            sent?;
+            let _ = sent?;
             let after = w.task_row(&thread)?.and_then(|r| r.0);
             let fresh = after.is_some() && after != before;
             Ok((how.to_owned(), thread, after, fresh))

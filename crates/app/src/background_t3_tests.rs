@@ -544,6 +544,8 @@ fn a_model_without_an_effort_option_gets_no_options() {
     // A model with an effort option keeps it; a model T3 has not listed keeps the old guess.
     assert_eq!(selection("claudeAgent", "claude-haiku-5-5", "low")["options"], json!({"effort": "low"}));
     assert_eq!(selection("claudeAgent", "claude-unlisted", "low")["options"], json!({"effort": "low"}));
+    // VM run C, 5 Dec: a Custom model T3's short list left out gets no options either.
+    assert_eq!(selection("opencode", "heimdall-custom/not-listed", "low"), json!({"instanceId": "opencode", "model": "heimdall-custom/not-listed"}));
     // OpenCode's jobs ask for full access (T3 turns a stricter mode into prompts for every tool); the rest stay strict.
     assert_eq!((runtime_mode("opencode"), runtime_mode("claudeAgent"), runtime_mode("codex")), ("full-access", RUNTIME_MODE, RUNTIME_MODE));
     assert_eq!(driver_of("opencode").as_deref(), Some("opencode"));

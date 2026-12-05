@@ -725,6 +725,11 @@ impl Conversation {
         self.pending.retain(|p| p.seq > through);
         self.working = true;
     }
+    /// Pending speech through `through` was handled without the agent (the decider switched a tab, `crate::tabs`): it
+    /// leaves the pending speech, stays in the conversation, and the agent's state is unchanged.
+    pub fn handled(&mut self, through: u64) {
+        self.pending.retain(|p| p.seq > through);
+    }
     pub fn typed(&mut self, text: &str) -> Snapshot {
         self.typed_at(text, self.next + 1)
     }

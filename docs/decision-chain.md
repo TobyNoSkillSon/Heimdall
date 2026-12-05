@@ -181,6 +181,17 @@ archived as said (status `written_at_caret`) and reaches the agent's context mar
 a wake. Parsing: `crates/decide/src/write.rs`; the pipeline: `crates/app/src/pipeline/write_command.rs`; tests:
 `pipeline/tests/write_command_tests.rs`. The agent's own way is the `write_at_caret` tool ([mcp.md](mcp.md#text-at-the-caret)).
 
+## Switching Ego Lite's tab (off for every shipped decider)
+
+Bug note 2026-11-07T04-49-37: "switch to the office hardware map" switches the tab with no agent turn. After a wake
+answer of "send", a decider whose `DeciderModel::reads_tabs` is true gets a second question, `tab_switch`, whose options
+are the first nine tabs of Ego Lite's largest normal window ("<title> (<site>)", read through AppleScript, titles and
+URLs only) plus "none" (`crates/decide/src/tabs.rs`). On his own line that would wake the agent, a pick at or above 0.6
+is switched to by tab id and read back (`crates/app/src/pipeline/tab_switch.rs`); the line leaves the pending speech
+and the decision's outcome is `tab_switched`. No pick, a lower one or a failed switch hands the line to the agent as
+before. The decision record keeps the tabs, prompt and answer under `tab_switch`. V5 to V8 do not read tabs, so their
+requests are unchanged; the decider round that turns it on declares it.
+
 ## Barge-in
 
 While Heimdall's voice plays, speech that speaker ID confidently matches to the user stops it at once. Heimdall's own

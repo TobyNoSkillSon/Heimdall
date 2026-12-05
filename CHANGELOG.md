@@ -20,6 +20,17 @@ Go, Anthropic) and the local language engine are gone. Keys you saved stay in yo
 it, installs OpenCode if it is missing and turns it on in T3 Code, and its models serve the agent and the background
 tasks.
 
+**Your agent installs it.** Give your coding agent the prompt in the README: it follows
+[docs/install-by-agent.md](docs/install-by-agent.md), asks Setup's twelve questions in chat, writes the config with
+`"setup_by_agent": true` and starts Heimdall with no Setup window. `Heimdall setup --verify --ask` then runs a numbered
+checklist (permissions, T3 Code, the agent, a typed test turn, your own server, the decider, the voice, the background
+model) with a fix under each failure.
+
+**Your own model server in Setup and in every picker.** Connect T3 Code has a row for it, and Background Tasks ▸ Model
+ends with Custom Provider… too. Connecting it runs OpenCode without permission prompts, adds it to the allowed accounts
+when you keep that list, and makes the server's model the agent's and the background tasks' when none is chosen. A
+background job on a Custom model never moves to another account: if it cannot run, it pauses and the agent is told.
+
 **Pick the agent's model at a glance.** Agent and Model lists every account and model T3 Code offers, each with its
 maker's mark (Claude, ChatGPT, Grok, Gemini, Antigravity, Custom), and the same picker chooses the background tasks'
 model.
@@ -42,7 +53,8 @@ HTTPS. A copy opened from outside Applications offers to move itself there.
 keep working meanwhile; the agent answers once an account is there.
 
 **Islands you can read at a glance.** Goals shows the road ahead; Scheduled sits on one midnight scale; a Crew island
-shows the helpers at work; job islands show what each task is doing.
+shows the helpers at work; job islands show what each task is doing. A task whose agent session still has work running
+stays open until it really finishes, so its island never disappears early and its result always arrives.
 
 **Write where the cursor is.** Say "write ..." and Heimdall puts the words at the caret, checks the field first and
 reads it back; "send" presses Return only when you asked for it.

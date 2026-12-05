@@ -37,6 +37,8 @@ struct Fake {
     transport_failed: AtomicBool,
     missing_capability: AtomicBool,
     catalog: Mutex<Value>,
+    /// What `orchestrator_capabilities {search}` answers (None: the same as without).
+    search: Mutex<Option<Value>>,
     fail_read: AtomicBool,
     fail_wait: AtomicBool,
     reject_launch: AtomicBool,
@@ -103,6 +105,7 @@ async fn mcp(State(s): State<Arc<Fake>>, headers: HeaderMap, Json(v): Json<Value
     let terminal = s.terminal.load(Ordering::Acquire);
     let status = if terminal { "completed" } else { "running" };
     let result = match name.as_str() {
+        "orchestrator_capabilities" if a["search"].is_string() && s.search.lock().unwrap().is_some() => s.search.lock().unwrap().clone().unwrap(),
         "orchestrator_capabilities" => s.catalog.lock().unwrap().clone(),
         "t3_project_list" => {
             json!({"projects":[{"id":"project","workspaceRoot":a["testRoot"]}],"nextCursor":null})
@@ -234,6 +237,7 @@ impl Lab {
             transport_failed: AtomicBool::new(false),
             missing_capability: AtomicBool::new(false),
             catalog: Mutex::new(Fake::capabilities()),
+            search: Mutex::new(None),
             fail_read: AtomicBool::new(false),
             fail_wait: AtomicBool::new(false),
             reject_launch: AtomicBool::new(false),
@@ -690,6 +694,23 @@ async fn settled_finals_retire_for_live_threads_but_pending_collection_keeps_pay
     assert!(body.starts_with("archive:"),"settled run retained payload on live thread");
     assert_eq!(db.query_row("SELECT body FROM final_items WHERE run='pending'",[],|r|r.get::<_,String>(0)).unwrap(),"keep pending body");
     w.retire().unwrap();assert_eq!(saved.lock().unwrap().iter().filter(|v|v["store"]=="worker_final").count(),1);
+}
+
+/// Review 1205: T3's short catalog lists only OpenCode's own models; a task on the Custom model (found by T3's search)
+/// starts on it, not on OpenCode's first model and not refused as unavailable.
+#[tokio::test]
+async fn a_task_on_the_custom_model_finds_it_through_t3s_search() {
+    let l = Lab::new(true).await;
+    let opencode = |models: Value| json!({"runtimeMode":"full-access","providers":[{"providerInstanceId":"codex","driverKind":"opencode","runtimeModes":["full-access"],"models":models}]});
+    *l.s.catalog.lock().unwrap() = opencode(json!([{"id":"opencode/beam-free","options":[{"id":"effort","type":"select","options":[{"id":"high"}]}]}]));
+    *l.s.search.lock().unwrap() = Some(opencode(json!([{"id":"heimdall-custom/stub-1","options":[]}])));
+    let w = l.workers();
+    let p = Arc::new(DeliveryGate::new(true)).permit().unwrap();
+    let started = w.execute("delegate_task", json!({"path":l.dir.path(),"target":{"model":"heimdall-custom/stub-1"},"title":"Own server","task":"Never billed"}), "custom", &p).await.unwrap();
+    assert!(started.contains("(heimdall-custom/stub-1)"), "{started}");
+    let launch = l.s.calls.lock().unwrap().iter().rev().find(|(n, _)| n == "t3_thread_launch").cloned().unwrap().1;
+    assert!(launch.to_string().contains("heimdall-custom/stub-1"), "{launch}");
+    assert!(!launch.to_string().contains("beam-free"), "{launch}");
 }
 
 /// tool-output ("the first request that you did to like T3 workers like results what the fuck is that

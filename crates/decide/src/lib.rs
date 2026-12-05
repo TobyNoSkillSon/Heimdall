@@ -11,6 +11,8 @@ pub mod send_v3;
 pub mod write;
 /// Decider V5's suggest yes/no on every line (29 Oct).
 pub mod suggest;
+/// Switching Ego Lite's tab from the decider (bug note 2026-11-07T04-49-37): the `tab_switch` question and the switch.
+pub mod tabs;
 /// Decider V5's precision (16-bit, 8-bit, 4-bit): the setting, folders, sizes and the missing-folder fallback.
 pub mod precision;
 // Shared with speak; its command-buffer helpers serve speak's own Metal encoders.
@@ -464,6 +466,10 @@ impl LocalDecider {
     }
     pub fn send_decision_interruptible(&mut self,snapshot:&send::Snapshot,urgent:&std::sync::atomic::AtomicUsize)->Result<(send::Fitted,send::Prediction)> {
         self.d1.send_decision_interruptible(snapshot,urgent)
+    }
+    /// The `tab_switch` question over these open tabs (`tabs`), asked only of a decider that reads tabs.
+    pub fn tab_decision_interruptible(&mut self,snapshot:&send::Snapshot,list:&tabs::TabList,urgent:&std::sync::atomic::AtomicUsize)->Result<(send::Fitted,tabs::TabAnswer)> {
+        self.d1.tab_decision_interruptible(snapshot,list,urgent)
     }
     /// Decider V5's suggest question (`suggest`).
     pub fn suggest_decision_interruptible(&mut self,snapshot:&send::Snapshot,urgent:&std::sync::atomic::AtomicUsize)->Result<(send::Fitted,suggest::Suggestion)> {
