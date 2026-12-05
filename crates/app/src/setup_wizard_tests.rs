@@ -519,3 +519,36 @@ fn an_agent_install_keeps_its_fresh_home() {
     let chosen = heimdall_home::resolve_in(&env);
     assert!(!chosen.needs_choice() && !agent_keeps_home(&s, &env, &chosen), "chosen now: nothing more");
 }
+
+/// Homebrew 7 refuses casks from an untrusted tap, so both installs trust the tap first: run against a fake `brew` that
+/// logs its arguments. An old Homebrew without `trust` still installs; any other trust failure stops before installing.
+#[test]
+fn installs_trust_the_tap_first() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("log");
+    let brew = dir.path().join("brew");
+    let fake = |trust: &str| {
+        fs::write(&brew, format!("#!/bin/sh\necho \"$*\" >> '{}'\nif [ \"$1\" = trust ]; then {trust}; fi\nexit 0\n", log.display())).unwrap();
+        fs::set_permissions(&brew, fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = fs::remove_file(&log);
+    };
+    assert_eq!(tap_trust_command(&brew).get_args().collect::<Vec<_>>(), ["trust", "--tap", "tobynoskillson/tap"]);
+    for (install, cask) in [(vella_install_command(&brew), VELLA_CASK), (arsenal_install_command(&brew), ARSENAL_CASK)] {
+        fake("exit 0");
+        let (status, _) = install_from_tap(&brew, install, "App", |_| {}).unwrap();
+        assert!(status.success());
+        assert_eq!(fs::read_to_string(&log).unwrap(), format!("trust --tap tobynoskillson/tap\ninstall --cask {cask}\n"));
+    }
+    // Homebrew before 7: no `trust`, every tap loads; the install runs.
+    fake("echo 'Error: Invalid usage: Unknown command: brew trust' >&2; exit 1");
+    let (status, _) = install_from_tap(&brew, vella_install_command(&brew), "Vella", |_| {}).unwrap();
+    assert!(status.success());
+    assert_eq!(fs::read_to_string(&log).unwrap(), format!("trust --tap tobynoskillson/tap\ninstall --cask {VELLA_CASK}\n"));
+    // Trust itself failed: its error comes back and nothing is installed.
+    fake("echo 'Error: Permission denied @ rb_sysopen - trust.json' >&2; exit 1");
+    let (status, err) = install_from_tap(&brew, arsenal_install_command(&brew), "Arsenal", |_| {}).unwrap();
+    assert!(!status.success());
+    assert!(err.contains("Permission denied"), "{err}");
+    assert_eq!(fs::read_to_string(&log).unwrap(), "trust --tap tobynoskillson/tap\n");
+}

@@ -59,7 +59,7 @@ when it is done.
 - **Audio never leaves your Mac.** Speech to text, who is speaking, the wake decision, its voice and memory search all
   run on the Mac.
 
-> **Alpha (v0.2.0).** An early build of the developer's own daily assistant. Expect rough edges and the beta features
+> **Alpha (v0.2.1).** An early build of the developer's own daily assistant. Expect rough edges and the beta features
 > listed below. Updating from 0.1.0-alpha.2 keeps your folder, settings and conversation.
 
 ## What you need

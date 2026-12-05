@@ -768,6 +768,33 @@ pub fn find_brew(candidates: &[&Path]) -> Option<std::path::PathBuf> {
 
 const BREWS: [&str; 2] = ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"];
 
+/// The tap Vella's and Arsenal's casks live in.
+pub const TAP: &str = "tobynoskillson/tap";
+
+/// `brew trust --tap tobynoskillson/tap`: Homebrew 7 refuses casks from a third-party tap it has not been told to trust
+/// ("untrusted tap"), so Setup trusts the tap before each install. Trusting works before the tap is tapped.
+pub fn tap_trust_command(brew: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new(brew);
+    command.args(["trust", "--tap", TAP]).stdin(std::process::Stdio::null()).env("HOMEBREW_NO_ENV_HINTS", "1");
+    command
+}
+
+/// Trusts the tap, then runs `install` through `run_brew`. A Homebrew older than 7 has no `trust` command and loads
+/// every tap, so "Unknown command" there goes straight on to the install; any other trust failure is returned as the
+/// install's would be, without installing.
+pub fn install_from_tap(brew: &Path, install: std::process::Command, app: &str, stage: impl Fn(String) + Send + Sync + 'static) -> std::io::Result<(std::process::ExitStatus, String)> {
+    let trust = tap_trust_command(brew).output()?;
+    if !trust.status.success() {
+        let err = String::from_utf8_lossy(&trust.stderr).into_owned();
+        if !err.contains("Unknown command") {
+            eprintln!("setup: brew trust --tap {TAP} failed: {err}");
+            return Ok((trust.status, err));
+        }
+    }
+    run_brew(install, app, stage)
+}
+
+
 /// The one command the Install button runs.
 pub fn vella_install_command(brew: &Path) -> std::process::Command {
     let mut command = std::process::Command::new(brew);
@@ -962,7 +989,7 @@ pub fn action(p: &mut Pipeline, a: ui::UiAction) -> Vec<ui::UiUpdate> {
                 .spawn(move || {
                     // Homebrew's steps show under the card as they come (Morgan item 8).
                     let (stage_ui, stage_settings) = (ui_handle, settings.clone());
-                    let result = run_brew(arsenal_install_command(&brew), "Arsenal", move |stage| {
+                    let result = install_from_tap(&brew, arsenal_install_command(&brew), "Arsenal", move |stage| {
                         if let Some(h) = &stage_ui { h.send(ui::UiUpdate::ArsenalSetup(current_arsenal(ui::T3Install::Working(stage), &stage_settings))) }
                     });
                     ARSENAL_INSTALLING.store(false, Ordering::Release);
@@ -996,7 +1023,7 @@ pub fn action(p: &mut Pipeline, a: ui::UiAction) -> Vec<ui::UiUpdate> {
                 .name("vella-install".into())
                 .spawn(move || {
                     let stage_ui = ui_handle;
-                    let result = run_brew(vella_install_command(&brew), "Vella", move |stage| {
+                    let result = install_from_tap(&brew, vella_install_command(&brew), "Vella", move |stage| {
                         if let Some(h) = &stage_ui { h.send(ui::UiUpdate::VellaSetup(current_vella(ui::T3Install::Working(stage)))) }
                     });
                     VELLA_INSTALLING.store(false, Ordering::Release);

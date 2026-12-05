@@ -68,7 +68,7 @@ flowchart LR
 | 7 | Can you hear me? | The microphone (default: macOS's default input) | [The microphone](#the-microphone) |
 | 8 | Where should I keep my files? | The home folder (default: the user's home folder) | Heimdall's own files go in `<home>/.heimdall` ([home.md](home.md)) |
 | 9 | Let coding agents work without asking? | Set Up, Leave as Is | [harness-autonomy.md](harness-autonomy.md) |
-| 10 | Do you want dictation with Vella? | Add Vella, Not now | Installs the Homebrew cask `tobynoskillson/tap/vella`; without Homebrew, opens Vella's page ([vella.md](vella.md)) |
+| 10 | Do you want dictation with Vella? | Add Vella, Not now | Trusts the tap, then installs the Homebrew cask `tobynoskillson/tap/vella`; without Homebrew, opens Vella's page ([vella.md](vella.md)) |
 | 11 | Customise me | A mark; the name, the name it answers to | Each mark brings its own name and voice; a typed name or a voice picked in step 5 is kept ([personalise.md](personalise.md)) |
 | 12 | Getting ready | Nothing to click | A checklist; once all green, the user says the phrase ([Getting ready](#getting-ready)) |
 

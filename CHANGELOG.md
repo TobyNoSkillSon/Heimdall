@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1 (5 Dec 2026)
+
+**Setup's Vella and Arsenal installs work on Homebrew 7.** Homebrew 7 loads casks only from taps you trust, so Add
+Vella and Add Arsenal were refused ("untrusted tap"). Setup now runs `brew trust --tap tobynoskillson/tap` before the
+install; your click on Add is the consent. An older Homebrew without `brew trust` installs as before.
+
 ## 0.2.0 (4 Dec 2026)
 
 **One agent, through T3 Code.** Heimdall now hands every conversation to an agent thread in

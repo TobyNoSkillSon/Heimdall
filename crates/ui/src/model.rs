@@ -1906,7 +1906,7 @@ pub enum UiAction {
     OpenRelayThread,
     /// Setup ▸ T3 Code ▸ Install: download, verify and install the newest public T3 Code into ~/Applications.
     InstallT3,
-    /// Setup ▸ Vella ▸ Install: `brew install --cask tobynoskillson/tap/vella`, only on this click.
+    /// Setup ▸ Vella ▸ Install: `brew trust --tap tobynoskillson/tap`, then `brew install --cask tobynoskillson/tap/vella`, only on this click.
     InstallVella,
     /// Setup ▸ Arsenal ▸ Continue with Add Arsenal: Homebrew installs its cask; Heimdall uses it once it is here.
     InstallArsenal,
