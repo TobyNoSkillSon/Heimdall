@@ -767,6 +767,12 @@ pub fn plan(view: &View, key_name: &str, item: Option<&str>, value: &Value, owne
             Plan::one(UiAction::SetVoiceSpeed(p as u16))
         }
         "wake_sound" => Plan::one(UiAction::SetWakeSound(boolean(value, key_name)?)),
+        "decider_model" => {
+            let v = text(value, key_name)?.trim().to_lowercase();
+            let model = decide::precision::DeciderModel::from_key(v.trim_start_matches("decider ").replace(' ', "").trim_end_matches("mmbert"))
+                .context("NOT_CHANGED: decider_model is v9, v8, v7, v6 or v5")?;
+            Plan::one(UiAction::SetDeciderModel(model.key().into()))
+        }
         "ack_delay" => Plan::one(UiAction::SetAckDelay(seconds_ms(value, key_name)?)),
         "agent_speed" => {
             let v = text(value, key_name)?.to_ascii_lowercase();
@@ -954,6 +960,20 @@ pub(crate) mod tests {
 
     fn set(v: &View, key: &str, item: Option<&str>, value: Value) -> Result<Vec<UiAction>> {
         plan(v, key, item, &value, None).map(|p| p.actions)
+    }
+
+    /// Decider V9 mmBERT (7 Dec 2026) and its rollback: the version a spoken request away, by key or by name.
+    #[cfg(not(feature = "public"))]
+    #[test]
+    fn the_decider_version_is_set_by_key_or_name() {
+        let t = tempfile::tempdir().unwrap();
+        let v = view(t.path());
+        assert_eq!(set(&v, "decider_model", None, json!("v8")).unwrap(), [UiAction::SetDeciderModel("v8".into())]);
+        assert_eq!(set(&v, "decider_model", None, json!("V9 mmBERT")).unwrap(), [UiAction::SetDeciderModel("v9".into())]);
+        assert_eq!(set(&v, "decider_model", None, json!("Decider V8")).unwrap(), [UiAction::SetDeciderModel("v8".into())]);
+        assert!(set(&v, "decider_model", None, json!("v10")).unwrap_err().to_string().starts_with("NOT_CHANGED"));
+        assert_eq!(v.get("decider_model", None).unwrap(), json!(v.settings.decider_model.key()));
+        assert!(v.choices("decider_model").starts_with("v9, v8"));
     }
 
     /// Review 23 Nov (item 6): Loki's voice is one the lighter engine has (a Phonon S preset, matched by name), never a

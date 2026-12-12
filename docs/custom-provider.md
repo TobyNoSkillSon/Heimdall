@@ -66,7 +66,10 @@ does not have.
 
 A relay running on OpenCode needs Heimdall's MCP entry in OpenCode's settings. OpenCode is one of the harnesses Setup's
 Connect T3 Code step writes (`harness::MCP_HARNESSES`), and the relay writes it before it moves there. OpenCode's MCP
-sessions do not name their T3 thread, so the relay binds with a one-time token, as it does on Codex and Grok.
+sessions do not name their T3 thread (T3 runs one shared OpenCode server), so the relay binds with a one-time token,
+as it does on Codex and Grok. The token is the last line of the relay's brief. A local model may spend minutes on its
+first turn: while T3 says that turn runs, Heimdall waits up to 20 minutes and starts no other relay thread
+([claude-relay.md](claude-relay.md), "Takeover: the first message").
 
 Disconnect removes the provider from OpenCode's settings, deletes the key file and clears the Keychain items. T3's
 OpenCode instance stays on.
@@ -92,6 +95,25 @@ The key exists in two places: the Keychain, and the 0600 file OpenCode reads. It
 error, OpenCode's settings or T3's settings. If a server echoes the key back in an error, Heimdall replaces it with
 `[key]` before showing or logging the message. The tests in `custom_opencode_tests.rs` check each of these.
 
+## A local model stays local
+
+Bug note 2026-12-06T13-26-58, point 3. The user's rule: with a local model chosen, the relay never goes to the cloud by
+itself. A local model is one of OpenCode's local providers (`heimdall-custom`, `ollama`, `lmstudio` and the like) on an
+OpenCode instance (`local_fallback.rs`).
+
+- A relay start on a local model tries only that model. Other harnesses, and the OpenCode instance on another model
+  (what T3 runs when it does not list the chosen one), are held back.
+- When the local model does not answer, Heimdall asks once, with a card and one spoken line: "Your local model isn't
+  answering. Use a cloud model meanwhile, or keep waiting?" Keep waiting, or closing the card, keeps trying the local
+  model and asks nothing more until it has answered once. Use a cloud model starts one now and sets
+  `local_cloud_fallback` in settings.json. From then on a stall falls back by itself with no card. There is no menu
+  row; setting it back to false in settings.json restores the ask.
+- In Heimdall T3's outage (its runs keep failing), only the local model is checked, and no card counts down to a cloud
+  model. With the yes remembered, the relay goes to the first model that passes its check, with no card.
+- OpenCode's title model (`small_model`) is set to the chosen local model, so a thread's title never goes to a model
+  OpenCode picks for itself. Connect sets it to the tested model when none is set, and every relay start on a local
+  model sets it to that model. A cloud title model the user chose stays. Disconnect removes the Custom provider's own.
+
 ## Not covered yet
 
 - Setup has no Custom tile in Heimdall T3 (its steps have no Providers page). The menu row is the way in until the
@@ -100,3 +122,7 @@ error, OpenCode's settings or T3's settings. If a server echoes the key back in 
   that instance.
 - Background calls send T3 an effort option. OpenCode models may list no efforts, and whether T3 ignores the option
   there is untested.
+- The relay running on a cloud model after the yes does not return to the local model by itself. The next relay
+  start (Agent off and on, or a restart) tries the local model first.
+- A changed `small_model` reaches a running OpenCode server only when T3 restarts that instance (OpenCode 1 has no
+  reload). Whether OpenCode 2 reads `small_model` is untested.

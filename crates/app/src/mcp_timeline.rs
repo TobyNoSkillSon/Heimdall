@@ -110,6 +110,10 @@ impl Pages {
     }
 }
 fn project(db: &Connection, id: &str) -> Result<Value> {
+    if let Some(d) = heimdall_archive::embed_v2::search::describe(db, id, heimdall_archive::wall_ns())? {
+        let speakers: Vec<String> = d.speaker.iter().cloned().collect();
+        return Ok(json!({"id":id,"kind":d.v2_kind,"start":utc(d.start_wall_ns),"end":utc(d.end_wall_ns),"source":d.source,"speaker":d.speaker,"app":d.app,"label":label(&d.source,d.kind,d.app.as_deref(),&speakers),"text":d.text,"related_ids":[]}));
+    }
     let (kind, start, end, source, text): (String, u64, u64, String, String) = db.query_row(
         "SELECT kind,start_wall_ns,end_wall_ns,source,text FROM timeline_chunks WHERE id=?",
         [id],
@@ -155,8 +159,13 @@ struct Row {
     text: String,
     /// A moment window's members, as utterance keys (`utterance_key`).
     members: Vec<String>,
+    /// An embedding-v2 item: full detail, never merged with another row.
+    v2: bool,
 }
 fn row(db: &Connection, id: &str) -> Result<Row> {
+    if let Some(d) = heimdall_archive::embed_v2::search::describe(db, id, heimdall_archive::wall_ns())? {
+        return Ok(Row { id: id.to_owned(), kind: d.kind.to_owned(), start: d.start_wall_ns, end: d.end_wall_ns, source: d.source, speakers: d.speaker.into_iter().collect(), app: d.app, text: d.text, members: vec![], v2: true });
+    }
     let (kind, start, end, source, text): (String, i64, i64, String, String) = db.query_row(
         "SELECT kind,start_wall_ns,end_wall_ns,source,text FROM timeline_chunks WHERE id=?",
         [id],
@@ -183,6 +192,7 @@ fn row(db: &Connection, id: &str) -> Result<Row> {
         app: tags.iter().find(|(k, _)| k == "app").map(|(_, v)| v.clone()),
         text,
         members,
+        v2: false,
     })
 }
 /// `56:speech_audio:turn:session-…:241` → `session-…:241`: the words of one utterance or turn, whichever row
@@ -199,6 +209,7 @@ fn overlaps(a: &Row, b: &Row, slack: u64) -> bool {
 /// Whether two rows are the same moment: one utterance's text and audio rows, the turn around it, the moment window
 /// that contains it, or consecutive screen states of one app.
 fn same_moment(a: &Row, b: &Row) -> bool {
+    if a.v2 || b.v2 { return a.id == b.id; }
     let key = |r: &Row| utterance_key(&r.id).map(str::to_owned);
     match (a.kind == "moment", b.kind == "moment") {
         (true, true) => (a.app == b.app || a.app.is_none() || b.app.is_none()) && overlaps(a, b, 0),
@@ -219,8 +230,14 @@ fn same_moment(a: &Row, b: &Row) -> bool {
 struct Moment {
     rows: Vec<Row>,
     similarity: Option<f64>,
+    /// Embedding v2: the list it came from (`worded`, `screen`, `sound`) and what its line adds (`index::v2_rows`).
+    list: Option<String>,
+    extra: Value,
 }
 impl Moment {
+    fn new(r: Row, similarity: Option<f64>) -> Self { Moment { rows: vec![r], similarity, list: None, extra: Value::Null } }
+    /// Counts toward the page's `limit` and the worded floor (every row of a page without v2).
+    fn worded(&self) -> bool { self.list.as_deref().is_none_or(|l| l == "worded") }
     /// The row the line shows: words over a moment window over app sound over a screen state, then the best ranked
     /// (rows join in rank or time order), so a window's other voices never replace the line that matched.
     fn primary(&self) -> &Row {
@@ -350,6 +367,13 @@ fn hit(db: &Connection, pages: &Pages, m: &Moment, query_terms: &[String], full:
     let app = p.app.clone().or_else(|| m.rows.iter().find_map(|r| r.app.clone()));
     let mut out = json!({"h":pages.handle(&p.id),"start":utc(p.start),"end":utc(m.rows.iter().map(|r| r.end).max().unwrap_or(p.end)),"label":label(&p.source,&p.kind,app.as_deref(),&speakers)});
     if let Some(s) = m.similarity { out["similarity"] = json!(s); }
+    if let Some(list) = &m.list {
+        out["list"] = json!(list);
+        if m.extra["weak"] == true { out["weak"] = json!(true); }
+        if let Some(n) = m.extra["seen"].as_u64().filter(|n| *n > 1) { out["seen"] = json!(n); }
+        if let Some(lines) = m.extra["lines"].as_array().filter(|l| !l.is_empty()) { out["lines"] = json!(lines); }
+        if let Some(screen) = m.extra["screen"].as_str() { out["screen"] = json!(screen); }
+    }
     if p.text.trim().is_empty() {
         if let Some(t) = m.rows.iter().find_map(|r| tags(db, &r.id).ok()?.into_iter().find(|(k, _)| k == "window_title").map(|(_, v)| v)) {
             out["text"] = json!(t);
@@ -468,7 +492,7 @@ pub async fn search(
         super::index::install_search_cancellation(&db,cancellation.clone(),permit.clone())?;*cancellation.active.lock().unwrap()=Some(db.get_interrupt_handle());
         db.execute_batch("BEGIN")?;
         let mut state=state.unwrap_or(Continuation{permit:permit.clone(),expires:Instant::now()+Duration::from_secs(3600),query:query.clone(),watermark:db.query_row("SELECT COALESCE(max(seq),0) FROM timeline_ingestion",[],|r|r.get(0))?,after:None,detail:None,ranked_offset:0,floor:None,shown:vec![]});
-        if let Some(id)=state.query["id"].as_str(){if state.detail.is_none(){let exists=db.query_row("SELECT EXISTS(SELECT 1 FROM timeline_chunks WHERE id=?)",[id],|r|r.get::<_,bool>(0))?;ensure!(exists,"EVIDENCE_NOT_FOUND: use a handle or id returned by timeline_search");state.detail=Some((project(&db,id)?,0));}}
+        if let Some(id)=state.query["id"].as_str(){if state.detail.is_none(){let exists=db.query_row("SELECT EXISTS(SELECT 1 FROM timeline_chunks WHERE id=?)",[id],|r|r.get::<_,bool>(0))? || heimdall_archive::embed_v2::search::describe(&db,id,0)?.is_some();ensure!(exists,"EVIDENCE_NOT_FOUND: use a handle or id returned by timeline_search");state.detail=Some((project(&db,id)?,0));}}
         if let Some((record,offset))=state.detail.take(){
             let mut header=record.clone();header["text"]=json!("");let metadata=header.to_string().len();ensure!(metadata<2048,"EVIDENCE_METADATA_TOO_LARGE: narrow source metadata");
             ensure!(record.to_string().len()<=4*1024*1024,"EVIDENCE_TOO_LARGE: use a bounded archive file read");let original=record.clone();let (mut record,next)=excerpt(record,offset,DETAIL_BYTES);
@@ -495,31 +519,49 @@ pub async fn search(
             // Reranked (the reranker's order, docs/chunk-index.md): similarities no longer fall down the list, so the floor
             // comes from the best similarity of any row that could be shown, and a row under it is skipped, not the end.
             let reranked=state.query["_reranked"]==true;
-            if reranked && state.floor.is_none() {
+            // Embedding v2 (index::v2_rows): rows name their list; screens and sounds carry their own floors and come
+            // after the worded rows, outside the page's `limit`; the first `_worded_keep` worded rows are never cut.
+            let v2_page=ranked.iter().any(|r|r.get(2).is_some());
+            let worded_keep=state.query["_worded_keep"].as_u64().unwrap_or(0) as usize;
+            let worded_row=|r:&Value| r.get(2).and_then(|l|l.as_str()).is_none_or(|l|l=="worded");
+            if (reranked || v2_page) && state.floor.is_none() {
                 let mut best:Option<f64>=None;
                 for row_ in &ranked {
+                    if !worded_row(row_) {continue;}
                     let (Some(id),Some(s))=(row_[0].as_str(),row_[1].as_f64()) else {continue};
                     if own_recent_reply(&row(&db,id)?,recent_cutoff) {continue;}
                     best=Some(best.map_or(s,|b:f64|b.max(s)));
                 }
                 if let Some(b)=best {state.floor=Some(floor(b,by_text));}
             }
-            for row_ in ranked.iter().skip(state.ranked_offset) {
+            // v2: once the worded rows fill the page, only its screens and sounds are still added (`stopped`); the next
+            // page resumes at the first worded row left.
+            let mut stopped=false;
+            for (k,row_) in ranked.iter().enumerate().skip(state.ranked_offset) {
                 let id=row_[0].as_str().context("invalid semantic result")?;
                 let similarity=row_[1].as_f64();
+                let list=row_.get(2).and_then(|l|l.as_str()).map(str::to_owned);
+                let worded=worded_row(row_);
+                if stopped && worded {continue;}
+                let step=usize::from(!stopped);
                 let r=row(&db,id)?;
                 // Heimdall's own recent replies are already in the agent's conversation; as hits they outranked
                 // what the user asked for (18 Oct 13:48: ranks 1-2 were its own reply from 12 minutes earlier).
-                if own_recent_reply(&r,recent_cutoff) {consumed+=1;continue;}
-                if state.shown.iter().any(|x|same_moment(x,&r)) {consumed+=1;continue;}
-                if let Some(m)=moments.iter_mut().find(|m|m.rows.iter().any(|x|same_moment(x,&r))) {m.rows.push(r);consumed+=1;continue;}
-                let floor=*state.floor.get_or_insert_with(||floor(similarity.unwrap_or(0.0),by_text));
-                if similarity.is_some_and(|s|s<floor) {
-                    if reranked {consumed+=1;continue;}
-                    consumed=ranked.len()-state.ranked_offset;break;
+                if own_recent_reply(&r,recent_cutoff) {consumed+=step;continue;}
+                if state.shown.iter().any(|x|same_moment(x,&r)) {consumed+=step;continue;}
+                if let Some(m)=moments.iter_mut().find(|m|m.rows.iter().any(|x|same_moment(x,&r))) {m.rows.push(r);consumed+=step;continue;}
+                if worded {
+                    if !(list.is_some() && k<worded_keep) {
+                        let floor=*state.floor.get_or_insert_with(||floor(similarity.unwrap_or(0.0),by_text));
+                        if similarity.is_some_and(|s|s<floor) {
+                            if reranked || list.is_some() {consumed+=1;continue;}
+                            consumed=ranked.len()-state.ranked_offset;break;
+                        }
+                    }
+                    if moments.iter().filter(|m|m.worded()).count()==limit {exhausted=false; if list.is_some() {stopped=true;continue;} break;}
                 }
-                if moments.len()==limit {exhausted=false;break;}
-                moments.push(Moment{rows:vec![r],similarity}); consumed+=1;
+                let extra=row_.get(3).cloned().unwrap_or(Value::Null);
+                moments.push(Moment{list,extra,..Moment::new(r,similarity)}); consumed+=step;
             }
             let mut hits=vec![];
             for (i,m) in moments.iter().enumerate() {
@@ -528,7 +570,7 @@ pub async fn search(
                 if !fits(&proposed) {ensure!(!hits.is_empty(),"OUTPUT_TOO_LARGE: semantic metadata exceeds page bound");
                     // The rest of this page goes to the next one: rewind to the first row of the first moment left.
                     let first_left=moments[i..].iter().flat_map(|m|m.rows.iter()).filter_map(|r|ranked.iter().skip(state.ranked_offset).position(|x|x[0]==r.id.as_str())).min().unwrap_or(consumed);
-                    consumed=first_left; exhausted=false; break;}
+                    consumed=if stopped {first_left.min(consumed)} else {first_left}; exhausted=false; break;}
                 hits.push(h);
             }
             state.ranked_offset+=consumed;
@@ -540,7 +582,7 @@ pub async fn search(
                     let r=row(&db,&id)?;
                     if own_recent_reply(&r,recent_cutoff) || state.shown.iter().any(|x|x.id==r.id || same_moment(x,&r)) {continue;}
                     if let Some(m)=waiting.iter_mut().find(|m|m.rows.iter().any(|x|same_moment(x,&r))) {m.rows.push(r);continue;}
-                    waiting.push(Moment{rows:vec![r],similarity:None});
+                    waiting.push(Moment::new(r,None));
                 }
                 let mut added=0;
                 for m in &waiting {
@@ -573,7 +615,7 @@ pub async fn search(
             if state.shown.iter().any(|x|same_moment(x,&r)){order.push((usize::MAX,*wall,id.clone()));continue;}
             if let Some(i)=moments.iter().position(|m|m.rows.iter().any(|x|same_moment(x,&r))){moments[i].rows.push(r);order.push((i,*wall,id.clone()));continue;}
             if moments.len()==limit{has_more=true;break;}
-            moments.push(Moment{rows:vec![r],similarity:None});order.push((moments.len()-1,*wall,id.clone()));
+            moments.push(Moment::new(r,None));order.push((moments.len()-1,*wall,id.clone()));
         }
         let mut hits=vec![];let mut after=order.last().map(|(_,w,id)|(*w,id.clone())).or(state.after.clone());
         for (i,m) in moments.iter().enumerate(){

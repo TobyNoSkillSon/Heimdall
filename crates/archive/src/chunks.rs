@@ -165,6 +165,45 @@ pub fn load(db: &Connection, root: &Path, chunk_id: i64) -> Result<Tables> {
     ensure!(hash(&raw) == sha, "chunk checksum");
     decode(&raw)
 }
+/// Keeps only the rows of `table_name` that `keep` accepts (given a column lookup), before `insert_rows`: a reader that
+/// needs a few rows of a packed chunk inserts those, not the whole chunk into a temp table it then deletes from. Before
+/// 8 Dec, every audio item the embedder prepared copied whole chunks of a day's per-callback `blocks` rows into a
+/// TEMP table spilled to a SQLite temp file (about 6 MB/s, hundreds of MB per item) and kept one 20 s span.
+pub fn retain_rows(tables: &mut Tables, table_name: &str, keep: impl Fn(&[String], &[Value]) -> bool) {
+    for (name, cols, rows) in tables.iter_mut() {
+        if name != table_name {
+            continue;
+        }
+        rows.retain(|row| keep(cols, row));
+    }
+}
+fn column<'a>(cols: &[String], row: &'a [Value], name: &str) -> Option<&'a Value> {
+    cols.iter().position(|x| x == name).and_then(|i| row.get(i))
+}
+fn int(v: Option<&Value>) -> Option<i64> {
+    match v {
+        Some(Value::Integer(i)) => Some(*i),
+        _ => None,
+    }
+}
+/// `retain_rows` for `blocks` overlapping `[start, end)` of one source, by the readers' own rule
+/// (`host_ns < end AND host_ns + frames*1e9/rate > start`, in SQLite's integer arithmetic). A row whose columns do not
+/// read as expected is kept, and the reader's own SQL filter decides as before.
+pub fn retain_block_span(tables: &mut Tables, source: &str, start: u64, end: u64) {
+    retain_rows(tables, "blocks", |cols, row| {
+        let col = |c: &str| column(cols, row, c);
+        let (Some(Value::Text(src)), Some(host), Some(frames), Some(rate)) = (col("source_id"), int(col("host_ns")), int(col("frames")), int(col("rate"))) else { return true };
+        if rate == 0 {
+            return true;
+        }
+        let stop = frames.checked_mul(1_000_000_000).map(|f| host.saturating_add(f / rate));
+        src == source && host < end as i64 && stop.is_none_or(|stop| stop > start as i64)
+    });
+}
+/// `retain_rows` for rows of `table_name` whose `id` is in `(after, through]`.
+pub fn retain_id_window(tables: &mut Tables, table_name: &str, after: i64, through: i64) {
+    retain_rows(tables, table_name, |cols, row| int(column(cols, row, "id")).is_none_or(|id| id > after && id <= through));
+}
 /// Inserts a decoded chunk's rows of `table` into `target`, matching columns by name.
 pub fn insert_rows(db: &Connection, tables: &Tables, table_name: &str, target: &str) -> Result<usize> {
     let target_cols: Vec<String> = db
@@ -666,4 +705,43 @@ pub fn find_block(db: &Connection, root: &Path, id: i64) -> Result<Option<Vec<(S
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The rows `retain_block_span`/`retain_id_window` keep are exactly the rows the readers' SQL kept after inserting the
+    /// whole chunk and deleting the rest (`snapshot::View::capture_span_while`, `capture_window`).
+    #[test]
+    fn retained_rows_are_the_rows_the_old_insert_then_delete_kept() {
+        let cols: Vec<String> = ["id", "segment", "source_id", "host_ns", "rate", "channels", "frames", "codec", "discontinuity", "object_id", "offset_frames", "gain", "wall_ns"].iter().map(|c| c.to_string()).collect();
+        let mut rows = vec![];
+        for i in 0..400i64 {
+            let source = ["mic", "app", "call"][(i % 3) as usize];
+            let rate = [48_000i64, 16_000, 44_100][(i % 5 % 3) as usize];
+            let frames = 1 + (i * 7919) % 4800;
+            let host = i * 9_000_000 - 50_000_000;
+            rows.push(vec![Value::Integer(i + 1), Value::Integer(1), Value::Text(source.into()), Value::Integer(host), Value::Integer(rate), Value::Integer(1), Value::Integer(frames), Value::Text("flac16".into()), Value::Integer(0), Value::Text(format!("o{i}")), Value::Null, Value::Null, Value::Integer(host)]);
+        }
+        let tables: Tables = vec![("blocks".into(), cols.clone(), rows)];
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TEMP TABLE blocks(id INTEGER PRIMARY KEY,segment INTEGER,source_id TEXT,host_ns INTEGER,rate INTEGER,channels INTEGER,frames INTEGER,codec TEXT,discontinuity INTEGER,object_id TEXT,offset_frames INTEGER,gain REAL,wall_ns INTEGER);").unwrap();
+        let ids = |db: &Connection| -> Vec<i64> { db.prepare("SELECT id FROM temp.blocks ORDER BY id").unwrap().query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect() };
+        for (source, start, end) in [("mic", 0u64, 1_000_000_000u64), ("app", 500_000_000, 2_200_000_000), ("call", 3_000_000_000, 3_000_000_001), ("none", 0, u64::MAX >> 2)] {
+            db.execute("DELETE FROM temp.blocks", []).unwrap();
+            insert_rows(&db, &tables, "blocks", "temp.blocks").unwrap();
+            db.execute("DELETE FROM temp.blocks WHERE source_id<>?1 OR host_ns>=?3 OR host_ns+frames*1000000000/rate<=?2", params![source, start as i64, end as i64]).unwrap();
+            let old = ids(&db);
+            db.execute("DELETE FROM temp.blocks", []).unwrap();
+            let mut kept = tables.clone();
+            retain_block_span(&mut kept, source, start, end);
+            insert_rows(&db, &kept, "blocks", "temp.blocks").unwrap();
+            assert_eq!(ids(&db), old, "{source} [{start},{end})");
+        }
+        let mut kept = tables.clone();
+        retain_id_window(&mut kept, "blocks", 17, 230);
+        assert_eq!(kept[0].2.len(), 213);
+        assert!(kept[0].2.iter().all(|r| matches!(r[0], Value::Integer(i) if i > 17 && i <= 230)));
+    }
 }

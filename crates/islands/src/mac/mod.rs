@@ -2,7 +2,8 @@
 //!   FloatingIslands [--max-hours N (0: no limit)] [--parent-pid PID] [--offscreen]
 //! Lab harnesses (`--features lab`, never in the bundled helper; each needs FLOATING_ISLANDS_DIR, see `LAB_MODES`):
 //!   [--selftest] [--flicktest] [--render DIR] [--render-lane DIR] [--render-toggle DIR] [--record-toggle DIR]
-//!   [--streams-check] [--share-check OUT PAGE FILE] [--viewer-pinch-shots OUT PAGE SEQUENCES] [--render-view-check DIR]
+//!   [--streams-check] [--share-check OUT PAGE FILE] [--share-text-check OUT PAGE NEEDLES]
+//!   [--viewer-pinch-shots OUT PAGE SEQUENCES] [--render-view-check DIR]
 //!   and [--viewer-shots OUT FIXTURES], which needs no lab folder.
 //! Data folder: ~/Library/Application Support/FloatingIslands (FLOATING_ISLANDS_DIR overrides it).
 
@@ -90,11 +91,13 @@ pub fn terminate() -> ! {
 /// or clear the data folder (`clear_folder`, removed island files, the zoom memory). They run only on a lab folder named
 /// by FLOATING_ISLANDS_DIR, never on the user's real one (review 23 Oct, finding 15: `--render-lane` had no guard; ISL-8, 14
 /// Nov: the viewer harnesses checked only `is_err`, and an empty value is the real folder).
-const LAB_MODES: [(&str, bool); 12] = [
+const LAB_MODES: [(&str, bool); 13] = [
     ("--offscreen", true),
     ("--share-check", true),
     // night1203 islands (bug note 2026-12-02T11-09-23): the handle clicked through the window's hit test.
     ("--share-click-check", true),
+    // Bug note 2026-12-07T15-36-29: what a click copies from a page a script draws.
+    ("--share-text-check", true),
     ("--selftest", false),
     ("--flicktest", false),
     ("--render", true),
@@ -208,7 +211,7 @@ mod lab {
             viewer_shots::run_viewer_shots(&args[i + 1], &args[i + 2]);
         }
         if let Some(i) = at("--viewer-read-probe", 1) {
-            // What a local page may read (bug note 2026-11-19T13-05-15): clips in sibling Vault folders.
+            // What a local page may read (bug note 2026-11-19T13-05-15): clips in sibling Work folders.
             NSApplication::sharedApplication(mtm).setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
             viewer_read_probe::run(&args[i + 1]);
         }
@@ -253,6 +256,10 @@ mod lab {
         if let (Some(out), Some(page)) = (arg("--share-click-check", 1), arg("--share-click-check", 2)) {
             let (out, page) = (out.clone(), page.clone());
             sys::soon(move || share_check::run_click(&out, &page));
+        }
+        if let (Some(out), Some(page), Some(needles)) = (arg("--share-text-check", 1), arg("--share-text-check", 2), arg("--share-text-check", 3)) {
+            let (out, page, needles) = (out.clone(), page.clone(), needles.clone());
+            sys::soon(move || share_check::run_text(&out, &page, &needles));
         }
     }
 }

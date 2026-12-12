@@ -210,3 +210,56 @@ fn a_write_handed_over_inside_a_turn_is_refused_not_deadlocked() -> Result<()> {
     assert!(store::find_session(&db, "session-y")?.is_some());
     Ok(())
 }
+
+/// 8 Dec: the eight embedding planning lanes spent 64% of their time on SQLite's process-wide page-cache and
+/// memory-statistics mutexes, because the bundled SQLite was built with SQLITE_ENABLE_MEMORY_MANAGEMENT (one
+/// shared page cache for every connection) and memory statistics on. `.cargo/config.toml` builds it without both.
+#[test]
+fn sqlite_is_built_without_the_global_cache_and_memory_locks() -> Result<()> {
+    let db = rusqlite::Connection::open_in_memory()?;
+    let opts: Vec<String> = db.prepare("PRAGMA compile_options")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    assert!(!opts.iter().any(|o| o == "ENABLE_MEMORY_MANAGEMENT"), "one page cache shared by every connection: {opts:?}");
+    assert!(opts.iter().any(|o| o == "DEFAULT_MEMSTATUS=0"), "memory statistics take a global lock per allocation: {opts:?}");
+    Ok(())
+}
+
+/// Reads on eight connections at once against reads on one (run by hand: `cargo test -p heimdall-archive --release
+/// --test contention parallel_reads -- --ignored --nocapture`). Prints reads a second for each.
+#[test]
+#[ignore]
+fn parallel_reads_scale_across_connections() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let path = t.path().join("bench.sqlite");
+    {
+        let db = rusqlite::Connection::open(&path)?;
+        db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, v BLOB); CREATE INDEX t_k ON t(k);")?;
+        let tx = db.unchecked_transaction()?;
+        {
+            let mut ins = tx.prepare("INSERT INTO t(k,v) VALUES(?1, zeroblob(200))")?;
+            for i in 0..400_000i64 { ins.execute([i.wrapping_mul(2_654_435_761) % 1_000_003])?; }
+        }
+        tx.commit()?;
+    }
+    let run = |threads: usize| -> Result<f64> {
+        let per = 200_000usize;
+        let start = Instant::now();
+        std::thread::scope(|s| -> Result<()> {
+            let hs: Vec<_> = (0..threads).map(|n| { let path = &path; s.spawn(move || -> Result<u64> {
+                let db = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                // One read transaction a lane, as a planning lane reads inside its kept snapshot view.
+                db.execute_batch("BEGIN")?;
+                let mut q = db.prepare("SELECT length(v) FROM t WHERE k=?1")?;
+                let mut x = 0u64; let mut k = (n as i64 + 1) * 7919;
+                for _ in 0..per { k = k.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); let key = (k >> 33).rem_euclid(1_000_003);
+                    let mut rows = q.query([key])?; while let Some(r) = rows.next()? { x += r.get::<_, i64>(0)? as u64; } }
+                drop(q); db.execute_batch("COMMIT")?;
+                Ok(x) }) }).collect();
+            for h in hs { h.join().expect("reader").context("reader")?; }
+            Ok(())
+        })?;
+        Ok((threads * per) as f64 / start.elapsed().as_secs_f64())
+    };
+    let one = run(1)?; let eight = run(8)?;
+    println!("reads a second: one connection {one:.0}, eight connections {eight:.0} ({:.2}x)", eight / one);
+    Ok(())
+}

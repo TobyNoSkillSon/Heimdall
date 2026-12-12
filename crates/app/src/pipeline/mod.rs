@@ -6,6 +6,9 @@ mod resilience;
 pub(crate) mod mic_fallback;
 mod ack;
 mod send_worker;
+// ---- night1206 silentsend ----
+mod silent_send;
+// ---- end ----
 /// The decider switches Ego Lite's tab itself, for a decider that reads tabs (bug note 2026-11-07T04-49-37).
 mod tab_switch;
 /// Decider ▸ precision: the status the menu shows and the hot-swap (owner-thread half in `decider_swap`).
@@ -489,11 +492,14 @@ impl Pipeline {
         settings.dry_run = tools.agent_enabled.stopped_for(agent::delivery::StopReason::Agent);
         settings.paused = tools.stopped_for(agent::delivery::StopReason::Heimdall);
         heimdall_archive::rerank::set_candidates(settings.memory_rerank);
+        crate::embeddings::publish_v2(settings.embedding_v2.as_ref()); // ---- embedding v2 ---- read by the embedding thread at start
         settings::private_dir(&data)?;
         let data_for_bugs = data.clone();
         let models_for_night = models.clone();
         let root = data.join("archive");
         settings::private_dir(&root)?;
+        // ---- embedding v2 ---- a stored T_cut is known before anything projects (dark archives: one read, nothing cached)
+        if let Err(e) = heimdall_archive::embed_v2::control::prime(&root) { eprintln!("embedding v2: T_cut not read at launch: {e:#}"); }
         let session = archive::session_dir(&root)?;
         // A crashed launch's working files go into its session's logs before this one starts.
         if let Err(e) = archive::retire_stale_runs(&data, &root, &session) {
@@ -557,7 +563,7 @@ impl Pipeline {
             }));
             // ---- end night1130 accounts-routing ----
             // The Claude and Codex accounts' quota, read only when a fallback's or the relay's choice depends on it, at most
-            // every 20 minutes for the fallback, 5 for the relay (personal edition: the Vault's `Tools/subscription_quota.py`).
+            // every 20 minutes for the fallback, 5 for the relay (personal edition: the Work's `Tools/subscription_quota.py`).
             #[cfg(not(test))]
             if !crate::edition::PUBLIC {
                 if let (Some(user), home) = (std::env::var_os("HOME"), heimdall_home::home_dir()) {
@@ -1159,3 +1165,8 @@ mod loki_fix_tests;
 #[cfg(feature = "phone")]
 #[path = "tests/phone_mic_tests.rs"]
 mod phone_mic_tests;
+// ---- night1206 silentsend (bug note 2026-12-06T21-17-24, point 2) ----
+#[cfg(test)]
+#[path = "tests/silent_send_tests.rs"]
+mod silent_send_tests;
+// ---- end ----

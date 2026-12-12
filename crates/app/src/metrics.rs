@@ -71,6 +71,11 @@ fn mach_seconds(ticks: u64) -> f64 {
     });
     ticks as f64 * scale
 }
+/// Mach absolute ticks (rusage CPU times) in nanoseconds (power_parts).
+#[cfg(target_os = "macos")]
+pub(crate) fn mach_nanos(ticks: u64) -> u64 {
+    (mach_seconds(ticks) * 1e9).round() as u64
+}
 fn ticks_to_seconds(ticks: u64, numer: u32, denom: u32) -> f64 {
     ticks as f64 * numer as f64 / denom as f64 / 1e9
 }

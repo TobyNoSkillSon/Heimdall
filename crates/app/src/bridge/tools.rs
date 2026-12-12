@@ -1122,6 +1122,8 @@ impl Tools {
         // night1130 speech-gate: what Stop drops is journalled with its reason.
         for job in self.speech_text.lock().unwrap().keys() {self.speech_gate.ending(*job,"stop_pressed");}
         self.interrupt();
+        // ---- night1206 silentsend ---- Stop ends his open turn too: his next words go to the decider again.
+        self.owner.close_turn("Stop");
         // Night 1127 (bug note 2026-11-27T13-10-42: the Stop button is the "shut up", and nothing replays later): a
         // skipped reply's retry still waiting is dropped too (its lines were shown on the island as they were skipped),
         // and the skip is released with the queue it covered.

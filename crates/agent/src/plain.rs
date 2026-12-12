@@ -148,6 +148,11 @@ where
         if let Some(l) = h["label"].as_str().filter(|l| !l.is_empty()) { head.push(l.to_owned()); }
         if let Some(s) = h["similarity"].as_f64() { head.push(format!("{s:.2}")); }
         if h["pending_embedding"] == true { head.push("recent, literal match (not yet searchable by meaning)".into()); }
+        // ---- embedding v2 lists (lab/embedding-map-1207 SPEC §2): only present once v2 search is on ----
+        if let Some(list) = h["list"].as_str().filter(|l| *l != "worded") { head.push(list.to_owned()); }
+        if h["weak"] == true { head.push("weak match".into()); }
+        if let Some(n) = h["seen"].as_u64() { head.push(format!("seen {n} times")); }
+        if let Some(s) = h["screen"].as_str() { head.push(format!("on screen: {s}")); }
         let handle = h["h"].as_str().or(h["id"].as_str()).unwrap_or("");
         let text = h["text"].as_str().unwrap_or("");
         if detail {
@@ -169,6 +174,11 @@ where
             }
         } else {
             lines.push(format!("{} · [{handle}] {}{more}", head.join(" · "), text.replace('\n', " ")).trim_end().to_owned());
+        }
+        // ---- embedding v2: the lines spoken during a screen ----
+        if let Some(said) = h["lines"].as_array().filter(|a| !a.is_empty()) {
+            let said: Vec<&str> = said.iter().filter_map(|l| l.as_str()).collect();
+            lines.push(format!("  said: {}", said.join(" / ")));
         }
     }
     // Incoming images found by their OCR text or caption (bug note 2026-11-26T02-52-21): one line each, the archive id

@@ -38,8 +38,12 @@ pub fn current() -> Arc<dyn Store> {
 /// Installs the journal (Heimdall T3's start; a `MemJournal` in tests). Returns the one it replaced. Appends through it
 /// count (`generation`), so the readers notice every new record, whatever its time.
 pub fn install(store: Arc<dyn Store>) -> Option<Arc<dyn Store>> {
-    GENERATION.fetch_add(1, Ordering::AcqRel);
-    CURRENT.write().unwrap_or_else(|e| e.into_inner()).replace(Arc::new(Counting(store)))
+    {
+        // Under `LANDED`, as every landing: a read's `through` never sees this generation before `LAST_READABLE` does.
+        let _l = LANDED.lock().unwrap_or_else(|e| e.into_inner());
+        LAST_READABLE.store(GENERATION.fetch_add(1, Ordering::AcqRel) + 1, Ordering::Release);
+    }
+    CURRENT.write().unwrap_or_else(|e| e.into_inner()).replace(Arc::new(Counting(store, AtomicU64::new(0))))
 }
 
 /// Review 20 Nov, F04: the readers' change token. Bumped by every record that lands through `current()` or `sink()`
@@ -58,17 +62,72 @@ static LANDED: std::sync::Mutex<std::collections::VecDeque<(u64, u64, String)>> 
 /// How many landings `LANDED` keeps: the readers read on every change, so they fall this far behind only when stuck.
 const LANDED_KEEP: usize = 50_000;
 fn landed_now(key: String, t: u64) {
-    let mut l = LANDED.lock().unwrap_or_else(|e| e.into_inner());
-    let generation = GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
-    l.push_back((generation, t, key));
-    while l.len() > LANDED_KEEP { l.pop_front(); }
+    {
+        let mut l = LANDED.lock().unwrap_or_else(|e| e.into_inner());
+        let generation = GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+        LAST_READABLE.store(generation, Ordering::Release);
+        l.push_back((generation, t, key));
+        while l.len() > LANDED_KEEP { l.pop_front(); }
+    }
+    notify_readable();
 }
 /// A record that landed but no reader takes (a tool call, a crewmate's line): the change token moves, `LANDED` keeps
 /// nothing of it (round 3 review, opus S4 / neon S4: the late catch-up looked up every tool record of a backfill).
-fn bumped() {
+/// Its generation and time go to `BUMPS`, so a reader with nothing new to take moves its cursor as a read would.
+fn bumped(t: u64) {
     let _l = LANDED.lock().unwrap_or_else(|e| e.into_inner());
-    GENERATION.fetch_add(1, Ordering::AcqRel);
+    let generation = GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+    let mut b = BUMPS.lock().unwrap_or_else(|e| e.into_inner());
+    b.0.push_back((generation, t));
+    while b.0.len() > LANDED_KEEP {
+        if let Some((g, _)) = b.0.pop_front() { b.1 = b.1.max(g); }
+    }
 }
+
+// ---- night1208 journal ---- bug notes 2026-12-07T22-26-50 item 1 and 2026-12-07T22-28-34: a reader with nothing new
+// to take does not query the journal at all.
+/// The generation of the newest landing a reader takes (or of the newest `install`).
+static LAST_READABLE: AtomicU64 = AtomicU64::new(0);
+/// The landings no reader takes, as (generation, time), the newest `LANDED_KEEP`, and the newest generation dropped.
+static BUMPS: std::sync::Mutex<(std::collections::VecDeque<(u64, u64)>, u64)> = std::sync::Mutex::new((std::collections::VecDeque::new(), 0));
+/// Tests: how many reads `nothing_new` answered.
+#[cfg(test)]
+static SKIPS: AtomicU64 = AtomicU64::new(0);
+/// Per reader: the cursor its last read returned, and the store's change count (`JournalRead::changes`) before it.
+static LAST_NEXT: std::sync::Mutex<Option<std::collections::HashMap<String, (u64, Option<u64>)>>> = std::sync::Mutex::new(None);
+/// Called after each landing a reader takes (the chat's wake: it reads now instead of at its next poll).
+static ON_READABLE: std::sync::Mutex<Vec<fn()>> = std::sync::Mutex::new(Vec::new());
+/// Adds `f` to what each landing a reader takes calls, once (it must not block or append).
+pub fn on_readable(f: fn()) {
+    let mut v = ON_READABLE.lock().unwrap_or_else(|e| e.into_inner());
+    if !v.iter().any(|g| std::ptr::fn_addr_eq(*g, f)) { v.push(f); }
+}
+fn notify_readable() {
+    let fs: Vec<fn()> = ON_READABLE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for f in fs { f(); }
+}
+/// What a read of `reader` at `cursor` would return when no landing it takes came since its last read through
+/// generation `since` (only landings no reader takes, which give no entries): no entries, and the cursor moved to the
+/// newest such landing's time inside the read's window (`SLACK_MS` behind `cursor`), as the read would have moved it.
+/// `None` when the read must run: the reader's first look, another cursor than its last read returned, a landing it
+/// takes (or an `install`) since, the landings since no longer all kept, or a store change not counted here (a store
+/// that does not count its changes is always read).
+fn nothing_new(reader: &str, cursor: u64, since: Option<u64>, through: u64, changes: Option<u64>) -> Option<u64> {
+    #[cfg(test)]
+    if reader.starts_with("whole:") { return None; }
+    let since = since?;
+    // The store itself saw nothing it did not count here either (an append past `Counting`, a forget).
+    changes?;
+    if cursor == 0 || LAST_NEXT.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(reader) != Some(&(cursor, changes)) { return None; }
+    if LAST_READABLE.load(Ordering::Acquire) > since { return None; }
+    let b = BUMPS.lock().unwrap_or_else(|e| e.into_inner());
+    if b.1 > since { return None; }
+    #[cfg(test)]
+    SKIPS.fetch_add(1, Ordering::AcqRel);
+    let from = cursor.saturating_sub(SLACK_MS);
+    Some(b.0.iter().rev().take_while(|(g, _)| *g > since).filter(|(g, t)| *g <= through && *t >= from).map(|(_, t)| *t).fold(cursor, u64::max))
+}
+// ---- end night1208 journal ----
 /// Whether the readers can take `r` (its kind is conversation's and it is not a crewmate's).
 fn readable(r: &Record) -> bool {
     (TO_HEIMDALL.contains(&r.kind) || FROM_HEIMDALL.contains(&r.kind)) && !r.actor.starts_with("crew:")
@@ -82,9 +141,11 @@ fn landed_late(since: u64, through: u64, before: u64) -> Vec<(u64, String)> {
 }
 
 /// The installed journal with every landed append counted.
-struct Counting(Arc<dyn Store>);
+struct Counting(Arc<dyn Store>, AtomicU64);
 impl JournalRead for Counting {
     fn query(&self, q: &Query) -> anyhow::Result<Vec<Record>> { self.0.query(q) }
+    /// The store's changes `Counting` did not land itself (night1208 journal: a read skips only when these did not move).
+    fn changes(&self) -> Option<u64> { self.0.changes().map(|c| c.wrapping_sub(self.1.load(Ordering::Acquire))) }
 }
 impl JournalWrite for Counting {
     fn append(&self, mut r: Record) -> anyhow::Result<bool> {
@@ -94,7 +155,8 @@ impl JournalWrite for Counting {
         if !r.data.is_null() && r.data.to_string().contains("hb-") { heimdall_journal::redact::redact_record(&mut r); }
         let (key, t, readable) = (r.key.clone(), r.t, readable(&r));
         let landed = self.0.append(r)?;
-        if landed { if readable { landed_now(key, t); } else { bumped(); } }
+        if landed { self.1.fetch_add(1, Ordering::AcqRel); }
+        if landed { if readable { landed_now(key, t); } else { bumped(t); } }
         Ok(landed)
     }
     fn sync(&self) -> anyhow::Result<()> { self.0.sync() }
@@ -201,8 +263,20 @@ pub fn read(reader: &str, cursor: u64) -> (Vec<Value>, u64) {
         GATES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).entry(reader.to_owned()).or_default().clone()
     };
     let _one = gate.lock().unwrap_or_else(|e| e.into_inner());
-    let through = generation();
-    let since = READ_THROUGH.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).get(reader).copied().unwrap_or(0);
+    // Taken under `LANDED` (night1208 review): every landing up to `through` has noted itself (`LAST_READABLE`, `BUMPS`)
+    // by then, so `nothing_new` never skips a conversation line whose generation it already counts as read.
+    let through = { let _l = LANDED.lock().unwrap_or_else(|e| e.into_inner()); generation() };
+    let since_read = READ_THROUGH.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).get(reader).copied();
+    // ---- night1208 journal ---- nothing this reader takes landed since its last read: what the read would give, unread.
+    // The store's changes that did not come through `Counting` (an append straight to the store, a forget).
+    let changes = current().changes();
+    if let Some(next) = nothing_new(reader, cursor, since_read, through, changes) {
+        if let Some(seen) = SEEN.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|s| s.get_mut(reader)) { seen.retain(|_, t| *t + SLACK_MS >= next); }
+        READ_THROUGH.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(reader.to_owned(), through);
+        LAST_NEXT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(reader.to_owned(), (next, changes));
+        return (Vec::new(), next);
+    }
+    let since = since_read.unwrap_or(0);
     let q = match cursor {
         0 => Query { last: Some(WHOLE_READ), ..Query::default() },
         c => Query { from: Some(c.saturating_sub(SLACK_MS)), ..Query::default() },
@@ -243,6 +317,7 @@ pub fn read(reader: &str, cursor: u64) -> (Vec<Value>, u64) {
     };
     READ_THROUGH.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(reader.to_owned(), through);
     let next = records.iter().map(|r| r.t).max().unwrap_or(cursor).max(cursor);
+    LAST_NEXT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(reader.to_owned(), (next, changes));
     let mut parent: Option<String> = None;
     let entries = records.iter().filter(|r| r.data["context"] != Value::Bool(true)).filter_map(|r| {
         let role = conversational(r)?;
@@ -258,6 +333,7 @@ pub fn read(reader: &str, cursor: u64) -> (Vec<Value>, u64) {
 pub fn reset(reader: &str) {
     if let Some(s) = SEEN.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { s.remove(reader); }
     if let Some(r) = READ_THROUGH.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { r.remove(reader); }
+    if let Some(r) = LAST_NEXT.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { r.remove(reader); }
 }
 /// Per reader: the time cursor `read_changed` continues from.
 static CURSORS: std::sync::Mutex<Option<std::collections::HashMap<String, u64>>> = std::sync::Mutex::new(None);
@@ -415,6 +491,89 @@ pub(crate) mod tests {
         assert!(read_changed("t-flaky", false).is_empty(), "the failed read takes nothing");
         let texts: Vec<String> = read_changed("t-flaky", false).iter().map(|e| e["message"]["content"][0]["text"].as_str().unwrap().to_owned()).collect();
         assert_eq!(texts, ["late"]);
+    }
+
+    /// Bug notes 2026-12-07T22-26-50 item 1 and 2026-12-07T22-28-34: a read with nothing new for its reader skips the
+    /// journal and gives what the full read gives, entries and cursor, through a random mix of conversation lines, tool
+    /// records, crewmates' lines, late records (inside and far outside the window), same-time records and a reset.
+    /// Readers named `whole:` always run the full read (the reference); each pair reads the same journal.
+    #[test]
+    fn a_read_with_nothing_new_gives_what_the_full_read_gives() {
+        let _m = memory();
+        let mut seed: u64 = 0x2545F4914F6CDD1D;
+        let mut rand = move |n: u64| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed % n };
+        let (mut cursors, mut whole_cursors) = ([0u64; 2], [0u64; 2]);
+        let mut now = 50 * 3_600_000u64;
+        let mut skipped = 0;
+        for step in 0..3_000u32 {
+            for _ in 0..rand(4) {
+                now += rand(90_000);
+                let t = match rand(10) { 0 => now.saturating_sub(rand(2 * SLACK_MS)), 1 => now.saturating_sub(5 * 3_600_000), 2 => now, _ => now + rand(1_000) };
+                let key = format!("k{step}-{}", rand(1 << 40));
+                let r = match rand(8) {
+                    0 => Record::at(key, t, Kind::Heard, "owner").text("words").data(json!({"speaker": "User"})),
+                    1 => Record::at(key, t, Kind::AgentMessage, "agent").text("reply"),
+                    2 => Record::at(key, t, Kind::AgentMessage, "crew:scout").text("crew"),
+                    3 => Record::at(key, t, Kind::Verdict, "heimdall").text("send"),
+                    4 => Record::at(key, t, Kind::Notice, "heimdall").text("ctx").data(json!({"context": true})),
+                    _ => Record::at(key, t, Kind::ToolResult, "tool").text("output"),
+                };
+                sink().append(r).unwrap();
+            }
+            for i in 0..2 {
+                let (name, whole) = (format!("skip-eq-{i}"), format!("whole:skip-eq-{i}"));
+                let before = SKIPS.load(Ordering::Acquire);
+                let (a, next_a) = read(&name, cursors[i]);
+                let (b, next_b) = read(&whole, whole_cursors[i]);
+                assert_eq!((a, next_a), (b, next_b), "step {step}, reader {i}");
+                skipped += SKIPS.load(Ordering::Acquire) - before;
+                (cursors[i], whole_cursors[i]) = (next_a, next_b);
+            }
+            if step % 700 == 699 { reset("skip-eq-1"); reset("whole:skip-eq-1"); }
+        }
+        assert!(skipped > 100, "reads with nothing new were skipped: {skipped}");
+    }
+
+    /// Night1208 review: with appends racing reads on other threads, no conversation line is skipped: every one is read
+    /// once by a reader that keeps reading (a read that took the new generation before the landing noted itself skipped
+    /// it for good).
+    #[test]
+    fn racing_appends_never_hide_a_conversation_line_from_the_skip() {
+        let _m = memory();
+        let writers: Vec<_> = (0..4).map(|w| std::thread::spawn(move || {
+            for i in 0..500u64 {
+                let t = 10_000_000 + i * 10 + w;
+                sink().append(Record::at(format!("race-tool-{w}-{i}"), t, Kind::ToolResult, "tool").text("out")).unwrap();
+                sink().append(Record::at(format!("race-{w}-{i}"), t, Kind::Heard, "owner").text(format!("{w}-{i}"))).unwrap();
+            }
+        })).collect();
+        let mut got = std::collections::HashSet::new();
+        let mut cursor = 0;
+        let mut first = true;
+        while writers.iter().any(|h| !h.is_finished()) {
+            let (e, next) = read("race", if first { 0 } else { cursor });
+            first = false;
+            cursor = next;
+            for x in e { assert!(got.insert(x["id"].as_str().unwrap().to_owned()), "twice: {x}"); }
+        }
+        for h in writers { h.join().unwrap(); }
+        let (e, _) = read("race", cursor);
+        for x in e { assert!(got.insert(x["id"].as_str().unwrap().to_owned()), "twice: {x}"); }
+        assert_eq!(got.len(), 2_000, "every line once");
+    }
+
+    /// A conversation line wakes what `on_readable` registered; a tool record does not.
+    #[test]
+    fn a_conversation_line_wakes_the_reader_and_a_tool_record_does_not() {
+        static WOKEN: AtomicU64 = AtomicU64::new(0);
+        fn woke() { WOKEN.fetch_add(1, Ordering::AcqRel); }
+        let _m = memory();
+        on_readable(woke);
+        on_readable(woke);
+        sink().append(Record::at("hd:tool-wake", 1_000, Kind::ToolResult, "tool").text("out")).unwrap();
+        assert_eq!(WOKEN.load(Ordering::Acquire), 0);
+        sink().append(Record::at("hd:heard-wake", 1_001, Kind::Heard, "owner").text("hi")).unwrap();
+        assert_eq!(WOKEN.load(Ordering::Acquire), 1, "once, however often registered");
     }
 
     #[test]

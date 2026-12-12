@@ -9,6 +9,7 @@ pub mod names;
 // ---- host (night 1022): helper supervisor, watcher, agent tools, responses, thread binding ----
 pub mod binding;
 pub mod digest;
+pub mod eta;
 pub mod live;
 pub mod plan;
 pub mod proposals;

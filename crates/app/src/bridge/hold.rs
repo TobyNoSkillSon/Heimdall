@@ -54,7 +54,15 @@
 //! first look. His voice makes it `the user` and the line is skipped as before; another voice or Heimdall's echo makes it
 //! `NotUser` (a quiet or unsure window decides nothing) and the line plays (the barge-in still judges it once audible). Speech no check can judge
 //! counts as his from its onset, as before. Each skip logs what triggered it: the source, how long it had been
-//! speaking, and what made it the user's.
+//! speaking, and what made it the user's.//!
+//! ---- night1206 silentsend ---- Silent send (bug note 2026-12-06T21-17-24, point 2): when the decider sends one of his lines, the agent starts at once,
+//! but his turn stays open (`OwnerVoice::open_turn`) until it has really ended: no speech of his open, Smart Turn's
+//! final in for every utterance of his (`final_arrived`, at most `FINAL_WAIT` after its end of speech), and
+//! `TURN_RELEASE` of quiet since his last end of speech; never longer than `TURN_MAX` from the send. While it is open
+//! every line waits (`Held`, the speech gate's `Turn::open`), never skipped or dropped, acknowledgements included;
+//! the pipeline sends his further words to the agent as a steer of the same turn (`mark_steer`), which drops no
+//! waiting line. Once it ends the usual rules above apply again, so lines held meanwhile play in their queue order.
+//! ---- end ----
 use std::{
     collections::HashMap,
     sync::{atomic::Ordering, Mutex},
@@ -89,6 +97,21 @@ const DROP_GRACE: Duration = Duration::from_millis(QUIET_AFTER.as_millis() as u6
 /// How long a line waits for the speaker check on an unverified onset before it plays anyway (the first check answers
 /// about 1.5 s after the onset, or after the line's first look at speech already going on).
 pub(crate) const VERIFY_MAX: Duration = Duration::from_millis(3_000);
+// ---- night1206 silentsend ----
+/// Quiet after his last end of speech that ends a turn a decider send opened (`OwnerVoice::open_turn`). The same as
+/// `QUIET_AFTER`, so the turn closes exactly when a reply may start: 2.5 s after his last voice in all (the speech
+/// detector reports the end 300 ms after it), the user's own number for the first words after he finishes (26 Oct: the
+/// short acknowledgement about 2.5 s after he finishes, not faster). It also outlasts Smart Turn's last say on a pause
+/// on his microphones (its 2.5 s silence ceiling, crates/listen/README.md).
+pub(crate) const TURN_RELEASE: Duration = QUIET_AFTER;
+/// The longest a turn stays open after the send, whatever is still heard: nothing is held forever. Past it the usual
+/// rules apply (a line that would start while he talks is skipped and the agent told).
+pub(crate) const TURN_MAX: Duration = Duration::from_secs(30);
+/// How long after an end of speech on his microphone Smart Turn's final may still come (its 2.5 s ceiling counts from
+/// his last voice, the end of speech 300 ms after it, plus the decode). An end of speech whose final never comes
+/// (noise without words, a gap) keeps the turn open no longer than this.
+pub(crate) const FINAL_WAIT: Duration = Duration::from_millis(3_000);
+// ---- end ----
 /// What waiting agent speech does now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Floor {
@@ -150,6 +173,21 @@ struct State {
     /// night1130 review-fixes: the voice bank's "an acknowledgement waits for its moment" (`link_ack`). A reply waits
     /// behind it: the ack is the newest wake's first word, the reply comes after it.
     ack: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    // ---- night1206 silentsend ----
+    /// When a decider send opened his turn (`OwnerVoice::open_turn`); None once it has ended.
+    turn: Option<Instant>,
+    /// His microphones whose speech ended with Smart Turn's final not in yet, and when it ended.
+    awaiting: HashMap<String, Instant>,
+    /// The send-context `through`s of his lines that steer the open turn (`mark_steer`).
+    steers: Vec<u64>,
+    /// `TURN_MAX`, unless a test shortens it.
+    turn_max: Option<Duration>,
+    /// A wake sound waits for the turn's end (pipeline/silent_send.rs `wake_sound_after_turn`): one at a time.
+    wake_held: bool,
+    // ---- end ----
+    // ---- night1208 voice ---- `silent_send::CUE_TALK_WAIT`, unless a test changes it (bug note 2026-12-07T15-52-56).
+    cue_wait: Option<Duration>,
+    // ---- end ----
 }
 impl State {
     /// Confirmed the user speech on a microphone now.
@@ -171,6 +209,36 @@ impl State {
     fn holds(&self, now: Instant) -> bool {
         self.talking() || self.unverified(now) || self.ended.is_some_and(|at| now.saturating_duration_since(at) < self.quiet.unwrap_or(QUIET_AFTER))
     }
+    // ---- night1206 silentsend ----
+    /// His turn has not ended yet: he talks (or an onset waits for the speaker check), an utterance of his waits for
+    /// Smart Turn's final, or his last end of speech is less than `TURN_RELEASE` ago.
+    fn turn_holds(&self, now: Instant) -> bool {
+        self.talking()
+            || self.unverified(now)
+            || self.ended.is_some_and(|at| now.saturating_duration_since(at) < self.quiet.unwrap_or(TURN_RELEASE))
+            || self.awaiting.values().any(|&end| now.saturating_duration_since(end) < FINAL_WAIT)
+    }
+    /// Whether the turn a send opened is still open; once it has ended (or `TURN_MAX` passed) it is closed for good.
+    fn turn_open(&mut self, now: Instant) -> bool {
+        let Some(since) = self.turn else { return false };
+        let open_for = now.saturating_duration_since(since);
+        let max = self.turn_max.unwrap_or(TURN_MAX);
+        if open_for < max && self.turn_holds(now) {
+            return true;
+        }
+        let why = if open_for >= max { "its time limit" } else { "his quiet" };
+        self.close_turn(&format!("{why}, {:.1} s after the send", open_for.as_secs_f64()));
+        false
+    }
+    fn close_turn(&mut self, why: &str) {
+        // The steers stay: a line he added may close the turn by its own final a moment before its wake is marked as a
+        // steer (review 7 Dec); only a new turn clears them (`open_turn`).
+        if self.turn.take().is_some() {
+            let held = if self.waiting > 0 { format!("; {} waiting line(s) may play now", self.waiting) } else { String::new() };
+            eprintln!("Hold: the user's turn ended ({why}){held}");
+        }
+    }
+    // ---- end ----
 }
 #[derive(Default)]
 pub(crate) struct OwnerVoice {
@@ -191,6 +259,8 @@ impl OwnerVoice {
             // Speech that was not his voice starts no pause; unverified speech does (it may have been him).
             if talk.counted && !matches!(talk.heard, Heard::NotUser(_)) {
                 state.ended = Some(now);
+                // ---- night1206 silentsend ---- Smart Turn's final for it is still to come (`final_arrived`).
+                state.awaiting.insert(source.into(), now);
             }
         }
     }
@@ -301,7 +371,9 @@ impl OwnerVoice {
         // ran for a waiting ack to end the wait). The speaker check runs for a waiting ack too (pipeline/barge_in.rs
         // `barge_wanted`): his verdict skips it, another voice's lets it play.
         let open = state.talking.values().any(|t| t.heard == Heard::Unverified);
-        let facts = super::speech_gate::Turn { talking: state.talking(), pause: state.holds(now) || open, ..Default::default() };
+        // ---- night1206 silentsend ---- his turn after a send is still open: the ack waits for its end.
+        let turn = state.turn_open(now);
+        let facts = super::speech_gate::Turn { talking: state.talking(), pause: state.holds(now) || open, open: turn, ..Default::default() };
         super::speech_gate::turn(super::speech_gate::Line::Ack, facts)
     }
     /// A wake carrying the user's words is being delivered: the lines waiting for him now never play (the caller
@@ -327,6 +399,94 @@ impl OwnerVoice {
     pub(crate) fn set_quiet(&self, quiet: Duration) {
         self.state.lock().unwrap().quiet = Some(quiet);
     }
+    // ---- night1206 silentsend ----
+    /// The decider sent one of his lines and the agent starts on it now: his turn stays open until it has really
+    /// ended (module docs). A turn already open goes on from its own send.
+    pub(crate) fn open_turn(&self) {
+        let mut state = self.state.lock().unwrap();
+        let now = Instant::now();
+        if !state.turn_open(now) {
+            state.turn = Some(now);
+            state.steers.clear();
+        }
+    }
+    /// His turn after a decider send is still open: lines wait, and his words steer the run.
+    pub(crate) fn turn_open(&self) -> bool {
+        self.state.lock().unwrap().turn_open(Instant::now())
+    }
+    /// Ends the open turn now (Stop, a send that never went out).
+    pub(crate) fn close_turn(&self, why: &str) {
+        self.state.lock().unwrap().close_turn(why);
+    }
+    /// Smart Turn's final for his speech on `source` is in: that utterance no longer keeps the turn open.
+    pub(crate) fn final_arrived(&self, source: &str) {
+        self.state.lock().unwrap().awaiting.remove(source);
+    }
+    /// His line through `through` goes to the agent as a steer of the open turn: its wake drops no waiting line. The
+    /// caller read the turn open when the line's final came in; the turn may have closed since (review 7 Dec), so this
+    /// records either way.
+    pub(crate) fn mark_steer(&self, through: u64) {
+        let mut state = self.state.lock().unwrap();
+        if !state.steers.contains(&through) {
+            state.steers.push(through);
+        }
+    }
+    /// Whether the wake through `through` steers the open turn (taken once). Its words were added to the turn, so the
+    /// lines waiting for the turn's end stay (`Tools::drop_held_speech` is not asked).
+    pub(crate) fn take_steer(&self, through: u64) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let before = state.steers.len();
+        state.steers.retain(|&t| t != through);
+        state.steers.len() != before
+    }
+    /// Blocks until the open turn has ended (at most `TURN_MAX` from its send) or `cancelled` says to give up. Whether
+    /// it ended.
+    pub(crate) fn wait_turn(&self, cancelled: &dyn Fn() -> bool) -> bool {
+        loop {
+            if cancelled() {
+                return false;
+            }
+            if !self.turn_open() {
+                return true;
+            }
+            std::thread::sleep(POLL);
+        }
+    }
+    /// A wake sound is to wait for the turn's end: true for the first such sound, false while one already waits.
+    pub(crate) fn claim_wake_sound(&self) -> bool {
+        !std::mem::replace(&mut self.state.lock().unwrap().wake_held, true)
+    }
+    /// The waiting wake sound has played or been skipped.
+    pub(crate) fn release_wake_sound(&self) {
+        self.state.lock().unwrap().wake_held = false;
+    }
+    /// A wake sound is waiting for the turn's end.
+    #[cfg(test)]
+    pub(crate) fn wake_sound_waiting(&self) -> bool {
+        self.state.lock().unwrap().wake_held
+    }
+    #[cfg(test)]
+    pub(crate) fn set_turn_max(&self, max: Duration) {
+        self.state.lock().unwrap().turn_max = Some(max);
+    }
+    // ---- end ----
+    // ---- night1208 voice (bug note 2026-12-07T15-52-56) ----
+    /// The longest a due wake sound waits for a gap in his speech (pipeline/silent_send.rs `cue_after_his_talk`).
+    pub(crate) fn cue_wait(&self, default: Duration) -> Duration {
+        self.state.lock().unwrap().cue_wait.unwrap_or(default)
+    }
+    #[cfg(test)]
+    pub(crate) fn set_cue_wait(&self, wait: Duration) {
+        self.state.lock().unwrap().cue_wait = Some(wait);
+    }
+    // ---- end ----
+    // ---- night1208 voice (bug note 2026-12-03T22-40-00) ----
+    /// The open speech on `source` was judged not his (another voice, Heimdall's echo, the Mac's playback): a line
+    /// Heimdall starts over it is not stopped by it (pipeline/barge_in.rs `rejected`).
+    pub(crate) fn rejected(&self, source: &str) -> bool {
+        self.state.lock().unwrap().talking.get(source).is_some_and(|t| matches!(t.heard, Heard::NotUser(_)))
+    }
+    // ---- end ----
 }
 
 /// A waiting line, counted in `OwnerVoice::waiting` while it is held (and dropped, until its interrupt arrives).
@@ -363,7 +523,9 @@ fn look(owner: &OwnerVoice, counted: &mut bool, dropped: u64) -> Floor {
     // night1130 review-fixes (the integrator's ack tests, 30 Nov): an acknowledgement waiting out his pause goes first;
     // the reply waits for it (then for the playback lock while it plays), so a verified turn's ack still plays.
     let ack_first = state.ack.as_ref().is_some_and(|a| a.load(Ordering::Acquire));
-    let facts = super::speech_gate::Turn { dropped: state.dropped != dropped, latched: state.skipping, talking: state.talking(), pause: state.holds(now) || ack_first };
+    // ---- night1206 silentsend ---- his turn after a send is still open: the line waits for its end.
+    let open = state.turn_open(now);
+    let facts = super::speech_gate::Turn { dropped: state.dropped != dropped, latched: state.skipping, talking: state.talking(), pause: state.holds(now) || ack_first, open };
     let floor = super::speech_gate::turn(super::speech_gate::Line::Reply, facts);
     if floor == Floor::Skipped && !state.skipping {
         eprintln!("Hold: User was talking when a reply would have played ({}); it is skipped unheard and unshown, and the agent is told", state.trigger(now));
@@ -809,8 +971,9 @@ mod tests {
         let owner = Arc::new(OwnerVoice::default());
         owner.set_quiet(Duration::from_millis(200));
         let (thread, go, heard) = run(&owner);
-        pause(&owner);
+        // Taken before his pause ends, so a slow machine between the two can only lengthen what is measured.
         let ended = Instant::now();
+        pause(&owner);
         go.send(()).unwrap();
         std::thread::sleep(Duration::from_millis(60));
         assert!(owner.waiting(), "waiting for him, so his words can still drop it");
@@ -2178,3 +2341,9 @@ while True:
         Ok(())
     }
 }
+
+// ---- night1206 silentsend ----
+#[cfg(test)]
+#[path = "tests/turn_hold_tests.rs"]
+mod turn_hold_tests;
+// ---- end ----

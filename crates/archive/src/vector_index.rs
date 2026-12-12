@@ -13,6 +13,11 @@
 //! each search first applies the log rows after the copy's sequence number to an in-RAM delta. A full rebuild from
 //! SQLite runs when the delta grows past `REBUILD_DELTA` entries or the copy is older than `REBUILD_AGE`, on a
 //! background thread; searches use the old copy meanwhile.
+//!
+//! Two schemes (`Scheme`, SPEC embedding-map-1207 §3 "Search copy"): `Chunks` is today's copy of `chunk_embeddings`,
+//! byte-identical in file name, header and behaviour; `V2` copies `embed_vectors` (fed by `embed_changes`, written in
+//! the vector transaction), with its own kind codes (`v2_kind_code`), built in item-id slices and never rebuilt for age.
+//! Once `T_cut` is set the old copy is never rebuilt (its vectors stop changing; a refresh still applies the log).
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::{
@@ -34,17 +39,47 @@ const KEEP: usize = 4;
 const REBUILD_RETRY: Duration = Duration::from_secs(600);
 pub const KINDS: [&str; 5] = ["text", "speech_audio", "other_audio", "moment", "screen"];
 pub fn kind_code(kind: &str) -> Option<u8> { KINDS.iter().position(|k| *k == kind).map(|i| i as u8) }
+/// v2 kind codes start here, apart from today's 0..4, so a code never means two things.
+pub const V2_BASE: u8 = 16;
+/// v2 kinds in code order: an audio chunk is `audio_chunk` when lines are linked to it (worded) and
+/// `audio_chunk_sound` when none are (sound-only); search re-checks the links of every candidate it returns.
+pub const V2_KINDS: [&str; 5] = ["screen_span", "audio_chunk", "audio_chunk_sound", "line_text", "command_text"];
+pub fn v2_kind_code(kind: &str, worded: bool) -> Option<u8> {
+    let name = if kind == "audio_chunk" && !worded { "audio_chunk_sound" } else { kind };
+    V2_KINDS.iter().position(|k| *k == name).map(|i| V2_BASE + i as u8)
+}
+
+/// Which embeddings a copy holds: today's `chunk_embeddings` (the default) or v2's `embed_vectors`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Scheme {
+    #[default]
+    Chunks,
+    V2,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Key { pub model_id: String, pub model_version: String, pub dimensions: usize }
+pub struct Key { pub model_id: String, pub model_version: String, pub dimensions: usize, pub scheme: Scheme }
 impl Key {
-    /// One file per database and model: a shared cache folder never hands one archive another's copy.
-    fn file_name(&self, db_path: &Path) -> String {
+    /// Today's copy for `model`.
+    pub fn chunks(model: &crate::timeline::Model) -> Self {
+        Key { model_id: model.id.clone(), model_version: model.version.clone(), dimensions: model.dimensions, scheme: Scheme::Chunks }
+    }
+    /// The v2 copy for `model`.
+    pub fn v2(model: &crate::timeline::Model) -> Self { Key { scheme: Scheme::V2, ..Key::chunks(model) } }
+    /// One file per database and model: a shared cache folder never hands one archive another's copy. The old
+    /// scheme's name is exactly today's.
+    pub fn file_name(&self, db_path: &Path) -> String {
         let db = db_path.canonicalize().unwrap_or_else(|_| db_path.to_owned());
-        let digest = crate::hash(format!("{}\0{}\0{}\0{}", self.model_id, self.model_version, self.dimensions, db.display()).as_bytes());
+        let mut seed = format!("{}\0{}\0{}\0{}", self.model_id, self.model_version, self.dimensions, db.display());
+        if self.scheme == Scheme::V2 { seed.push_str("\0v2"); }
+        let digest = crate::hash(seed.as_bytes());
         format!("{}.hvx", &digest[..16])
     }
-    fn bytes(&self) -> Vec<u8> { format!("{}\0{}\0{}", self.model_id, self.model_version, self.dimensions).into_bytes() }
+    fn bytes(&self) -> Vec<u8> {
+        let mut b = format!("{}\0{}\0{}", self.model_id, self.model_version, self.dimensions);
+        if self.scheme == Scheme::V2 { b.push_str("\0v2"); }
+        b.into_bytes()
+    }
 }
 
 /// One vector as stored in the copy: normalised, `round(x / scale)` with `scale = max|x| / 127`.
@@ -177,30 +212,59 @@ fn encode(key: &Key, seq: i64, built_wall_ns: u64, mut rows: Vec<Row>) -> Vec<u8
     out
 }
 
-fn has_log(db: &Connection) -> Result<bool> {
-    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='chunk_embedding_changes')", [], |r| r.get(0))?)
+/// The change log a scheme's copy follows.
+fn log_table(scheme: Scheme) -> &'static str { match scheme { Scheme::Chunks => "chunk_embedding_changes", Scheme::V2 => "embed_changes" } }
+fn has_log(db: &Connection, scheme: Scheme) -> Result<bool> {
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type='table' AND name=?1)", [log_table(scheme)], |r| r.get(0))?)
 }
-fn current_seq(db: &Connection) -> Result<i64> {
-    if !has_log(db)? { return Ok(0); }
-    Ok(db.query_row("SELECT COALESCE(max(seq),0) FROM main.chunk_embedding_changes", [], |r| r.get(0))?)
+fn current_seq(db: &Connection, scheme: Scheme) -> Result<i64> {
+    if !has_log(db, scheme)? { return Ok(0); }
+    Ok(db.query_row(&format!("SELECT COALESCE(max(seq),0) FROM main.{}", log_table(scheme)), [], |r| r.get(0))?)
 }
-fn row_from(id: String, kind: &str, session: i64, dims: i64, data: &[u8], key: &Key) -> Result<Row> {
+fn row_from(id: String, kind: u8, session: i64, dims: i64, data: &[u8], key: &Key) -> Result<Row> {
     ensure!(dims as usize == key.dimensions, "stored embedding dimension mismatch");
     let bytes = zstd::bulk::decompress(data, dims as usize * 4)?;
     let values = crate::audio::pcm_from_bytes(&bytes)?;
     let (scale, vector) = quantize(&values);
-    Ok(Row { id, kind: kind_code(kind).context("unknown chunk kind")?, session, scale, vector })
+    Ok(Row { id, kind, session, scale, vector })
+}
+/// One v2 row: item, kind, session, dimensions, blob, whether lines are linked (worded chunk).
+const V2_ROW: &str = "SELECT e.item_id,i.kind,i.session,v.dimensions,v.data,EXISTS(SELECT 1 FROM main.embed_item_lines l WHERE l.item_id=e.item_id) FROM main.embed_vectors e JOIN main.embed_items i ON i.id=e.item_id JOIN main.vectors v ON v.id=e.vector_id";
+/// Rows per slice of the v2 build (`embed_v2::params::SLICE_ROWS`).
+const V2_SLICE: i64 = 512;
+fn v2_row(r: &rusqlite::Row, key: &Key) -> Result<Row> {
+    let kind: String = r.get(1)?;
+    let data: Vec<u8> = r.get(4)?;
+    let code = v2_kind_code(&kind, r.get(5)?).context("unknown v2 kind")?;
+    row_from(r.get(0)?, code, r.get(2)?, r.get(3)?, &data, key)
 }
 /// Every current embedding of `key`, read from SQLite (the only full read; about 4 s for 400k chunks, measured).
 fn read_all(db: &Connection, key: &Key) -> Result<(i64, Vec<Row>)> {
     // The sequence first: a change committed during the read is applied again by the next refresh (idempotent).
-    let seq = current_seq(db)?;
+    let seq = current_seq(db, key.scheme)?;
+    if key.scheme == Scheme::V2 {
+        // Item-id slices (keyset on the primary key): no statement holds the read for long.
+        let mut stmt = db.prepare(&format!("{V2_ROW} WHERE e.model_id=?1 AND e.model_version=?2 AND e.dimensions=?3 AND e.item_id>?4 ORDER BY e.item_id LIMIT ?5"))?;
+        let (mut out, mut after) = (vec![], String::new());
+        loop {
+            let mut rows = stmt.query(params![key.model_id, key.model_version, key.dimensions as i64, after, V2_SLICE])?;
+            let mut n = 0;
+            while let Some(r) = rows.next()? {
+                let row = v2_row(r, key)?;
+                after = row.id.clone();
+                out.push(row);
+                n += 1;
+            }
+            if n < V2_SLICE { break; }
+        }
+        return Ok((seq, out));
+    }
     let mut stmt = db.prepare("SELECT c.id,c.kind,c.session,v.dimensions,v.data FROM main.chunk_embeddings e JOIN main.timeline_chunks c ON c.id=e.chunk_id AND c.content_hash=e.content_hash JOIN main.vectors v ON v.id=e.vector_id WHERE e.model_id=?1 AND e.model_version=?2 AND e.dimensions=?3")?;
     let mut rows = stmt.query(params![key.model_id, key.model_version, key.dimensions as i64])?;
     let mut out = vec![];
     while let Some(r) = rows.next()? {
         let data: Vec<u8> = r.get(4)?;
-        out.push(row_from(r.get(0)?, &r.get::<_, String>(1)?, r.get(2)?, r.get(3)?, &data, key)?);
+        out.push(row_from(r.get(0)?, kind_code(&r.get::<_, String>(1)?).context("unknown chunk kind")?, r.get(2)?, r.get(3)?, &data, key)?);
     }
     Ok((seq, out))
 }
@@ -248,7 +312,7 @@ impl Index {
     fn from_rows(key: &Key, db_path: &Path, file: Option<PathBuf>, seq: i64, rows: Vec<Row>, write: bool) -> Result<Self> {
         let bytes = encode(key, seq, crate::wall_ns(), rows);
         let base = match file.as_ref().filter(|_| write) {
-            Some(path) => match write_file(path, &bytes).and_then(|_| map(path)).and_then(|m| Base::parse(Bytes::Map(m), key)) {
+            Some(path) => match write_or_restamp(path, &bytes).and_then(|_| map(path)).and_then(|m| Base::parse(Bytes::Map(m), key)) {
                 Ok(base) => base,
                 Err(e) => {
                     eprintln!("vector search copy not saved ({e:#}); kept in memory");
@@ -265,7 +329,8 @@ impl Index {
     }
     /// Apply embedding writes logged after the copy's sequence number. Returns how many chunks changed.
     fn refresh(&mut self, db: &Connection) -> Result<usize> {
-        if !has_log(db)? { return Ok(0); }
+        if !has_log(db, self.key.scheme)? { return Ok(0); }
+        if self.key.scheme == Scheme::V2 { return self.refresh_v2(db); }
         let changed: Vec<(i64, String)> = db.prepare_cached("SELECT seq,chunk_id FROM main.chunk_embedding_changes WHERE seq>?1 ORDER BY seq")?
             .query_map([self.seq], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
         let Some(last) = changed.last().map(|c| c.0) else { return Ok(0) };
@@ -277,13 +342,34 @@ impl Index {
             if let Some(b) = self.base.find(id) { self.superseded[b] = true; }
             match row {
                 Some((kind, session, dims, data)) => {
-                    let row = row_from(id.clone(), &kind, session, dims, &data, &self.key)?;
-                    match self.delta_pos.get(id) {
-                        Some(&p) => { self.delta[p] = row; self.delta_gone[p] = false; }
-                        None => { self.delta_pos.insert(id.clone(), self.delta.len()); self.delta.push(row); self.delta_gone.push(false); }
-                    }
+                    let row = row_from(id.clone(), kind_code(&kind).context("unknown chunk kind")?, session, dims, &data, &self.key)?;
+                    self.put_delta(row);
                 }
-                None => if let Some(&p) = self.delta_pos.get(id) { self.delta_gone[p] = true; },
+                None => self.drop_delta(id),
+            }
+        }
+        self.seq = last;
+        Ok(changed.len())
+    }
+    fn put_delta(&mut self, row: Row) {
+        match self.delta_pos.get(&row.id) {
+            Some(&p) => { self.delta[p] = row; self.delta_gone[p] = false; }
+            None => { self.delta_pos.insert(row.id.clone(), self.delta.len()); self.delta.push(row); self.delta_gone.push(false); }
+        }
+    }
+    fn drop_delta(&mut self, id: &str) { if let Some(&p) = self.delta_pos.get(id) { self.delta_gone[p] = true; } }
+    /// v2: each logged item is read again (its current vector, kind and line links) or, gone, removed.
+    fn refresh_v2(&mut self, db: &Connection) -> Result<usize> {
+        let changed: Vec<(i64, String)> = db.prepare_cached("SELECT seq,item_id FROM main.embed_changes WHERE seq>?1 ORDER BY seq")?
+            .query_map([self.seq], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        let Some(last) = changed.last().map(|c| c.0) else { return Ok(0) };
+        let mut stmt = db.prepare_cached(&format!("{V2_ROW} WHERE e.item_id=?1 AND e.model_id=?2 AND e.model_version=?3 AND e.dimensions=?4"))?;
+        for (_, id) in &changed {
+            if let Some(b) = self.base.find(id) { self.superseded[b] = true; }
+            let mut rows = stmt.query(params![id, self.key.model_id, self.key.model_version, self.key.dimensions as i64])?;
+            match rows.next()? {
+                Some(r) => { let row = v2_row(r, &self.key)?; self.put_delta(row); }
+                None => self.drop_delta(id),
             }
         }
         self.seq = last;
@@ -347,7 +433,8 @@ impl Index {
 
 fn map(path: &Path) -> Result<memmap2::Mmap> {
     let file = std::fs::File::open(path)?;
-    // SAFETY: the copy is only ever replaced by rename, never written in place, so the mapped inode is immutable.
+    // SAFETY: the copy is replaced by rename; the only in-place write is `write_or_restamp`'s 16 header bytes (sequence
+    // and build time), which a mapping reads only once, at `Base::parse`. The vectors and ids it reads stay immutable.
     Ok(unsafe { memmap2::Mmap::map(&file)? })
 }
 fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -358,6 +445,25 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
     std::io::Write::write_all(&mut temp, bytes)?;
     temp.persist(path).map_err(|e| e.error)?;
     Ok(())
+}
+
+/// The header bytes a rebuild changes even when no vector did: the sequence number and the build time.
+const STAMP: std::ops::Range<usize> = 16..32;
+/// Writes the copy, unless the side file already holds the same vectors (a rebuild for age, or at launch, with no
+/// embedding changed): then only its sequence and build time are updated in place, 16 bytes instead of the whole file
+/// (715 MB on 7 Dec, rewritten at a launch; bug note 2026-12-08T00-06-09). Readers parse the header once, at load, so
+/// a mapping made before keeps its own values. Returns whether the whole file was written.
+fn write_or_restamp(path: &Path, bytes: &[u8]) -> Result<bool> {
+    let same = path.is_file()
+        && map(path).is_ok_and(|old| old.len() == bytes.len() && old[..STAMP.start] == bytes[..STAMP.start] && old[STAMP.end..] == bytes[STAMP.end..]);
+    if same {
+        use std::os::unix::fs::FileExt;
+        let file = std::fs::OpenOptions::new().write(true).open(path)?;
+        file.write_all_at(&bytes[STAMP], STAMP.start as u64)?;
+        return Ok(false);
+    }
+    write_file(path, bytes)?;
+    Ok(true)
 }
 
 type Shared = Arc<Mutex<Option<Index>>>;
@@ -402,14 +508,14 @@ pub fn with<T>(db: &Connection, key: &Key, body: impl FnOnce(&Index, &Prepared) 
     let started = Instant::now();
     let mut prepared = Prepared::default();
     // A database replaced under the copy (restore, migration) restarts its sequence: load or build afresh.
-    if guard.as_ref().is_some_and(|i| i.seq > 0) && current_seq(db)? < guard.as_ref().unwrap().seq { *guard = None; }
+    if guard.as_ref().is_some_and(|i| i.seq > 0) && current_seq(db, key.scheme)? < guard.as_ref().unwrap().seq { *guard = None; }
     if guard.is_none() {
         let file = cache_file(&path, key);
         let loaded = file.as_ref().filter(|f| f.is_file()).and_then(|f| {
             map(f).and_then(|m| Base::parse(Bytes::Map(m), key))
                 .map_err(|e| eprintln!("vector search copy unusable ({e:#}); rebuilding")).ok()
         });
-        let seq = current_seq(db)?;
+        let seq = current_seq(db, key.scheme)?;
         *guard = Some(match loaded.filter(|b| b.seq <= seq) {
             Some(base) => {
                 prepared.event = Some(format!("loaded {} vectors from the side file", base.count));
@@ -433,8 +539,14 @@ pub fn with<T>(db: &Connection, key: &Key, body: impl FnOnce(&Index, &Prepared) 
         let note = format!("{changed} changed");
         prepared.event = Some(prepared.event.map_or(note.clone(), |e| format!("{e}, {note}")));
     }
-    let stale = index.delta.len() > REBUILD_DELTA
-        || Duration::from_nanos(crate::wall_ns().saturating_sub(index.base.built_wall_ns)) > REBUILD_AGE;
+    let stale = match key.scheme {
+        // After `T_cut` the old copy is never rebuilt (SPEC §3): its vectors no longer change.
+        Scheme::Chunks => (index.delta.len() > REBUILD_DELTA
+            || Duration::from_nanos(crate::wall_ns().saturating_sub(index.base.built_wall_ns)) > REBUILD_AGE)
+            && crate::embed_v2::state::t_cut(db).ok().flatten().is_none(),
+        // No age rebuild for the v2 copy: `embed_changes` names every write and forget.
+        Scheme::V2 => index.delta.len() > REBUILD_DELTA,
+    };
     if stale && !index.rebuilding && index.rebuild_failed.is_none_or(|t| t.elapsed() >= REBUILD_RETRY) {
         index.rebuilding = true;
         spawn_rebuild(shared.clone(), index.db_path.clone(), key.clone(), index.file.clone());
@@ -503,6 +615,11 @@ pub fn drop_copies(index_path: &Path, keys: &[Key]) -> usize {
     let canonical = index_path.canonicalize().unwrap_or_else(|_| index_path.to_owned());
     let same = |p: &Path| p == index_path || p.canonicalize().is_ok_and(|c| c == canonical);
     let mut keys: Vec<Key> = keys.to_vec();
+    // Every model's v2 copy goes too (its file may exist without being loaded in this process).
+    for k in keys.clone().into_iter().chain([Key::chunks(&crate::embedding::model())]) {
+        let v2 = Key { scheme: Scheme::V2, ..k };
+        if !keys.contains(&v2) { keys.push(v2); }
+    }
     {
         let mut r = registry().lock().unwrap();
         for (p, k, _) in r.iter() {
@@ -549,9 +666,37 @@ mod tests {
         assert!((exact - approx).abs() < 0.01, "{exact} vs {approx}");
         assert_eq!(quantize(&[0., 0.]).0, 0.);
     }
+    /// Bug note 2026-12-08T00-06-09: a rebuild with no vector changed updates the side file's header in place instead
+    /// of rewriting it (same inode, same length); a changed vector still writes a new file.
+    #[test]
+    fn an_unchanged_rebuild_restamps_the_side_file_instead_of_rewriting_it() {
+        use std::os::unix::fs::MetadataExt;
+        let t = tempfile::tempdir().unwrap();
+        let file = t.path().join("cache").join("x.hvx");
+        let key = Key { model_id: "m".into(), model_version: "1".into(), dimensions: 2, scheme: Scheme::Chunks };
+        let rows = || vec![
+            Row { id: "a".into(), kind: 0, session: 3, scale: 0.25, vector: vec![3, 4] },
+            Row { id: "b".into(), kind: 1, session: 7, scale: 0.5, vector: vec![1, -2] },
+        ];
+        let db = t.path().join("index.sqlite");
+        let first = Index::from_rows(&key, &db, Some(file.clone()), 5, rows(), true).unwrap();
+        let inode = std::fs::metadata(&file).unwrap().ino();
+        assert!(matches!(first.base.bytes, Bytes::Map(_)));
+        let again = Index::from_rows(&key, &db, Some(file.clone()), 9, rows(), true).unwrap();
+        assert_eq!(std::fs::metadata(&file).unwrap().ino(), inode, "unchanged vectors: the file was not replaced");
+        assert_eq!((again.base.seq, again.base.count), (9, 2));
+        let reloaded = Base::parse(Bytes::Map(map(&file).unwrap()), &key).unwrap();
+        assert_eq!((reloaded.seq, reloaded.id(1), reloaded.vector(1)), (9, "b", &[1i8, -2][..]), "the header carries the new sequence");
+        assert_eq!(first.base.seq, 5, "a copy loaded before keeps its own header values");
+        let mut changed = rows();
+        changed[1].vector = vec![2, -2];
+        Index::from_rows(&key, &db, Some(file.clone()), 10, changed, true).unwrap();
+        assert_ne!(std::fs::metadata(&file).unwrap().ino(), inode, "a changed vector writes a new file");
+        assert_eq!(Base::parse(Bytes::Map(map(&file).unwrap()), &key).unwrap().vector(1), &[2i8, -2][..]);
+    }
     #[test]
     fn encoded_copy_round_trips_sorted_and_rejects_damage() {
-        let key = Key { model_id: "m".into(), model_version: "1".into(), dimensions: 2 };
+        let key = Key { model_id: "m".into(), model_version: "1".into(), dimensions: 2, scheme: Scheme::Chunks };
         let rows = vec![
             Row { id: "b".into(), kind: 1, session: 7, scale: 0.5, vector: vec![1, -2] },
             Row { id: "a".into(), kind: 0, session: 3, scale: 0.25, vector: vec![3, 4] },

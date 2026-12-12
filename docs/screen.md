@@ -17,8 +17,8 @@ flowchart LR
     Gate -- "blocked" --> Drop["no footage"]
     Gate -- "allowed" --> Buf["ScreenBuffer::push"]
     Buf --> Enc["VideoToolbox HEVC encoder"]
-    Enc --> Blob["v/sha256 blob + video_samples row"]
-    Blob --> Hot["hot pack"]
+    Enc --> Blob["epoch file video/<epoch>-<ns>.hvs + video_samples row"]
+    Blob --> Hot["hot (one file per epoch)"]
     Hot -- "epoch a day old, idle on AC" --> Cold["re-encoded 1 fps, month pack"]
 ```
 
@@ -77,8 +77,9 @@ flowchart LR
   one.
 - An epoch whose first row meets a busy archive leaves one closed, empty row. The display's frames are dropped (the
   stream keeps running) until the writer catches up, or after `ARCHIVE_RETRY` (60 s), then a new epoch starts.
-- Each encoded sample is its own fsynced pack blob `v/<sha256>` plus a `video_samples` row, so no MOV trailer is
-  needed. A crash loses only the in-flight frame; committed samples decode from the epoch's saved HEVC parameter sets.
+- Each encoded sample is written once, appended to its epoch's file `video/<epoch>-<ns>.hvs` and synced before its
+  `video_samples` row commits (8 Dec; before, a blob `v/<sha256>` in the hot pack, written twice through the WAL).
+  Details: [archive/video-files.md](archive/video-files.md). No MOV trailer is needed. A crash loses only the in-flight frame; committed samples decode from the epoch's saved HEVC parameter sets.
   Table layout: [archive.md](archive.md).
 - At the next recording start, open epochs of a dead writer are closed after checking their `owner_pid`; another live
   writer's epochs are left alone (`Writer::recover_previous`).
@@ -91,8 +92,8 @@ flowchart LR
 
 The compactor re-encodes each epoch once all of it is 24 h old (`DAY_NS`).
 
-- Cold tier: HEVC quality 0.5 at 1 fps, into the month pack. The hot blobs are then collected and the hot pack gives
-  its pages back to the disk.
+- Cold tier: HEVC quality 0.5 at 1 fps, into the month pack. The hot samples are then collected: an epoch's file is
+  removed whole (older hot-pack blobs leave free pages for reuse).
 - Gate: on AC power after five minutes without input (`video::native::maintenance_allowed`). Unknown power or idle
   state closes the gate. The gate is checked between frames.
 - At most `video::PASS_EPOCHS` (16) epochs per pass, oldest first, one at a time. New samples are decoded and fsynced

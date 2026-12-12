@@ -7,7 +7,9 @@
 //! moment's graphic, the icon and title, the helpers' short names and the open target. Its instructions are the final
 //! `Assistant/Plans/island-design/agent-prompt.md` (the user 03:37: "use them as they are"), its contract the island-design
 //! README's: one user message `<signals>{…}</signals>` (task, brief, now, elapsed_min, state_hint, stage, history,
-//! recent, helpers, counters with the latest picture and its age, question, owner, metrics, previous_island), one JSON
+//! recent, actions, helpers, counters with the latest picture and its age and the tool calls and files touched, plan,
+//! thinking, question, owner, metrics, previous_island; bug note 2026-12-07T21-30-06 added actions, plan, thinking and
+//! the two counts, and reasoning lines in `recent`), one JSON
 //! island back (title, icon, state, stage, summary, parts, helpers, open, progress), checked (title and stage words,
 //! the 44-character now line, known parts, real picture and open paths, numbers that are in the signals, no zero or
 //! bookkeeping counters); a failed check gets ONE repair turn: a second full call carrying the input, the answer and
@@ -18,7 +20,8 @@
 //! Claude Haiku 5.5 through T3 by default, selectable apart from the shared model; the user 03:37).
 //!
 //! When: the binding sends every bound island's signals after each pass (`Snapshot`); a call is due on a stage change
-//! (of the compact history's stage: Reading to Building is not one), a run end, a new picture, any helper's state
+//! (of the compact history's stage: Reading to Building is not one), the first time a working job has something to
+//! show, its plan's next step, a run end, a new picture, any helper's state
 //! changing, a new eval, the status file, something new the agent said, or training loss with `LOSS_POINTS` new points
 //! (at most one such call per `LOSS_EVERY`), and a heartbeat every `HEARTBEAT` while the job works (never at rest). Per island at least `MIN_GAP` between calls and `COALESCE` after the first
 //! reason, so a burst of changes is one call; one call in flight across islands. Nothing while emergency mode pauses
@@ -129,6 +132,8 @@ impl Snapshot {
             thread: thread_key(&self.raw),
             evals: s.train.as_ref().map_or(0, |t| t.evals.len()),
             loss_n: s.train.as_ref().map_or(0, |t| t.loss_n),
+            content: s.say.is_some() || s.thought.is_some() || !s.actions.is_empty(),
+            plan_step: stages::worklog::plan_now(&s.plan).map(|(i, _, t)| format!("{i} {t}")),
         }
     }
 }
@@ -166,13 +171,17 @@ struct Seen {
     thread: u64,
     evals: usize,
     loss_n: usize,
+    /// The job has something to draw (a sentence, a reasoning line, an action): bug note 2026-12-07T21-28-57.
+    content: bool,
+    /// The plan's step in hand (`worklog::plan_now`): a new step is news.
+    plan_step: Option<String>,
 }
 
 // ---------------------------------------------------------------------------------------------------------
 // When to call (pure; the clock is the caller's, in seconds).
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Reason { Stage, End, Picture, Helper, Eval, Loss, Status, Said, Heartbeat }
+pub enum Reason { Stage, End, Picture, Helper, Eval, Loss, Status, Said, Heartbeat, Work, Plan }
 
 impl Reason {
     pub fn says(self) -> &'static str {
@@ -186,6 +195,8 @@ impl Reason {
             Reason::Status => "the task's status file changed",
             Reason::Said => "the agent said something new",
             Reason::Heartbeat => "the heartbeat (the job works)",
+            Reason::Work => "the job has work to show",
+            Reason::Plan => "the plan moved to its next step",
         }
     }
 }
@@ -224,6 +235,11 @@ impl Triggers {
             // shows this moment's line; else once it is past Starting (a job island at birth has nothing to draw).
             None if seen.ended || snap_drawn => None,
             None if seen.key_stage != "Preparing" || seen.picture.is_some() => Some(Reason::Stage),
+            // Bug note 2026-12-07T21-28-57: a job that never leaves the Preparing stages (reading, editing, building)
+            // and shows no picture was never drawn, and so never had a first call for its heartbeat to follow: the Neon
+            // task's island read "Reading" alone for an hour and twenty minutes. Once it works and has something to
+            // show, it is drawn.
+            None if seen.working && seen.content => Some(Reason::Work),
             None => None,
             Some(s) if seen.ended && !s.ended => Some(Reason::End),
             Some(s) if seen.key_stage != s.key_stage && !seen.ended => Some(Reason::Stage),
@@ -232,6 +248,7 @@ impl Triggers {
             Some(s) if seen.evals > s.evals => Some(Reason::Eval),
             Some(s) if seen.status.is_some() && seen.status != s.status && !seen.ended => Some(Reason::Status),
             Some(s) if seen.said.is_some() && seen.said != s.said && !seen.ended => Some(Reason::Said),
+            Some(s) if seen.plan_step.is_some() && seen.plan_step != s.plan_step && !seen.ended => Some(Reason::Plan),
             Some(s) if seen.loss_n >= s.loss_n + LOSS_POINTS && i.loss_call.is_none_or(|t| now - t >= LOSS_EVERY) => Some(Reason::Loss),
             // While the job works, every `HEARTBEAT`; never at rest, and not after `QUIET_BEATS` in a row with the
             // thread unmoved until it moves.
@@ -391,6 +408,14 @@ pub fn signals(snap: &Snapshot, island: &Map<String, Value>, previous: Option<&V
             "evals_percent": evals, "eval_step": t.evals.last().map(|e| e.0), "tok_s": t.tok_s, "mac_memory_gb": t.mem_gb});
     }
     if !s.merged.is_empty() { v["merged"] = json!(s.merged) }
+    // Bug note 2026-12-07T21-30-06: what it did lately in words, its latest reasoning line and its plan.
+    if !s.actions.is_empty() { v["actions"] = json!(s.actions.iter().map(|(t, l)| format!("{} {l}", hhmm(*t))).collect::<Vec<_>>()) }
+    if let Some(t) = &s.thought { v["thinking"] = json!(t) }
+    if !s.plan.is_empty() {
+        let steps: Vec<Value> = s.plan.iter().take(stages::worklog::PLAN_STEPS).map(|(t, st)| json!([st, t])).collect();
+        v["plan"] = json!({"steps": steps, "done": s.plan.iter().filter(|(_, st)| st == "done").count(), "total": s.plan.len()});
+        if let Some((i, _, t)) = stages::worklog::plan_now(&s.plan) { v["plan"]["now"] = json!(t); v["plan"]["step"] = json!(i) }
+    }
     if let Some(st) = s.status.as_deref().and_then(read_status) { v["status"] = st }
     if let Some(p) = previous { v["previous_island"] = carried(p) }
     v["sent"] = json!(island.get("sent").and_then(Value::as_str).map(digest::one_line).unwrap_or_default());
@@ -446,6 +471,9 @@ fn counters(snap: &Snapshot, picture_min_ago: Option<f64>) -> Value {
     let s = &snap.signals;
     let mut m = Map::new();
     if let Some(p) = s.passed.filter(|p| *p > 0) { m.insert("tests_passed".into(), json!(p)); }
+    // Bug note 2026-12-07T21-30-06: how much it did (the card shows these; the writer may cite them).
+    if s.tools > 0 { m.insert("tool_calls".into(), json!(s.tools)); }
+    if s.files > 0 { m.insert("files_touched".into(), json!(s.files)); }
     if !s.sources.is_empty() { m.insert("sources".into(), json!(s.sources)); }
     if let Some(p) = &snap.image {
         m.insert("latest_picture".into(), json!(p));

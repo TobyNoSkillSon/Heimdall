@@ -32,6 +32,10 @@
 //!   confirmed (bridge/hold.rs `Heard::Unverified`), the same checks run (`armed_by` "hold_check" or the onset's) and
 //!   each verdict goes to the hold: his voice skips the waiting line, another voice or Heimdall's echo lets it
 //!   play (a quiet or unsure window decides nothing). Once the line is audible the checks go on as a barge-in.
+//!   **The stop follows the hold's verdict** (bug note 2026-12-03T22-40-00, 3 Dec 21:54: the hold heard "another voice",
+//!   the line played, and two later windows of that same speech scored as his and cut it): speech the hold judged not
+//!   his (another voice, Heimdall's echo, the Mac's playback) never stops the line it released. His windows in it are
+//!   journalled as `rejected_by_hold` and count in no streak; his next onset on that microphone is judged afresh.
 //!
 //! - **The phone's live microphone** (13 Nov, the user: "using an iPhone should feel exactly as using just a different
 //!   microphone on the Mac"): an open phone source arms and checks exactly as the primary microphone does
@@ -83,6 +87,9 @@ pub(super) struct BargeIn {
     streak: u32,
     /// Audio time the checks stop: `END_TAIL_NS` past his last voice once his speech ended; u64::MAX while he talks.
     ends_ns: u64,
+    /// The hold's speaker check judged this speech not his (bug note 2026-12-03T22-40-00): it stops nothing until his
+    /// next onset.
+    rejected: bool,
 }
 #[derive(Clone, Copy)]
 struct Pending {
@@ -97,6 +104,8 @@ impl Pipeline {
         // He talks again within the tail: the same barge-in goes on.
         if let Some(b) = self.barge.as_mut().filter(|b| b.source == source && b.due_ns != u64::MAX) {
             b.ends_ns = u64::MAX;
+            // A new onset is judged afresh: the hold's verdict was on the speech before it (bug note 2026-12-03T22-40-00).
+            b.rejected = false;
         }
         if !self.talk_mic(source) || self.barge.as_ref().is_some_and(|b| b.due_ns != u64::MAX) || !self.barge_wanted(source) {
             return Ok(());
@@ -161,6 +170,8 @@ impl Pipeline {
             epoch: self.tools.voice_bank.epoch(),
             streak: 0,
             ends_ns: u64::MAX,
+            // A barge-in armed as Heimdall starts over speech the hold already rejected keeps that verdict.
+            rejected: self.tools.owner.rejected(source),
         });
     }
     /// Whether Heimdall's voice is coming out of speakers now (never in a replay: the route then is not the one
@@ -300,6 +311,8 @@ impl Pipeline {
         let p = b.pending.take().filter(|p| p.id == id).unwrap();
         b.checks += 1;
         b.streak = 0;
+        // The hold hears it is not his: the line it releases is not stopped by this speech (bug note 2026-12-03T22-40-00).
+        b.rejected |= !self.speaking_for(&b.source);
         self.tools.owner.heard(&b.source, Some(false), if e.own { "Heimdall's own output by echo check" } else { "the Mac's playback by echo check" });
         let record = json!({"check":b.checks,"outcome":"continued","reason":"playback",
             "echo":{"own":e.own,"source":e.source,"correlation":e.m.correlation,"lag_ms":e.m.lag_ms,"voiced":e.m.voiced,"explained":e.m.explained},
@@ -339,7 +352,8 @@ impl Pipeline {
             "heimdall_min":heimdall_voice::HEIMDALL_MIN,"other_max":heimdall_voice::OTHER_MAX,
         });
         let mut b = self.barge.take().unwrap();
-        b.streak = if who == heimdall_voice::Who::User { b.streak + 1 } else { 0 };
+        // His voice in speech the hold rejected counts in no streak (bug note 2026-12-03T22-40-00).
+        b.streak = if who == heimdall_voice::Who::User && !b.rejected { b.streak + 1 } else { 0 };
         let mut record = json!({"check":b.checks,"voice":voice,"streak":b.streak,"speech_ms":(p.end.saturating_sub(b.onset_ns)) as f64 / 1e6});
         // Read before the hold hears the verdict: a line his voice skips is not Heimdall speaking either.
         let speaking = self.speaking_for(&b.source);
@@ -347,6 +361,8 @@ impl Pipeline {
         if holding {
             if error.is_none() {
                 self.barge_hold_verdict(&b.source, who);
+                // The line this verdict releases is not stopped by the same speech (bug note 2026-12-03T22-40-00).
+                b.rejected |= matches!(who, heimdall_voice::Who::Heimdall | heimdall_voice::Who::Other);
             }
             // The hold's check: a waiting line, not Heimdall's voice, so nothing is stopped here.
             record["outcome"] = json!("hold_check");
@@ -388,6 +404,7 @@ impl Pipeline {
         record["outcome"] = json!("continued");
         record["reason"] = json!(match (who, error) {
             (_, Some(_)) => "voice_check_failed",
+            (heimdall_voice::Who::User, _) if b.rejected => "rejected_by_hold",
             (heimdall_voice::Who::User, _) => "user_voice_once",
             (heimdall_voice::Who::Heimdall, _) => "voice_heimdall",
             (heimdall_voice::Who::Other, _) => "voice_other",

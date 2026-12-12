@@ -175,7 +175,8 @@ that names `v7`, `v6` or `v5` keeps it ([settings.md](settings.md)). The 4-bit e
 - The pins: `crates/app/src/model_downloads.lock.json` (each file's URL with its revision, size and SHA-256), written by
   `scripts/downloads_lock.py` from the listen, decide, embedding and speaker locks. `scripts/downloads_lock.py --check`
   says whether it is current; a test holds it to those locks.
-- How (`model_store.rs`): one file at a time to `<path>.part`, resumed with an HTTP Range request, its size and SHA-256
+- How (`model_store.rs`): three models at once (`PARALLEL`), the ones listening waits for (Parakeet, the speakers, the
+  decider) first; within a model one file at a time to `<path>.part`, resumed with an HTTP Range request, its size and SHA-256
   checked from disk, then renamed into place. Each request is capped at 90 s and the next resumes where it stopped; a
   checksum mismatch fails the file at once. A failed model retries by itself after 2 minutes, then twice as long each
   time up to 30 minutes, and the menu says why listening is off. One Heimdall downloads at a time (a lock file in

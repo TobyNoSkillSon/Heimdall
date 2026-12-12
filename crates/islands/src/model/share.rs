@@ -16,15 +16,15 @@
 //!   scripts that answers those loads from the map. A `fetch` gets a real `Response`, so JSON and CSV work from disk in
 //!   Safari and Chrome alike (Chrome refuses `fetch` of `file://` even on the original page).
 //!
-//! Bounds: only what the viewer itself may read (`scope`: the page's folder, or the Vault for a Vault page) is carried,
+//! Bounds: only what the viewer itself may read (`scope`: the page's folder, or the Work for a Work page) is carried,
 //! so the copy holds what the user saw and nothing from elsewhere on the Mac. Nothing hidden on the way is ever carried
 //! (`.ssh/`, `.env`, any dot-folder: review 2 Nov), in the page's own folder or outside it. Each element takes only its own kind of file (an image only an image, a script only JavaScript), and a
 //! script's literals only media, fonts, styles, scripts and data, so a page cannot smuggle a key or a document out.
-//! A folder that is nobody's report (the home folder, the Vault, a folder directly in either, `~/Library`, an app's
+//! A folder that is nobody's report (the home folder, the Work, a folder directly in either, `~/Library`, an app's
 //! data) is not bundled at all, and nothing named or holding a secret is ever carried (`share_bounds`, review 22 Nov
 //! B4).
 //!
-//! The Vault is wide and the copy leaves the Mac (the viewer's offline rule, review 20 Nov S4, must not get a way out
+//! The Work is wide and the copy leaves the Mac (the viewer's offline rule, review 20 Nov S4, must not get a way out
 //! through a copy): scripts, documents and data (JavaScript, JSON, CSV, text, PDF, pages) come from a report's own
 //! folder and the sidecar folders beside it (`../data/`), from a folder that holds many reports only when they are
 //! the page's own by name, and never through a symlink out of the page's folder; pictures, audio and video only from
@@ -94,6 +94,19 @@ fn is_html(path: &Path) -> bool {
     matches!(ext.as_str(), "html" | "htm" | "xhtml")
 }
 
+/// An `.html` name that is a link to another kind of file, or to a secret-named one: handed over in no form, neither
+/// as a file nor as its rendered text (bug note 2026-12-07T15-36-29: the copy button's text copy asks this first).
+pub fn refuses(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file()) && is_html(path) && links_to_unshareable(path).unwrap_or(false)
+}
+
+fn links_to_unshareable(path: &Path) -> std::io::Result<bool> {
+    let file = path.canonicalize()?;
+    let name = PathBuf::from(file.file_name().unwrap_or_default());
+    let linked_away = std::fs::symlink_metadata(path)?.file_type().is_symlink();
+    Ok(linked_away && (!is_html(&file) || bounds::secret_named(&name, Class::Readable)))
+}
+
 /// The file to hand over for `path`, carrying only files inside the page's own folder; made in `dir` (normally
 /// `Paths::shares()`). Copies older than `KEEP` are swept first. A file that is not an HTML page, or a page that
 /// cannot be read as text, goes as it is; one that only wears the name (a link to some other kind of file, or to a
@@ -124,10 +137,7 @@ pub fn shareable_at(path: &Path, dir: &Path, scope: Option<&Path>, places: &Plac
     if !meta.is_file() || !is_html(path) {
         return Ok(as_is());
     }
-    let file = path.canonicalize()?;
-    let name = PathBuf::from(file.file_name().unwrap_or_default());
-    let linked_away = std::fs::symlink_metadata(path)?.file_type().is_symlink();
-    if linked_away && (!is_html(&file) || bounds::secret_named(&name, Class::Readable)) {
+    if links_to_unshareable(path)? {
         return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "a page that links to another kind of file is not shared"));
     }
     let Ok(html) = std::fs::read_to_string(path) else { return Ok(as_is()) };

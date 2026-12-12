@@ -158,20 +158,27 @@ async fn active_hang_has_a_deadline_idle_has_none() {
     assert!(began.elapsed() >= Duration::from_millis(100));
     h.shutdown().await.unwrap();
 }
+/// Output that takes longer than the inactivity budget in all, in steps well inside it, is progress. Bug note
+/// 2026-12-04T02-10-00: a 100 ms budget against 50 ms steps tripped under a training job's load ("Pi made no progress
+/// during an active turn"); the budget is now 1 s against 0.25 s steps (four times the margin), and the turn still
+/// runs past the budget (1.5 s), so it can only complete because each step counted as progress.
 #[tokio::test]
 async fn slow_output_is_progress() {
     let d = tempfile::tempdir().unwrap();
     let mut c = config(d.path());
-    c.inactivity = Duration::from_millis(100);
+    let budget = Duration::from_secs(1);
+    c.inactivity = budget;
     let mut h = Pi::launch_config(c).unwrap();
     h.state().await.unwrap();
-    h.send(message("slow", "[fixture:slow]", &[], true, false).unwrap())
+    let began = std::time::Instant::now();
+    h.send(message("slow", "[fixture:slow-steps]", &[], true, false).unwrap())
         .await
         .unwrap();
     assert!(matches!(
         complete(&mut h).await,
         Event::Complete { error: false, .. }
     ));
+    assert!(began.elapsed() > budget, "the turn outlasted the inactivity budget: {:?}", began.elapsed());
     h.shutdown().await.unwrap();
 }
 #[tokio::test]
@@ -974,8 +981,8 @@ async fn review_consumed_speech_is_resent_once_after_engine_error() {
     assert_eq!(requests[1].matches("important speech 1").count(), 1);
     assert!(requests[1].contains("(resent after a delivery interruption; ignore repeated speech)"));
 }
-/// Heimdall's Pi never loads the Vault's AGENTS.md/CLAUDE.md ("Heimdall should have his own system
-/// prompt … Vault is something separate"); T3 workers are separate processes and keep theirs.
+/// Heimdall's Pi never loads the Work's AGENTS.md/CLAUDE.md ("Heimdall should have his own system
+/// prompt … Work is something separate"); T3 workers are separate processes and keep theirs.
 #[tokio::test]
 async fn pi_launches_without_context_files() {
     let d = tempfile::tempdir().unwrap();

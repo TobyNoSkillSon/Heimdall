@@ -187,6 +187,8 @@ pub fn open(root: &Path) -> Result<Connection> {
         db.execute_batch(crate::input::schema())?;
         db.execute_batch(crate::gaze::schema())?;
         db.execute_batch(crate::image_text::SCHEMA)?;
+        db.execute_batch(crate::vad::SCHEMA)?;
+        db.execute_batch(crate::embed_v2::SCHEMA)?;
         crate::timeline::recording::schema(&db)?;
         #[cfg(unix)]
         {
@@ -243,7 +245,7 @@ pub fn create_segment(db: &Connection, session: i64, name: &str, wall_unix_ns: u
         Ok(db.last_insert_rowid())
     })
 }
-/// Store bytes on disk (index and packs, WAL checkpointed first).
+/// Store bytes on disk (index, packs with their WALs checkpointed first, and the screen sample files).
 pub fn bytes_on_disk(root: &Path) -> Result<u64> {
     let mut n = 0;
     // PASSIVE: never waits for a reader or stops a writer (TRUNCATE blocked every writer of the running app while a
@@ -265,7 +267,7 @@ pub fn bytes_on_disk(root: &Path) -> Result<u64> {
             }
         }
     }
-    Ok(n)
+    Ok(n + crate::video_file::usage(root).0)
 }
 pub fn find_session(db: &Connection, name: &str) -> Result<Option<i64>> {
     Ok(db
@@ -494,6 +496,10 @@ pub fn put(root: &Path, pack: &str, items: &[(String, &[u8])]) -> Result<()> {
     })
 }
 pub fn get(root: &Path, pack: &str, key: &str) -> Result<Option<Vec<u8>>> {
+    if crate::video_file::is_location(pack) {
+        let sha = key.strip_prefix("v/").with_context(|| format!("{key} is not a video sample"))?;
+        return crate::video_file::read(root, pack, sha);
+    }
     if !pack_path(root, pack)?.is_file() {
         return Ok(None);
     }
@@ -505,6 +511,11 @@ pub fn get(root: &Path, pack: &str, key: &str) -> Result<Option<Vec<u8>>> {
     })
 }
 pub fn has(root: &Path, pack: &str, key: &str) -> Result<bool> {
+    if crate::video_file::is_location(pack) {
+        // Readable and whole: a collected (zeroed) or cut sample is not there.
+        let Some(sha) = key.strip_prefix("v/") else { return Ok(false) };
+        return Ok(matches!(crate::video_file::read(root, pack, sha), Ok(Some(_))));
+    }
     if !pack_path(root, pack)?.is_file() {
         return Ok(false);
     }
@@ -579,6 +590,20 @@ fn delete_unreferenced(db: &Connection, root: &Path, pack: &str, keys: &[String]
         if !referenced(db, pack, key)? {
             doomed.push(key.clone());
         }
+    }
+    if crate::video_file::is_location(pack) {
+        // A video sample in its epoch's file (`video_file`): the file goes whole once no row names it (tiering moved its
+        // epoch to the month pack, or a forget removed it); while another part of it is still named, the sample's bytes
+        // are zeroed in place, so a forgotten frame never stays readable (review of 8 Dec: also when not `secure`).
+        let _ = secure;
+        if doomed.is_empty() {
+            return Ok(0);
+        }
+        let (file, _, _) = crate::video_file::parse(pack)?;
+        if !crate::video_file::release(db, root, &file)? {
+            crate::video_file::zero(root, pack)?;
+        }
+        return Ok(doomed.len());
     }
     if !doomed.is_empty() && pack_path(root, pack)?.is_file() {
         // In the same index transaction: a publisher that read the count before writing its blobs sees it change.
@@ -687,10 +712,59 @@ pub fn sweep(db: &Connection, root: &Path, now: u64, budget: usize) -> Result<us
             params![cursor_key, next],
         )?;
     }
+    // Screen sample files no row names, untouched for the grace period (a crash, a refused release, an epoch dropped
+    // without closing).
+    removed += crate::video_file::sweep(db, root, std::time::Duration::from_nanos(ORPHAN_GRACE_NS))?;
     Ok(removed)
 }
 /// Pages one reclaim step frees at most.
 pub const RECLAIM_PAGES: u32 = 512;
+/// Free disk below which routine compaction still gives freed pages back to the disk (`routine_reclaim`): well above
+/// the app's capture floor (10 GiB by default) plus its compaction margin (2 GiB), so a nearly full disk still gets
+/// space back before recording stops.
+pub const RECLAIM_BELOW_FREE: u64 = 32 << 30;
+thread_local! {
+    /// Tests: the free-disk threshold `routine_reclaim` uses on this thread.
+    static RECLAIM_BELOW: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+#[doc(hidden)]
+pub fn set_reclaim_below_for_tests(bytes: Option<u64>) {
+    RECLAIM_BELOW.with(|c| c.set(bytes));
+}
+/// This process's disk writes so far, from the kernel (`proc_pid_rusage`): logical bytes written, and bytes the disk
+/// wrote (lab measurements of write volume, bug note 2026-12-08T00-06-09).
+#[doc(hidden)]
+pub fn process_disk_writes() -> Option<(u64, u64)> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut info: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is a zeroed rusage_info_v4, the flavour asked for; the call only fills it.
+        let code = unsafe { libc::proc_pid_rusage(std::process::id() as i32, libc::RUSAGE_INFO_V4, &mut info as *mut _ as *mut libc::rusage_info_t) };
+        (code == 0).then_some((info.ri_logical_writes, info.ri_diskio_byteswritten))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+/// Free bytes on the volume holding `root` (`None`: unknown).
+pub fn free_disk(root: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(root.as_os_str().as_bytes()).ok()?;
+    let mut v: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c` is a valid NUL-terminated path and `v` a zeroed out-parameter of the right type.
+    (unsafe { libc::statvfs(c.as_ptr(), &mut v) } == 0).then(|| (v.f_bavail as u64).saturating_mul(v.f_frsize as u64))
+}
+/// Whether routine compaction (audio groups, chunks, screenshots, video tiering) should give the pages it freed back to
+/// the disk now. Only when the disk is nearly full: otherwise the free pages stay in the file and tomorrow's inserts
+/// reuse them. `incremental_vacuum` moves live pages to the file's front and writes each twice (WAL, then checkpoint):
+/// on 7 Dec it kept shrinking a 31 GB hot pack that grew back minutes later, about 115 GB a day of physical writes
+/// (bug note 2026-12-08T00-06-09 item 4; lab/ssd-review-1207/fable.md). The explicit `compact::collect_now` (the CLI,
+/// a night job) and a forget's zeroing still reclaim.
+pub fn routine_reclaim(root: &Path) -> bool {
+    let below = RECLAIM_BELOW.with(|c| c.get()).unwrap_or(RECLAIM_BELOW_FREE);
+    free_disk(root).is_some_and(|free| free < below)
+}
 /// Frees up to `pages` SQLite pages, `RECLAIM_PAGES` per statement. Inside a write transaction (a background job) pass
 /// at most `RECLAIM_PAGES`, so one job stays short.
 pub fn reclaim(db: &Connection, pages: u32) -> Result<()> {

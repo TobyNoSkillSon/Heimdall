@@ -66,6 +66,18 @@ pub fn cue(event: &keychain::Event) -> ui::HealthCue {
     }
 }
 
+/// VM run B of 12 Dec (0.2.1 updated to 0.2.2): an update leaves the saved T3 Code pairing unreadable (the public app is
+/// ad-hoc signed, so every build is another app to the Keychain) and the relay went silent behind a pill with no
+/// button. As after an alpha.2 update, Setup opens once on Connect T3 Code alone; its Connect pairs again over the old
+/// item (`t3::client::pair_over_unreadable`). Only the public relay edition, only that item, only Unreadable.
+pub(crate) fn reconnect_page(event: &keychain::Event, public_relay: bool) -> Option<ui::UiUpdate> {
+    match event {
+        keychain::Event::Degraded { service, cause: keychain::Cause::Unreadable, .. }
+            if public_relay && service.as_str() == t3::client::KEYCHAIN_SERVICE => Some(ui::UiUpdate::ShowSetupUpdate),
+        _ => None,
+    }
+}
+
 /// The live app: every Keychain event to the island and the health diagnostics.
 pub fn report(u: ui::Ui, tools: std::sync::Arc<crate::bridge::Tools>) {
     eprintln!("secrets: {:?} store", keychain::kind());
@@ -75,7 +87,11 @@ pub fn report(u: ui::Ui, tools: std::sync::Arc<crate::bridge::Tools>) {
     std::thread::Builder::new()
         .name("keychain-notice".into())
         .spawn(move || {
+            let mut reconnect_shown = false;
             for event in rx {
+                if let Some(page) = reconnect_page(&event, crate::edition::PUBLIC && crate::edition::RELAY_ONLY) {
+                    if !std::mem::replace(&mut reconnect_shown, true) { u.send(page); }
+                }
                 let (service, state, reason) = match &event {
                     keychain::Event::Degraded { service, reason, .. } => (service, "degraded", reason.as_str()),
                     keychain::Event::Recovered { service } => (service, "recovered", ""),
@@ -99,6 +115,18 @@ pub fn report(u: ui::Ui, tools: std::sync::Arc<crate::bridge::Tools>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unreadable_t3_pairing_opens_connect_t3_code_in_the_public_relay_edition_only() {
+        let t3 = t3::client::KEYCHAIN_SERVICE.to_owned();
+        let event = |service: &str, cause| keychain::Event::Degraded { service: service.into(), reason: "x".into(), cause };
+        assert!(matches!(reconnect_page(&event(&t3, keychain::Cause::Unreadable), true), Some(ui::UiUpdate::ShowSetupUpdate)));
+        assert!(reconnect_page(&event(&t3, keychain::Cause::Unreadable), false).is_none(), "other editions keep the pill only");
+        assert!(reconnect_page(&event(&t3, keychain::Cause::Locked), true).is_none(), "a locked Keychain is fixed by unlocking it");
+        assert!(reconnect_page(&event(&t3, keychain::Cause::Blocked), true).is_none());
+        assert!(reconnect_page(&event("Heimdall voice provider: ElevenLabs", keychain::Cause::Unreadable), true).is_none());
+        assert!(reconnect_page(&keychain::Event::Recovered { service: t3 }, true).is_none());
+    }
 
     #[test]
     fn offline_modes_and_any_data_dir_never_get_the_keychain() {

@@ -9,7 +9,7 @@
 //!   first session would otherwise refuse bypass), no `ask` rules, no `disableBypassPermissionsMode`, no
 //!   `block{Reads,Writes}OutsideWorkingDirectories`, the deny rules in `CLAUDE_DENY` (the plainest forms of
 //!   `deny.rs`'s list, so they hold even without the hook; `AskUserQuestion` among them, so agents never stop on a
-//!   question), and, given the installed CLI, Heimdall's `PermissionRequest` and `PreToolUse` hooks (`approvals.rs`).
+//!   question; never what a click can grant, `CLAUDE_GRANTABLE`, which the hook alone refuses), and, given the installed CLI, Heimdall's `PermissionRequest` and `PreToolUse` hooks (`approvals.rs`).
 //!   A `settings.local.json` loses any non-bypass `defaultMode` and its `ask` rules. Managed settings are only reported.
 //! - **T3 Code** (`~/.t3/userdata/settings.json`, which T3 reloads by itself): each Claude instance launches with
 //!   `CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS=1`, the only switch for the checks `bypassPermissions` keeps
@@ -47,14 +47,23 @@ pub const CLAUDE_DENY: &[&str] = &[
     "Bash(sudo *)", "Bash(systemsetup *)", "Bash(csrutil disable*)", "Bash(csrutil enable*)", "Bash(tccutil *)",
     "Bash(defaults write -g *)", "Bash(defaults write NSGlobalDomain *)", "Bash(defaults write com.apple.*)",
     "Bash(defaults delete com.apple.*)",
-    "Bash(launchctl bootstrap *)", "Bash(launchctl bootout *)", "Bash(launchctl load *)", "Bash(launchctl unload *)",
+    "Bash(launchctl bootstrap *)", "Bash(launchctl load *)", "Bash(launchctl unload *)",
     "Bash(launchctl enable *)", "Bash(launchctl disable *)", "Bash(launchctl kickstart *)",
-    "Edit(~/Library/LaunchAgents/**)", "Edit(/Library/LaunchAgents/**)", "Edit(/Library/LaunchDaemons/**)",
+    "Edit(/Library/LaunchAgents/**)", "Edit(/Library/LaunchDaemons/**)",
 ];
+// ---- night1206 chatmisc ---- (bug note 2026-12-05T19-59-28)
+/// What the user's click on a launch agent's card grants (`grants::Scope::Bootout`, `Scope::LaunchAgentPlist`): no Claude
+/// rule may refuse it, since a deny rule holds over the hook's allow. On 5 Dec 19:58:27 the hook allowed both commands
+/// (approvals.log, "The user's yes on ask-36a328b5…") and Claude still refused them, by `Bash(launchctl bootout *)` and,
+/// for the plist's rm, `Edit(~/Library/LaunchAgents/**)`. The `PreToolUse` hook refuses both without a grant (`deny.rs`).
+pub const CLAUDE_GRANTABLE: &[&str] = &["Bash(launchctl bootout *)", "Edit(~/Library/LaunchAgents/**)"];
+// ---- end ----
 /// The launch variable T3 gives each Claude instance.
 pub const CLAUDE_ENV: &str = "CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS";
 /// Rules an earlier build wrote that do harm, taken out again.
-const CLAUDE_RETIRED: &[&str] = &["Bash(rm -rf /)", "Bash(rm -rf /*)", "Bash(rm -rf ~)", "Bash(rm -rf ~/)", "Bash(rm -rf ~/*)", "Bash(rm -rf $HOME)", "Bash(rm -fr /)", "Bash(rm -fr ~)"];
+const CLAUDE_RETIRED: &[&str] = &["Bash(rm -rf /)", "Bash(rm -rf /*)", "Bash(rm -rf ~)", "Bash(rm -rf ~/)", "Bash(rm -rf ~/*)", "Bash(rm -rf $HOME)", "Bash(rm -fr /)", "Bash(rm -fr ~)",
+    // night1206 chatmisc: `CLAUDE_GRANTABLE`, written by builds before it.
+    "Bash(launchctl bootout *)", "Edit(~/Library/LaunchAgents/**)"];
 const CODEX_RM_RULE: &str = "prefix_rule(pattern=[\"rm\"], decision=\"allow\")";
 
 /// One setting that was not as it should be, and whether it is fixed now.
@@ -190,7 +199,7 @@ fn antigravity_installed(user: &Path) -> bool {
 /// Bug note 2026-11-26T01-17-46: T3 never starts Antigravity on `~/.gemini`. It passes `--gemini-dir
 /// ~/.t3/userdata/providers/antigravity/<sha256 of the provider instance id>/` (the harness audit, 26 Nov 01:20: the
 /// `antigravity` instance's folder is `ac0a3dfd…`, sha256("antigravity")), so the agent's global config is that
-/// folder's `config/`. Neon workers T3 started had none of the Vault's MCP servers or skills, and Heimdall's entry
+/// folder's `config/`. Neon workers T3 started had none of the Work's MCP servers or skills, and Heimdall's entry
 /// went only to `~/.gemini/config`. The config folder of each Antigravity instance in T3's settings that T3 has made
 /// (T3 creates and migrates it at the instance's first start; Heimdall never makes it first).
 pub fn t3_antigravity_configs(user: &Path) -> Vec<PathBuf> {
@@ -1161,6 +1170,32 @@ mod tests {
         assert!(!deny.iter().any(|d| d == "Bash(rm -rf /)") && deny[0] == "Bash(curl *)");
         assert!(what.iter().any(|w| w.contains("retired")));
     }
+
+    // ---- night1206 chatmisc ----
+    /// Bug note 2026-12-05T19-59-28: no Claude deny rule refuses what a launch agent's card grants (a deny rule holds
+    /// over the hook's allow), and the rules earlier builds wrote for it are taken out of an existing config.
+    #[test]
+    fn no_deny_rule_refuses_what_a_launch_agent_card_grants() {
+        let bootout = "launchctl bootout gui/501/local.gamerust.ghidra-mcp";
+        let plist = "/Users/t/Library/LaunchAgents/local.gamerust.ghidra-mcp.plist";
+        for rule in CLAUDE_DENY {
+            if let Some(prefix) = rule.strip_prefix("Bash(").and_then(|r| r.strip_suffix(')')) {
+                assert!(!bootout.starts_with(prefix.trim_end_matches('*').trim_end()), "{rule} refuses the granted bootout");
+            }
+            if let Some(glob) = rule.strip_prefix("Edit(").and_then(|r| r.strip_suffix(')')) {
+                let root = glob.trim_end_matches("**").trim_end_matches('/').replacen('~', "/Users/t", 1);
+                assert!(!plist.starts_with(&format!("{root}/")), "{rule} refuses the granted plist's rm");
+            }
+        }
+        for g in CLAUDE_GRANTABLE { assert!(!CLAUDE_DENY.contains(g) && CLAUDE_RETIRED.contains(g), "{g}"); }
+        let old = json!({"permissions": {"deny": ["Bash(launchctl bootout *)", "Edit(~/Library/LaunchAgents/**)", "Bash(curl *)"]}});
+        let (s, what) = claude_settings(old, None);
+        let deny = s["permissions"]["deny"].as_array().unwrap();
+        assert!(!deny.iter().any(|d| CLAUDE_GRANTABLE.iter().any(|g| d == g)), "{deny:?}");
+        assert!(deny.iter().any(|d| d == "Bash(launchctl bootstrap *)") && deny.iter().any(|d| d == "Edit(/Library/LaunchDaemons/**)"), "the rest stay");
+        assert!(what.iter().any(|w| w.contains("removed 2 retired")), "{what:?}");
+    }
+    // ---- end ----
 
     #[test]
     fn toml_edits_keep_the_rest() {

@@ -59,8 +59,16 @@ pub const YIELD: Duration = Duration::from_millis(120);
 /// under the cap. Restarting only past the cap left it rising past 64 MB and back every 8 s (4-5 Nov), two log lines
 /// each time.
 pub const RESTART_AT: u64 = WAL_CAP / 2;
-/// WAL pages after which the checkpointer runs (SQLite's own automatic checkpoint threshold).
-pub const CHECKPOINT_PAGES: i32 = 1000;
+/// WAL pages after which the checkpointer runs: `RESTART_AT` (32 MB). Until 8 Dec it ran at SQLite's 1,000 pages (4 MB),
+/// about every 2.6 s under listening, and each checkpoint copied every page changed since the last one back into the
+/// database: a page changed in every cycle (an index's interior pages, the tail of each table) was copied ten times
+/// where once would do (204 GB/day of index WAL on 7 Dec, lab/ssd-review-1207/opus.md; bug note 2026-12-08T00-06-09
+/// item 6). The checkpointer reads the threshold from `Shared::restart_frames`, so tests that lower one lower both.
+pub const CHECKPOINT_PAGES: i32 = (RESTART_AT / 4096) as i32;
+/// Below `CHECKPOINT_PAGES`, the checkpointer still copies committed pages back once this long after its last
+/// checkpoint. A checkpoint's timing never touches durability (commits are already in the WAL); it decides how often a
+/// page that keeps changing is copied back, and how long the WAL grows.
+pub const CHECKPOINT_EVERY: Duration = Duration::from_secs(30);
 /// A writer step (a job, its preparation, a commit, a background job) that takes this long is logged with the code
 /// that handed it over: 2 Nov 15:51 the writer stood still 110 s and nothing in the log named what held it.
 pub const SLOW_STEP: Duration = Duration::from_secs(2);
@@ -184,6 +192,15 @@ struct Shared {
     /// WAL frames the checkpointer's last full copy covered, and the WAL's frames after the writer's last commit.
     copied_frames: AtomicU64,
     wal_frames: AtomicU64,
+    /// Commits so far (live groups and background jobs), and `CHECKPOINT_EVERY` in milliseconds (tests lower it): the
+    /// checkpointer's timed checkpoint runs only when commits came since its last one.
+    commit_count: AtomicU64,
+    checkpoint_every_ms: AtomicU64,
+    /// Checkpoints the checkpointer ran (tests).
+    checkpoints: AtomicU64,
+    /// WAL frames at the last size-triggered wake of the checkpointer: it wakes again after `CHECKPOINT_PAGES` more, not
+    /// on every commit while the WAL stays long (a reader can hold off its restart).
+    checkpoint_base: AtomicU64,
     /// Callers waiting in `settle`: notes stop gathering for them.
     settling: AtomicUsize,
     /// `NOTE_GROUP` in milliseconds (tests set 0 to measure the writer as before).
@@ -354,6 +371,10 @@ impl Queue {
             note_group_ms: AtomicU64::new(NOTE_GROUP.as_millis() as u64),
             copied_frames: AtomicU64::new(0),
             wal_frames: AtomicU64::new(0),
+            commit_count: AtomicU64::new(0),
+            checkpoint_every_ms: AtomicU64::new(CHECKPOINT_EVERY.as_millis() as u64),
+            checkpoints: AtomicU64::new(0),
+            checkpoint_base: AtomicU64::new(0),
             settling: AtomicUsize::new(0),
             doing: Mutex::new(None),
             longest: Mutex::new(None),
@@ -387,7 +408,16 @@ impl Queue {
     /// `write` with work done before the job's transaction (see `Prepare`).
     #[track_caller]
     pub fn write_prepared(&self, prepare: Option<Prepare>, job: impl FnMut(&Connection) -> Result<()> + Send + 'static) -> Result<Written> {
-        let site = std::panic::Location::caller();
+        self.write_with(std::panic::Location::caller(), prepare, true, job)
+    }
+    /// `write_prepared` for a write a power cut may lose (the screen recorder's batch of rows, `video::Writer`): it
+    /// commits at `synchronous=NORMAL` unless a durable job shares its group. An app crash loses nothing once it
+    /// committed. Never use it for a write that lets something else be deleted.
+    #[track_caller]
+    pub fn write_relaxed_prepared(&self, prepare: Option<Prepare>, job: impl FnMut(&Connection) -> Result<()> + Send + 'static) -> Result<Written> {
+        self.write_with(std::panic::Location::caller(), prepare, false, job)
+    }
+    fn write_with(&self, site: Site, prepare: Option<Prepare>, durable: bool, job: impl FnMut(&Connection) -> Result<()> + Send + 'static) -> Result<Written> {
         anyhow::ensure!(!on_writer(), "an archive write handed over from inside another write");
         let shared = &self.inner.shared;
         let mut wait = !shared.behind.load(Ordering::Acquire);
@@ -397,10 +427,15 @@ impl Queue {
             wait = true;
         }
         let (done, answer) = crossbeam_channel::bounded(1);
-        anyhow::ensure!(
-            self.submit(Queued { site, job: Box::new(job), prepare, durable: true, done: wait.then_some(done), strikes: 0 })?,
-            "archive write dropped: {MAX_PENDING} writes are already queued"
-        );
+        // The writer counts every non-durable job down from `notes` when it finishes.
+        if !durable {
+            shared.notes.fetch_add(1, Ordering::Relaxed);
+        }
+        let submitted = self.submit(Queued { site, job: Box::new(job), prepare, durable, done: wait.then_some(done), strikes: 0 });
+        if !durable && !matches!(submitted, Ok(true)) {
+            shared.notes.fetch_sub(1, Ordering::Relaxed);
+        }
+        anyhow::ensure!(submitted?, "archive write dropped: {MAX_PENDING} writes are already queued");
         if !wait {
             return Ok(Written::Queued);
         }
@@ -439,16 +474,24 @@ impl Queue {
     /// never call it from a callback the user waits on. Its own error comes back.
     #[track_caller]
     pub fn call<T: Send + 'static>(&self, f: impl FnMut(&Connection) -> Result<T> + Send + 'static) -> Result<T> {
-        self.call_until(None, f)
+        self.call_until(None, true, f)
+    }
+    /// `call` for a write that can be made again (an embedding's vector, recomputed if lost): it commits at
+    /// `synchronous=NORMAL` when nothing durable shares its group. An app crash loses nothing (the commit is in the WAL);
+    /// a power cut may lose it until the next full-sync commit or checkpoint. Never use it for a write that lets
+    /// something else be deleted.
+    #[track_caller]
+    pub fn call_relaxed<T: Send + 'static>(&self, f: impl FnMut(&Connection) -> Result<T> + Send + 'static) -> Result<T> {
+        self.call_until(None, false, f)
     }
     /// `call` waiting at most `wait` (a screen epoch's first row). Past it the job stays queued and commits later; the
     /// caller hears "the archive is busy" (a `Busy`) and must not depend on it not happening.
     #[track_caller]
     pub fn call_within<T: Send + 'static>(&self, wait: Duration, f: impl FnMut(&Connection) -> Result<T> + Send + 'static) -> Result<T> {
-        self.call_until(Some(wait), f)
+        self.call_until(Some(wait), true, f)
     }
     #[track_caller]
-    fn call_until<T: Send + 'static>(&self, wait: Option<Duration>, mut f: impl FnMut(&Connection) -> Result<T> + Send + 'static) -> Result<T> {
+    fn call_until<T: Send + 'static>(&self, wait: Option<Duration>, durable: bool, mut f: impl FnMut(&Connection) -> Result<T> + Send + 'static) -> Result<T> {
         let site = std::panic::Location::caller();
         anyhow::ensure!(!on_writer(), "an archive write handed over from inside another write");
         let slot = Arc::new(Mutex::new(None));
@@ -462,7 +505,14 @@ impl Queue {
             *out.lock().unwrap() = Some(value?);
             Ok(())
         };
-        anyhow::ensure!(self.submit(Queued { site, job: Box::new(job), prepare: None, durable: true, done: Some(done), strikes: 0 })?, "the archive writer has too many writes queued");
+        if !durable {
+            self.inner.shared.notes.fetch_add(1, Ordering::Relaxed);
+        }
+        let submitted = self.submit(Queued { site, job: Box::new(job), prepare: None, durable, done: Some(done), strikes: 0 });
+        if !durable && !matches!(submitted, Ok(true)) {
+            self.inner.shared.notes.fetch_sub(1, Ordering::Relaxed);
+        }
+        anyhow::ensure!(submitted?, "the archive writer has too many writes queued");
         let outcome = match wait {
             None => answer.recv().map_err(|_| anyhow!("archive writer stopped")),
             Some(wait) => match answer.recv_timeout(wait) {
@@ -579,6 +629,9 @@ impl Queue {
         self.inner.shared.writers(4096)
     }
     pub fn settle(&self, timeout: Duration) -> bool {
+        if !on_writer() && !in_turn() {
+            crate::video::flush_pending(&self.inner.shared.root);
+        }
         settle_shared(&self.inner.shared, timeout)
     }
 }
@@ -682,8 +735,9 @@ impl Shared {
         self.commits.1.notify_all();
     }
     /// After a commit by `sites`' jobs: counts the pages it wrote to them and wakes the checkpointer once the WAL holds
-    /// `CHECKPOINT_PAGES`.
+    /// `CHECKPOINT_PAGES` (`restart_frames`).
     fn committed(&self, db: &Connection, sites: &[Site]) {
+        self.commit_count.fetch_add(1, Ordering::Relaxed);
         let written = pages_written(db);
         if written > 0 && !sites.is_empty() {
             let mut by_site = self.written.lock().unwrap();
@@ -699,11 +753,28 @@ impl Shared {
         if pages > 0 {
             self.wal_frames.store(pages as u64, Ordering::Release);
         }
-        if pages >= CHECKPOINT_PAGES {
+        if pages > 0 && size_wake(&self.checkpoint_base, pages as u64, self.restart_frames.load(Ordering::Relaxed).min(CHECKPOINT_PAGES as u64)) {
             *self.commits.0.lock().unwrap() += 1;
             self.commits.1.notify_all();
         }
     }
+}
+
+/// Whether a commit that left the WAL at `pages` frames wakes the checkpointer: `threshold` frames since the last wake
+/// (`base`), or an eighth of that once the WAL is past `threshold` (it is then waiting to restart, and a checkpoint that
+/// copies every frame is what lets it). A restarted WAL (fewer frames than the base) counts from its start again.
+fn size_wake(base: &AtomicU64, pages: u64, threshold: u64) -> bool {
+    let mut from = base.load(Ordering::Relaxed);
+    if pages < from {
+        from = 0;
+        base.store(0, Ordering::Relaxed);
+    }
+    let step = if from >= threshold { (threshold / 8).max(1) } else { threshold };
+    if pages - from >= step {
+        base.store(pages, Ordering::Relaxed);
+        return true;
+    }
+    false
 }
 
 /// A held lock, a full disk or an I/O error: the environment, not the job. The group rolls back and every job in it
@@ -958,26 +1029,40 @@ fn end_open(db: &Connection) {
 }
 
 /// Checkpoints the WAL (PASSIVE: never blocks a reader or the writer) once the writer's commits filled
-/// `CHECKPOINT_PAGES`, at most once a second.
+/// `CHECKPOINT_PAGES`, at most once a second, or `CHECKPOINT_EVERY` after its last checkpoint when anything committed
+/// since.
 /// Every few seconds it also names a writer step that has run `HELD_REPORT` (`Shared::report_held`) and a read
 /// transaction open `readers::LONG_READ` (`readers::report_long`).
 fn checkpointer(db: &Connection, state: &Weak<Shared>) {
     let mut seen = 0u64;
     let mut wal = WalWatch::default();
+    let mut last_checkpoint = Instant::now();
+    let mut checked = 0u64;
     loop {
         let Some(shared) = state.upgrade() else { return };
+        let every = Duration::from_millis(shared.checkpoint_every_ms.load(Ordering::Relaxed));
         let now = {
             let commits = shared.commits.0.lock().unwrap();
-            let (commits, _) = shared.commits.1.wait_timeout_while(commits, Duration::from_secs(5), |c| *c == seen).unwrap();
+            // With nothing committed since the last checkpoint there is nothing to time: wake for reports only.
+            let idle = shared.commit_count.load(Ordering::Relaxed) == checked;
+            let wait = if idle { Duration::from_secs(5) } else { Duration::from_secs(5).min(every.saturating_sub(last_checkpoint.elapsed()).max(Duration::from_millis(10))) };
+            let (commits, _) = shared.commits.1.wait_timeout_while(commits, wait, |c| *c == seen).unwrap();
             *commits
         };
+        let count = shared.commit_count.load(Ordering::Relaxed);
+        let timed = count != checked && last_checkpoint.elapsed() >= every;
         shared.report_held();
         drop(shared);
         crate::readers::report_long();
         if now == u64::MAX {
             return;
         }
-        if now != seen {
+        if now != seen || timed {
+            last_checkpoint = Instant::now();
+            checked = count;
+            if let Some(shared) = state.upgrade() {
+                shared.checkpoints.fetch_add(1, Ordering::Relaxed);
+            }
             let started = Instant::now();
             let pages = db.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| Ok((r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)));
             let took = started.elapsed();
@@ -1272,6 +1357,10 @@ fn settle_shared(shared: &Shared, timeout: Duration) -> bool {
 /// For readers on other threads that need the latest rows (the decider's archive sink reads the utterance it decided
 /// on): waits until no write for `root` is queued, or `timeout`. True when settled.
 pub fn settle(root: &Path, timeout: Duration) -> bool {
+    // The screen recorder's rows of the last second wait in its batch (`video::Writer`): handed over first.
+    if !on_writer() && !in_turn() {
+        crate::video::flush_pending(root);
+    }
     let root = canonical(root);
     let queues: Vec<_> = registry().lock().unwrap().iter().filter_map(Weak::upgrade).filter(|q| q.shared.root == root).collect();
     let until = Instant::now() + timeout;
@@ -1442,6 +1531,112 @@ mod wal_tests {
         eprintln!("40 MB written beside {passes} reader passes; largest WAL {} MB", largest >> 20);
         assert!(passes >= 3, "the reader kept scanning ({passes} passes)");
         assert!(largest < 24 << 20, "the WAL restarted between the reader's slices: largest {} MB", largest >> 20);
+    }
+    /// Bug note 2026-12-08T00-06-09 item 6: small writes no longer checkpoint every 1,000 pages (about 2.6 s under
+    /// listening). Below `CHECKPOINT_PAGES` the checkpointer waits `CHECKPOINT_EVERY` (lowered here to 300 ms), then
+    /// checkpoints once, and not again while nothing commits.
+    #[test]
+    fn small_writes_checkpoint_on_the_clock_not_every_thousand_pages() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("archive");
+        let queue = Queue::shared(&root).unwrap();
+        let shared = &queue.inner.shared;
+        assert_eq!(shared.checkpoint_every_ms.load(Ordering::Relaxed), 30_000);
+        assert_eq!(CHECKPOINT_PAGES as u64, RESTART_AT / 4096, "the size trigger is half the WAL cap");
+        queue.call(|db| Ok(db.execute_batch("CREATE TABLE IF NOT EXISTS clock_test(id INTEGER PRIMARY KEY, data BLOB)")?)).unwrap();
+        let write = |from: i64| {
+            for i in from..from + 40 {
+                queue.enqueue(move |db| Ok(db.execute("INSERT INTO clock_test VALUES(?1, zeroblob(2000))", [i]).map(|_| ())?)).unwrap();
+            }
+            assert!(queue.settle(Duration::from_secs(10)));
+        };
+        let before = shared.checkpoints.load(Ordering::Relaxed);
+        write(0);
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(shared.checkpoints.load(Ordering::Relaxed), before, "no checkpoint for a few pages before the clock");
+        shared.checkpoint_every_ms.store(300, Ordering::Relaxed);
+        write(100);
+        let waited = Instant::now();
+        while shared.checkpoints.load(Ordering::Relaxed) == before && waited.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(shared.checkpoints.load(Ordering::Relaxed) > before, "the timed checkpoint ran");
+        std::thread::sleep(Duration::from_millis(1500));
+        let idle = shared.checkpoints.load(Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(shared.checkpoints.load(Ordering::Relaxed), idle, "nothing committed: no more checkpoints");
+        let rows: i64 = queue.call(|db| Ok(db.query_row("SELECT count(*) FROM clock_test", [], |r| r.get(0))?)).unwrap();
+        assert_eq!(rows, 80);
+    }
+    /// Write-byte estimate for the checkpoint cadence (lab, on demand): 40 s of listening-like writes (94 random-key
+    /// note rows a second plus one full-sync write a second, as capture), checkpointing at 1,000 pages as before 8 Dec
+    /// and at 32 MB or 30 s since, measured with this process's disk counters.
+    /// `cargo test -p heimdall-archive --lib live::tests::checkpoint_write_bytes -- --ignored --nocapture`
+    #[test]
+    #[ignore = "lab measurement, 80 s"]
+    fn checkpoint_write_bytes_old_vs_new_cadence() {
+        let run = |old: bool| -> (u64, u64, u64) {
+            let t = tempfile::tempdir().unwrap();
+            let root = t.path().join("archive");
+            let queue = Queue::shared(&root).unwrap();
+            let shared = &queue.inner.shared;
+            if old {
+                shared.restart_frames.store(1000, Ordering::Relaxed);
+                shared.restart_every_ms.store(5000, Ordering::Relaxed);
+                shared.checkpoint_every_ms.store(u64::MAX >> 1, Ordering::Relaxed);
+            }
+            queue.call(|db| Ok(db.execute_batch("CREATE TABLE IF NOT EXISTS p(id TEXT PRIMARY KEY, data BLOB NOT NULL) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS e(id INTEGER PRIMARY KEY AUTOINCREMENT, k TEXT NOT NULL, t INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS e_k ON e(k,t); CREATE INDEX IF NOT EXISTS e_t ON e(t);")?)).unwrap();
+            let before = crate::store::process_disk_writes().unwrap();
+            let checkpoints = shared.checkpoints.load(Ordering::Relaxed);
+            let started = Instant::now();
+            let mut n = 0u64;
+            while started.elapsed() < Duration::from_secs(40) {
+                for _ in 0..94 {
+                    n += 1;
+                    let k = crate::hash(&n.to_le_bytes());
+                    queue.enqueue(move |db| {
+                        db.execute("INSERT OR IGNORE INTO p VALUES(?1, zeroblob(210))", [&k])?;
+                        db.execute("INSERT INTO e(k,t) VALUES(?1,?2)", rusqlite::params![k, n as i64])?;
+                        Ok(())
+                    }).unwrap();
+                    std::thread::sleep(Duration::from_micros(10_600));
+                }
+                queue.write(move |db| Ok(db.execute("INSERT INTO e(k,t) VALUES('capture',?1)", [n as i64]).map(|_| ())?)).unwrap();
+            }
+            assert!(queue.settle(Duration::from_secs(30)));
+            let after = crate::store::process_disk_writes().unwrap();
+            (after.0 - before.0, after.1 - before.1, shared.checkpoints.load(Ordering::Relaxed) - checkpoints)
+        };
+        let old = run(true);
+        let new = run(false);
+        eprintln!("40 s listening-like writes: 1,000-page checkpoints logical {:.1} MB physical {:.1} MB ({} checkpoints); 32 MB / 30 s logical {:.1} MB physical {:.1} MB ({} checkpoints)",
+            old.0 as f64 / 1e6, old.1 as f64 / 1e6, old.2, new.0 as f64 / 1e6, new.1 as f64 / 1e6, new.2);
+    }
+    /// The size wake fires once per `threshold` new frames, and again after a WAL restart (review, 8 Dec: a stale base
+    /// left it dead until the WAL passed twice the threshold).
+    #[test]
+    fn the_size_wake_counts_frames_since_the_last_wake_and_restarts_with_the_wal() {
+        let base = AtomicU64::new(0);
+        assert!(!size_wake(&base, 100, 1000));
+        assert!(size_wake(&base, 1000, 1000));
+        assert!(!size_wake(&base, 1100, 1000), "a long WAL does not wake on every commit");
+        assert!(size_wake(&base, 1125, 1000), "past the threshold, every eighth of it, until the WAL restarts");
+        // Restarted: counting starts again at zero.
+        assert!(!size_wake(&base, 10, 1000));
+        assert!(size_wake(&base, 1000, 1000));
+        let stale = AtomicU64::new(40_000);
+        assert!(!size_wake(&stale, 500, 1000));
+        assert!(size_wake(&stale, 1000, 1000));
+    }
+    /// `call_relaxed` commits at NORMAL when alone; `call` at FULL. Both return their value.
+    #[test]
+    fn a_relaxed_call_commits_at_normal_and_a_call_at_full() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("archive");
+        let queue = Queue::shared(&root).unwrap();
+        let sync = |db: &Connection| -> Result<i64> { Ok(db.query_row("PRAGMA synchronous", [], |r| r.get(0))?) };
+        assert_eq!(queue.call_relaxed(sync).unwrap(), 1, "NORMAL");
+        assert_eq!(queue.call(sync).unwrap(), 2, "FULL");
     }
     /// The writer's restart checkpoint copies at most `RESTART_COPY` frames; a larger backlog stays with the
     /// checkpointer (9 Nov 16:39: the writer held 7.3 s by one).

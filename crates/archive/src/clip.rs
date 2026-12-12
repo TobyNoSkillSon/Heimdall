@@ -108,6 +108,9 @@ impl Reader {
         Ok(data)
     }
     fn checked(&self, pack: &str, key: &str, sha: &str) -> Result<Vec<u8>> {
+        if crate::video_file::is_location(pack) {
+            return crate::video_file::read(&self.root, pack, sha)?.with_context(|| format!("archive video sample {pack} missing"));
+        }
         let bytes = self.blob(pack, key)?.with_context(|| format!("archive blob {pack}/{key} missing"))?;
         ensure!(hash(&bytes) == sha, "archive blob {pack}/{key} checksum mismatch");
         Ok(bytes)
@@ -980,6 +983,8 @@ impl Plan {
         ensure!(duration <= MAX_CLIP_NS, "a clip is at most two hours; split the window");
         // Checked first: the lock would create lock files in a folder that holds no archive.
         ensure!(store::exists(root), "no archive store at {}", root.display());
+        // The screen recorder's batch (about a second) committed first, so the clip holds every frame recorded so far.
+        crate::video::visible(root);
         let lock = compact::reader_lock(root)?;
         let reader = Reader::open(root)?;
         reader.db.execute_batch("BEGIN")?;

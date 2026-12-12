@@ -602,3 +602,47 @@ fn a_sent_spoken_line_shows_before_the_session_file_grows() {
     let rows = l.history.rows(l.day);
     assert!(rows.iter().any(|e| matches!(&e.kind, ChatKind::User(t) if t.contains("testing the phone path"))), "{rows:?}");
 }
+
+// ---- night1206 chatmisc ----
+/// Bug note 2026-12-06T21-17-22 (a live line decided `held_not_user`,
+/// then pushed through with ⌃⌘\): every line that reached the agent is his bubble, whatever its decision said: sent by
+/// the decider, by his name or a drop (`send`), forced (`send` judged not for Heimdall), held in a call, or carried by
+/// the wake key over a kept decision (`carried` merged into the decision: `wait`, `not_for_heimdall`, `held_not_user`,
+/// `held_in_call`, a decision still pending). Kept lines nobody pushed through stay out.
+#[test]
+fn every_delivery_kind_is_a_user_bubble_and_kept_lines_are_not() {
+    let d = tempfile::tempdir().unwrap();
+    write_day(d.path(), &[], &[]);
+    let db = rusqlite::Connection::open(d.path().join("archive/heimdall.sqlite")).unwrap();
+    let rows: Vec<(&str, Value)> = vec![
+        ("decider sent", json!({"outcome":"send","choice":"send","trigger":"d1"})),
+        ("by name", json!({"outcome":"send","choice":"wait","trigger":"name"})),
+        ("by a drop", json!({"outcome":"send","choice":"send","trigger":"dropped"})),
+        ("forced by name", json!({"outcome":"send","choice":"not_for_heimdall","trigger":"name"})),
+        ("held in a call", json!({"outcome":"held_in_call","choice":"send"})),
+        ("kept, not pushed", json!({"outcome":"not_for_heimdall","choice":"not_for_heimdall"})),
+        ("key over not for heimdall", json!({"outcome":"not_for_heimdall","choice":"not_for_heimdall","carried":"wake_key"})),
+        ("key over held not user", json!({"outcome":"held_not_user","choice":"send","carried":"wake_key"})),
+        ("kept by the gate", json!({"outcome":"held_not_user","choice":"send"})),
+        ("key over held in call", json!({"outcome":"held_in_call","choice":"send","carried":"wake_key"})),
+        ("key before its decision", json!({"status":"decision_pending","carried":"wake_key"})),
+        ("key over a filler held", json!({"outcome":"filler_held","choice":"send","carried":"wake_key"})),
+    ];
+    // A minute apart, so no `wait` joins: each row stands alone.
+    for (k, (text, decision)) in rows.iter().enumerate() {
+        db.execute("INSERT INTO utterances(session,id,wall_ms,source_id,source,speaker,text,decision) VALUES (1,?1,?2,'mic:shure','x','User',?3,?4)",
+            rusqlite::params![format!("u{k}"), at(1 + k as u64) as i64, text, decision.to_string()]).unwrap();
+    }
+    // The `wait` words just before a carried line join it, as before a decider's send.
+    db.execute("INSERT INTO utterances(session,id,wall_ms,source_id,source,speaker,text,decision) VALUES (1,'w',?1,'mic:shure','x','User','So, about the decider.',?2)",
+        rusqlite::params![at(30) as i64, json!({"outcome":"wait","choice":"wait"}).to_string()]).unwrap();
+    db.execute("INSERT INTO utterances(session,id,wall_ms,source_id,source,speaker,text,decision) VALUES (1,'c',?1,'mic:shure','x','User','Yeah, that is okay.',?2)",
+        rusqlite::params![(at(30) + 5_000) as i64, json!({"outcome":"wait","choice":"wait","carried":"wake_key"}).to_string()]).unwrap();
+    let got: Vec<String> = History::voice_rows_keyed(&utterances(&d.path().join("archive"), 0)).into_iter()
+        .map(|(e, _, _)| match e.kind { ChatKind::User(t) => t, k => panic!("{k:?}") }).collect();
+    assert_eq!(got, vec![
+        "decider sent", "by name", "by a drop", "forced by name", "held in a call", "key over not for heimdall", "key over held not user",
+        "key over held in call", "key before its decision", "key over a filler held", "So, about the decider. Yeah, that is okay.",
+    ]);
+}
+// ---- end ----

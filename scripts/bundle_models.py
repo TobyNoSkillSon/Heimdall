@@ -85,10 +85,12 @@ def stage(destination, edition='personal'):
     phonon = json.loads((ROOT/'crates/speak/scripts/phonon.lock.json').read_text())
     for row in phonon['assets']:
         entries.append(('phonon-31m-en/'+row['file'], row['sha256']))
-    # Decider V8 (the default since 4 Dec 2026) ships in 4-bit only; V7 (the rollback, `decider_model: "v7"`), V6 and V5
-    # ship in all three precisions each (16-bit, 8-bit, 4-bit folders: decide::precision::Pick), so the menu's and
+    # Decider V9 mmBERT (the personal and T3 default since 7 Dec 2026, d1/mmbert-heimdall-v9) ships whole; V8 (its
+    # rollback, the public default) ships in 4-bit only; V7 (the rollback, `decider_model: "v7"`) in all
+    # three precisions, V6 at 16 and 8 bits; V5 and V6 4-bit no longer ship (deleted 5 Dec 2026; their lock rows say
+    # bundle: false) (16-bit, 8-bit, 4-bit folders: decide::precision::Pick::ships), so the menu's and
     # Setup's precision pick and the version setting hot-swap without a download (30 Oct, 4 Nov). Every `bundle: true`
-    # d1 row of the lock ships; the default's folder, d1/d1-2B-heimdall-v8-4bit, must be among them
+    # d1 row of the lock ships; V9's folder and V8 4-bit must be among them
     # (scripts/test_bundle_models.py). The public edition ships none: it downloads its decider.
     decide = json.loads((ROOT/'crates/decide/scripts/models.lock.json').read_text())
     for row in decide['files']:

@@ -262,6 +262,9 @@ for line in sys.stdin:
             while not (session.parent/'release-turn').exists(): time.sleep(.01)
         if scenario == '[fixture:slow]':
             for _ in range(3): time.sleep(.05);emit({'type':'message_update','assistantMessageEvent':{'type':'text_delta','contentIndex':0,'delta':'x'}})
+        # Bug note 2026-12-04T02-10-00: output over 1.5 s in steps of 0.25 s, for a 1 s inactivity budget under load.
+        if scenario == '[fixture:slow-steps]':
+            for _ in range(6): time.sleep(.25);emit({'type':'message_update','assistantMessageEvent':{'type':'text_delta','contentIndex':0,'delta':'x'}})
         if scenario == '[fixture:receipt-tool]':
             call={'type':'toolCall','id':'call_screen_frames','name':'mcp__heimdall__screen_frames','arguments':{}}
             emit({'type':'message_end','message':{'role':'assistant','content':[call],'stopReason':'toolUse'}})

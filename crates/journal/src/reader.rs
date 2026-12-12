@@ -63,17 +63,19 @@ impl Journal {
     }
 }
 
-impl JournalRead for Journal {
-    fn query(&self, q: &Query) -> Result<Vec<Record>> {
-        // A day file holds the local dates of the zone the Mac was in when it was written: one day either side of the
-        // range is read too, and `matches` keeps the exact bounds.
+impl Journal {
+    /// The day files a query reads, oldest first: a day file holds the local dates of the zone the Mac was in when it
+    /// was written, so one day either side of the range is read too, and `Query::matches` keeps the exact bounds.
+    fn query_days(&self, q: &Query) -> Result<Vec<NaiveDate>> {
         let from_day = q.from.map(|t| local_date(t).pred_opt().unwrap_or(NaiveDate::MIN));
         let to_day = q.to.map(|t| local_date(t.saturating_sub(1)).succ_opt().unwrap_or(NaiveDate::MAX));
-        let mut days: Vec<NaiveDate> = self
-            .days()?
-            .into_iter()
-            .filter(|d| from_day.is_none_or(|f| *d >= f) && to_day.is_none_or(|t| *d <= t))
-            .collect();
+        Ok(self.days()?.into_iter().filter(|d| from_day.is_none_or(|f| *d >= f) && to_day.is_none_or(|t| *d <= t)).collect())
+    }
+
+    /// The query as it was before the day indexes (bug note 2026-12-07T22-26-50): every day file in range parsed
+    /// whole. Kept as the reference the indexed query is tested against, and for the benchmark.
+    pub fn query_whole(&self, q: &Query) -> Result<Vec<Record>> {
+        let mut days = self.query_days(q)?;
         let mut seen = HashSet::new();
         if let Some(n) = q.last {
             // Newest days first, until `n` distinct matches are in hand, plus the day before (a zone change can put
@@ -101,6 +103,15 @@ impl JournalRead for Journal {
         }
         out.sort_by_key(|r| r.t);
         Ok(out)
+    }
+}
+
+impl JournalRead for Journal {
+    /// Through the day indexes (`crate::index`): only bytes appended since the last query are read, and only the
+    /// returned lines parsed. Same records, same order as [`Journal::query_whole`].
+    fn query(&self, q: &Query) -> Result<Vec<Record>> {
+        let paths: Vec<PathBuf> = self.query_days(q)?.into_iter().map(|d| path_of(&self.root, d)).collect();
+        crate::index::query(&paths, q)
     }
 }
 

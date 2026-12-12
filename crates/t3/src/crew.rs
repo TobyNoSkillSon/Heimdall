@@ -1182,7 +1182,10 @@ impl Crew {
         let mut out = vec![];
         for m in self.store.all(false)? {
             let status = m.thread.as_deref().and_then(|t| w.as_ref().and_then(|w| w.task_row(t).ok().flatten())).map(|r| r.1);
-            let sub_jobs = self.store.text_col(&m.name, "waiting")?.is_some();
+            // Bug note 2026-12-07T14-32-33: a turn that ended with its build or install still running in the background
+            // is the crewmate at work, not idle (the Heimdall app crewmate's install, 7 Dec 14:31).
+            let background = m.thread.as_deref().is_some_and(|t| w.as_ref().is_some_and(|w| w.background_work(t).unwrap_or(0) > 0));
+            let sub_jobs = self.store.text_col(&m.name, "waiting")?.is_some() || background;
             out.push(Glance {
                 state: glance_state(&m, status.as_deref(), sub_jobs).into(),
                 next_ms: next.get(&m.name.to_lowercase()).copied(),
@@ -1666,7 +1669,7 @@ pub fn cli(args: &[String], data: impl FnOnce() -> Result<PathBuf>, stdin: &mut 
         Some("import") => {
             let file = args.get(1).context(usage)?;
             let text = std::fs::read_to_string(file)?;
-            let vault = Path::new(file).canonicalize()?.parent().and_then(Path::parent).map(Path::to_path_buf).context("registry: not inside the Vault")?;
+            let vault = Path::new(file).canonicalize()?.parent().and_then(Path::parent).map(Path::to_path_buf).context("registry: not inside the Work")?;
             let store = store()?;
             let mut added = vec![];
             for m in parse_registry(&text, &vault) {
@@ -1721,7 +1724,7 @@ pub fn glance_state(m: &Mate, status: Option<&str>, sub_jobs: bool) -> &'static 
 }
 
 /// The active workers of a workers registry file (one line each: project · what it owns · T3 thread · model · standing
-/// brief · started) as crewmates. Paths are made absolute from the Vault root; a brief "(to write)" is kept as the path
+/// brief · started) as crewmates. Paths are made absolute from the Work root; a brief "(to write)" is kept as the path
 /// it will have.
 pub fn parse_registry(text: &str, vault: &Path) -> Vec<Mate> {
     let mut out = vec![];

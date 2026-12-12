@@ -16,9 +16,9 @@ it): it follows the thread and shows its questions as buttons; add details with 
 a browser tab, which stays for real websites and pages that need a local server (a picks page a task serves);
 `islands_remove` clears islands they have seen. `islands_list` shows what is up (each job's task, age and time since
 it finished, viewers, reports): a done job island leaves by itself a minute after its result is told, a viewer stays
-until they close it, so remove only what lingers. An open viewer never changes under them: when its file is rewritten
-(or viewed again) it keeps the page and shows a small updated mark, and their click on it reads the new version; a page
-cannot reload itself there. Pages you or a task write stay still: no auto-refresh, polling or timers that redraw.
+until they close it, so remove only what lingers. An open viewer reloads by itself when its file is rewritten, keeping
+the scroll position, with nothing to click; a page cannot reload itself there. So write a page complete in one go (a
+temp file renamed over it). Pages you or a task write stay still: no auto-refresh, polling or timers that redraw.
 Goals are the few directions the user pointed at: each a name, one line of what it is and one line of where it
 stands. Scheduled is what is promised and when, Settled what is done, each with its proof.
 Goals take no proposals and no steps. When the user points at a goal in their own words ("my goal is to ship the

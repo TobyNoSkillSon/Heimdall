@@ -549,12 +549,12 @@ pub fn top_url_patterns(root: &Path) -> Vec<String> {
     out
 }
 
-/// Heimdall's home folder (the Vault), whose local pages may read files anywhere inside it (`read_scope`); Heimdall
+/// Heimdall's home folder (the Work), whose local pages may read files anywhere inside it (`read_scope`); Heimdall
 /// passes it (`supervisor.rs`). Unset: every page reads only its own folder.
 pub const READ_ROOT_ENV: &str = "FLOATING_ISLANDS_READ_ROOT";
 
 /// The folder a local page may read (bug note 2026-11-19T13-05-15: a listening page's players stayed empty because its
-/// clips sit in sibling folders of the Vault). A page under `read_root` reads the whole of it, never the disk; a page
+/// clips sit in sibling folders of the Work). A page under `read_root` reads the whole of it, never the disk; a page
 /// anywhere else, or in a scratch or download folder even inside it (`trusted_root` on its folder), reads only its own
 /// folder, as before. A symlinked root or page is matched both ways.
 pub fn read_scope(page: &Path, read_root: Option<&Path>, home: &Path) -> PathBuf {
@@ -574,19 +574,19 @@ pub fn read_scope(page: &Path, read_root: Option<&Path>, home: &Path) -> PathBuf
     own
 }
 
-// ---- review 20 Nov (S4): a page that reads the Vault sends nothing to the web ----
+// ---- review 20 Nov (S4): a page that reads the Work sends nothing to the web ----
 /// What a local page may reach: the folder it may read, and the content rules it loads under.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Access {
     pub scope: PathBuf,
-    /// The page reads more than its own folder (the Vault): it then loads wholly offline (`OFFLINE_RULES`).
+    /// The page reads more than its own folder (the Work): it then loads wholly offline (`OFFLINE_RULES`).
     pub wide: bool,
     pub rules: String,
 }
 
 /// A page's reach (review 20 Nov S4). A page under a report folder trusted with HTTPS pictures and video (`web`) reads
-/// only its own folder, as before; any other Vault page may read the whole Vault (`read_scope`) and then loads
-/// nothing from the web at all, so whatever its scripts read or probe (a Vault `.js` file, a clip's size) has no way
+/// only its own folder, as before; any other Work page may read the whole Work (`read_scope`) and then loads
+/// nothing from the web at all, so whatever its scripts read or probe (a Work `.js` file, a clip's size) has no way
 /// out. A page that reads only its own folder keeps `web_rules`.
 pub fn page_access(page: &Path, read_root: Option<&Path>, home: &Path, web: &[PathBuf]) -> Access {
     let own = page.parent().unwrap_or(Path::new("/")).to_path_buf();
@@ -610,7 +610,7 @@ pub fn viewer_read_scope(page: &Path) -> PathBuf {
     viewer_access(page).scope
 }
 
-/// A web link in a page that reads the Vault opens in the user's browser only on his own click (a mouse event being
+/// A web link in a page that reads the Work opens in the user's browser only on his own click (a mouse event being
 /// handled now), never on the page's scripted `click()`, which could carry what it read in the link (review 20 Nov S4).
 pub fn web_link_opens(wide: bool, clicked: bool, mouse_event_now: bool) -> bool {
     clicked && (!wide || mouse_event_now)
@@ -630,7 +630,7 @@ pub struct WebIvars {
     allow_next: Cell<bool>,
     /// The page (or a frame of it) failed to load: the failing URL (load report, night 1120).
     failed: RefCell<Option<Box<dyn Fn(String)>>>,
-    /// The page reads the whole Vault (`Access::wide`, review 20 Nov S4).
+    /// The page reads the whole Work (`Access::wide`, review 20 Nov S4).
     wide: Cell<bool>,
 }
 
@@ -1705,9 +1705,9 @@ impl FileViewer {
         // A page under a trusted folder may show HTTPS pictures and video (`web_rules`, bug note 2026-11-04T00-46-09).
         // The page loads only once the rules are in place; rules that fail to compile leave it unloaded.
         let url = file_url(&self.path);
-        // Read access: the page's folder, or the whole Vault for a page inside it (`read_scope`, bug note
+        // Read access: the page's folder, or the whole Work for a page inside it (`read_scope`, bug note
         // 2026-11-19T13-05-15), never the disk.
-        // Review 20 Nov (S4): a page that reads the Vault loads nothing from the web (`page_access`).
+        // Review 20 Nov (S4): a page that reads the Work loads nothing from the web (`page_access`).
         let access = viewer_access(&self.path);
         if access.wide {
             eprintln!("viewer: {} may read files under {} and loads nothing from the web", self.path.display(), access.scope.display());
@@ -2255,6 +2255,10 @@ impl FileViewer {
     }
     pub fn web_view(&self) -> Option<Retained<NSView>> {
         self.web.borrow().clone()
+    }
+    /// A Markdown or text file's text view (the copy button copies its words, bug note 2026-12-07T15-36-29).
+    pub fn text_view(&self) -> Option<Retained<NSTextView>> {
+        self.text_view.borrow().clone()
     }
     /// A picture's 100 % (one picture pixel on one screen pixel, `zoom::picture_native`) and the most it zooms.
     pub fn picture_native(&self) -> (f64, f64) {
@@ -2938,8 +2942,8 @@ mod tests {
         }
     }
 
-    /// Bug note 2026-11-19T13-05-15: a listening page in one Vault folder plays clips from sibling folders, so a page
-    /// inside the Vault reads the whole Vault; never the disk, and a page outside it or in scratch reads only its folder.
+    /// Bug note 2026-11-19T13-05-15: a listening page in one Work folder plays clips from sibling folders, so a page
+    /// inside the Work reads the whole Work; never the disk, and a page outside it or in scratch reads only its folder.
     #[test]
     fn a_vault_page_reads_the_vault_and_nothing_wider() {
         let home = Path::new("/Users/x");
@@ -2950,7 +2954,7 @@ mod tests {
         for clip in ["/Users/x/Work/Projects/ModelLab/lab/tiny-voca-jarvis/eval/ft1/clips/listen00.wav", "/Users/x/Work/Projects/Heimdall/lab/tiny-jarvis/clips/a.wav"] {
             assert!(Path::new(clip).starts_with(read_scope(page, Some(vault), home)), "{clip}");
         }
-        // Outside the Vault, in scratch inside it, or with no root given: the page's own folder, as before.
+        // Outside the Work, in scratch inside it, or with no root given: the page's own folder, as before.
         assert_eq!(read_scope(Path::new("/Users/x/Desktop/p.html"), Some(vault), home), Path::new("/Users/x/Desktop"));
         assert_eq!(read_scope(Path::new("/Users/x/Work/Assistant/Temp/p.html"), Some(vault), home), Path::new("/Users/x/Work/Assistant/Temp"));
         assert_eq!(read_scope(Path::new("/Users/x/Work/Downloads/p.html"), Some(vault), home), Path::new("/Users/x/Work/Downloads"));
@@ -2963,7 +2967,7 @@ mod tests {
         assert_eq!(read_scope(Path::new("/Users/x/WorkOther/p.html"), Some(vault), home), Path::new("/Users/x/WorkOther"));
     }
 
-    /// Review 20 Nov (S4): a Vault page plays a clip from a sibling folder, and while it reads the Vault it loads
+    /// Review 20 Nov (S4): a Work page plays a clip from a sibling folder, and while it reads the Work it loads
     /// nothing remote; a report under a trusted report folder keeps its HTTPS pictures and reads only its own folder.
     #[test]
     fn a_page_that_reads_the_vault_loads_nothing_remote() {

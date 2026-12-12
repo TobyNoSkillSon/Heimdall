@@ -11,6 +11,9 @@ pub struct PendingSend {
     pub(super) permit: Option<agent::delivery::DeliveryPermit>,
     pub(super) audio: serde_json::Value,
     pub(super) admitted: Instant,
+    /// ---- night1206 silentsend ---- His line came within his turn still open after a decider send: d1's send or
+    /// wait steers that run (pipeline/silent_send.rs).
+    pub(super) steers: bool,
 }
 pub struct CompletedSend {
     pub(super) job: PendingSend,
@@ -195,6 +198,12 @@ pub(super) fn loaded_line(used: decide::precision::Pick, took: std::time::Durati
     format!("{} loaded in {:.1} s", used.describe(), took.as_secs_f64())
 }
 
+/// [night1208-ui] Which loads get a warm-up decision: Decider V9 mmBERT (its first decision took 1,294 ms against
+/// 45-47 ms warm, 7 Dec 2026). The d1-2B deciders load as before.
+pub(super) fn warms_up(used: decide::precision::Pick) -> bool {
+    used.model.is_encoder()
+}
+
 /// Asks a freshly loaded decider one short send decision: it has answered once this returns Ok.
 fn probe(d: &mut decide::LocalDecider) -> Result<()> {
     let mut c = decide::send::Conversation::default();
@@ -314,6 +323,10 @@ impl Cold {
     }
 }
 const WATCH_TICK: std::time::Duration = std::time::Duration::from_millis(100);
+/// With no job (or while held) the watchdog sleeps until `wake` (every submit, a `Hold`'s drop and the owner's drop
+/// send one); this is only a safety net. It woke every `WATCH_TICK`, 10 times a second for the whole run once d1 had
+/// started (bug note 2026-12-05T15-54-06: idle wakeups). Jobs in flight keep `WATCH_TICK`.
+const IDLE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 struct Worker {
     tx: crossbeam_channel::Sender<RepeatTask>,
     rx: crossbeam_channel::Receiver<std::thread::Result<Completion>>,
@@ -417,6 +430,14 @@ impl InferenceOwner {
             let mut d = decide::LocalDecider::load_pick(&models, &archive, resolved.used)
                 .inspect_err(|e| crate::diagnostics::line("decider", &format!("{} did not load: {e:#}", resolved.used.name())))?;
             crate::diagnostics::line("decider", &loaded_line(resolved.used, started.elapsed()));
+            // [night1208-ui] Decider V9 warm-up (bug note 2026-12-07T14-58-30): one throwaway decision here, on the
+            // owner thread inside the load (Listening's start does not wait for it), so the first real one is warm.
+            if warms_up(resolved.used) {
+                match d.warm_up() {
+                    Ok(took) => crate::diagnostics::line("decider", &format!("warmed up in {} ms", took.as_millis())),
+                    Err(e) => crate::diagnostics::line("decider", &format!("warm-up failed (the first decision pays the setup): {e:#}")),
+                }
+            }
             loader.set_running(Some(resolved.used));
             let rows = rows.clone();
             d.set_archive_sink(Box::new(move |input, decision, error, outputs| {
@@ -464,7 +485,7 @@ impl InferenceOwner {
                 let mut cold = Cold::default();
                 while !stopping.load(Ordering::Acquire) {
                     if holding.load(Ordering::Acquire) > 0 {
-                        let _ = notified.recv_timeout(WATCH_TICK);
+                        let _ = notified.recv_timeout(IDLE_WAIT);
                         continue;
                     }
                     let job = (0..4).rev().find_map(|i| {
@@ -475,7 +496,7 @@ impl InferenceOwner {
                         }
                     });
                     let Some((priority, work)) = job else {
-                        let _ = notified.recv_timeout(WATCH_TICK);
+                        let _ = notified.recv_timeout(IDLE_WAIT);
                         continue;
                     };
                     if priority >= 2 {
@@ -819,6 +840,8 @@ impl Pipeline {
         self.attachment_stamps = stamps;
         // The instant acknowledgement (pipeline/ack.rs), before the wake so the wake can say it was said.
         let later = ack == super::ack::AckPlan::Later;
+        // ---- night1206 silentsend ---- his line steering his open turn: no sound of its own (pipeline/silent_send.rs).
+        let steer = ack == super::ack::AckPlan::Silent(super::silent_send::TURN_STEER);
         // The island's arrow and dots wait for the same moment ("That is an animation, but also speech").
         if speaker == agent::Speaker::Owner && !self.settings.dry_run { self.hold_island(source); }
         let acked = speaker == agent::Speaker::Owner && self.instant_ack_with(source, through, observation, text, ack);
@@ -853,7 +876,13 @@ impl Pipeline {
             // Decider v3, a wake sent before d1 answered: the sound waits for d1's line or its moment (pipeline/ack.rs).
             let deferred = later && speaker == agent::Speaker::Owner && !self.settings.dry_run
                 && self.defer_ack(source, through, observation, text);
-            if !self.settings.dry_run && !acked && !deferred { self.tools.speech_policy.wake_sent(capture::host_now_ns()); }
+            // ---- night1206 silentsend ---- while his turn after a decider send is open the sound waits for its end; a
+            // line that steers that turn has none of its own (pipeline/silent_send.rs).
+            if !self.settings.dry_run && !acked && !deferred {
+                if steer { self.tools.speech_policy.wake_skipped(super::silent_send::TURN_STEER); }
+                else if self.tools.owner.turn_open() { self.wake_sound_after_turn(); }
+                else { self.tools.speech_policy.wake_sent(capture::host_now_ns()); }
+            }
             // The send arrow comes from the agent thread once the wake is actually delivered (bridge/).
         }
         Ok(())
@@ -903,6 +932,7 @@ impl Pipeline {
             permit,
             audio,
             admitted,
+            steers,
             ..
         } = job;
         let AgentFinal {
@@ -980,6 +1010,11 @@ impl Pipeline {
                 serde_json::json!({"schema":1,"error":format!("{e:#}"),"prompt":prompt,"context":snapshot.turns,"pending":snapshot.pending})
             }
         };
+        // ---- night1206 silentsend ---- his line within his open turn: d1's send or wait (an addition still forming)
+        // steers that run; not_for_heimdall leaves it as before (pipeline/silent_send.rs).
+        let steer = steers && explicit.is_none() && matches!(record["choice"].as_str(), Some("send" | "wait"));
+        if steer { trigger = Some(decide::send::Trigger::OpenTurn); record["turn_hold"] = serde_json::json!("steer"); }
+        // ---- end ----
         // Persona mode: the decider never wakes the agent (`persona_on`); the line stays context.
         let persona_held = trigger.is_some() && self.persona_on();
         if persona_held { trigger = None; }
@@ -992,7 +1027,7 @@ impl Pipeline {
             let alone = snapshot.pending.len() == 1 && snapshot.pending[0].seq == snapshot.through;
             let still_pending = self.dispatched_through < snapshot.through
                 && self.tools.send_context.lock().unwrap().has_pending_through(snapshot.through);
-            if would_wake && explicit.is_none() && !self.settings.dry_run && alone && still_pending
+            if would_wake && explicit.is_none() && !steer && !self.settings.dry_run && alone && still_pending
                 && permit.as_ref().is_some_and(|p| p.check().is_ok()) && self.owner_line(&source, &observation.id) {
                 let (handled, evidence) = super::tab_switch::act(round, &super::tab_switch::EgoLite);
                 tab_switched = handled;
@@ -1026,6 +1061,9 @@ impl Pipeline {
         } else {
             record["choice"].as_str().unwrap_or("wait")
         });
+        // ---- night1206 silentsend ---- d1's send of his own line opens his turn (pipeline/silent_send.rs).
+        let opens_turn = would_wake && explicit.is_none() && !steer && !tab_switched && self.opens_turn(&source, &observation.id, end);
+        if opens_turn { record["turn_hold"] = serde_json::json!("opened"); }
         record["latency_ms"] = serde_json::json!(admitted.elapsed().as_secs_f64() * 1000.);
         if !self.replay { crate::latency::decided(&turn.id, record["trigger"].as_str()); } // Latency map (lab/latency).
         record["audio"] = audio;
@@ -1070,9 +1108,18 @@ impl Pipeline {
         if would_wake && explicit.is_none() && !tab_switched {
             // d1 sent it: for Heimdall, so it may close a card (bridge/questions.rs).
             let speaker = if self.owner_line(&source, &observation.id) { agent::Speaker::Owner } else { agent::Speaker::Other };
-            let ack = self.ack_plan_for(decided_line.as_ref().map(Option::as_deref), &observation.text);
+            let ack = if steer {
+                // ---- night1206 silentsend ---- its wake drops no line waiting for the turn's end (bridge/hold.rs).
+                self.tools.owner.mark_steer(snapshot.through);
+                super::ack::AckPlan::Silent(super::silent_send::TURN_STEER)
+            } else {
+                self.ack_plan_for(decided_line.as_ref().map(Option::as_deref), &observation.text)
+            };
             // His words: the run may answer aloud on a call (`dispatch_pending`).
+            // ---- night1206 silentsend ---- the agent starts now; nothing is heard until his turn has really ended.
+            if opens_turn { self.tools.owner.open_turn(); }
             self.dispatch_pending(&source, &observation.text, snapshot.through, &turn.id, speaker, permit, true, ack)?;
+            if opens_turn && self.dispatched_through < snapshot.through { self.tools.owner.close_turn("its send did not go out"); }
         }
         // Decider V5 learned three jobs (wake, suggest, screen commands): no fixed-command or end-of-turn reply-line
         // question follows the send any more (29 Oct). Suggest asks V5 next (pipeline/suggest.rs).

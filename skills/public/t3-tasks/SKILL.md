@@ -16,7 +16,9 @@ metadata:
 - Never stack a second queued message on one of yours that has not run: through `t3_call`, change it with
   t3_queue with action edit (merge both instructions) or take it back with action cancel, passing the queued run id
   the send reply named as queuedRunId.
-- A thread's question you can answer from the user's words: answer it. Otherwise ask the user.
+- A thread's question: answer it yourself with `t3_thread_send` when the user's words, their rules or their most
+  recent similar decision settle it. Otherwise ask the user in one short spoken question with the thread's default,
+  and send their answer on at once.
 - You cannot approve permissions or stop a thread's own sub-agents: tell the user which thread waits.
 - Tell them only what they need; threads they work in themselves need no report.
 - Archiving needs no card, the user's threads included: when they ask, archive (it is undone by unarchive). Several at once (a clean-up): one `t3_call` with tool t3_thread_organize, args {action: "archive"} and the thread ids in threads. A thread's model settings and the queue's order need none either. Deleting, interrupting, restarting, answering for the user and the other destructive calls on their threads still return CONFIRM_REQUIRED: ask exactly its question and repeat the call with confirm after their click.

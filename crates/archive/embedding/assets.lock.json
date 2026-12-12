@@ -3,9 +3,9 @@
   "revision": "914f7f89142e33e77833254d9c9b90c3cef7303b",
   "precision": "bfloat16",
   "runtime_precision": "bfloat16",
-  "runtime_tree_sha256": "443cb6f04ee3821c1e7c54816eb227898de645190384030c2176f2c3426e5ddc",
+  "runtime_tree_sha256": "d45c731148dfbcb2a250d7aaf09aeb06e0c5621ad157ae69bfa1feb014134199",
   "runtime_files": 6,
-  "runtime_bytes": 40549767,
+  "runtime_bytes": 45633322,
   "mlx_vlm_revision": "3d87e88402f307efbf68e568971aa887ee7d9ed0",
   "files": [
     {

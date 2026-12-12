@@ -14,8 +14,9 @@
         fn drop(&mut self) { self.1.lock().unwrap().push(format!("drop {}", self.0.label())); }
     }
     fn v6(p: Precision) -> Pick { Pick::new(DeciderModel::V6, p) }
-    /// The default version since 4 Dec 2026 (V8 4-bit): what a fresh settings file and a fresh owner choose.
-    fn v8(p: Precision) -> Pick { Pick::new(DeciderModel::V8, p) }
+    /// The default version since 7 Dec 2026 (V9 mmBERT, one folder for every precision): what a fresh personal settings
+    /// file and a fresh owner choose.
+    fn v9(p: Precision) -> Pick { Pick::new(DeciderModel::V9, p) }
     const V6_BF16: Pick = Pick::new(DeciderModel::V6, Precision::Bf16);
     const V6_INT4: Pick = Pick::new(DeciderModel::V6, Precision::Int4);
 
@@ -147,22 +148,24 @@
         let (_t, mut app, _) = rig(false);
         app.test_persist_settings();
         owner(&mut app);
-        assert_eq!(app.decider_pick(), v8(Precision::Int4), "V8 in 4-bit by default (4 Dec 2026)");
+        assert_eq!(app.decider_pick(), v9(Precision::Int4), "V9 mmBERT by default (7 Dec 2026)");
         app.action(ui::UiAction::SetDeciderPrecision("8bit".into())).unwrap();
         assert_eq!(app.settings.decider_precision, Precision::Int8);
         let swapping = statuses(&app).last().cloned().unwrap();
-        assert_eq!(swapping.state, ui::DeciderState::Swapping { to: "8bit".into() });
-        assert_eq!(swapping.version, "Decider V8");
-        assert_eq!(swapping.options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(), ["16-bit", "8-bit", "4-bit"]);
+        // [night1208-ui] Bug note 2026-12-07T14-57-40: the personal menu's rows are versions, so V9 at any precision
+        // shows as "v9", with no 16/8/4-bit rows.
+        assert_eq!(swapping.state, ui::DeciderState::Swapping { to: "v9".into() });
+        assert_eq!(swapping.version, "Decider V9 mmBERT");
+        assert_eq!(swapping.options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(), ["V9 mmBERT", "V8 4-bit"]);
         pump_until(&mut app, |p| p.decider_swapping.is_none());
         assert_eq!(app.settings.decider_precision, Precision::Int4, "back to the previous precision");
         let failed = statuses(&app).last().cloned().unwrap();
         assert!(matches!(&failed.state, ui::DeciderState::Failed(_)), "{failed:?}");
-        assert!(failed.reason.as_deref().is_some_and(|r| r.starts_with("V8 8-bit didn\u{2019}t load") && r.contains("V8 4-bit didn\u{2019}t load either")), "{failed:?}");
+        assert!(failed.reason.as_deref().is_some_and(|r| r.starts_with("V9 mmBERT didn\u{2019}t load") && r.contains("V9 mmBERT didn\u{2019}t load either")), "{failed:?}");
         let saved = crate::settings::Settings::load(&app.data.join("settings.json")).unwrap();
         assert_eq!(saved.decider_precision, Precision::Int4, "the rollback is saved");
         assert!(app.health.holds("decisions"), "nothing runs: commands show as paused, never OK");
-        assert_eq!(app.send_worker.as_ref().unwrap().choice.chosen(), v8(Precision::Int4), "the owner's next load is the previous precision");
+        assert_eq!(app.send_worker.as_ref().unwrap().choice.chosen(), v9(Precision::Int4), "the owner's next load is the previous precision");
         let records = app.index.evidence.records().unwrap();
         assert!(records.iter().any(|r| r.kind == "decider_swap" && r.payload["to"] == "8bit"));
         assert!(records.iter().any(|r| r.kind == "decider_swapped" && r.payload["outcome"] == "failed"));
@@ -194,39 +197,38 @@
         assert_eq!(app.settings.decider_precision, Precision::Bf16);
         assert!(app.decider_swapping.is_none());
         let last = statuses(&app).last().cloned().unwrap();
-        assert_eq!((last.chosen.as_str(), &last.state), ("16bit", &ui::DeciderState::Off));
+        assert_eq!((last.chosen.as_str(), &last.state), (if crate::edition::PUBLIC { "16bit" } else { "v9" }, &ui::DeciderState::Off));
         assert_eq!(crate::settings::Settings::load(&app.data.join("settings.json")).unwrap().decider_precision, Precision::Bf16);
         app.action(ui::UiAction::SetDeciderPrecision("2bit".into())).unwrap();
         app.action(ui::UiAction::SetDeciderPrecision("16bit".into())).unwrap();
         assert_eq!(app.settings.decider_precision, Precision::Bf16);
         // The owner started now (Listening on) loads the 16-bit.
-        // Personal: V8 at 16 bits is the choice (V8 ships in 4-bit only, so its load resolves to the 4-bit,
-        // decide::precision::resolve); public: its 16-bit download, V6.
-        let at_16 = if crate::edition::PUBLIC { v6(Precision::Bf16) } else { v8(Precision::Bf16) };
-        assert_eq!(app.inference().unwrap().choice.chosen(), at_16, "personal: V8 at 16 bits; public: its 16-bit download, V6");
+        // Personal: V9 at 16 bits is the choice (its one folder); public: its 16-bit download, V6.
+        let at_16 = if crate::edition::PUBLIC { v6(Precision::Bf16) } else { v9(Precision::Bf16) };
+        assert_eq!(app.inference().unwrap().choice.chosen(), at_16, "personal: V9 at 16 bits; public: its 16-bit download, V6");
     }
 
     /// The setting's rollback path (4 Nov): `decider_model: "v5"` through the settings apply (the file, the settings tool)
-    /// swaps the running decider; the owner here cannot load (no model), so the setting goes back to V8 (the default since
-    /// 4 Dec 2026), saved, with the reason naming the version. With no decider loaded the next load reads it.
+    /// swaps the running decider; the owner here cannot load (no model), so the setting goes back to V9 (the default since
+    /// 7 Dec 2026), saved, with the reason naming the version. With no decider loaded the next load reads it.
     #[test]
     #[cfg_attr(feature = "public", ignore = "the personal edition's V8, V7, V6 and V5; the public edition runs its downloads' decider (settings::public_decider_model)")]
-    fn decider_model_v5_in_settings_swaps_and_a_failed_one_goes_back_to_v8() {
+    fn decider_model_v5_in_settings_swaps_and_a_failed_one_goes_back_to_v9() {
         let (_t, mut app, _) = rig(false);
         app.test_persist_settings();
         owner(&mut app);
         let mut next = app.settings.clone();
         next.decider_model = DeciderModel::V5;
         app.apply_menu_settings(next).unwrap();
-        assert_eq!(app.decider_swapping, Some((v8(Precision::Int4), Pick::new(DeciderModel::V5, Precision::Int4))));
-        assert_eq!(statuses(&app).last().unwrap().state, ui::DeciderState::Swapping { to: "4bit".into() });
+        assert_eq!(app.decider_swapping, Some((v9(Precision::Int4), Pick::new(DeciderModel::V5, Precision::Int4))));
+        assert_eq!(statuses(&app).last().unwrap().state, ui::DeciderState::Swapping { to: "v5".into() });
         pump_until(&mut app, |p| p.decider_swapping.is_none());
-        assert_eq!(app.settings.decider_model, DeciderModel::V8, "back to the version that ran");
+        assert_eq!(app.settings.decider_model, DeciderModel::V9, "back to the version that ran");
         let failed = statuses(&app).last().cloned().unwrap();
         assert!(failed.reason.as_deref().is_some_and(|r| r.starts_with("V5 4-bit didn\u{2019}t load")), "{failed:?}");
-        assert_eq!(crate::settings::Settings::load(&app.data.join("settings.json")).unwrap().decider_model, DeciderModel::V8);
+        assert_eq!(crate::settings::Settings::load(&app.data.join("settings.json")).unwrap().decider_model, DeciderModel::V9);
         let records = app.index.evidence.records().unwrap();
-        assert!(records.iter().any(|r| r.kind == "decider_swap" && r.payload["to_model"] == "v5" && r.payload["from_model"] == "v8"));
+        assert!(records.iter().any(|r| r.kind == "decider_swap" && r.payload["to_model"] == "v5" && r.payload["from_model"] == "v9"));
         // Listening off (no owner): the pick is only the setting, and the owner started next loads V5.
         app.send_worker = None;
         let mut next = app.settings.clone();
@@ -234,4 +236,47 @@
         app.apply_menu_settings(next).unwrap();
         assert!(app.decider_swapping.is_none());
         assert_eq!(app.inference().unwrap().choice.chosen(), Pick::new(DeciderModel::V5, Precision::Int4));
+    }
+
+    /// [night1208-ui] Bug note 2026-12-07T14-58-30: V9 mmBERT's first decision paid the GPU setup (1,294 ms against
+    /// 45-47 ms warm); its loads now run one warm-up decision. The d1-2B deciders load as before.
+    #[test]
+    fn only_decider_v9_loads_with_a_warm_up_decision() {
+        for p in Precision::ALL {
+            assert!(warms_up(v9(p)), "V9 {p:?}");
+            for m in [DeciderModel::V8, DeciderModel::V7, DeciderModel::V6, DeciderModel::V5] {
+                assert!(!warms_up(Pick::new(m, p)), "{m:?} {p:?}");
+            }
+        }
+    }
+
+    /// [night1208-ui] Bug note 2026-12-07T14-57-40: with V9 the menu shows the versions (V9 mmBERT with its own memory,
+    /// V8 4-bit with V8's), not the 16/8/4-bit rows and V8's figures; picking V8 there swaps to V8 4-bit in one go, and
+    /// V9 back again; a version only the settings file names gets a row while chosen.
+    #[test]
+    #[cfg_attr(feature = "public", ignore = "the personal edition's version picker; the public edition keeps its precisions")]
+    fn the_personal_menu_picks_v9_or_v8_with_each_ones_memory() {
+        let (_t, mut app, _) = rig(false);
+        app.test_persist_settings();
+        let d = app.decider_status();
+        assert_eq!(d.options.iter().map(|o| (o.key.as_str(), o.label.as_str())).collect::<Vec<_>>(), [("v9", "V9 mmBERT"), ("v8", "V8 4-bit")]);
+        assert_eq!(d.options[0].memory_bytes, decide::precision::PEAK_V9);
+        assert_eq!(d.options[1].memory_bytes, Precision::Int4.memory_bytes());
+        assert_ne!(d.options[0].memory_bytes, d.options[1].memory_bytes, "V9's own figure, not V8's");
+        assert_eq!(d.options[0].disk_bytes, v9(Precision::Int4).disk_bytes());
+        assert_eq!((d.chosen.as_str(), d.version.as_str()), ("v9", "Decider V9 mmBERT"));
+        app.action(ui::UiAction::SetDeciderPrecision("v8".into())).unwrap();
+        assert_eq!(app.decider_pick(), Pick::new(DeciderModel::V8, Precision::Int4));
+        assert_eq!(crate::settings::Settings::load(&app.data.join("settings.json")).unwrap().decider_model, DeciderModel::V8);
+        assert_eq!(app.decider_status().chosen, "v8");
+        app.action(ui::UiAction::SetDeciderPrecision("v9".into())).unwrap();
+        assert_eq!(app.decider_pick(), v9(Precision::Int4));
+        // The same version again changes nothing.
+        app.action(ui::UiAction::SetDeciderPrecision("v9".into())).unwrap();
+        assert_eq!(app.decider_pick(), v9(Precision::Int4));
+        let mut next = app.settings.clone();
+        next.decider_model = DeciderModel::V7;
+        app.apply_menu_settings(next).unwrap();
+        let keys: Vec<String> = app.decider_status().options.iter().map(|o| o.key.clone()).collect();
+        assert_eq!(keys, ["v9", "v8", "v7"], "V7, named only in the settings file, gets a row while chosen");
     }

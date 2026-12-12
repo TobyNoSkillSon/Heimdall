@@ -19,8 +19,8 @@ OUT = ROOT / 'models/embeddinggemma2/native'
 # compiler targets the build Mac's macOS, and a library built on macOS 27 (Metal 4.1) fails to load on macOS 14-26
 # (release-1114 VM finding, 14 Nov: "Unable to load kernel rbitsc").
 METAL_MIN = '14.4'
-# Two jobs by default; HEIMDALL_JOBS (or HEIMDALL_BUILD_JOBS) sets more.
-JOBS = os.environ.get('HEIMDALL_BUILD_JOBS') or os.environ.get('HEIMDALL_JOBS', '2')
+# Every core by default (full parallelism); HEIMDALL_JOBS (or HEIMDALL_BUILD_JOBS) sets another number.
+JOBS = os.environ.get('HEIMDALL_BUILD_JOBS') or os.environ.get('HEIMDALL_JOBS', str(os.cpu_count() or 2))
 
 
 # The selected Xcode's Swift (`xcrun`, as for `metal` below), never the Command Line Tools': their Swift can be older
@@ -35,13 +35,38 @@ def run(args, **kwargs):
 # The package builds from a copy in a fixed folder outside the home (as v0.1.0-alpha.1's worker was built): SwiftPM bakes
 # its resource bundles' build path into the binary, and the copy's path names no user (scripts/check_public_bundle.py).
 STAGE = Path('/private/tmp/heimdall-embed-build/native')
+# MLX Swift LM at the pinned revision, patched for MLX Swift 0.33.0 (Package.swift names it by path), checked out into
+# the staged copy's vendor folder (kept between builds; rsync leaves it alone).
+LM_REVISION = 'c53d7d480147684f42dac9d959f648dc35f021d0'
+LM_URL = 'https://github.com/ml-explore/mlx-swift-lm.git'
+
+
+def vendor_lm():
+    lm = PACKAGE / 'vendor/mlx-swift-lm'
+    patch = PACKAGE / 'mlx-swift-lm-0.33.patch'
+    want = LM_REVISION + ':' + hashlib.sha256(patch.read_bytes()).hexdigest()
+    marker = lm / '.heimdall-patched'
+    if marker.is_file() and marker.read_text() == want:
+        return
+    if lm.exists():
+        shutil.rmtree(lm)   # this script's own checkout, never anything else
+    lm.mkdir(parents=True)
+    run(['git', 'init', '-q', lm])
+    run(['git', '-C', lm, 'fetch', '-q', '--depth', '1', LM_URL, LM_REVISION], timeout=300)
+    run(['git', '-C', lm, 'checkout', '-q', 'FETCH_HEAD'])
+    head = subprocess.run(['git', '-C', str(lm), 'rev-parse', 'HEAD'], check=True, capture_output=True, text=True).stdout.strip()
+    if head != LM_REVISION:
+        raise RuntimeError(f'MLX Swift LM checkout is {head}, not {LM_REVISION}')
+    run(['git', '-C', lm, 'apply', patch])
+    marker.write_text(want)
 
 
 def build():
     global PACKAGE
     STAGE.mkdir(parents=True, exist_ok=True)
-    run(['rsync', '-a', '--delete', '--exclude', '.build', f'{PACKAGE}/', f'{STAGE}/'])
+    run(['rsync', '-a', '--delete', '--exclude', '.build', '--exclude', 'vendor', f'{PACKAGE}/', f'{STAGE}/'])
     PACKAGE = STAGE
+    vendor_lm()
     run([*SWIFT, 'package', '--package-path', PACKAGE, 'resolve'], timeout=180)
     tokenizer = PACKAGE / '.build/checkouts/swift-transformers/Sources/Tokenizers/BPETokenizer.swift'
     data = tokenizer.read_text()
@@ -86,7 +111,7 @@ def build():
         remap += ['-Xcc', f'-ffile-prefix-map={source}={target}', '-Xcxx', f'-ffile-prefix-map={source}={target}',
                   '-Xswiftc', '-file-prefix-map', '-Xswiftc', f'{source}={target}']
     run([*SWIFT, 'build', '--package-path', PACKAGE,
-         '--build-system', 'native', '-c', 'release', '--jobs', JOBS, *remap], timeout=600)
+         '--build-system', 'native', '-c', 'release', '--jobs', JOBS, *remap], timeout=2400)
     shaders = PACKAGE / '.build/checkouts/mlx-swift/Source/Cmlx/mlx-generated/metal'
     scratch = ROOT / 'target/embeddinggemma2/native-metal'
     scratch.mkdir(parents=True, exist_ok=True)

@@ -52,7 +52,8 @@ use ui::chat::{ActionKind, ChatEntry, ChatKind, Heard, NoteShape};
 
 /// The most rows sent to the island (the oldest of today go first).
 pub const MAX_ROWS: usize = 400;
-/// How often the reader looks at the session file's size (a stat; nothing is read while it does not grow).
+/// How often the reader looks at the session file's size (a stat; nothing is read while it does not grow). Heimdall T3:
+/// how often it looks at the journal's change token (an atomic load); a conversation line wakes it at once.
 const POLL: Duration = Duration::from_millis(1500);
 /// A `wait` utterance this close before the user's sent one is the start of the same request.
 const WAIT_JOIN_MS: u64 = 30_000;
@@ -540,7 +541,8 @@ impl History {
                 "wait" => waiting.push((*at, &u.text)),
                 // His lines the old call gate held (`held_in_call`, before night 1115) are his words too: shown, so
                 // the panel never looks dead while he talks to Heimdall on a call (bug note 2026-11-14T11-58-47).
-                "send" | "forced" | "held_in_call" => {
+                // A line his wake key pushed through (`carried`, bug note 2026-12-06T21-17-22) reached the agent too.
+                "send" | "forced" | "held_in_call" | "carried" => {
                     waiting.retain(|(w, _)| at.saturating_sub(*w) <= WAIT_JOIN_MS);
                     let start = waiting.first().map_or(*at, |(w, _)| *w);
                     let words: Vec<&str> = waiting.drain(..).map(|(_, t)| t).chain([u.text.as_str()]).map(str::trim).filter(|t| !t.is_empty()).collect();
@@ -836,7 +838,8 @@ fn session_path(data: &Path) -> Option<PathBuf> {
 }
 
 /// The user's addressed utterances from `after_ms` (exclusive), oldest first, on his Mac microphones and the phone's live
-/// microphone (point 9: the same conversation): outcome `forced` for a send its model judged not for Heimdall.
+/// microphone (point 9: the same conversation): outcome `forced` for a send its model judged not for Heimdall, and
+/// `carried` for a line its decision kept that his wake key pushed through (bug note 2026-12-06T21-17-22).
 fn utterances(archive: &Path, after_ms: u64) -> Vec<Utterance> {
     if !archive.join(heimdall_archive::store::INDEX).exists() {
         return vec![];
@@ -845,7 +848,8 @@ fn utterances(archive: &Path, after_ms: u64) -> Vec<Utterance> {
     let _ = db.busy_timeout(Duration::from_millis(500));
     let Ok(mut q) = db.prepare(
         "SELECT wall_ms, text, CASE WHEN json_extract(decision,'$.outcome')='send' AND json_extract(decision,'$.choice')='not_for_heimdall' \
-         THEN 'forced' ELSE coalesce(json_extract(decision,'$.outcome'),'') END, session || ':' || id, source_id FROM utterances \
+         THEN 'forced' WHEN json_extract(decision,'$.carried') IS NOT NULL AND coalesce(json_extract(decision,'$.outcome'),'')<>'send' \
+         THEN 'carried' ELSE coalesce(json_extract(decision,'$.outcome'),'') END, session || ':' || id, source_id FROM utterances \
          WHERE wall_ms > ?1 AND speaker = 'User' AND (source_id LIKE 'mic:%' OR source_id LIKE 'phone:%') ORDER BY wall_ms",
     ) else {
         return vec![];
@@ -958,6 +962,9 @@ pub fn start(data: &Path, ui: ui::Ui) {
     let mut l = Live { history: History::default(), session: None, offset: 0, partial: vec![], day: 0, sent: vec![] };
     // What the phone was given (point 9): the day and its rows, by id.
     let mut published: (Option<u64>, Vec<ChatRow>) = (None, vec![]);
+    // ---- night1208 journal ---- bug note 2026-12-07T22-28-34: a conversation line landing in the journal wakes the
+    // reader now; the poll stays for everything else it watches (and reads nothing while nothing changed).
+    if crate::edition::RELAY_ONLY { crate::record::on_readable(|| { let _ = wake().0.try_send(()); }); }
     let spawned = std::thread::Builder::new().name("heimdall-chat".into()).spawn(move || loop {
         let changed = l.refresh(&data, agent::now_ms());
         l.save_marks(&data);

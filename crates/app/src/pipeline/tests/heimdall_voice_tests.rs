@@ -396,6 +396,77 @@ fn a_reply_waits_for_the_speaker_check_and_only_his_voice_skips_it() {
     }
 }
 
+/// Bug note 2026-12-03T22-40-00, the log of 3 Dec 21:54:23–28 replayed: a 33-word reply waits on an onset the speaker
+/// check has not judged; the hold hears "another voice by speaker check" and the reply plays; then two windows of that
+/// same speech score as his ("user_voice_once", "user_voice") and cut it (owner_talked_over). The stop follows the hold's
+/// verdict: speech the hold rejected never stops the line it released. His next onset is judged afresh, and his voice
+/// in it stops Heimdall as before.
+#[test]
+fn speech_the_hold_rejected_never_stops_the_reply_it_released() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+    struct Quick;
+    impl speak::Synthesizer for Quick {
+        fn synthesize(&mut self, _: &str, _: &str, _: &dyn Fn() -> bool) -> Result<speak::Audio> {
+            Ok(speak::Audio { samples: vec![0.1; 160], sample_rate: 16000, first_audio_ms: 0., synthesis_ms: 1. })
+        }
+    }
+    /// Plays until it is cut.
+    struct Plays(Arc<AtomicUsize>, Arc<AtomicBool>);
+    impl speak::AudioOutput for Plays {
+        fn output(&mut self, _: &speak::Audio, cancel: &dyn Fn() -> bool) -> Result<()> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            let began = Instant::now();
+            while !cancel() {
+                anyhow::ensure!(began.elapsed() < Duration::from_secs(20), "never cut");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            self.1.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+    let (_t, mut a, mic) = rig(false);
+    a.tools.set_agent_enabled(true);
+    a.hooks.voice_enrolled = true;
+    let (played, cut) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+    a.tools.test_held_speech_queue(Quick, Plays(played.clone(), cut.clone()));
+    a.audio.insert(mic.clone(), AudioRing { start: 0, samples: vec![0.01; (2 * S / 62500) as usize].into() });
+    a.hold_verify_tick();
+    a.tools.voice(&mic, true);
+    a.listen(ListenEvent::SpeechStart { source: mic.clone(), host_time_ns: 2 * S }).unwrap();
+    agent::mcp::ToolHost::speak(&*a.tools, "Thirty-three words of a reply.", "en", &a.tools.agent_enabled.permit().unwrap()).unwrap();
+    // 21:54:25.940: not the user's (another voice by speaker check); the reply waiting for it plays.
+    scores(&mut a, &[(0.15, 0.12)]);
+    hear(&mut a, &mic, 3 * S + 300 * MS);
+    let b = barges(&a);
+    assert_eq!((b[0]["outcome"].as_str(), b[0]["voice"]["verdict"].as_str()), (Some("hold_check"), Some("other")), "{b:?}");
+    let began = Instant::now();
+    while played.load(Ordering::SeqCst) == 0 {
+        assert!(began.elapsed() < Duration::from_secs(5), "the reply never played");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(a.tools.heimdall_speaking());
+    // 21:54:27.630 and 21:54:28.055: Heimdall starts over the same speech, and two windows of it score as his. It stops nothing.
+    scores(&mut a, &[(0.72, 0.12), (0.75, 0.10)]);
+    hear(&mut a, &mic, 5 * S + 100 * MS);
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(!cut.load(Ordering::SeqCst), "speech the hold rejected cut the reply: {:?}", reasons(&a));
+    assert_eq!(reasons(&a), ["hold_check", "rejected_by_hold", "rejected_by_hold"]);
+    assert!(barges(&a)[1..].iter().all(|b| b["streak"].as_u64() == Some(0)));
+    // His speech ends, and he starts again: a new onset, judged afresh; his voice in two windows in a row stops it.
+    a.listen(ListenEvent::SpeechEnd { source: mic.clone(), host_time_ns: 5 * S + 100 * MS }).unwrap();
+    hear(&mut a, &mic, 5 * S + 400 * MS);
+    a.listen(ListenEvent::SpeechStart { source: mic.clone(), host_time_ns: 5 * S + 400 * MS }).unwrap();
+    scores(&mut a, &[(0.72, 0.12), (0.75, 0.10)]);
+    hear(&mut a, &mic, 7 * S);
+    let began = Instant::now();
+    while !cut.load(Ordering::SeqCst) {
+        assert!(began.elapsed() < Duration::from_secs(5), "his new onset never stopped it: {:?}", reasons(&a));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(reasons(&a).last().map(String::as_str), Some("user_voice"));
+}
+
 // ---- his own headset: bug note 2026-11-13T13-23-33 (AirPods talk-over did not stop Heimdall) ----
 
 /// Talk-overs replayed from the archive (window scores only; lab/airpods-barge-in/make_fixture.py).

@@ -49,21 +49,41 @@ impl Detector {
             width > 0 && height > 0 && rgb.len() == width as usize * height as usize * 3,
             "screen signal geometry"
         );
+        self.observe_sampled(ns, width, height, &|x, y| {
+            let i = (y * width as usize + x) * 3;
+            [rgb[i], rgb[i + 1], rgb[i + 2]]
+        }, context)
+    }
+    /// `observe` reading only the 2,304 points it needs through `pixel(x, y) -> RGB`, so a capture frame in another
+    /// pixel format (the screen's 4:2:0, bug note 2026-12-07T22-18-57) is never converted whole.
+    pub fn observe_sampled(
+        &mut self,
+        ns: u64,
+        width: u32,
+        height: u32,
+        pixel: &dyn Fn(usize, usize) -> [u8; 3],
+        context: Context,
+    ) -> Result<Option<Observation>> {
+        if !self.due(ns) {
+            return Ok(None);
+        }
+        ensure!(width > 0 && height > 0, "screen signal geometry");
         let mut grid = vec![0u8; CELLS * 3];
         for y in 0..18 {
             for x in 0..32 {
-                for c in 0..3 {
-                    let mut sum = 0u32;
-                    for dy in [1, 3] {
-                        for dx in [1, 3] {
-                            let px =
-                                ((x * 4 + dx) * width as usize / (32 * 4)).min(width as usize - 1);
-                            let py = ((y * 4 + dy) * height as usize / (18 * 4))
-                                .min(height as usize - 1);
-                            sum += rgb[(py * width as usize + px) * 3 + c] as u32;
+                let mut sum = [0u32; 3];
+                for dy in [1, 3] {
+                    for dx in [1, 3] {
+                        let px = ((x * 4 + dx) * width as usize / (32 * 4)).min(width as usize - 1);
+                        let py = ((y * 4 + dy) * height as usize / (18 * 4)).min(height as usize - 1);
+                        let p = pixel(px, py);
+                        for c in 0..3 {
+                            sum[c] += p[c] as u32;
                         }
                     }
-                    grid[(y * 32 + x) * 3 + c] = (sum / 4) as u8;
+                }
+                for c in 0..3 {
+                    grid[(y * 32 + x) * 3 + c] = (sum[c] / 4) as u8;
                 }
             }
         }
@@ -274,6 +294,10 @@ fn span(
     tolerance: u64,
 ) -> Result<()> {
     let source = format!("display:{display}");
+    // ---- embedding v2 seam: no screen state from T_cut; a state crossing it closes there.
+    let cut_host = crate::timeline::v2_cut(db).map(|t| from.saturating_add(t.saturating_sub(wall)));
+    let clipped = cut_host.is_some_and(|h| h < to);
+    let to = cut_host.map_or(to, |h| to.min(h));
     let mut at = from;
     while at < to {
         let prior:Option<String>=db.query_row("SELECT id FROM timeline_chunks WHERE session=?1 AND source=?2 AND kind='screen' AND start_ns<=?3 ORDER BY start_ns DESC LIMIT 1",params![session,source,at as i64],|r|r.get(0)).optional()?;
@@ -324,7 +348,7 @@ fn span(
         };
         c.end_ns = to.min(c.start_ns + SCREEN_MAX_NS);
         c.end_wall_ns = c.start_wall_ns + c.end_ns - c.start_ns;
-        if c.end_ns == c.start_ns + SCREEN_MAX_NS {
+        if c.end_ns == c.start_ns + SCREEN_MAX_NS || (clipped && c.end_ns >= to) {
             c.details["closed"] = json!(true);
         }
         at = c.end_ns;

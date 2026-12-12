@@ -483,6 +483,12 @@ fn the_17_34_reply_echo_with_heimdalls_name_in_it_wakes_nothing() {
     assert_eq!((rows[0]["speaker"].as_str(), rows[0]["decision"]["status"].as_str()), (Some("Heimdall"), Some("archive_only")), "{}", rows[0]);
 }
 
+// ---- night1206 silentsend ----
+thread_local! {
+    /// Wake sounds of the last `cue_for` left out because the agent's reply was ready when his turn ended.
+    static WAKE_LEFT_OUT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+// ---- end ----
 /// One spoken path to the agent, in a fresh rig with Wake Sound `on`: how many cues played and the send's trigger.
 fn cue_for(path: &str, on: bool) -> (usize, Option<String>) {
     let (t, mut a, mic) = rig(true);
@@ -514,6 +520,16 @@ fn cue_for(path: &str, on: bool) -> (usize, Option<String>) {
         other => panic!("no path {other}"),
     }
     a.agent.as_ref().unwrap().barrier().unwrap();
+    // ---- night1206 silentsend ----
+    // A d1 send's cue waits for the end of his turn (pipeline/silent_send.rs); bounded by the turn's limit.
+    let began = std::time::Instant::now();
+    while (a.tools.owner.turn_open() || a.tools.owner.wake_sound_waiting()) && began.elapsed() < std::time::Duration::from_secs(40) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let left_out = records(&a).iter().filter(|r| r.kind == crate::bridge::speech_gate::KIND && r.payload["line"] == "wake" && r.payload["reason"] == "agent_speech").count();
+    WAKE_LEFT_OUT.with(|n| n.set(left_out));
+    // ---- end ----
     let trigger = records(&a).iter().filter(|r| r.kind == "send_decision" && r.payload["outcome"] == "send").last()
         .and_then(|r| r.payload["trigger"].as_str().map(str::to_owned));
     let played = cues.load(Ordering::SeqCst);
@@ -529,7 +545,11 @@ fn every_spoken_send_plays_the_cue_once_and_never_with_wake_sound_off() {
     for (path, trigger) in [("name", "name"), ("send_it", "send_it"), ("d1", "d1"), ("dropped", "dropped"), ("forced", "name")] {
         let (played, sent) = cue_for(path, true);
         assert_eq!(sent.as_deref(), Some(trigger), "{path}: the send's trigger");
-        assert_eq!(played, 1, "{path}: cues with Wake Sound on");
+        // ---- night1206 silentsend ---- a d1 send's cue waits for the end of his turn and is left out when the fake
+        // agent's reply is already waiting then (the reply answers by itself; pipeline/silent_send.rs).
+        let left_out = if path == "d1" { WAKE_LEFT_OUT.with(|n| n.get()) } else { 0 };
+        assert_eq!(played + left_out, 1, "{path}: cues with Wake Sound on");
+        // ---- end ----
         assert_eq!(cue_for(path, false), (0, Some(trigger.to_owned())), "{path}: Wake Sound off still sends, silently");
     }
     assert_eq!(cue_for("typed", true).0, 1, "a typed message rings like a wake (bug note 2026-10-30T18-54-31)");
@@ -639,7 +659,7 @@ fn a_failing_archive_or_receipt_store_never_costs_the_spoken_line() {
     rival.execute_batch("ROLLBACK").unwrap();
 }
 
-/// Bug 2026-11-04T17-48-24, 17:46-17:48: Angel's last line on the Discord call ended at 17:46:29 and the user talked to
+/// Bug 2026-11-04T17-48-24, 17:46-17:48: Robin's last line on the Discord call ended at 17:46:29 and the user talked to
 /// Heimdall from 17:46:50, but the two-minute call window held every reply until 17:48:29. Call lines stop; 60 s later
 /// he speaks to Heimdall: he is not in a call, and the reply is spoken.
 #[test]
@@ -650,7 +670,7 @@ fn a_minute_after_the_last_call_line_he_is_not_in_a_call_and_the_reply_is_spoken
     a.tools.mcp_actions.attach(ui::Ui::handle(), Arc::new(|_, _, _| Ok(())), Arc::new(|_, _| Ok(())), Arc::new(|_, _| Ok(()))).unwrap();
     let call = discord(&a);
     let now = capture::host_now_ns();
-    // Angel's last line (not a goodbye here), then nothing on the call for a minute.
+    // Robin's last line (not a goodbye here), then nothing on the call for a minute.
     turn(&mut a, &call, now - 63 * S, "yeah the build looks good to me", Detect::Final, 0, None, 0, |_| {});
     assert!(a.tools.speech_policy.in_conversation(now - 55 * S), "the call was live just after the line");
     a.tools.owner.set_quiet(std::time::Duration::ZERO);
@@ -702,7 +722,7 @@ fn the_call_source_stopping_ends_the_call_through_capture() {
 }
 
 // ---- address ends the call (lane S, night 1113) ----
-/// Bug note 2026-11-12T17-36-58, 17:35-17:36, with the transcript's own lines: his sign-off to Angel is no goodbye
+/// Bug note 2026-11-12T17-36-58, 17:35-17:36, with the transcript's own lines: his sign-off to Robin is no goodbye
 /// phrase, so the call stayed on; then he addressed Heimdall by name ("Okay, Hanggal, I'm back.") with nobody else
 /// speaking. That ends the call at once: the reply is spoken, not held. A guest speaking during his line keeps it on.
 #[test]
@@ -710,9 +730,9 @@ fn his_address_by_name_with_nobody_else_speaking_ends_the_call() {
     let (_t, mut a, mic, said) = in_a_call();
     a.tools.owner.set_quiet(std::time::Duration::ZERO);
     let now = capture::host_now_ns();
-    // Angel's last line half a minute ago: the call window is still open.
+    // Robin's last line half a minute ago: the call window is still open.
     a.tools.speech_policy.test_last_line(now - 30 * S);
-    turn(&mut a, &mic, now - 20 * S, "Anyways, Angel, I think I'm gonna go try to figure out something.", Detect::Final, 0, Some(0.), 0, |_| {});
+    turn(&mut a, &mic, now - 20 * S, "Anyways, Robin, I think I'm gonna go try to figure out something.", Detect::Final, 0, Some(0.), 0, |_| {});
     turn(&mut a, &mic, now - 16 * S, "So yeah guys.", Detect::Final, 0, Some(0.), 0, |_| {});
     assert!(a.tools.speech_policy.in_conversation(capture::host_now_ns()), "his sign-off ended the call by itself");
     turn(&mut a, &mic, now - 6 * S, "Okay, Hanggal, I'm back.", Detect::Final, 0, Some(0.), 0, |_| {});
@@ -720,13 +740,13 @@ fn his_address_by_name_with_nobody_else_speaking_ends_the_call() {
     assert!(say_now(&a, "I hear you.", "speak-1").starts_with("Speech queued"));
     assert_eq!(said_after(&a, &said), ["I hear you."]);
 
-    // Angel talks while he says it, or 3 s before (a live call's lull): the call goes on.
-    for angel in [4 * S, 9 * S] {
+    // Robin talks while he says it, or 3 s before (a live call's lull): the call goes on.
+    for robin in [4 * S, 9 * S] {
         let (_t, mut a, mic, _said) = in_a_call();
         let now = capture::host_now_ns();
-        a.tools.speech_policy.test_last_line(now - angel);
+        a.tools.speech_policy.test_last_line(now - robin);
         turn(&mut a, &mic, now - 6 * S, "Okay, Hanggal, I'm back.", Detect::Final, 0, Some(0.), 0, |_| {});
-        assert!(a.tools.speech_policy.in_conversation(capture::host_now_ns()), "Angel's line ended {} s ago, yet the call ended", angel / S);
+        assert!(a.tools.speech_policy.in_conversation(capture::host_now_ns()), "Robin's line ended {} s ago, yet the call ended", robin / S);
     }
 }
 

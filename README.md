@@ -20,30 +20,40 @@
 
 ## Install
 
-Your agent installs Heimdall. Give it the prompt below.
+To install, ask your coding agent to do it.
 
 > If you want to use my app, you must use my philosophy of offloading almost everything to the agent.
 
+Paste this into Claude Code, Codex, OpenCode or any agent that runs commands on your Mac:
+
 ```text
 Install Heimdall on this Mac. Follow
-https://raw.githubusercontent.com/TobyNoSkillSon/Heimdall/main/docs/install-by-agent.md step by step.
-Download only from the official GitHub release and verify it before opening anything. Ask me Setup's
-questions one at a time, write the config, and start Heimdall with no Setup window. Then run the Verify
-checklist and tell me each result.
+https://raw.githubusercontent.com/TobyNoSkillSon/Heimdall/main/docs/install-by-agent.md step by step,
+like an interactive installer: one short question at a time, each step checked before the next, and its
+Verify checklist at the end.
 ```
 
-Claude Code, Codex, OpenCode or any agent that runs commands on your Mac will do. It asks you twelve short questions
-(your name, the assistant's name and voice, your microphone, your agent account and so on; "default" is always an
-answer), installs Heimdall and T3 Code, downloads and verifies the models (about 5 GB) and starts Heimdall. You
-click the macOS permission prompts. [What it runs](docs/install-by-agent.md).
+It asks a few short questions (your AI, the model, the voice, the permissions; Enter takes the default), downloads and
+verifies Heimdall and the models (about 5 GB), installs T3 Code, starts Heimdall and tests it end to end: a live
+answer with a tool call, your voice in and its voice out, on the AI you chose. You click the macOS permission prompts
+and say one sentence. Add "just install it" to the prompt to skip the questions and take every default.
+[What it runs](docs/install-by-agent.md).
 
-By hand, as a fallback: `brew trust tobynoskillson/tap && brew install --cask tobynoskillson/tap/heimdall`, or the zip from the
-[releases page](https://github.com/TobyNoSkillSon/Heimdall/releases), or a
-[build from source](CONTRIBUTING.md#build-from-source). Heimdall then opens its Setup window and asks the same
-questions there.
+### Install by hand
 
-Homebrew 7 loads casks only from taps you trust, so `brew trust tobynoskillson/tap` comes first, once. It is needed
-for upgrades from an older install as well.
+The same app, without the checks your agent runs. Homebrew 7 loads casks only from taps you trust, so the trust comes
+first, once (an upgrade from an older install needs it too):
+
+```sh
+brew trust tobynoskillson/tap
+brew install --cask tobynoskillson/tap/heimdall
+```
+
+Then open Heimdall Alpha and follow Setup. Update with `brew upgrade --cask heimdall`; an install under the old name,
+`heimdall-alpha`, moves over at the next `brew update`. The zip is also on the
+[releases page](https://github.com/TobyNoSkillSon/Heimdall/releases), and you can
+[build from source](CONTRIBUTING.md#build-from-source). Afterwards, an agent can still run the checks: ask it to run
+the Verify step of [install-by-agent.md](docs/install-by-agent.md#8-verify).
 
 ## What it does
 
@@ -59,7 +69,7 @@ when it is done.
 - **Audio never leaves your Mac.** Speech to text, who is speaking, the wake decision, its voice and memory search all
   run on the Mac.
 
-> **Alpha (v0.2.1).** An early build of the developer's own daily assistant. Expect rough edges and the beta features
+> **Alpha (v0.2.2).** An early build of the developer's own daily assistant. Expect rough edges and the beta features
 > listed below. Updating from 0.1.0-alpha.2 keeps your folder, settings and conversation.
 
 ## What you need

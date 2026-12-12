@@ -12,7 +12,8 @@
 //!   recorded line. Another Heimdall listening (Heimdall T3 beside the installed app) keeps it quiet. Stop drops what
 //!   plays and what waits (the bank's epoch and the queue's interrupt both move) and keeps the rest of that run unsaid.
 //!   While the phone owns the output every line goes to the phone.
-//! - **When** (`turn`). The user's turn first; bridge/hold.rs carries it out. A line that would start while he talks is
+//! - **When** (`turn`). The user's turn first; bridge/hold.rs carries it out. After a decider send his turn stays open
+//!   until it has really ended (night1206 silentsend, bridge/hold.rs `open_turn`): every line waits meanwhile. A line that would start while he talks is
 //!   skipped; one ready in his pause (`hold::QUIET_AFTER`), or while the speaker check has not judged an onset, waits
 //!   it out. A reply's skip latches for the rest of that reply, and his words reaching the agent drop its waiting lines;
 //!   an acknowledgement belongs to the newest wake, so neither of those two applies to it. Calls hold nothing (night
@@ -128,12 +129,18 @@ pub(crate) struct Turn {
     pub(crate) talking: bool,
     /// He stopped less than `QUIET_AFTER` ago, or an onset waits for the speaker check.
     pub(crate) pause: bool,
+    /// ---- night1206 silentsend ---- His turn after a decider send is still open (bridge/hold.rs `open_turn`): every
+    /// line waits for its end, never skipped or dropped meanwhile.
+    pub(crate) open: bool,
 }
 /// When a line may start, the same for every line: skipped while he talks, waiting in his pause, free otherwise.
 pub(crate) fn turn(line: Line, t: Turn) -> Floor {
     let reply = line.of_a_reply();
     if reply && t.dropped {
         Floor::Dropped
+    } else if t.open {
+        // ---- night1206 silentsend ---- the silent send: nothing is heard until his turn has really ended.
+        Floor::Held
     } else if reply && t.latched {
         Floor::Skipped
     } else if t.talking {

@@ -1216,6 +1216,46 @@ fn memory_gate(s: &Service, used_gib: u64, pressure: i64) -> (Arc<Mutex<crate::m
     s.set_memory_gate(crate::memory_line::Gate::new(Box::new(SharedReading(reading.clone()))).with_clock(Box::new(clock)));
     (reading, move |secs| *offset.lock().unwrap() += Duration::from_secs(secs))
 }
+/// Bug note 2026-12-07T23-06-34, the 7 Dec 23:04–23:06 sequence: Drama chosen with too little free memory for the
+/// engine's admission is held at once (no load the engine refuses), and says why; the user choosing Drama again while it
+/// is still tight says why again (never silent); once memory has room, his choice loads Jarvis at once instead of
+/// after the hold's minute, so the next line is Jarvis's.
+#[test]
+fn choosing_drama_while_held_for_memory_loads_him_at_once_when_there_is_room() {
+    let (_dir, s) = sidecar("import json,sys\nprint(json.dumps({'event':'ready'}),flush=True)\nfor line in sys.stdin: pass\n");
+    let (reading, later) = memory_gate(&s, 48, 1);
+    // 20 GiB free: too little even if another test's leaving worker were taken for his (`own_worker_exiting` keys on
+    // an address a dropped service may share), which adds his size back.
+    reading.lock().unwrap().available = Some(20 << 30);
+    s.configure_for(true, "Speaking on");
+    assert!(!s.starting.load(Ordering::Acquire) && !s.ready(), "no load the engine would refuse: {:?}", s.events());
+    let held = s.memory_held().expect("held");
+    assert!(held.contains("Not enough free memory for Jarvis"), "{held}");
+    // Clicked again, still tight: the reason again, no load.
+    later(30);
+    s.pick();
+    let picked: Vec<_> = s.events().into_iter().filter(|e| e["event"] == "memory_pick").collect();
+    assert_eq!((picked.len(), picked[0]["outcome"].as_str()), (1, Some("held")), "{picked:?}");
+    assert!(!s.starting.load(Ordering::Acquire) && s.memory_held().is_some());
+    // Splash unloaded: room. His next click loads Jarvis now, not a minute after memory came back.
+    {
+        let mut r = reading.lock().unwrap();
+        r.used = 29 << 30;
+        r.available = Some(80 << 30);
+    }
+    later(4);
+    s.pick();
+    let events = s.events();
+    assert!(events.iter().any(|e| e["event"] == "memory_pick" && e["outcome"] == "released"), "{events:?}");
+    assert!(s.starting.load(Ordering::Acquire) || s.ready(), "loading at once: {events:?}");
+    settle(&s);
+    assert!(s.memory_held().is_none(), "{:?}", s.events());
+    assert!(s.ready(), "{:?}", s.events());
+    // Not held: a pick does nothing.
+    s.pick();
+    assert_eq!(s.events().iter().filter(|e| e["event"] == "memory_pick").count(), 0, "events() drains; nothing new");
+    s.stop();
+}
 const SLOW_LOAD: &str = "import json,sys,time\ntime.sleep(.6)\nprint(json.dumps({'event':'ready'}),flush=True)\nfor line in sys.stdin: pass\n";
 
 /// Review 4 Nov: judged "not loaded" during his own load, Jarvis's rising use failed the room check partway, so he
@@ -1438,7 +1478,7 @@ fn switch_unloads_and_holds_without_a_give_way_each_leave_an_event_with_the_reas
     {
         let mut r = reading.lock().unwrap();
         r.need = 62 * gb;
-        r.why = vec!["Vella Nemotron (angel-nemotron-wer.json)".into()];
+        r.why = vec!["Vella Nemotron (robin-nemotron-wer.json)".into()];
     }
     later(2);
     s.configure_for(true, "Speaking on");
@@ -1446,7 +1486,7 @@ fn switch_unloads_and_holds_without_a_give_way_each_leave_an_event_with_the_reas
     let events = s.events();
     let hold: Vec<_> = events.iter().filter(|e| e["event"] == "memory_hold").collect();
     assert_eq!(hold.len(), 1, "{events:?}");
-    assert!(hold[0]["reason"].as_str().unwrap().contains("62.0 GB needed for Vella Nemotron (angel-nemotron-wer.json)"), "{hold:?}");
+    assert!(hold[0]["reason"].as_str().unwrap().contains("62.0 GB needed for Vella Nemotron (robin-nemotron-wer.json)"), "{hold:?}");
     assert_eq!(hold[0]["hold_s"], 60.0);
     later(2);
     s.configure_for(true, "Speaking on");

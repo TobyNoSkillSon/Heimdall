@@ -76,6 +76,7 @@ pub fn hints(name: &str) -> Hints {
         "island_notice" => h("Show a notice", false, false, false),
         "ask" => h("Ask a question card", false, false, false),
         "ask_close" => h("Close a question card", false, true, false),
+        "ask_secret" => h("Ask for a secret", false, false, false), // night1206 secret
         "fast_read" => h("Fast read", false, false, false),
         "point" => h("Point on screen", false, false, false),
         "look" => h("Look at the screen", false, true, false),
@@ -175,7 +176,7 @@ const GRANT_NIGHT1201: &str = "launchAgent {label, plist, thread?}: removing one
 const GRANT_NIGHT1201: &str = "launchAgent {label, plist, thread?}: removing one of {user}'s own launch agents, so ask with it from the start whenever a launch agent should go (never grant.delete for a plist, never a launch daemon or /Library): label as launchctl list shows it, plist right inside ~/Library/LaunchAgents, thread the T3 thread that will remove it (a worker's; omitted, your own thread and its delegate_task children). After the click, that thread runs exactly launchctl bootout gui/<uid>/<label> with the number from id -u written out (not $(id -u)), and one plain rm of the plist's absolute path from /, once each, within 30 minutes.";
 // ---- end night1201 system ----
 /// The `grant` field's description (every edition since 4 Dec; `GRANT_NIGHT1201` differs by edition).
-const GRANT: &str = "{user}'s yes for what Heimdall's deny list refuses: delete (exact paths outside the Vault and scratch, absolute or ~/, no wildcard or variable, never a home or top-level folder; up to 8 paths, or up to 64 as a batch: folder names the one folder they all lie right inside, and delete may then list just their names) loginItems (login item names to remove) and/or keychain (one new file to make for signing: ~/Library/Keychains/<name>.keychain-db or inside a Vault project, never login or an existing file). The card draws each path and item in full under this option (a batch as its folder once with the names under it, count and size), so a reviewed clean-up is one option, not several cards (the paths of one question fill at most 8 lines of 56 characters on the card), and only {user}'s own click on it grants (never their voice, a key or ask_close); a question saying the path grants nothing. Use the questions form: the short question with options carries no grant. After their click, for 30 minutes, run each delete once as a plain rm of absolute paths written from / (rm -rf \"/Users/name/x\" \"/Users/name/y\", alone or beside du, ls or echo; a batch may go in one rm), and a login item's removal as osascript -e 'tell application \"System Events\" to delete login item \"Name\"'. A keychain grant lets security create-keychain, set-keychain-settings, unlock-keychain, import (-k) and set-key-partition-list name that file by its absolute path from /, with no -P and no other security call in the line.";
+const GRANT: &str = "{user}'s yes for what Heimdall's deny list refuses: delete (exact paths outside the Work and scratch, absolute or ~/, no wildcard or variable, never a home or top-level folder; up to 8 paths, or up to 64 as a batch: folder names the one folder they all lie right inside, and delete may then list just their names) loginItems (login item names to remove) and/or keychain (one new file to make for signing: ~/Library/Keychains/<name>.keychain-db or inside a Work project, never login or an existing file). The card draws each path and item in full under this option (a batch as its folder once with the names under it, count and size), so a reviewed clean-up is one option, not several cards (the paths of one question fill at most 8 lines of 56 characters on the card), and only {user}'s own click on it grants (never their voice, a key or ask_close); a question saying the path grants nothing. Use the questions form: the short question with options carries no grant. After their click, for 30 minutes, run each delete once as a plain rm of absolute paths written from / (rm -rf \"/Users/name/x\" \"/Users/name/y\", alone or beside du, ls or echo; a batch may go in one rm), and a login item's removal as osascript -e 'tell application \"System Events\" to delete login item \"Name\"'. A keychain grant lets security create-keychain, set-keychain-settings, unlock-keychain, import (-k) and set-key-partition-list name that file by its absolute path from /, with no -P and no other security call in the line.";
 const ASK_CLOSE: &str = "Close an open ask card when their words answer it: call this once what they said, while it was up or before it appeared, answers the question. Talk to you while it is up does not close it. Pass request_id and their answer in a few words.";
 /// Pointing and drawing mode (18 Oct). `POINT_GUIDE` is `ui::drawing::AGENT_GUIDE` verbatim (crates/app tests that
 /// they match): the commands in a few lines and the instruction to act without deliberating (the user: "just don't
@@ -541,6 +542,24 @@ pub fn listed(mut all: Value) -> Value {
     if let Some(list) = all.as_array_mut() { list.retain(|t| !t["name"].as_str().is_some_and(|n| HIDDEN.contains(&n))) }
     all
 }
+// ---- night1206 secret ----
+/// Bug note 2026-12-06T23-47-01: the relay needed the Mac password and had only T3 Code's request_secret, a card in
+/// the T3 window with no notch prompt and no notification.
+/// Heimdall's own secret card instead.
+pub const SECRET_LABEL_CHARS: usize = 60;
+pub const SECRET_REASON_CHARS: usize = 160;
+pub const SECRET_PLACEHOLDER_CHARS: usize = 40;
+pub const SECRET_COMMAND_CHARS: usize = 200;
+const ASK_SECRET: &str = "Ask {user} for a password, key or token on Heimdall's own private card in the notch, with the same notice as a question card. label says what it is (\"Mac password\"), reason in one line what it is for and what happens next, placeholder is the field's hint (optional), and command, when the secret is for sudo, is the exact command you will run (one plain command: letters, digits, spaces and . / : = , + @ % _ - only), shown on the card. They type it into a secure field: the value never reaches you, the conversation, the logs or the archive. Returns pending with request_id at once; a notice then brings the path of a one-use file only they can read, deleted after its first read or after 10 minutes, or says they cancelled or it timed out (then do without it or ask in your reply; never ask again unprompted). Read the file once, inside the command that needs it: KEY=\"$(cat <path>)\" or as stdin, never as an argument; with command, run exactly sudo -S -p '' <command> < <path>. Never print, log or repeat the value. This is the only way to ask {user} for a secret: never T3 Code's request_secret, never a question card or the chat.";
+fn ask_secret_tool() -> Value {
+    tool("ask_secret", ASK_SECRET, object(json!({
+        "label": string(1, SECRET_LABEL_CHARS),
+        "reason": string(1, SECRET_REASON_CHARS),
+        "placeholder": string(1, SECRET_PLACEHOLDER_CHARS),
+        "command": string(1, SECRET_COMMAND_CHARS),
+    }), &["label", "reason"]), false)
+}
+// ---- end night1206 secret ----
 /// `more`: the rest of a result that was cut at `RESULT_CHARS` (served by `mcp::dispatch`).
 const MORE: &str = "Read on in a result that was cut: every result over 8,000 characters ends with a line naming a cursor; pass it here for the next part. Cursors last for the 32 latest cut results.";
 /// Every tool with its descriptions as written (`{user}` unfilled), hidden older names included: the schema snapshot
@@ -582,6 +601,12 @@ pub fn templates() -> Value {
             // Batch archive (bug note 2026-11-13T18-04-30; `t3::orchestrator::archive_batch`), no card since 23 Nov.
             "threads":{"type":"array","minItems":1,"maxItems":100,"items":id}}), &["tool"]),false)
     ]);
+    // ---- night1206 secret ---- right after ask_close: Heimdall's own secret card (bug note 2026-12-06T23-47-01).
+    {
+        let at = list.as_array().unwrap().iter().position(|t| t["name"] == "ask_close").map_or(0, |i| i + 1);
+        list.as_array_mut().unwrap().insert(at, ask_secret_tool());
+    }
+    // ---- end night1206 secret ----
     // Bug notes: appended last, so the other tools keep their order. Personal edition only.
     #[cfg(not(feature = "public"))]
     list.as_array_mut().unwrap().push(bug_note_tool());

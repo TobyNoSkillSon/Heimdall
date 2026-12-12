@@ -179,16 +179,30 @@ pub fn heard(id: &str, at_ms: u64, source: &str, speaker: &str, text: &str, is_u
     record(r);
 }
 
-/// The decider's verdict on an utterance (the `send_decision` record, whole).
+/// The decider's verdict on an utterance (the `send_decision` record, without its prompt: see [`verdict_data`]).
 pub fn verdict(utterance: &str, decision: &Value) {
     if !installed() {
         return;
     }
     let outcome = decision["outcome"].as_str().unwrap_or("").to_owned();
     let mut r = keyed(format!("hd:verdict:{utterance}"), Kind::Verdict, "heimdall", &outcome);
-    r.data = decision.clone();
+    r.data = verdict_data(utterance, decision);
     r.refs = vec![json!({"utt": utterance})];
     record(r);
+}
+
+/// Bug note 2026-12-07T22-28-34 ("yes"): the decider's full prompt (about 6.6 KB of each 9 KB verdict,
+/// half the day file) is no longer copied into the journal. The archive keeps it with the same decision, under the same
+/// utterance id (`utterances.decision` and the `send_decision` evidence row), and `data.prompt_ref` says where. Every
+/// other field stays. Day files written before keep their prompts and read as they always did.
+pub fn verdict_data(utterance: &str, decision: &Value) -> Value {
+    let mut data = decision.clone();
+    if let Some(o) = data.as_object_mut() {
+        if o.remove("prompt").is_some() {
+            o.insert("prompt_ref".into(), json!({"in": "archive", "utterance": utterance, "field": "decision.prompt"}));
+        }
+    }
+    data
 }
 
 /// A wake (voice, hotkey, schedule): its id, instruction and the words it carried.

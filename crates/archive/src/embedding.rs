@@ -1,6 +1,6 @@
 //! EmbeddingGemma 2: bounded, offline MLX helper and archive-native media loading.
 //! The owning Rust process keeps reader locks, gates, clocks and publication authority.
-use crate::{audio, records, store, timeline::{self, Chunk, Embedder, Model}};
+use crate::{audio, embedding_media::{self as media, Blob}, records, store, timeline::{self, Chunk, Embedder, Model}};
 use anyhow::{Context, Result, ensure};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
@@ -9,13 +9,22 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::{Arc, Mutex, MutexGuard, atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering}, mpsc},
     time::{Duration, Instant},
 };
 
 pub const MODEL_ID: &str = "google/embeddinggemma-2";
+/// Byte-identical through the MLX 0.33, batching and in-memory media changes of 8 Dec (embedding SPEC §1): the stored
+/// index and the pending test keep matching. Parity allowed it: cosine ≥ 0.999 per item against stored vectors. What
+/// actually ran is `runtime`, stored beside it. `Worker.swift`'s `modelVersion` is the same string (tested).
 pub const MODEL_VERSION: &str = "914f7f89142e33e77833254d9c9b90c3cef7303b:mlx-swift-c53d7d48:bf16:native-v2:input-v1";
+/// The worker's runtime: MLX Swift release, the MLX Swift LM revision with its local patch, precision. `Worker.swift`'s
+/// `runtimeVersion` is the same string (tested); a worker reports its own in every reply.
+pub const WORKER_RUNTIME: &str = "mlx-swift-0.33.0:mlx-swift-lm-c53d7d48-p033:bf16";
+/// The runtime string of one vector, for the v2 `runtime` column: the worker's runtime, the number of items in the
+/// worker call that made it, and how its media reached the worker (`memory`, `files`, or `none` for text alone).
+pub fn runtime(worker:&str,batch:usize,media:&str) -> String {format!("{worker}:batch{batch}:media-{media}")}
 pub const DIMENSIONS: usize = 768;
 pub fn model() -> Model {Model{id:MODEL_ID.into(),version:MODEL_VERSION.into(),dimensions:DIMENSIONS}}
 /// Live chunks wait until the oldest is this old, then embed in one burst (
@@ -73,15 +82,50 @@ pub fn no_captured_audio(error:&anyhow::Error) -> bool {
     error.chain().any(|e|e.is::<NoCapturedAudio>())
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag="type",rename_all="snake_case")]
+/// One part of a model input. The app sends the in-memory forms (`Pcm`, `Pixels`, `Encoded`; `embedding_media` has
+/// the wire format); the file forms are the fallback the worker still accepts (`to_files`, lab tools, tests).
+#[derive(Debug, Clone)]
 pub enum Part {
     Text { text:String },
+    /// Mono 16 kHz `f32` samples in a file (fallback).
     Audio { path:PathBuf },
+    /// An encoded image file, PNG/JPEG/WebP (fallback).
     Image { path:PathBuf },
     Video { frames:Vec<PathBuf> },
+    /// Model-size RGB in a file, `width`×`height`×3 bytes (the fallback form of `Pixels`).
+    PixelsFile { path:PathBuf, width:usize, height:usize },
+    /// Mono 16 kHz samples in memory: what the `.f32` file held.
+    Pcm { samples:Arc<Vec<f32>> },
+    /// RGB already at the model's input size (`Part::frame`), row-major, 3 bytes a pixel.
+    Pixels { width:usize, height:usize, rgb:Arc<Vec<u8>> },
+    /// An encoded image in memory (a stored screenshot's bytes); the worker decodes it as it decoded the file.
+    Encoded { bytes:Arc<Vec<u8>> },
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl Part {
+    /// A full-resolution RGB frame as the worker's model input: resized here with the worker's own arithmetic
+    /// (`embedding_media::resize_rgb`), so the worker gets the bytes its resize of the PNG produced.
+    pub fn frame(width:usize,height:usize,rgb:&[u8]) -> Result<Self> {
+        let (rgb,width,height)=media::resize_rgb(rgb,width,height,media::IMAGE_BUDGET)?;
+        Ok(Part::Pixels{width,height,rgb:Arc::new(rgb)})
+    }
+    fn in_memory(&self) -> bool {matches!(self,Part::Pcm{..}|Part::Pixels{..}|Part::Encoded{..})}
+    fn in_file(&self) -> bool {matches!(self,Part::Audio{..}|Part::Image{..}|Part::Video{..}|Part::PixelsFile{..})}
+    /// The part's JSON for the request header; in-memory bytes are appended to `blobs` and named by index.
+    fn wire(&self,blobs:&mut Vec<Blob>) -> Value {
+        let mut blob=|b:Blob| {blobs.push(b);blobs.len()-1};
+        match self {
+            Part::Text{text}=>json!({"type":"text","text":text}),
+            Part::Audio{path}=>json!({"type":"audio","path":path}),
+            Part::Image{path}=>json!({"type":"image","path":path}),
+            Part::Video{frames}=>json!({"type":"video","frames":frames}),
+            Part::PixelsFile{path,width,height}=>json!({"type":"image","path":path,"width":width,"height":height}),
+            Part::Pcm{samples}=>json!({"type":"audio","blob":blob(Blob::Samples(samples.clone()))}),
+            Part::Pixels{width,height,rgb}=>json!({"type":"image","blob":blob(Blob::Bytes(rgb.clone())),"width":width,"height":height}),
+            Part::Encoded{bytes}=>json!({"type":"image","blob":blob(Blob::Bytes(bytes.clone()))}),
+        }
+    }
+}
+#[derive(Debug, Clone)]
 pub struct Input {
     pub parts:Vec<Part>,
     pub query:bool,
@@ -91,17 +135,57 @@ impl Input {
     pub fn text(text:&str,query:bool) -> Self {
         Self {parts:vec![Part::Text{text:text.to_owned()}],query,weight:1.}
     }
+    fn wire(&self,blobs:&mut Vec<Blob>) -> Value {
+        json!({"parts":self.parts.iter().map(|p|p.wire(blobs)).collect::<Vec<_>>(),"query":self.query,"weight":self.weight})
+    }
+}
+/// The request JSON of one item's inputs, its media appended to `blobs`.
+fn wire_inputs(inputs:&[Input],blobs:&mut Vec<Blob>) -> Value {Value::Array(inputs.iter().map(|i|i.wire(blobs)).collect())}
+/// The JSON of inputs whose media are files (`to_files`), as the worker reads them; lab fixtures write it.
+pub fn files_json(inputs:&[Input]) -> Result<Value> {
+    let mut blobs=vec![];
+    let value=wire_inputs(inputs,&mut blobs);
+    ensure!(blobs.is_empty(),"inputs hold media in memory; write them with to_files first");
+    Ok(value)
+}
+/// How an item's media travels: `memory`, `files`, or `none` (text only).
+pub fn media_path(inputs:&[Input]) -> &'static str {
+    let parts=||inputs.iter().flat_map(|i|&i.parts);
+    if parts().any(Part::in_file) {"files"} else if parts().any(Part::in_memory) {"memory"} else {"none"}
+}
+/// The file fallback: writes every in-memory part of `inputs` into `destination` (the caller owns it for the request)
+/// and returns inputs naming the files. Same bytes, so the same vector. The app never uses it by default.
+pub fn to_files(inputs:Vec<Input>,destination:&Path) -> Result<Vec<Input>> {
+    crate::private_dir(destination)?;
+    let mut n=0;
+    let mut next=|suffix:&str| {n+=1;destination.join(format!("part-{n}.{suffix}"))};
+    inputs.into_iter().map(|mut input| -> Result<Input> {
+        for part in &mut input.parts {
+            *part=match std::mem::replace(part,Part::Text{text:String::new()}) {
+                Part::Pcm{samples}=>{let path=next("f32");std::fs::write(&path,audio::pcm_bytes(&samples))?;Part::Audio{path}},
+                Part::Pixels{width,height,rgb}=>{let path=next("rgb");std::fs::write(&path,rgb.as_slice())?;Part::PixelsFile{path,width,height}},
+                Part::Encoded{bytes}=>{let path=next("img");std::fs::write(&path,bytes.as_slice())?;Part::Image{path}},
+                other=>other,
+            };
+        }
+        Ok(input)
+    }).collect()
 }
 
-/// Caller owns `destination` for exactly the lifetime of the helper request/benchmark.
+/// The model inputs of one chunk with its media in memory (what the embedder sends): frames resized to the model
+/// size, audio as mono 16 kHz samples, stored screenshots as their encoded bytes. Nothing is written to disk.
 /// Audio clips preserve every disjoint captured interval, never fill missing callbacks.
+pub fn prepare_chunk_memory(root:&Path,c:&Chunk) -> Result<Vec<Input>> {
+    prepare_chunk_while(root,c,&mut crate::video::Frames::default(),&mut ||true)
+}
+/// The file fallback of `prepare_chunk_memory` (lab tools, tests): the same inputs, their media written into
+/// `destination`, which the caller owns for exactly the lifetime of the helper request/benchmark.
 pub fn prepare_chunk(root:&Path,c:&Chunk,destination:&Path) -> Result<Vec<Input>> {
-    prepare_chunk_while(root,c,destination,&mut crate::video::Frames::default(),&mut ||true)
+    to_files(prepare_chunk_memory(root,c)?,destination)
 }
 /// `frames` is shared by the chunks of one job: their screen frames decode forward through each epoch once.
-fn prepare_chunk_while(root:&Path,c:&Chunk,destination:&Path,frames:&mut crate::video::Frames,more:&mut dyn FnMut()->bool) -> Result<Vec<Input>> {
+fn prepare_chunk_while(root:&Path,c:&Chunk,frames:&mut crate::video::Frames,more:&mut dyn FnMut()->bool) -> Result<Vec<Input>> {
     ensure!(more(),"embedding media preparation cancelled");
-    crate::private_dir(destination)?;
     let db=store::open(root)?;
     let mut input=Input {parts:vec![],query:false,weight:1.};
     if !c.text.is_empty() {input.parts.push(Part::Text{text:c.text.clone()});}
@@ -173,30 +257,30 @@ fn prepare_chunk_while(root:&Path,c:&Chunk,destination:&Path,frames:&mut crate::
         },
         _=>anyhow::bail!("unsupported chunk modality {}",c.kind),
     }
-    for (i,id) in images.iter().enumerate() {
+    for id in &images {
         ensure!(more(),"embedding media preparation cancelled");
         let (_,bytes)=records::image_bytes(&db,root,id)?;
-        let path=destination.join(format!("image-{i}.png"));
-        // The image decoder detects native PNG/JPEG/WebP bytes regardless of suffix.
-        std::fs::write(&path,bytes)?;
-        input.parts.push(Part::Image{path});
+        // The worker's image decoder detects native PNG/JPEG/WebP bytes.
+        input.parts.push(Part::Encoded{bytes:Arc::new(bytes)});
     }
-    // Parts keep the references' order; frames decode in time order within each epoch (`video::Frames`).
+    // Parts keep the references' order; frames decode in time order within each epoch (`video::Frames`), each
+    // resized to the model size as soon as it is decoded (the full frame is never held longer).
     let mut wanted=vec![];
-    for (i,reference) in video_frames.iter().enumerate() {
+    for reference in &video_frames {
         let reference:Value=serde_json::from_str(reference).context("video frame reference")?;
         let segment=reference["segment"].as_i64().context("video segment reference")?;
         let host=reference["host_ns"].as_u64().context("video frame clock")?;
-        wanted.push((segment,host,destination.join(format!("video-frame-{i}.png"))));
+        wanted.push((segment,host,None));
     }
     let mut order:Vec<usize>=(0..wanted.len()).collect();
     order.sort_by_key(|&i|(wanted[i].0,wanted[i].1));
     for i in order {
         ensure!(more(),"embedding media preparation cancelled");
-        let (segment,host,path)=&wanted[i];
-        frames.png(root,c.session,*segment,*host,path,more)?;
+        let (segment,host)=(wanted[i].0,wanted[i].1);
+        let image=frames.rgb(root,c.session,segment,host,more)?;
+        wanted[i].2=Some(Part::frame(image.width() as usize,image.height() as usize,image.as_raw())?);
     }
-    input.parts.extend(wanted.into_iter().map(|(_,_,path)|Part::Image{path}));
+    input.parts.extend(wanted.into_iter().filter_map(|(_,_,part)|part));
     let mut audio_index=0;
     if !spans.is_empty() {
         let name:String=db.query_row("SELECT name FROM main.sessions WHERE id=?1",[c.session],|r|r.get(0))?;
@@ -234,17 +318,17 @@ fn prepare_chunk_while(root:&Path,c:&Chunk,destination:&Path,frames:&mut crate::
                     // A gap/discontinuity ends this part. Do not concatenate across missing
                     // time, pad silence, or pretend the waveform is continuous.
                     if at!=0 && (host>at+1_000_000 || format!=(pcm.rate,pcm.channels) || segment!=reference["segment"] || reference["discontinuity"]==true) {
-                        write_audio(destination,&mut input.parts,&mut samples,&mut audio_index,format)?;
+                        audio_parts(&mut input.parts,&mut samples,&mut audio_index,format)?;
                     }
                     format=(pcm.rate,pcm.channels);segment=reference["segment"].clone();
                     samples.extend_from_slice(&pcm.samples[first*pcm.channels as usize..last*pcm.channels as usize]);at=b;
                     // A legacy rolled final may span many minutes. Bound host PCM
                     // before resampling; the worker packs all parts into context windows.
                     if samples.len()>=pcm.rate as usize*pcm.channels as usize*120 {
-                        write_audio(destination,&mut input.parts,&mut samples,&mut audio_index,format)?;
+                        audio_parts(&mut input.parts,&mut samples,&mut audio_index,format)?;
                     }
                 }
-                write_audio(destination,&mut input.parts,&mut samples,&mut audio_index,format)?;
+                audio_parts(&mut input.parts,&mut samples,&mut audio_index,format)?;
             }
         }
         if audio_index==0 {if let Some(missing)=missing {return Err(missing.into());}}
@@ -258,16 +342,14 @@ fn union_ranges(mut ranges:Vec<(u64,u64)>) -> Vec<(u64,u64)> {
     for (a,b) in ranges {if a>=b {continue;}if let Some(last)=out.last_mut().filter(|last|a<=last.1) {last.1=last.1.max(b);}else{out.push((a,b));}}
     out
 }
-fn write_audio(dir:&Path,parts:&mut Vec<Part>,samples:&mut Vec<f32>,i:&mut usize,format:(u32,u16)) -> Result<()> {
+fn audio_parts(parts:&mut Vec<Part>,samples:&mut Vec<f32>,i:&mut usize,format:(u32,u16)) -> Result<()> {
     if samples.is_empty() {return Ok(());}
     // A single callback/reference can itself exceed the reader's 120 s flush
-    // threshold. Bound each serialized part after resampling, preserving the tail.
+    // threshold. Bound each part after resampling, preserving the tail.
     // Native/Python workers pack these parts into <=6000-token windows (25/s).
     let mono=audio::mono_16k(samples,format.0,format.1)?;
     for chunk in mono.chunks(16000*120) {
-        let path=dir.join(format!("audio-{i}.f32"));
-        std::fs::write(&path,audio::pcm_bytes(chunk))?;
-        parts.push(Part::Audio{path});*i+=1;
+        parts.push(Part::Pcm{samples:Arc::new(chunk.to_vec())});*i+=1;
     }
     samples.clear();Ok(())
 }
@@ -314,11 +396,30 @@ pub fn set_background(pid:i32,on:bool) -> bool {
     false
 }
 
+thread_local! {static FOREGROUND: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};}
+/// While held, index requests made on this thread run the worker at normal priority, not in the Darwin background
+/// state (`set_background`): for a job the user asked to run fast by day, the v2 backfill (8 Dec: with the worker resident
+/// and throttled, audio ran at 4 chunks a second while the embedding thread waited 54% of its time on the worker).
+/// Every other caller keeps the background state.
+/// Not `Send`: dropped on another thread it would reset that thread's flag.
+pub struct Foreground(bool,std::marker::PhantomData<*const ()>);
+impl Foreground {
+    pub fn enter() -> Foreground {Foreground(FOREGROUND.with(|c| c.replace(true)),std::marker::PhantomData)}
+}
+impl Drop for Foreground {fn drop(&mut self) {FOREGROUND.with(|c| c.set(self.0));}}
+/// The worker's state for one request: background only when asked, the worker is warm, no query waits and the calling
+/// thread holds no `Foreground`.
+fn worker_background(requested:bool,fresh:bool,waiters:usize) -> bool {
+    requested && !fresh && waiters==0 && !FOREGROUND.with(|c| c.get())
+}
+
 #[derive(Debug)]
 enum Fault { Closed, Protocol(String) }
 struct Process {
     child:Child,
-    stdin:ChildStdin,
+    /// Framed requests for the writer thread, which owns the worker's stdin: a request carrying megabytes of media
+    /// never blocks the caller (a worker still loading reads nothing; the caller must still be able to cancel).
+    requests:mpsc::Sender<Vec<u8>>,
     replies:mpsc::Receiver<Result<Value,Fault>>,
     /// The worker's refusal to load for memory, as its stderr worded it (`stderr_lines`).
     refused:Arc<std::sync::Mutex<Option<String>>>,
@@ -516,7 +617,15 @@ impl MlxEmbedder {
         }
         if self.crashes.safe {command.env("HEIMDALL_EMBED_SAFE","1");}
         let mut child=command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("start offline embedding worker")?;
-        let stdin=child.stdin.take().context("worker stdin")?;
+        let mut stdin=child.stdin.take().context("worker stdin")?;
+        let (requests,pending)=mpsc::channel::<Vec<u8>>();
+        // Ends when the process is dropped (the channel closes) or the pipe breaks (the worker exited; the reply
+        // reader then sees its stdout close).
+        std::thread::Builder::new().name("embedding-requests".into()).spawn(move|| {
+            for bytes in pending {
+                if stdin.write_all(&bytes).and_then(|_|stdin.flush()).is_err() {break;}
+            }
+        })?;
         let stdout=child.stdout.take().context("worker stdout")?;
         let refused=Arc::new(std::sync::Mutex::new(None));
         let stderr=child.stderr.take().context("worker stderr")?;
@@ -538,29 +647,35 @@ impl MlxEmbedder {
         })?;
         self.pid.store(child.id() as i32,Ordering::SeqCst);
         self.fresh=true;self.spawned=Instant::now();self.abandoned.clear();
-        self.process=Some(Process{child,stdin,replies,refused,stderr});Ok(())
+        self.process=Some(Process{child,requests,replies,refused,stderr});Ok(())
     }
     /// One request/reply. Only crashes, timeouts, protocol faults and cancellations of a started
     /// worker end the process; a reply carrying `error` leaves the worker resident. A cancel
     /// before the worker's first answer leaves it starting: killing it would throw its self-test
     /// and weight load away, and the next start would repeat them.
-    fn exchange(&mut self,mut request:Value,timeout:Duration,background:bool,more:&mut (impl FnMut()->bool + ?Sized)) -> Result<Value> {
-        ensure!(more(),"embedding cancelled");self.start()?;self.sequence+=1;
-        let id=self.sequence;request["id"]=json!(id);
+    fn exchange(&mut self,request:Value,timeout:Duration,background:bool,more:&mut (impl FnMut()->bool + ?Sized)) -> Result<Value> {
+        self.exchange_media(request,&[],timeout,background,more)
+    }
+    /// `exchange` with media: `blobs` follow the header line on the worker's stdin (`embedding_media::frame`).
+    fn exchange_media(&mut self,mut request:Value,blobs:&[Blob],timeout:Duration,background:bool,more:&mut (impl FnMut()->bool + ?Sized)) -> Result<Value> {
+        ensure!(more(),"embedding cancelled");
+        let op=request["op"].clone();
+        request["id"]=json!(self.sequence+1);
+        let bytes=media::frame(request,blobs)?;
+        self.start()?;self.sequence+=1;
+        let id=self.sequence;
         // A fresh worker first runs its self-test and loads weights: the rest of its start-up
         // allowance, normal priority. Abandoned requests ahead of this one are answered first.
         let fresh=self.fresh;
         let base=timeout;
         let ahead:Duration=self.abandoned.iter().map(|a|a.1).sum();
         let timeout=timeout+ahead+if fresh {STARTUP.saturating_sub(self.spawned.elapsed())} else {Duration::ZERO};
-        let background=background && !fresh && self.waiters.load(Ordering::SeqCst)==0;
+        let background=worker_background(background,fresh,self.waiters.load(Ordering::SeqCst));
         let result=(|| -> Result<Value,Failure> {
             let p=self.process.as_mut().ok_or_else(||Failure::Drop(anyhow::anyhow!("embedding worker")))?;
             set_background(p.child.id() as i32,background);
-            let written=serde_json::to_writer(&mut p.stdin,&request).map_err(std::io::Error::from)
-                .and_then(|_|p.stdin.write_all(b"\n")).and_then(|_|p.stdin.flush());
-            // A broken pipe means the worker already exited.
-            if let Err(e)=written {return Err(Failure::Crash(anyhow::anyhow!("embedding worker disconnected: {e}")));}
+            // The writer thread is gone only when the pipe broke: the worker already exited.
+            if p.requests.send(bytes).is_err() {return Err(Failure::Crash(anyhow::anyhow!("embedding worker disconnected")));}
             let start=Instant::now();
             let reply=loop {
                 if !more() {
@@ -587,7 +702,7 @@ impl MlxEmbedder {
             Ok(reply)
         })();
         self.last_used=Instant::now();
-        if request["op"]!="trim" {self.dirty=true;}
+        if op!="trim" {self.dirty=true;}
         self.last_crash=false;
         match result {
             Ok(reply)=>{self.fresh=false;self.succeeded();Ok(reply)},
@@ -612,21 +727,51 @@ impl MlxEmbedder {
         if reply["model_id"]==MODEL_ID && reply["model_version"]==MODEL_VERSION {return Ok(());}
         self.stop();anyhow::bail!("embedding worker model identity mismatch")
     }
-    fn single(&mut self,inputs:&[Input],background:bool,more:&mut (impl FnMut()->bool + ?Sized)) -> Result<Vec<f32>> {
-        let reply=self.exchange(json!({"inputs":inputs,"dimensions":DIMENSIONS}),TIMEOUT,background,more)?;
+    fn single(&mut self,inputs:&[Input],background:bool,more:&mut (impl FnMut()->bool + ?Sized)) -> Result<Embedded> {
+        let mut blobs=vec![];
+        let request=json!({"inputs":wire_inputs(inputs,&mut blobs),"dimensions":DIMENSIONS});
+        let reply=self.exchange_media(request,&blobs,TIMEOUT,background,more)?;
         self.identity(&reply)?;
         if background {self.stats.worker(&reply["stats"]);}
         let vector=vector(&reply["vector"]);
         if vector.is_err() {self.stop();}
-        vector
+        Ok(Embedded{vector:vector?,runtime:runtime(&worker_runtime(&reply),1,media_path(inputs))})
     }
     pub fn inputs(&mut self,inputs:&[Input],more:&mut (impl FnMut()->bool + ?Sized)) -> Result<Vec<f32>> {
-        self.single(inputs,false,more)
+        self.single(inputs,false,more).map(|e|e.vector)
     }
     /// One `op:"batch"` request for several prepared chunks, one result per item in order.
     /// A per-item error (here or from the worker) fails only that item. If the whole request
     /// fails, every item is retried alone so one poison chunk cannot sink its neighbours.
     pub fn embed_inputs_many(&mut self,items:Vec<Result<Vec<Input>>>,more:&mut (impl FnMut()->bool + ?Sized)) -> Vec<Result<Vec<f32>>> {
+        self.embed_items(items,more).into_iter().map(|r|r.map(|e|e.vector)).collect()
+    }
+    /// **The batch API (embedding v2).** Embeds `items` (each item = the inputs of one thing to embed, documents with
+    /// `query: false`), one result per item in order, each with the runtime string for the v2 `runtime` column.
+    ///
+    /// - Up to `MAX_BATCH` (8) items go to the worker in one call; more are split into consecutive calls. Same-kind
+    ///   items batch best (one geometry through the vision tower, similar lengths through the trunk); mixed kinds are
+    ///   allowed and grouped by the worker.
+    /// - Media should be in memory: `Part::frame` for a screen frame (full-resolution RGB in, model-size RGB out),
+    ///   `Part::Pcm` for mono 16 kHz audio, `Part::Text` for words. Nothing is written to disk.
+    /// - An item's own failure (bad media, a worker-reported error) fails only that item; a failed call retries each
+    ///   item alone. A memory pause fails every item with "embedding paused" (retry later, not an item fault).
+    /// - Runs in the background state (`set_background`) unless a query waits; cancel with `more`.
+    /// - Vectors are unit-norm, `DIMENSIONS` wide, under `MODEL_ID`/`MODEL_VERSION`.
+    pub fn embed_batch(&mut self,items:Vec<Vec<Input>>,more:&mut (impl FnMut()->bool + ?Sized)) -> Vec<Result<Embedded>> {
+        self.embed_items(items.into_iter().map(Ok).collect(),more)
+    }
+    fn embed_items(&mut self,items:Vec<Result<Vec<Input>>>,more:&mut (impl FnMut()->bool + ?Sized)) -> Vec<Result<Embedded>> {
+        let mut out=Vec::with_capacity(items.len());
+        let mut items=items.into_iter().peekable();
+        while items.peek().is_some() {
+            let group:Vec<_>=items.by_ref().take(MAX_BATCH).collect();
+            out.extend(self.embed_group(group,more));
+        }
+        out
+    }
+    /// One worker call (at most `MAX_BATCH` items).
+    fn embed_group(&mut self,items:Vec<Result<Vec<Input>>>,more:&mut (impl FnMut()->bool + ?Sized)) -> Vec<Result<Embedded>> {
         let (mut out,mut ready,mut inputs)=(Vec::with_capacity(items.len()),vec![],vec![]);
         for (n,item) in items.into_iter().enumerate() {
             match item {
@@ -636,15 +781,18 @@ impl MlxEmbedder {
         }
         let batch=if inputs.len()<2 {None} else {
             let timeout=TIMEOUT+Duration::from_secs(15)*(inputs.len() as u32-1);
-            Some(self.exchange(json!({"op":"batch","items":inputs,"dimensions":DIMENSIONS}),timeout,true,more)
+            let mut blobs=vec![];
+            let wired:Vec<Value>=inputs.iter().map(|i|wire_inputs(i,&mut blobs)).collect();
+            Some(self.exchange_media(json!({"op":"batch","items":wired,"dimensions":DIMENSIONS}),&blobs,timeout,true,more)
                 .and_then(|reply| {
                     self.identity(&reply)?;
                     let vectors=reply["vectors"].as_array().filter(|v|v.len()==inputs.len());
                     let Some(vectors)=vectors else {self.stop();anyhow::bail!("embedding batch reply has the wrong number of vectors");};
                     self.stats.worker(&reply["stats"]);
-                    Ok(vectors.iter().enumerate().map(|(i,v)| {
+                    let worker=worker_runtime(&reply);
+                    Ok(vectors.iter().zip(&inputs).enumerate().map(|(i,(v,input))| {
                         if let Some(error)=reply["errors"][i].as_str() {anyhow::bail!("EmbeddingGemma 2: {error}");}
-                        vector(v)
+                        Ok(Embedded{vector:vector(v)?,runtime:runtime(&worker,inputs.len(),media_path(input))})
                     }).collect::<Vec<_>>())
                 }))
         };
@@ -699,6 +847,12 @@ impl MlxEmbedder {
         }
     }
 }
+/// One vector and the runtime that made it (`runtime`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Embedded { pub vector:Vec<f32>, pub runtime:String }
+/// The runtime a worker reported (a worker built before 8 Dec reports none: `WORKER_RUNTIME` then names the shipped
+/// one, as the app and worker ship together, `assets.lock.json`).
+fn worker_runtime(reply:&Value) -> String {reply["runtime"].as_str().unwrap_or(WORKER_RUNTIME).to_owned()}
 fn vector(value:&Value) -> Result<Vec<f32>> {
     let vector:Vec<f32>=serde_json::from_value(value.clone()).context("embedding response vector")?;
     ensure!(vector.len()==DIMENSIONS,"embedding response geometry");
@@ -712,9 +866,8 @@ impl Embedder for MlxEmbedder {
     fn embed_while(&mut self,root:&Path,c:&Chunk,more:&mut dyn FnMut()->bool)->Result<Vec<f32>> {
         let started=Instant::now();
         let result=(|| {
-            let temp=tempfile::tempdir()?;
-            let inputs=prepare_chunk_while(root,c,temp.path(),&mut crate::video::Frames::default(),more)?;
-            self.single(&inputs,true,more)
+            let inputs=prepare_chunk_while(root,c,&mut crate::video::Frames::default(),more)?;
+            self.single(&inputs,true,more).map(|e|e.vector)
         })();
         let results=vec![result];self.account(std::slice::from_ref(c),&results,started);
         results.into_iter().next().unwrap()
@@ -722,18 +875,12 @@ impl Embedder for MlxEmbedder {
     fn batch_size(&self,kind:&str) -> usize {batch_size(kind)}
     fn embed_many_while(&mut self,root:&Path,chunks:&[Chunk],more:&mut dyn FnMut()->bool) -> Vec<Result<Vec<f32>>> {
         let started=Instant::now();
-        // Each chunk owns its media directory until the request returns. A group runs newest first
-        // (`timeline::embed_selected`); preparing it oldest first lets its screen frames share one forward decode.
-        let mut temps=vec![];
+        // Media stays in memory (no temporary files). A group runs newest first (`timeline::embed_selected`);
+        // preparing it oldest first lets its screen frames share one forward decode.
         let mut frames=crate::video::Frames::default();
-        let mut items:Vec<Result<Vec<Input>>>=chunks.iter().rev().map(|c| {
-            let temp=tempfile::tempdir()?;
-            let inputs=prepare_chunk_while(root,c,temp.path(),&mut frames,more);
-            temps.push(temp);inputs
-        }).collect();
+        let mut items:Vec<Result<Vec<Input>>>=chunks.iter().rev().map(|c|prepare_chunk_while(root,c,&mut frames,more)).collect();
         items.reverse();
         let results=self.embed_inputs_many(items,more);
-        drop(temps);
         self.account(chunks,&results,started);
         results
     }
@@ -772,6 +919,8 @@ impl Service {
             Err(e)=>anyhow::bail!("embedding service lock: {e}"),
         }
     }
+    /// Whether an explicit query waits for the worker (an indexing loop holding the guard stops between batches).
+    pub fn queries_waiting(&self)->bool {self.1.load(Ordering::SeqCst)>0}
     pub fn query(&self,text:&str,more:&mut impl FnMut()->bool)->Result<timeline::VectorSearch> {
         ensure!(more(),"embedding query cancelled");
         let _waiter=QueryWaiter::new(&self.1);
@@ -802,20 +951,84 @@ mod tests {
     }
     #[test]
     fn oversized_single_audio_block_splits_without_losing_samples_or_tail() -> Result<()> {
-        let t=tempfile::tempdir()?;
         let expected:Vec<f32>=(0..16000*245+37).map(|i|(i%997) as f32/997.).collect();
         let mut samples=expected.clone();let mut parts=vec![];let mut i=0;
-        write_audio(t.path(),&mut parts,&mut samples,&mut i,(16000,1))?;
+        audio_parts(&mut parts,&mut samples,&mut i,(16000,1))?;
         assert!(samples.is_empty());assert_eq!(parts.len(),3);
         let mut got=vec![];
         for part in parts {
-            let Part::Audio{path}=part else {panic!()};
-            let bytes=std::fs::read(path)?;
-            assert!(bytes.len()/4<=16000*120);
-            assert!((bytes.len()/4).div_ceil(640)+2<=6000);
-            got.extend(bytes.chunks_exact(4).map(|b|f32::from_le_bytes(b.try_into().unwrap())));
+            let Part::Pcm{samples}=part else {panic!()};
+            assert!(samples.len()<=16000*120);
+            assert!(samples.len().div_ceil(640)+2<=6000);
+            got.extend_from_slice(&samples);
         }
         assert_eq!(got,expected);Ok(())
+    }
+    /// The file fallback writes the very bytes the in-memory parts carry, in the forms the worker reads.
+    #[test]
+    fn the_file_fallback_holds_the_in_memory_bytes() -> Result<()> {
+        let t=tempfile::tempdir()?;
+        let samples=Arc::new(vec![0.5f32,-0.25,1e-7]);
+        let rgb=Arc::new((0..48*96*3).map(|i|(i%251) as u8).collect::<Vec<u8>>());
+        let png=Arc::new(b"\x89PNG not really".to_vec());
+        let inputs=vec![Input{parts:vec![Part::Text{text:"t".into()},Part::Pcm{samples:samples.clone()},
+            Part::Pixels{width:96,height:48,rgb:rgb.clone()},Part::Encoded{bytes:png.clone()}],query:false,weight:1.}];
+        assert_eq!(media_path(&inputs),"memory");
+        let files=to_files(inputs,&t.path().join("media"))?;
+        assert_eq!(media_path(&files),"files");
+        let mut blobs=vec![];
+        let wire=wire_inputs(&files,&mut blobs);
+        assert!(blobs.is_empty(),"the fallback carries no blobs");
+        let parts=&wire[0]["parts"];
+        assert_eq!((parts[1]["type"].as_str(),parts[2]["type"].as_str(),parts[3]["type"].as_str()),(Some("audio"),Some("image"),Some("image")));
+        assert_eq!((parts[2]["width"].as_u64(),parts[2]["height"].as_u64()),(Some(96),Some(48)));
+        let read=|k:usize|std::fs::read(parts[k]["path"].as_str().unwrap()).unwrap();
+        assert_eq!(read(1),audio::pcm_bytes(&samples));
+        assert_eq!(read(2),*rgb);
+        assert_eq!(read(3),*png);
+        Ok(())
+    }
+    /// The in-memory parts' header names blobs in order; the blobs hold the exact bytes.
+    #[test]
+    fn in_memory_parts_wire_as_numbered_blobs() {
+        let inputs=vec![Input{parts:vec![Part::Pixels{width:48,height:48,rgb:Arc::new(vec![7;48*48*3])},Part::Text{text:"x".into()},
+            Part::Pcm{samples:Arc::new(vec![1.0;10])}],query:false,weight:1.}];
+        let mut blobs=vec![];
+        let wire=wire_inputs(&inputs,&mut blobs);
+        assert_eq!(wire[0]["parts"][0],json!({"type":"image","blob":0,"width":48,"height":48}));
+        assert_eq!(wire[0]["parts"][2],json!({"type":"audio","blob":1}));
+        assert_eq!(blobs.iter().map(Blob::len).collect::<Vec<_>>(),vec![48*48*3,40]);
+    }
+    /// `MODEL_VERSION` stays byte-identical to the stored index's (embedding SPEC §1) and equals the worker's; the
+    /// runtime string, which changed with MLX 0.33, equals the worker's too.
+    #[test]
+    fn version_strings_match_the_worker_and_the_stored_index() {
+        let swift=include_str!("../embedding/native/Sources/EmbeddingWorker/Worker.swift");
+        assert!(swift.contains(&format!("let modelVersion = \"{MODEL_VERSION}\"\n")),"Worker.swift modelVersion differs");
+        assert!(swift.contains(&format!("let runtimeVersion = \"{WORKER_RUNTIME}\"\n")),"Worker.swift runtimeVersion differs");
+        // The value every stored `chunk_embeddings.model_version` row carries since 3 Nov.
+        assert_eq!(MODEL_VERSION,"914f7f89142e33e77833254d9c9b90c3cef7303b:mlx-swift-c53d7d48:bf16:native-v2:input-v1");
+        assert!(WORKER_RUNTIME.starts_with("mlx-swift-0.33.0:"));
+        let package=include_str!("../embedding/native/Package.swift");
+        assert!(package.contains("exact: \"0.33.0\""),"Package.swift pins MLX Swift 0.33.0");
+        assert_eq!(runtime(WORKER_RUNTIME,8,"memory"),format!("{WORKER_RUNTIME}:batch8:media-memory"));
+        // Both ends refuse the same media size, so a request one end accepts is never cut off by the other.
+        assert_eq!(crate::embedding_media::MAX_BLOB_BYTES,256<<20);
+        assert!(swift.contains("static let maxBlobBytes = 256 << 20\n"),"Worker.swift maxBlobBytes differs from MAX_BLOB_BYTES");
+    }
+    #[test]
+    fn a_foreground_job_runs_the_worker_at_normal_priority() {
+        assert!(worker_background(true,false,0));
+        assert!(!worker_background(true,true,0) && !worker_background(true,false,1) && !worker_background(false,false,0));
+        {
+            let _fast=Foreground::enter();
+            assert!(!worker_background(true,false,0),"a backfill the user asked to run fast stays out of the background state");
+            {let _again=Foreground::enter();}
+            assert!(!worker_background(true,false,0),"a nested guard restores the outer one");
+            let other=std::thread::spawn(|| worker_background(true,false,0)).join().unwrap();
+            assert!(other,"another thread's requests keep the background state");
+        }
+        assert!(worker_background(true,false,0),"dropped: background again");
     }
     #[cfg(target_os="macos")]
     #[test]

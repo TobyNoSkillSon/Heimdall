@@ -236,6 +236,10 @@ pub fn pretool(data: &Path, home: &Path, stdin: &str) -> String {
 }
 /// `pretool` with the user's home folder given (tests).
 pub fn pretool_for(data: &Path, vault: &Path, user: &Path, stdin: &str) -> String {
+    pretool_as(data, vault, user, stdin, std::env::var(THREAD_ENV).ok().as_deref())
+}
+/// `pretool_for` as the T3 thread `caller` (night1206 secret: the relay's refusals; tests name the caller).
+pub fn pretool_as(data: &Path, vault: &Path, user: &Path, stdin: &str, caller: Option<&str>) -> String {
     let Ok(input) = serde_json::from_str::<Value>(stdin) else { return String::new() };
     if input["hook_event_name"] != "PreToolUse" { return String::new(); }
     let tool = input["tool_name"].as_str().unwrap_or("?");
@@ -246,8 +250,9 @@ pub fn pretool_for(data: &Path, vault: &Path, user: &Path, stdin: &str) -> Strin
         json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason}}).to_string()
     };
     if grants::touches(tool, tool_input, data, cwd) { return deny(grants::TOUCHES.into()); }
+    if let Some(reason) = relay_refusal(data, tool, caller) { return deny(reason); } // night1206 secret
     let Some(reason) = crate::deny::refuse_in(Some(data), tool, tool_input, vault, user, cwd, &|_| false) else { return String::new() };
-    match granted(data, tool, tool_input, vault, user, cwd, &input) {
+    match granted_as(data, tool, tool_input, vault, user, cwd, &input, caller.map(str::to_owned)) {
         None => deny(reason),
         Some(Err(why)) => deny(why),
         Some(Ok(cards)) => {
@@ -264,9 +269,13 @@ pub fn pretool_for(data: &Path, vault: &Path, user: &Path, stdin: &str) -> Strin
 /// `hook` is the hook's whole input: its `transcript_path` and the thread in the environment say who is calling, for
 /// a quit grant (`received_go_install`).
 fn granted(data: &Path, tool: &str, input: &Value, vault: &Path, user: &Path, cwd: Option<&Path>, hook: &Value) -> Option<Result<Vec<String>, String>> {
+    granted_as(data, tool, input, vault, user, cwd, hook, std::env::var(THREAD_ENV).ok())
+}
+/// `granted` as the T3 thread `env_thread` (night1206 secret: `pretool_as`).
+#[allow(clippy::too_many_arguments)]
+fn granted_as(data: &Path, tool: &str, input: &Value, vault: &Path, user: &Path, cwd: Option<&Path>, hook: &Value, env_thread: Option<String>) -> Option<Result<Vec<String>, String>> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
     let transcript = hook["transcript_path"].as_str().map(Path::new);
-    let env_thread = std::env::var(THREAD_ENV).ok();
     let received = |thread: &str, clicked_ms: u64| received_go_install(transcript, env_thread.as_deref(), thread, clicked_ms);
     granted_for(data, tool, input, vault, user, cwd, now, &received, env_thread.as_deref())
 }
@@ -293,10 +302,13 @@ fn granted_for(data: &Path, tool: &str, input: &Value, vault: &Path, user: &Path
         let keychain = programs.iter().any(|p| p == "security") && programs.iter().all(|p| KEYCHAIN_BESIDE.contains(&p.as_str()));
         if command.contains("HOME=") { return None; }
         narrow = removal || keychain || programs.iter().all(|p| BESIDE.contains(&p.as_str()) || (p == "launchctl" && bootouts));
+        // ---- night1206 secret ---- the one plain line a sudo grant covers (`deny::sudo_secret_line`): nothing beside it.
+        narrow |= crate::deny::sudo_secret_line(command).is_some();
     }
     let mut ledger = grants::Ledger::load(data, &format!("{tool}\n{input}"), now_ms);
     ledger.quit_only_for(received);
     ledger.launch_agents_only_for(caller); // night1201 system
+    ledger.sudo_only_for(caller); // night1206 secret
     if ledger.is_empty() { return None; }
     let used = std::cell::RefCell::new(Vec::<grants::Scope>::new());
     let covered = |s: &grants::Scope| { let ok = ledger.covers(s); if ok { used.borrow_mut().push(s.clone()); } ok };
@@ -310,6 +322,30 @@ fn granted_for(data: &Path, tool: &str, input: &Value, vault: &Path, user: &Path
     if launchctl && !used.iter().any(|s| matches!(s, grants::Scope::Bootout(_))) { return None; }
     Some(ledger.consume(&used))
 }
+
+// ---- night1206 secret: the relay asks only on Heimdall's own cards (bug note 2026-12-06T23-47-01) ----
+/// T3 Code's secret card: a card inside the T3 window, with no notch prompt and no notification, which the user never
+/// saw (6 Dec 22:05: the relay asked for the Mac password there).
+pub const T3_SECRET_REFUSED: &str = "Heimdall's deny list: the relay never asks the user for a secret in T3 Code, where they get no notification. Use mcp__heimdall__ask_secret instead: it shows Heimdall's own private secret card in the notch, and a notice brings the path of a one-use file holding the value.";
+/// Claude's own question tool: in the relay's thread it would wait on a T3 card the user does not see.
+// night1208 voice (bug note 2026-12-07T23-34-17): a decision from a report or the conversation is asked by voice.
+pub const T3_QUESTION_REFUSED: &str = "Heimdall's deny list: the relay never asks in T3 Code. Ask a decision from a report or the conversation by voice in your spoken reply; use mcp__heimdall__ask only for a grant or a send, after saying what it is about, or mcp__heimdall__ask_secret for a password, key or token.";
+/// Whether `tool` is T3 Code's secret card (`mcp__t3-code__request_secret`, by whatever name T3's server has here).
+pub fn t3_secret_tool(tool: &str) -> bool {
+    tool.starts_with("mcp__t3") && tool.ends_with("__request_secret")
+}
+/// Whether the T3 thread `caller` is Heimdall's relay: the one the live grant names, or one recorded as a relay.
+pub fn is_relay(data: &Path, caller: Option<&str>) -> bool {
+    let Some(caller) = caller.map(str::trim).filter(|c| !c.is_empty()) else { return false };
+    crate::relay_thread(data).as_deref() == Some(caller) || relay_thread(data, caller)
+}
+/// The refusal for a question or secret the relay would put on a T3 card instead of Heimdall's notch; None for any
+/// other tool, and for every session but the relay's.
+pub fn relay_refusal(data: &Path, tool: &str, caller: Option<&str>) -> Option<String> {
+    let text = if t3_secret_tool(tool) { T3_SECRET_REFUSED } else if tool == "AskUserQuestion" { T3_QUESTION_REFUSED } else { return None };
+    is_relay(data, caller).then(|| crate::mcp::worded(text))
+}
+// ---- end night1206 secret ----
 
 // --- Quit grant's caller (second review 1110, should-fix 1) ---
 /// Whether the session calling the hook is the one Heimdall sent the `GO INSTALL` that wrote the quit grant for T3
@@ -750,6 +786,177 @@ mod tests {
         for c in ["launchctl list", "ls ~/Library/LaunchAgents", "launchctl print gui/501/x"] { assert_eq!(judge(c, None), "passes anyway", "{c}"); }
     }
 
+    // ---- night1206 chatmisc ----
+    /// Bug note 2026-12-05T19-59-28, the live flow of 5 Dec 19:57:48-19:58:28: the user clicks "Remove it" on a card whose
+    /// grant.launchAgent names no thread, so the app writes the relay's own (`relay_thread`, `bridge/tools.rs`), and the
+    /// relay session runs exactly the bootout and one rm of the plist's absolute path. Heimdall's hook allowed both that
+    /// evening; Claude refused them by its own deny rules, which Heimdall wrote (`harness::CLAUDE_DENY`). Now neither
+    /// layer refuses them, once each, and only for the relay's session.
+    #[test]
+    fn a_card_without_a_thread_lets_the_relay_run_its_bootout_and_plist_rm() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let relay = "mcp:47515575-e457-48ba-b59f-9505fe3dc495";
+        std::fs::create_dir_all(data.join("emergency")).unwrap();
+        std::fs::write(data.join("emergency/connection.json"), json!({"url":"http://127.0.0.1:4100","token":"t","thread":relay}).to_string()).unwrap();
+        let label = "local.gamerust.ghidra-mcp";
+        let named: Option<String> = None; // the card's grant.launchAgent.thread
+        let card = named.or(crate::relay_thread(&data));
+        assert_eq!(card.as_deref(), Some(relay), "a card with no thread is the relay's own");
+        let extra = grants::Extra { launch_agent: Some((label, "~/Library/LaunchAgents/local.gamerust.ghidra-mcp.plist")), thread: card.as_deref(), uid: Some(501), ..Default::default() };
+        grants::write_grant(&data, &user(), &vault(), "ask-36a328b5-d554-4d2c-9f3f-1a78ad68c970", "q1", "Remove it", &extra, now()).unwrap();
+        let bootout = format!("launchctl bootout gui/501/{label}");
+        let rm = format!("rm -rf \"/Users/t/Library/LaunchAgents/{label}.plist\"");
+        // Claude's own rules (a deny rule holds over the hook's allow): none matches either command.
+        let claude_refuses = |c: &str| crate::harness::CLAUDE_DENY.iter().any(|rule| {
+            if let Some(prefix) = rule.strip_prefix("Bash(").and_then(|r| r.strip_suffix(')')) { return c.starts_with(prefix.trim_end_matches('*').trim_end()); }
+            rule.strip_prefix("Edit(").and_then(|r| r.strip_suffix(')')).is_some_and(|glob| {
+                let root = glob.trim_end_matches("**").trim_end_matches('/').replacen('~', "/Users/t", 1);
+                c.split_whitespace().skip(1).any(|w| w.trim_matches('"').starts_with(&format!("{root}/")))
+            })
+        });
+        let judge = |c: &str, caller: Option<&str>| -> &'static str {
+            if claude_refuses(c) { return "refused by Claude"; }
+            let input = json!({"command": c});
+            if crate::deny::refuse("Bash", &input, &vault(), &user(), Some(Path::new("/Users/t"))).is_none() { return "passes anyway"; }
+            match granted_for(&data, "Bash", &input, &vault(), &user(), Some(Path::new("/Users/t")), now(), &|_, _| false, caller) {
+                None => "refused",
+                Some(Ok(_)) => "allowed",
+                Some(Err(_)) => "used",
+            }
+        };
+        assert_eq!(judge(&bootout, Some("mcp:8ba3cbc6-0000-4000-8000-000000000000")), "refused", "another session");
+        assert_eq!(judge(&bootout, None), "refused", "no thread id");
+        assert_eq!(judge(&bootout, Some(relay)), "allowed");
+        assert_eq!(judge(&bootout, Some(relay)), "allowed", "Claude's retry at 19:58:34, the same command at once");
+        assert_eq!(judge(&rm, Some(relay)), "allowed");
+        assert_eq!(judge("launchctl bootout gui/501/com.other.agent", Some(relay)), "refused");
+        assert_eq!(judge("rm -f /Users/t/Library/LaunchAgents/other.plist", Some(relay)), "refused");
+        // A file tool's write there stays refused by the hook (Claude's Edit rule for the folder is gone).
+        assert!(crate::deny::refuse("Write", &json!({"file_path": "/Users/t/Library/LaunchAgents/new.plist"}), &vault(), &user(), None).is_some());
+    }
+    // ---- end ----
+    // ---- night1206 secret (bug note 2026-12-06T23-47-01) ----
+    /// The relay asked for the Mac password with T3 Code's request_secret, a card with no notification that the user never
+    /// saw. The pretool hook refuses it, and Claude's AskUserQuestion, for the relay alone, pointing to Heimdall's tools.
+    #[test]
+    fn the_relay_is_refused_t3_secret_and_question_cards_with_a_pointer_to_heimdalls() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        record_relays(&data, &["thread-relay"]).unwrap();
+        let call = |tool: &str, caller: Option<&str>| -> Value {
+            let stdin = json!({"hook_event_name":"PreToolUse","cwd":"/Users/t","tool_name":tool,"tool_input":{"label":"Mac password","reason":"powermetrics"}}).to_string();
+            serde_json::from_str(&pretool_as(&data, &vault(), &user(), &stdin, caller)).unwrap_or(Value::Null)
+        };
+        let out = call("mcp__t3-code__request_secret", Some("thread-relay"));
+        assert_eq!(verdict(&out), "deny", "{out}");
+        let why = out["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap();
+        assert!(why.contains(&format!("{}ask_secret", crate::mcp::prefix())) && why.contains("notch"), "{why}");
+        let out = call("AskUserQuestion", Some("thread-relay"));
+        assert_eq!(verdict(&out), "deny");
+        assert!(out["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap().contains(&format!("{}ask ", crate::mcp::prefix())));
+        // The live grant's thread counts as the relay too.
+        std::fs::create_dir_all(data.join("emergency")).unwrap();
+        std::fs::write(data.join("emergency/connection.json"), json!({"url":"http://127.0.0.1:9/mcp","token":"t","thread":"thread-live"}).to_string()).unwrap();
+        assert_eq!(verdict(&call("mcp__t3-code__request_secret", Some("thread-live"))), "deny");
+        // Any other session, or one with no thread id, keeps T3's tools; the relay keeps every other T3 tool.
+        assert_eq!(verdict(&call("mcp__t3-code__request_secret", Some("thread-owner"))), "none");
+        assert_eq!(verdict(&call("mcp__t3-code__request_secret", None)), "none");
+        assert_eq!(verdict(&call("mcp__t3-code__t3_thread_list", Some("thread-relay"))), "none");
+        assert!(t3_secret_tool("mcp__t3_code__request_secret") && !t3_secret_tool("mcp__heimdall__ask_secret"));
+    }
+
+    /// The relay could not use the password with sudo: the deny list refuses every sudo. Now exactly `sudo -S -p ''
+    /// <command> < <file>` passes, once, for the relay thread, when the file is a live one-use secret Heimdall issued
+    /// for an ask_secret that named that command; anything else stays refused.
+    #[test]
+    fn sudo_passes_only_with_a_live_issued_secret_file_and_its_named_command() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let folder = dir.path().join("secrets");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let file = folder.join("s-0123abcd");
+        let make = |mode: u32| { std::fs::write(&file, "x\n").unwrap(); std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap(); };
+        make(0o600);
+        let command = "/usr/bin/powermetrics --samplers cpu_power -i 1000 -n 1";
+        let line = format!("sudo -S -p '' {command} < {}", file.display());
+        let judge = |c: &str, caller: Option<&str>| -> &'static str {
+            let input = json!({"command": c});
+            if crate::deny::refuse("Bash", &input, &vault(), &user(), Some(Path::new("/Users/t"))).is_none() { return "passes anyway"; }
+            match granted_for(&data, "Bash", &input, &vault(), &user(), Some(Path::new("/Users/t")), now(), &|_, _| false, caller) {
+                None => "refused",
+                Some(Ok(_)) => "allowed",
+                Some(Err(_)) => "used",
+            }
+        };
+        assert_eq!(judge(&line, Some("thread-relay")), "refused", "no secret issued, no grant");
+        // The app writes it only for one plain command and a plain path, for ten minutes at most.
+        for bad in ["-u root sh", "sudo ls", "ls; rm -rf /", "ls $(id)", "ls > /tmp/x", "ls 'a'", ""] {
+            assert!(grants::write_sudo_secret(&data, "secret:x", &file, bad, "thread-relay", now(), now() + 60_000).is_err(), "{bad:?}");
+        }
+        assert!(grants::write_sudo_secret(&data, "secret:x", &file, command, "thread-relay", now(), now() + grants::SUDO_LIFETIME_MS + 1).is_err());
+        assert!(grants::write_sudo_secret(&data, "secret:x", &file, command, "", now(), now() + 60_000).is_err());
+        grants::write_sudo_secret(&data, "secret:x", &file, command, "thread-relay", now(), now() + 60_000).unwrap();
+        for c in [
+            format!("sudo -S -p '' /usr/bin/powermetrics -n 1 < {}", file.display()),
+            format!("sudo -S -p '' {command} < /tmp/other-secret"),
+            format!("sudo -S -p '' {command} {}", file.display()),
+            format!("sudo -S {command} < {}", file.display()),
+            format!("sudo -S -p '' {command} < {} && rm -rf /Users/t/Documents", file.display()),
+            format!("{line}; sudo rm -rf /"),
+            format!("echo hi && {line}"),
+            format!("sudo -S -p '' -u root {command} < {}", file.display()),
+            format!("sudo -S -p '' sudo {command} < {}", file.display()),
+            format!("sudo -S -p '' {command} < {}\nsudo reboot", file.display()),
+        ] {
+            assert_eq!(judge(&c, Some("thread-relay")), "refused", "{c}");
+        }
+        assert_eq!(judge(&line, Some("thread-other")), "refused", "another session");
+        assert_eq!(judge(&line, Some("thread:delegated-task:command%3Athread-relay%3Adelegate-task%3A1")), "refused", "the relay's own children too");
+        assert_eq!(judge(&line, None), "refused", "no thread id");
+        // A file anyone else could read is no secret Heimdall issued.
+        make(0o644);
+        assert_eq!(judge(&line, Some("thread-relay")), "refused", "mode 0644");
+        make(0o600);
+        assert_eq!(judge(&format!("sudo -S -p '' {command} < '{}'", file.display()), Some("thread-relay")), "allowed", "quoted path");
+        assert_eq!(judge(&line, Some("thread-relay")), "refused", "once: used by the quoted line");
+        // A second issued secret, read before the command ran: gone, so no grant.
+        let file2 = folder.join("s-4567");
+        std::fs::write(&file2, "x").unwrap();
+        std::fs::set_permissions(&file2, std::fs::Permissions::from_mode(0o600)).unwrap();
+        grants::write_sudo_secret(&data, "secret:y", &file2, command, "thread-relay", now(), now() + 60_000).unwrap();
+        let line2 = format!("sudo -S -p '' {command} < {}", file2.display());
+        std::fs::remove_file(&file2).unwrap();
+        assert_eq!(judge(&line2, Some("thread-relay")), "refused", "the file was read and deleted");
+        // An expired grant is ignored even with the file there.
+        let file3 = folder.join("s-89ab");
+        std::fs::write(&file3, "x").unwrap();
+        std::fs::set_permissions(&file3, std::fs::Permissions::from_mode(0o600)).unwrap();
+        grants::write_sudo_secret(&data, "secret:z", &file3, command, "thread-relay", now() - 120_000, now() - 60_000).unwrap();
+        assert_eq!(judge(&format!("sudo -S -p '' {command} < {}", file3.display()), Some("thread-relay")), "refused", "expired");
+        // The command under sudo is still judged: a granted line that deletes outside the Work stays refused.
+        let file4 = folder.join("s-cdef");
+        std::fs::write(&file4, "x").unwrap();
+        std::fs::set_permissions(&file4, std::fs::Permissions::from_mode(0o600)).unwrap();
+        grants::write_sudo_secret(&data, "secret:w", &file4, "/bin/rm -rf /Users/t/Documents", "thread-relay", now(), now() + 60_000).unwrap();
+        assert_eq!(judge(&format!("sudo -S -p '' /bin/rm -rf /Users/t/Documents < {}", file4.display()), Some("thread-relay")), "refused");
+        // Through the hook itself, as the relay.
+        let file5 = folder.join("s-1111");
+        std::fs::write(&file5, "x").unwrap();
+        std::fs::set_permissions(&file5, std::fs::Permissions::from_mode(0o600)).unwrap();
+        grants::write_sudo_secret(&data, "secret:v", &file5, command, "thread-relay", now(), now() + 60_000).unwrap();
+        let line5 = format!("sudo -S -p '' {command} < {}", file5.display());
+        let stdin = json!({"hook_event_name":"PreToolUse","cwd":"/Users/t","tool_name":"Bash","tool_input":{"command":line5}}).to_string();
+        let other: Value = serde_json::from_str(&pretool_as(&data, &vault(), &user(), &stdin, Some("thread-other"))).unwrap();
+        assert_eq!(verdict(&other), "deny");
+        let out: Value = serde_json::from_str(&pretool_as(&data, &vault(), &user(), &stdin, Some("thread-relay"))).unwrap();
+        assert_eq!(verdict(&out), "allow", "{out}");
+    }
+    // ---- end night1206 secret ----
+
     /// Review 1201 #4: `launchctl` went on the list allowed beside any granted delete, so a granted rm line could carry
     /// `launchctl asuser 501 /bin/ln -s …`; and `launchctl asuser 501 rm -rf …` passed with no grant at all, because only
     /// the word launchctl was judged. Now `asuser`, `bsexec`, `reboot` and `limit` are refused outright, the command
@@ -888,7 +1095,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         let (user, data) = (root.join("home"), root.join("data"));
-        let vault = user.join("Vault");
+        let vault = user.join("Work");
         std::fs::create_dir_all(vault.join("Projects/Heimdall/dist")).unwrap();
         let doc = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/personal/nightly-build.md")).unwrap();
         // The personal steps; Heimdall T3's own follow under their heading (the next test).
@@ -962,7 +1169,7 @@ mod tests {
         assert_eq!(ask(quit), "allow", "the permission hook honours the same go-ahead for the same command");
         let alone = "osascript -e 'tell application \"System Events\" to tell process \"Heimdall\" to click menu item \"Quit Heimdall\" of menu 1 of menu bar item 1 of menu bar 1'";
         assert_eq!(verdict(&pre(alone)), "deny", "its one click is used");
-        // The go-ahead covers only the click: a delete outside the Vault in the same line is still refused.
+        // The go-ahead covers only the click: a delete outside the Work in the same line is still refused.
         grants::write_quit(&data, &me, now() + 1).unwrap();
         assert_eq!(verdict(&pre(&format!("{alone}; rm -rf /Users/t/Applications/Old.app"))), "deny");
         assert_eq!(verdict(&pre(alone)), "allow", "and the refused line used nothing");
@@ -976,7 +1183,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         let (user, data) = (root.join("home"), root.join("data"));
-        let vault = user.join("Vault");
+        let vault = user.join("Work");
         std::fs::create_dir_all(vault.join("Projects/Heimdall/dist")).unwrap();
         let doc = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/personal/nightly-build.md")).unwrap();
         let section = &doc[doc.find("### Heimdall (t3 edition)").unwrap()..doc.find("## 5.").unwrap()];

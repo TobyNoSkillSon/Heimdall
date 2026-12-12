@@ -29,7 +29,7 @@ server as the resource `heimdall://guide`.
 |---|---|---|
 | Say something | `speak {text}` | The answer says it is queued (or shown, during a call). Your final reply is spoken too: never repeat it with speak. |
 | Show a page, report, image or file | `islands_view {path}` (absolute path) | The answer says `loaded`. "Not confirmed" means it is up but the viewer did not report: say so, never that it showed. |
-| Ask the user to choose | `ask {questions:[{question, options:[…]}]}` (the main form; one to four questions on one card) | It returns `pending` and a `request_id`. Their answer arrives later as a notice: end your turn. |
+| Ask the user to choose | A decision from a report, a result or the conversation: ask it in your spoken reply, and their spoken answer decides. A click only for grants, sends and secrets: `ask {questions:[{question, options:[…]}]}` (one to four questions on one card), after you have said what it is about | It returns `pending` and a `request_id`. Their answer arrives later as a notice: end your turn. |
 | Do something later | `schedule_wake {in_minutes or at, message}` | One line with the wake id. `repeat_minutes` makes it recur; `cancel_wake {id}` stops it. |
 | Start work that takes a while | `delegate_task {title, task}` | Returns a `taskId` at once; the final reply arrives as a notice. End your turn; `task_status {taskId}` shows its state. |
 | See the screen | `look` (now) or `look {at}` (the archive) | An image of the display the user is on, with its size line for `point`. |

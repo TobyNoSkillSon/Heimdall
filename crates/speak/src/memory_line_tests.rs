@@ -371,11 +371,11 @@ fn an_until_in_the_past_releases_the_need_at_the_next_reading() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let needs = Needs::new(dir.path().join(NEEDS_DIR));
     std::fs::create_dir_all(&needs.dir)?;
-    let file = needs.dir.join("angel-nemotron-wer.json");
+    let file = needs.dir.join("robin-nemotron-wer.json");
     let now = SystemTime::now();
     let secs = now.duration_since(UNIX_EPOCH).unwrap().as_secs();
     std::fs::write(&file, format!(r#"{{"gb": 62, "why": "Vella Nemotron", "until": {}}}"#, secs + 2700))?;
-    assert_eq!(needs.live(now), [(62 * GB, "Vella Nemotron (angel-nemotron-wer.json)".to_owned())]);
+    assert_eq!(needs.live(now), [(62 * GB, "Vella Nemotron (robin-nemotron-wer.json)".to_owned())]);
     std::fs::write(&file, format!(r#"{{"gb": 0, "why": "expired", "until": {}}}"#, secs - 60))?;
     assert!(needs.live(now).is_empty());
     std::fs::write(&file, format!(r#"{{"gb": 62, "until": {}}}"#, secs - 1))?;
@@ -513,4 +513,57 @@ fn his_own_stopped_worker_still_leaving_never_holds_his_reload() {
     assert_eq!(p.decide_exiting(&sample(92, 0), false, true, QUIET_NOW, t + Duration::from_secs(1)), Action::Hold);
     let mut p = Policy::default();
     assert!(matches!(p.decide_exiting(&sample(106, 0), true, true, QUIET_NOW, t), Action::GiveWay(_)));
+}
+
+// ---- night1208 voice: the user's pick of Jarvis (bug note 2026-12-07T23-06-34) ----
+
+/// 7 Dec 23:04:32: Drama chosen with 48.1 GB in use but too little free + inactive for the engine; the line let the
+/// load start and the engine refused it ("Need 55 GB available"). A load the engine would refuse is not started: the
+/// hold begins at once and says why.
+#[test]
+fn a_load_the_engines_admission_would_refuse_is_held_with_its_reason() {
+    let t = Instant::now();
+    let with = |free: u64| Sample { available: Some(free), ..sample(48, 0) };
+    let mut p = Policy::default();
+    assert_eq!(p.decide(&with(40 * GB), false, QUIET_NOW, t), Action::Hold);
+    assert!(p.held().is_some_and(|h| h.contains("Not enough free memory for Jarvis") && h.contains("40.0 GB free")), "{:?}", p.held());
+    // Enough free: he loads as before; unread (fakes): as before.
+    let mut p = Policy::default();
+    assert_eq!(p.decide(&with(ADMISSION), false, QUIET_NOW, t), Action::Stay);
+    assert_eq!(p.decide(&sample(48, 0), false, QUIET_NOW, t), Action::Stay);
+    // His own leaving worker's memory is not counted against him (it frees with the exit).
+    let mut p = Policy::default();
+    assert_eq!(p.decide_exiting(&with(ADMISSION - JARVIS_BYTES), false, true, QUIET_NOW, t), Action::Stay);
+}
+
+/// 23:05:06: the user clicked Drama again while Jarvis was held; memory had room by then (Splash unloaded), but nothing
+/// happened until the hold had been waited out at 23:05:51, and the lines between came in Phonon S. His pick ends a
+/// hold at once when there is room by the return rule; with no room it stays and says why; with no hold it does nothing.
+#[test]
+fn owner_picking_jarvis_ends_a_hold_at_once_when_there_is_room() {
+    let t = Instant::now();
+    let room = Sample { available: Some(80 * GB), ..sample(29, 0) };
+    let tight = Sample { available: Some(40 * GB), ..sample(48, 0) };
+    let mut p = Policy::default();
+    assert_eq!(p.pick(&room, t), Pick::Free, "no hold: nothing to do");
+    p.hold("Need 55 GB available before loading Drama 3".into(), t);
+    match p.pick(&tight, t + Duration::from_secs(5)) {
+        Pick::Held(why) => assert!(why.contains("Not enough free memory for Jarvis"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(p.held().is_some(), "no room: still held");
+    assert_eq!(p.pick(&room, t + Duration::from_secs(34)), Pick::Released, "room: at once, not a minute later");
+    assert_eq!(p.held(), None);
+    assert_eq!(p.decide(&room, false, QUIET_NOW, t + Duration::from_secs(34)), Action::Stay, "he loads");
+    assert!(p.last_return().is_some_and(|(out, _)| out == Duration::from_secs(34)));
+    // Pressure up: his pick never overrides the line.
+    let mut p = Policy::default();
+    p.hold("x".into(), t);
+    assert!(matches!(p.pick(&Sample { pressure: WARN, ..room.clone() }, t), Pick::Held(_)));
+    // The gate reads afresh for a pick (the cached reading may be from before Splash unloaded).
+    let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut g = Gate::new(Box::new(Fake(vec![Ok(tight.clone()), Ok(room.clone())], reads.clone())));
+    assert_eq!(g.tick(false, QUIET_NOW, g.now()), Action::Hold);
+    assert_eq!(g.pick().map(|(p, _)| p), Some(Pick::Released));
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
 }

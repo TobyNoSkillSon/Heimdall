@@ -502,7 +502,7 @@ impl Session {
                 c.setHeight(height as usize);
                 c.setMinimumFrameInterval(CMTime::new(1, config.fps as i32));
                 c.setQueueDepth(3); c.setCapturesAudio(false); c.setShowsCursor(true);
-                c.setPixelFormat(kCVPixelFormatType_32BGRA);
+                set_screen_pixels(&c);
                 let (tx, rx) = mpsc::sync_channel(1);
                 let block = RcBlock::new(move |error: *mut NSError| {
                     let _ = tx.send(error.as_ref().map_or(Ok(()), |e| Err(e.to_string())));
@@ -564,7 +564,7 @@ impl Session {
                 configuration.setQueueDepth(3);
                 configuration.setCapturesAudio(false);
                 configuration.setShowsCursor(true);
-                configuration.setPixelFormat(kCVPixelFormatType_32BGRA);
+                set_screen_pixels(&configuration);
                 let output = Output::new(OutputState {
                     display: info.clone(),
                     buffer: buffer.clone(),
@@ -719,12 +719,19 @@ impl Output {
             *seen = Seen::Kept;
             return buffer.repeat_idle(self.ivars().display.id, ns);
         }
-        let frame = frame_from_sample(sample, self.ivars().display.clone(), ns)?;
+        let pixels = sample.image_buffer().context("complete sample without pixels")?;
         *seen = Seen::Kept;
-        self.ivars().buffer.lock().unwrap().publish_capture_frame(self.ivars().generation, frame)
+        self.ivars().buffer.lock().unwrap().publish_native_frame(self.ivars().generation, self.ivars().display.clone(), ns, &pixels)
     }
 }
-/// Copy owned RGB and release the native pixel buffer before returning.
+/// The recording's frames come as 4:2:0 in video range and BT.709, which the hardware encoder takes as they are (bug
+/// note 2026-12-07T22-18-57: BGRA cost three whole-frame CPU conversions per frame, about 0.9 W). The colour space
+/// stays ScreenCaptureKit's default, as with BGRA, so the RGB values behind the 4:2:0 are the same.
+unsafe fn set_screen_pixels(c: &SCStreamConfiguration) {
+    c.setPixelFormat(heimdall_archive::video::native::SCREEN_PIXEL_FORMAT);
+    c.setColorMatrix(kCGDisplayStreamYCbCrMatrix_ITU_R_709_2);
+}
+/// Copy owned RGB and release the native pixel buffer before returning (full-resolution grabs, which ask for BGRA).
 unsafe fn frame_from_sample(
     sample: &CMSampleBuffer,
     display: DisplayInfo,

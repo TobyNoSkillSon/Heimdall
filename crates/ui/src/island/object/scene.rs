@@ -296,6 +296,8 @@ pub(super) struct Model {
     composer_plain_empty: bool,
     /// The secret field's Return came with nothing in it: its placeholder says so until he types or the lock switches.
     secret_empty_said: bool,
+    /// night1206 secret: the secret cards whose secure field holds something (only whether, never what).
+    secret_typed: std::collections::HashSet<String>,
     pub cues: Cues,
     /// Wall-clock milliseconds at island time 0 (questions expire on the wall clock).
     pub wall0: f64,
@@ -397,6 +399,7 @@ impl Model {
             composer_secret: false,
             composer_plain_empty: true,
             secret_empty_said: false,
+            secret_typed: Default::default(),
             cues: Cues::default(),
             wall0: 0.0,
             voice: Voice::default(),
@@ -731,6 +734,21 @@ impl Model {
                     self.composer_empty = if self.composer_secret { true } else { self.composer_plain_empty };
                 }
             }
+            // ---- night1206 secret ---- the secret card's value goes to the app once, and the card closes; an empty one
+            // or one for a card no longer open does nothing.
+            Event::AskSecretSent { id, secret } => {
+                let open = self.questions.items.iter().any(|i| i.notice.id == id && i.phase == QPhase::Open);
+                if open && crate::agent_notice::is_secret_card(&id) && !secret.is_empty() {
+                    self.outputs.push(Output::AskSecret { id: id.clone(), secret });
+                    self.questions.dismiss(&id);
+                    self.secret_typed.remove(&id);
+                    self.close_if_empty();
+                }
+            }
+            Event::AskSecretEmpty { id, empty } => {
+                if empty { self.secret_typed.remove(&id); } else { self.secret_typed.insert(id); }
+            }
+            // ---- end night1206 secret ----
             Event::ComposerAttach(items) => {
                 // The same file dropped twice rides once.
                 for item in items {
@@ -1155,6 +1173,14 @@ impl Model {
             }
             // The window's field takes the keyboard (Other, the composer); nothing to decide here.
             Target::AskOther { .. } | Target::Composer | Target::ComposerSecret => {}
+            // ---- night1206 secret ---- the field takes the keyboard; OK is read by the host from the native field
+            // (`Host::apply`), so nothing arrives here; Cancel closes the card as dismissed.
+            Target::AskSecret(_) | Target::AskSecretOk(_) => {}
+            Target::AskSecretCancel(id) => {
+                self.secret_typed.remove(&id);
+                self.ask_dismiss(&id, t);
+            }
+            // ---- end night1206 secret ----
             // Night 1111 [input]: the lock turns the composer into the secret field (it starts empty), or back to the
             // plain composer, whose typed text waited off screen (review nit: the placeholder showed over it).
             Target::ComposerLock => {
@@ -2133,7 +2159,8 @@ impl Model {
         let countdown = item.countdown(self.wall_ms(self.last_t)).filter(|_| look == QLook::Open);
         let id = &item.notice.id;
         let well_scroll = self.well_scroll.iter().filter(|w| w.0 == *id).map(|w| (w.1, w.2, w.3)).collect();
-        let card = super::layout::Card { questions: item.questions().to_vec(), tab, picks: item.picks.clone(), look, countdown, well_scroll };
+        let secret_typed = self.secret_typed.contains(id); // night1206 secret
+        let card = super::layout::Card { questions: item.questions().to_vec(), tab, picks: item.picks.clone(), look, countdown, well_scroll, secret_typed };
         Some(Scene::Question { id: item.notice.id.clone(), status: None, card, speech: None, thinking: false, hot: false })
     }
 

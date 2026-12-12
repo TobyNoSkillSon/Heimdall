@@ -96,10 +96,10 @@ fn every_heimdall_tool_the_prompt_names_is_in_the_contract() {
 #[test]
 fn prompt_does_not_adopt_the_vault_contract_and_never_edits_instruction_files() {
     let flat = squash(PROMPT);
-    assert!(!flat.contains("apply to you"), "the Vault rules line must stay out of Heimdall's prompt");
+    assert!(!flat.contains("apply to you"), "the Work rules line must stay out of Heimdall's prompt");
     assert!(flat.contains("Never edit instruction files (`AGENTS.md`, `CLAUDE.md`) yourself"));
-    // Heimdall is separate from the Vault: it never reads the Vault contract, not even for models.
-    assert!(!flat.contains("/AGENTS.md") && !flat.contains("\"Models\" section"), "prompt still points at the Vault contract");
+    // Heimdall is separate from the Work: it never reads the Work contract, not even for models.
+    assert!(!flat.contains("/AGENTS.md") && !flat.contains("\"Models\" section"), "prompt still points at the Work contract");
     // 26 Oct 22:20: routing is editable, shared with the public skill, and no longer hard-coded here.
     assert!(flat.contains("read the editable `models` skill before choosing a target"));
     assert!(flat.contains("when {user} names a model, use it subject to actual access"));
@@ -278,7 +278,7 @@ fn prompt_stays_short_for_a_small_fast_model() {
     // comparison pages: about 210 words) and the night 21 Oct blocks (scheduled wakes, the night-pass line).
     // 2588 with the night 1022 Floating islands block (+90 words) and the refresh_plan line (+18).
     // 2870 with the user's 22 Oct prompt items (night 1022 stage 4): the Arsenal section, the model routing rule for every
-    // task, Reading the user and done-means-checked from the archived Vault contract (+279 words).
+    // task, Reading the user and done-means-checked from the archived Work contract (+279 words).
     // 2964 with the Why T3 Code section (22 Oct lane agent, +94 words).
     // 3024 with night 1023's islands lines: job islands bind themselves, Scheduled `due`, one-call trash (+60 words).
     // 3154 with the 23 Oct night items: web lookups go to a task (the user 00:01), ask options name their outcome (bug
@@ -351,7 +351,7 @@ fn prompt_stays_short_for_a_small_fast_model() {
     // included). No public twin: the public edition never starts the bridge, so its turns carry no presence.
     // night1114 phone lane: one notice per change (the bridge's), the block reworded within the same 3118.
     // 14 Nov (the user, 16:07: "one persistent thread, that thread should not disappear"): ongoing projects keep one
-    // thread each, named in the workers registry, 3117 -> 3142 by exactly its words. No public twin (personal Vault file).
+    // thread each, named in the workers registry, 3117 -> 3142 by exactly its words. No public twin (personal Work file).
     // 3250 for the general prompt of 14 Nov: about three per cent over the personal prompt it replaced (3142). It took on
     // the environment section ("What you are part of", about 330 words) and a dozen lines the failure list asked for
     // (pushing back, a complaint is a fix, parallel tasks, what a missing tool means), and paid for most of it by moving
@@ -379,7 +379,18 @@ fn prompt_stays_short_for_a_small_fast_model() {
     // rules), 3513 -> 3720, the wording the replay test passed (Assistant/Research/heimdall-answer-audit-2026-11-28/replay-v2).
     // 1 Dec (review 1201 #6): the launch-agent and transcript-prune grants in "Ask before anything that changes their
     // system" (the ask tool's grant description carries the detail), paid for by the quick-decision example; held to 3720.
-    assert!(words <= 3720, "prompt grew to {words} words");
+    // night1206 secret (bug note 2026-12-06T23-47-01): one line naming `ask_secret` for secrets (its description carries
+    // the rest), 3720 -> 3734 by exactly its words.
+    // night1208 voice (bug note 2026-12-07T23-34-17; "whenever we have a report, then you can just ask
+    // me that in voice"): "Decisions by voice" replaces the clickable-choice line, 3734 -> 3781 by exactly its words.
+    // night1208 review B: the cards that stay (choosing among items, the quiet offers under "When to speak up") named in
+    // that rule so it no longer contradicts them, 3781 -> 3792 by exactly their words.
+    // 12 Dec: the master-thread opening of "T3 Code
+    // is your orchestrator" and its two bullets on answering a task's question and acting on its Done or Problem,
+    // 3792 -> 4030 by exactly their words.
+    // 12 Dec (15:17): an island's title stays short, names the current task and is renamed when the task changes,
+    // 4030 -> 4044 by exactly its words.
+    assert!(words <= 4044, "prompt grew to {words} words");
     // The public prompt's own history, until the two forks became the one general prompt above (14 Nov):
     // 27 Oct: the same Vella paragraph in the public prompt, 1998 -> 2061 by exactly its words.
     // 27 Oct (decision 18): "Bugs in Heimdall" replaces the bug-notes skill pointer, 2061 -> 2224 by exactly its words.
@@ -425,7 +436,7 @@ fn owner_s_day_26_rules_are_in_the_prompt() {
     // The tool's description lists what the general task rules cover; "rm -rf, never the Trash" is one user's own task
     // rule since 14 Nov (private_layer.rs).
     assert!(delegate.contains("deletes the build output it made itself") && delegate.contains("never cargo clean or a shared target/"), "{delegate}");
-    assert!(delegate.contains("(default: the home folder)") && !delegate.contains("Vault"), "{delegate}");
+    assert!(delegate.contains("(default: the home folder)") && !delegate.contains("Work"), "{delegate}");
     assert!(squash(WORKER).contains("Never `cargo clean` or delete a shared `target/`"), "the cleanup clause");
 }
 
@@ -443,14 +454,36 @@ fn opened_pages_are_reused_and_closed_by_heimdall() {
 /// one, that one." Choices persist, Done saves them as JSON that Heimdall reads, and every brief carries the rule.
 #[test]
 fn choices_are_clickable_and_saved_as_json() {
+    // Bug note 2026-12-07T23-34-17 (newer than the words above): a decision from a report or the
+    // conversation is asked by voice; a click stays for choosing among items (below), grants, sends and secrets.
     let questions = section("Questions");
-    assert!(questions.contains("Whenever you need {user}'s input or a choice, give them something they can click"), "{questions}");
+    assert!(questions.contains("Cards only for what needs a click"), "{questions}");
     let visual = section("Visual work");
     assert!(visual.contains("a clickable choice") && visual.contains("picks persist, and Done saves them to the JSON file"), "{visual}");
     // The rule in every task's rules ("each gets a clickable choice", "never says picks aloud") is the owner's task
     // rules now (private_layer.rs); the general brief names the picks file.
     let briefs = section("Writing briefs");
     assert!(briefs.contains("Where the user must choose among items, name the JSON file the picks are saved to"), "{briefs}");
+}
+
+/// Bug note 2026-12-07T23-34-17 ("stop asking me those questions at the card ... whenever we have a
+/// report, then you can just ask me that in voice"; "I see the card like a minute maybe two before you will actually
+/// start talking"): report and conversation decisions are asked by voice in the reply; cards only for grants, sends and
+/// secrets, and never before their spoken explanation. The relay's own section, the guide and the skill say the same.
+#[test]
+fn report_and_conversation_decisions_are_asked_by_voice() {
+    let questions = section("Questions");
+    for part in ["**Decisions by voice.**", "is asked in your spoken reply", "their spoken answer decides",
+        "Cards only for what needs a click: grants", "sends and posts", "secrets (`ask_secret`)", "each after `speak` has said what it is about"] {
+        assert!(questions.contains(part), "{part}: {questions}");
+    }
+    let relay = squash(include_str!("../prompt/relay.md"));
+    assert!(relay.contains("are asked by voice in your spoken reply") && relay.contains("after you have said what they are about"), "{relay}");
+    assert!(!relay.contains("Ask {user} only on Heimdall's own cards"), "the old card-only line is gone");
+    let guide = squash(include_str!("../../../docs/agent-guide.md"));
+    assert!(guide.contains("ask it in your spoken reply") && guide.contains("A click only for grants, sends and secrets"), "{guide}");
+    let skill = squash(include_str!("../../../skills/public/question-cards/SKILL.md"));
+    assert!(skill.contains("A card is only for what needs a click") && skill.contains("A card never shows before its explanation"), "{skill}");
 }
 
 /// A guest he listens to may ask Heimdall for help; outward or destructive requests from them
@@ -502,11 +535,11 @@ fn prompt_carries_arsenal_routing_and_reading_owner() {
     // The user 01:18 (Opus medium by default, Haiku high only for mechanical work) is his routing: private_layer.rs. The
     // general skill keeps the mechanism: higher reasoning only for the riskiest pieces.
     assert!(flat.contains("Use higher reasoning only for the riskiest pieces, where a mistake costs a rebuild"));
-    // The user 01:25: the useful parts of the old Vault contract.
+    // The user 01:25: the useful parts of the old Work contract.
     assert!(flat.contains("Agreeing with a new idea is not permission"));
     // Night 1111, lane T (tool-call study 10 Nov, proposal 8): "Done means checked the way the user will meet it" left the
-    // task rules; it restated the Vault contract (Work/CLAUDE.md, the section of that name), which every task under
-    // the Vault loads, and the contract's wording is the stricter one (default settings, every state, first frame).
+    // task rules; it restated the Work contract (Work/CLAUDE.md, the section of that name), which every task under
+    // the Work loads, and the contract's wording is the stricter one (default settings, every state, first frame).
     // Since 14 Nov the one general task prompt (the public edition's) carries the general rule for every user, and the
     // report time limit stays out of it.
     assert!(squash(WORKER).contains("Done means checked the way {user} will meet it") && !squash(WORKER).contains("in under 2.5 minutes"));
@@ -747,7 +780,7 @@ fn prompt_says_why_heimdall_works_through_t3_code() {
 fn briefs_keep_heimdall_untouchable_and_the_night_is_planned() {
     // Untouchable stays in the prompt (hard safety); the T3 layer puts the task prompt above every brief, so no brief
     // depends on Heimdall writing it (t3 tests: delegate_task_starts_a_thread_in_one_call). `GO INSTALL`, the bare
-    // binary rule, the outside-the-Vault rules and the night pass are the owner's: private_layer.rs.
+    // binary rule, the outside-the-Work rules and the night pass are the owner's: private_layer.rs.
     let prompt = squash(PROMPT);
     assert!(prompt.contains("No task quits, kills, restarts or pauses the running Heimdall or unloads its models")
         && prompt.contains("Heimdall puts this and the other standing task rules above every brief"), "{prompt}");
@@ -756,13 +789,13 @@ fn briefs_keep_heimdall_untouchable_and_the_night_is_planned() {
     // A Keychain prompt nobody could answer stalled the night; every task carries the rule.
     assert!(worker.contains("No Keychain, password or permission prompt while") && worker.contains("use fakes, never the real Keychain"), "{worker}");
     // One general task prompt in both editions (the forks and `WORKER_OUTSIDE_VAULT` are gone; the user's own task
-    // rules go under it, split.rs); it says nothing of a Vault.
+    // rules go under it, split.rs); it says nothing of a Work.
     assert_eq!(agent::harness::WORKER_PROMPT, WORKER);
-    assert!(!WORKER.contains("Vault"), "the general task prompt names no Vault");
+    assert!(!WORKER.contains("Work"), "the general task prompt names no Work");
 }
 
 /// The public edition's prompts (docs/editions.md): every tool they name is in the contract, the core tools are named,
-/// the tool log placeholder is there, and nothing of the user's is left: no paths, Vault, projects, accounts or his taste.
+/// the tool log placeholder is there, and nothing of the user's is left: no paths, Work, projects, accounts or his taste.
 /// The one mention of `the user` explains Heimdall's internal owner label, which strangers' transcripts still carry.
 #[test]
 fn the_public_prompts_name_real_tools_and_carry_nothing_of_owners() {
@@ -798,7 +831,7 @@ fn the_public_prompts_name_real_tools_and_carry_nothing_of_owners() {
         }
     }
     // 5 Nov: the public prompt never names the owner; transcript labels carry the user's name (`User` until chosen).
-    assert_eq!(public.matches("Toby").count(), 0, "the public prompt names Toby");
+    assert_eq!(public.matches("User").count(), 0, "the public prompt names the user");
 }
 
 /// The bug-report offer and the repo (decision 18, 27 Oct); since 5 Nov it names no one but the repo's owner handle.

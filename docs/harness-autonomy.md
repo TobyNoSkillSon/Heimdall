@@ -76,7 +76,7 @@ A harness that is not installed is skipped.
 | Harness | Settings | Why |
 |---|---|---|
 | Claude Code, every config folder (`$HOME/.claude`, each `$HOME/.claude-*` holding a config, each T3 Claude instance's `homePath`) | `permissions.defaultMode = "bypassPermissions"`, `skipDangerousModePermissionPrompt = true`; no `ask` rules, no `disableBypassPermissionsMode`, `disableAutoMode` or `block{Reads,Writes}OutsideWorkingDirectories`. A `settings.local.json` loses any other `defaultMode` and its `ask` rules | The most autonomous mode. Without the skip key a background session ignores the bypass request |
-| | deny rules `harness::CLAUDE_DENY`: `AskUserQuestion` plus the plainest forms of the deny list (`Bash(sudo *)`, `Bash(diskutil erase*)`, Keychain reads, `launchctl` changes) | Deny rules hold in every mode. There is no `rm` rule: a Bash rule matches as a prefix, so `Bash(rm -rf /)` would refuse every `rm -rf` of any absolute path. Path rules live in the hook |
+| | deny rules `harness::CLAUDE_DENY`: `AskUserQuestion` plus the plainest forms of the deny list (`Bash(sudo *)`, `Bash(diskutil erase*)`, Keychain reads, `launchctl` changes except the grantable bootout) | Deny rules hold in every mode. There is no `rm` rule: a Bash rule matches as a prefix, so `Bash(rm -rf /)` would refuse every `rm -rf` of any absolute path. Path rules live in the hook |
 | | `PreToolUse` hook `heimdall-emergency hook pretool` | Refuses the deny list before any tool runs, in every mode |
 | | `PermissionRequest` hook `heimdall-emergency hook permission` | Answers any prompt still raised: allow, unless the deny list refuses it. Every session, delegated children at any depth included. A question is left alone; a `[heimdall-bg]` background call is declined so it stops |
 | T3 Code (`$HOME/.t3/userdata/settings.json`) | each Claude instance's launch environment gets `CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS=1`; the default `claudeAgent` instance gets an entry for it | The only switch for the checks `bypassPermissions` keeps (a critical-path `rm`, "Dangerous rm operation not ruled out"). Claude reads it from its launch environment only. T3 reloads the file itself |
@@ -176,7 +176,13 @@ no grant could name one. An option's `grant.launchAgent {label, plist, thread?}`
 - only for the session the card was for: `thread`, the T3 thread that will remove it (a worker's), or the relay's own
   when omitted, and their `delegate_task` children (`Ledger::launch_agents_only_for`, from `T3CODE_THREAD_ID`). The
   thread is signed into the grant;
-- the card draws the label and the plist beside a gear.
+- the card draws the label and the plist beside a gear;
+- Claude's own deny rules never name what the click grants (`harness::CLAUDE_GRANTABLE`): a deny rule holds over the
+  hook's allow, so on 5 Dec 19:58 (bug note 2026-12-05T19-59-28) the hook allowed the bootout and the plist's `rm` and
+  Claude still refused them by `Bash(launchctl bootout *)` and `Edit(~/Library/LaunchAgents/**)`. Those two rules are
+  retired; the hook alone refuses both without a grant. Known gap: T3's `delegate_task` children now have plain
+  `mcp:<uuid>` thread ids that `approvals::delegate_parent` cannot decode, so a child of the card's session does not
+  inherit the grant (T3's thread list carries `parentThreadId`; the hook does not read it).
 
 ## Write commands the gate can judge
 

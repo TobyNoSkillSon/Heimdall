@@ -42,3 +42,14 @@ __pycache__/
 
 # Journal salvage (20 Nov): copies of Pi's session and relay threads, and the salvaged journal; never in git.
 /lab/journal-salvage/private/
+
+# Bulky untracked lab data (8 Dec, bug note 2026-12-08T00-06-09 item 7): Claude Code's shell snapshots copied these
+# ~17 GB into a temp git index around agent commands (3 GB in one minute, lab/ssd-review-1207/fable.md). Never in git.
+/lab/gaze-r6-1201/
+/lab/gaze-r5-1130/
+/lab/gaze-training/
+/lab/tiny-jarvis/energy-1206/
+/lab/decider-v9-small/.venv/
+/lab/reranker-2026-11-13/data/
+/lab/island-design/mockups/
+**/.venv/

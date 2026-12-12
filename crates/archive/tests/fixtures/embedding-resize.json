@@ -1,0 +1,86 @@
+{
+  "frames": [
+    {
+      "height": 2234,
+      "out_height": 624,
+      "out_width": 960,
+      "seed": 1,
+      "sha256": "323b368ae661109eff327d3f1bbd642936b33cb1283395d0c0cfe80683160ceb",
+      "width": 3456
+    },
+    {
+      "height": 1964,
+      "out_height": 624,
+      "out_width": 960,
+      "seed": 2,
+      "sha256": "4ff93217abd1d11433fc390fa4421b15a300f5c2b1918484a4824319668ca8b5",
+      "width": 3024
+    },
+    {
+      "height": 1117,
+      "out_height": 624,
+      "out_width": 960,
+      "seed": 3,
+      "sha256": "a6c2b861b95ad60fc45338dbd059dfa797a39083298f68091c8d8dd74b9be2bb",
+      "width": 1728
+    },
+    {
+      "height": 982,
+      "out_height": 624,
+      "out_width": 960,
+      "seed": 4,
+      "sha256": "17b67115216a5648ad99d38bb2f03a1516504bc7b5ea7128f1c4a740fbf161d6",
+      "width": 1512
+    },
+    {
+      "height": 2880,
+      "out_height": 576,
+      "out_width": 1056,
+      "seed": 5,
+      "sha256": "3f844208019ea88f502bcc7078582a12df863050f6bb7b8d7e049767310e2928",
+      "width": 5120
+    },
+    {
+      "height": 2160,
+      "out_height": 576,
+      "out_width": 1056,
+      "seed": 6,
+      "sha256": "495e6c2feb2e1007e395b4f1bf472443f8f13cac6ad80c92c8c702025f851776",
+      "width": 3840
+    },
+    {
+      "height": 1440,
+      "out_height": 576,
+      "out_width": 1056,
+      "seed": 7,
+      "sha256": "7aa9e86b05829d97fb7dd279c6937197d69ecada5c15ae75c10a8e257d00d852",
+      "width": 2560
+    },
+    {
+      "height": 1080,
+      "out_height": 576,
+      "out_width": 1056,
+      "seed": 8,
+      "sha256": "0f3975f5f82fb97220b352a5588328de6133a30cf09188c0b3dca8bd19beb73f",
+      "width": 1920
+    },
+    {
+      "height": 768,
+      "out_height": 576,
+      "out_width": 1056,
+      "seed": 9,
+      "sha256": "acfd20495b346a2527bbb47518c0ff8c3866babeca2ee0389d980f8199d40068",
+      "width": 1366
+    },
+    {
+      "height": 401,
+      "out_height": 624,
+      "out_width": 1008,
+      "seed": 10,
+      "sha256": "69a25e5d31a04b69c4b158d4a311ca6d1c9f26706a897ee254809deaaa31846d",
+      "width": 641
+    }
+  ],
+  "made_by": "regenerate_resize_fixture: worker --dump-image on PNGs written as the app wrote them until 8 Dec",
+  "worker": "models/embeddinggemma2/native/heimdall-embedding-worker (8 Dec build, MLX Swift 0.33.0); the installed 7 Dec worker (MLX Swift 0.32.3) gives the same hashes"
+}

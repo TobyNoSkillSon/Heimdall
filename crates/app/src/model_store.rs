@@ -193,7 +193,12 @@ pub fn is_usable(models: &Path, group: &Group) -> bool {
     Manifest::load(models).done.get(&group.id).is_some_and(|done| !done.is_empty() && done.iter().all(|d| models.join(&d.path).is_file()))
 }
 
+/// ---- night1206 install ---- Groups finish on several threads now: one manifest write at a time, each reading the
+/// last one's result (two at once lost an entry, or failed on the shared temporary file's rename).
+static MANIFEST_WRITE: Mutex<()> = Mutex::new(());
+
 fn mark_done(models: &Path, group: &Group) -> Result<()> {
+    let _one = MANIFEST_WRITE.lock().unwrap_or_else(|e| e.into_inner());
     let mut manifest = Manifest::load(models);
     manifest.done.insert(group.id.clone(), group.files.iter().map(|f| Done { path: f.path.clone(), sha256: f.sha256.clone() }).collect());
     manifest.save(models)
@@ -214,11 +219,18 @@ pub struct Options {
     pub retry_after: Duration,
     /// Tests: every URL's `https://huggingface.co` (and the other hosts) replaced by this origin.
     pub origin: Option<String>,
+    /// Groups downloading at once (`PARALLEL`; at least 1).
+    pub parallel: usize,
 }
+
+/// ---- night1206 install (bug note 2026-12-06T13-26-58 point 5) ---- Groups that download at once: morgen, 6 Dec, "you
+/// should do parallel downloading". Three, so Parakeet, the speakers and the decider (what listening waits for) all
+/// start at once, and a slow or failing group never holds the others back.
+pub const PARALLEL: usize = 3;
 
 impl Default for Options {
     fn default() -> Self {
-        Self { attempts: 6, backoff: Duration::from_secs(2), request_timeout: Duration::from_secs(90), retry_after: Duration::from_secs(120), origin: mirror(std::env::var(MIRROR_ENV).ok()) }
+        Self { attempts: 6, backoff: Duration::from_secs(2), request_timeout: Duration::from_secs(90), retry_after: Duration::from_secs(120), origin: mirror(std::env::var(MIRROR_ENV).ok()), parallel: PARALLEL }
     }
 }
 
@@ -440,14 +452,21 @@ pub struct Row {
 
 struct Inner {
     rows: Vec<Row>,
-    running: bool,
+    /// Download threads running now (at most `Options::parallel`).
+    workers: usize,
+    /// The folder's lock (`folder_lock`), held while any download thread runs.
+    held: Option<std::fs::File>,
     /// Per failed group: when it failed and how many times it was retried by itself (`retry_due`).
     failed: std::collections::HashMap<String, (Instant, u32)>,
 }
 
-/// The public edition's downloads: groups asked for (`want`) download one file at a time on one thread, in the order
-/// asked; `rows` is what Setup shows. `changed` runs (on the download thread) whenever a row moves, at most every
-/// 200 ms while bytes arrive.
+/// One file into place as `fetch_file` does it (tests: a fake that fetches nothing).
+pub(crate) type FetchFile = dyn Fn(&FileRow, &mut dyn FnMut(u64), &dyn Fn() -> bool) -> Result<()> + Send + Sync;
+
+/// The public edition's downloads: groups asked for (`want`) download in the order asked, up to `Options::parallel`
+/// groups at once, each on its own thread and one file at a time; a group listening needs is always asked for before
+/// the rest (`listening_end`), so those start first. `rows` is what Setup shows. `changed` runs (on a download
+/// thread) whenever a row moves, at most every 200 ms per group while bytes arrive.
 pub struct Downloads {
     models: PathBuf,
     lock: Lock,
@@ -455,11 +474,23 @@ pub struct Downloads {
     inner: Mutex<Inner>,
     changed: Box<dyn Fn() + Send + Sync>,
     stop: std::sync::atomic::AtomicBool,
+    /// Tests only: replaces the network (`fetch_file`).
+    fake: Option<Arc<FetchFile>>,
 }
 
 impl Downloads {
     pub fn new(models: PathBuf, lock: Lock, options: Options, changed: impl Fn() + Send + Sync + 'static) -> Arc<Self> {
-        Arc::new(Self { models, lock, options, inner: Mutex::new(Inner { rows: vec![], running: false, failed: Default::default() }), changed: Box::new(changed), stop: Default::default() })
+        Self::build(models, lock, options, changed, None)
+    }
+
+    /// Tests: downloads whose files come from `fake` instead of the network.
+    #[cfg(test)]
+    pub(crate) fn with_fetch(models: PathBuf, lock: Lock, options: Options, fake: Arc<FetchFile>) -> Arc<Self> {
+        Self::build(models, lock, options, || {}, Some(fake))
+    }
+
+    fn build(models: PathBuf, lock: Lock, options: Options, changed: impl Fn() + Send + Sync + 'static, fake: Option<Arc<FetchFile>>) -> Arc<Self> {
+        Arc::new(Self { models, lock, options, inner: Mutex::new(Inner { rows: vec![], workers: 0, held: None, failed: Default::default() }), changed: Box::new(changed), stop: Default::default(), fake })
     }
 
     pub fn lock(&self) -> &Lock {
@@ -561,23 +592,68 @@ impl Downloads {
         self.inner.lock().unwrap().rows.clone()
     }
 
-    /// Stops the thread at its next chunk (Quit); partial files stay for the next launch.
+    /// Stops every download thread at its next chunk (Quit); partial files stay for the next launch.
     pub fn stop(&self) {
         self.stop.store(true, std::sync::atomic::Ordering::Release);
     }
 
+    fn stopped(&self) -> bool {
+        self.stop.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The next waiting group, in row order, marked as downloading so no other thread takes it.
+    fn claim(inner: &mut Inner) -> Option<String> {
+        let row = inner.rows.iter_mut().find(|r| r.state == State::Waiting)?;
+        row.state = State::Downloading;
+        Some(row.id.clone())
+    }
+
+    /// Starts download threads for waiting groups, up to `Options::parallel` running at once. One process downloads into
+    /// a folder at a time (two launches, an update's relaunch): while another holds the folder's lock, the groups stay
+    /// waiting and a later tick tries again.
     fn run(self: &Arc<Self>) {
-        {
+        let claimed: Vec<String> = {
             let mut inner = self.inner.lock().unwrap();
-            if inner.running || !inner.rows.iter().any(|r| r.state == State::Waiting) {
+            if self.stopped() || !inner.rows.iter().any(|r| r.state == State::Waiting) || inner.workers >= self.options.parallel.max(1) {
                 return;
             }
-            inner.running = true;
+            if inner.held.is_none() {
+                match folder_lock(&self.models) {
+                    Some(file) => inner.held = Some(file),
+                    None => {
+                        drop(inner);
+                        crate::diagnostics::line("downloads", "another Heimdall is downloading into this folder; waiting");
+                        return;
+                    }
+                }
+            }
+            let mut claimed = vec![];
+            while inner.workers < self.options.parallel.max(1) {
+                let Some(id) = Self::claim(&mut inner) else { break };
+                inner.workers += 1;
+                claimed.push(id);
+            }
+            claimed
+        };
+        (self.changed)();
+        for id in claimed {
+            let me = self.clone();
+            let first = id.clone();
+            let spawned = std::thread::Builder::new().name("heimdall-model-downloads".into()).spawn(move || me.work(first));
+            if spawned.is_err() {
+                // Back to waiting, for the next tick.
+                let mut inner = self.inner.lock().unwrap();
+                if let Some(row) = inner.rows.iter_mut().find(|r| r.id == id && r.state == State::Downloading) { row.state = State::Waiting; }
+                Self::leave(&mut inner);
+            }
         }
-        let me = self.clone();
-        let spawned = std::thread::Builder::new().name("heimdall-model-downloads".into()).spawn(move || me.work());
-        if spawned.is_err() {
-            self.inner.lock().unwrap().running = false;
+    }
+
+    /// A download thread ends: the last one gives the folder's lock back.
+    fn leave(inner: &mut Inner) {
+        inner.workers = inner.workers.saturating_sub(1);
+        if inner.workers == 0 {
+            inner.held = None;
         }
     }
 
@@ -588,29 +664,23 @@ impl Downloads {
         (self.changed)();
     }
 
-    fn work(self: Arc<Self>) {
-        // One process downloads into a folder at a time (two launches, an update's relaunch): the other leaves its
-        // groups waiting and tries again on a later tick.
-        let Some(_held) = folder_lock(&self.models) else {
-            crate::diagnostics::line("downloads", "another Heimdall is downloading into this folder; waiting");
-            self.inner.lock().unwrap().running = false;
-            return;
-        };
+    /// One download thread: the group it was given, then the next waiting one, until none is left (or Quit).
+    fn work(self: Arc<Self>, first: String) {
         // HTTPS only, a redirect to plain HTTP included (Morgan item 8); a test mirror may be HTTP.
         let client = reqwest::blocking::Client::builder().connect_timeout(Duration::from_secs(30)).timeout(self.options.request_timeout).https_only(self.options.https_only()).build();
+        let mut next = Some(first);
         loop {
-            let next = {
+            let Some(id) = next.take() else {
                 let mut inner = self.inner.lock().unwrap();
-                match inner.rows.iter().find(|r| r.state == State::Waiting).map(|r| r.id.clone()) {
-                    Some(id) => Some(id),
-                    None => {
-                        inner.running = false;
-                        None
-                    }
+                match if self.stopped() { None } else { Self::claim(&mut inner) } {
+                    Some(id) => { next = Some(id); drop(inner); (self.changed)(); continue; }
+                    None => { Self::leave(&mut inner); return; }
                 }
             };
-            let Some(id) = next else { return };
-            let Some(group) = self.lock.group(&id).cloned() else { continue };
+            let Some(group) = self.lock.group(&id).cloned() else {
+                self.set(&id, |r| r.state = State::Failed("not in the download lock".into()));
+                continue;
+            };
             let result = match &client {
                 Ok(client) => self.fetch_group(client, &group),
                 Err(e) => Err(anyhow::anyhow!("{e}")),
@@ -627,8 +697,8 @@ impl Downloads {
                     // The wait before the next try counts from now; the tries made so far are kept.
                     { let mut inner = self.inner.lock().unwrap(); let tries = inner.failed.get(&id).map_or(0, |f| f.1); inner.failed.insert(id.clone(), (Instant::now(), tries)); }
                     self.set(&id, |r| r.state = State::Failed(why));
-                    if self.stop.load(std::sync::atomic::Ordering::Acquire) {
-                        self.inner.lock().unwrap().running = false;
+                    if self.stopped() {
+                        Self::leave(&mut self.inner.lock().unwrap());
                         return;
                     }
                 }
@@ -651,7 +721,10 @@ impl Downloads {
                     self.set(&group.id, |r| r.done = before + n);
                 }
             };
-            fetch_file(client, &self.models, file, &self.options, &mut progress, &cancelled).with_context(|| file.path.rsplit('/').next().unwrap_or_default().to_string())?;
+            match &self.fake {
+                Some(fake) => fake(file, &mut progress, &cancelled),
+                None => fetch_file(client, &self.models, file, &self.options, &mut progress, &cancelled),
+            }.with_context(|| file.path.rsplit('/').next().unwrap_or_default().to_string())?;
             before += file.bytes;
         }
         mark_done(&self.models, group)

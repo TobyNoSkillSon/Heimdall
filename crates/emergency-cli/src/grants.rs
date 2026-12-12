@@ -83,6 +83,12 @@ pub enum Scope {
     /// Turning on the daily prune (`prune::schedule_on`), the user's to give.
     PruneSchedule,
     // ---- end night1201 system ----
+    // ---- night1206 secret ----
+    /// One `sudo -S -p '' <command> < <file>` (bug note 2026-12-06T23-47-01): `file` is a live one-use secret file
+    /// Heimdall issued for the relay's `ask_secret` (`write_sudo_secret`), `command` the exact command that request
+    /// named and the card showed. Only for the relay thread it was issued to (`Ledger::sudo_only_for`).
+    SudoSecret { file: PathBuf, command: String },
+    // ---- end night1206 secret ----
 }
 impl Scope {
     fn key(&self) -> String {
@@ -95,6 +101,7 @@ impl Scope {
             Scope::LaunchAgentPlist(p) => format!("launch-agent-plist\n{}", p.display()),
             Scope::PruneTranscripts => "prune-transcripts".into(),
             Scope::PruneSchedule => "prune-schedule".into(),
+            Scope::SudoSecret { file, command } => format!("sudo-secret\n{}\n{command}", file.display()), // night1206 secret
         }
     }
     /// A launch agent's scopes, which hold only for the grant's session.
@@ -126,7 +133,7 @@ fn within(a: &str, b: &str) -> bool { a == b || a.strip_prefix(b).is_some_and(|r
 /// A path the user may approve deleting, as the grant keeps it: absolute (`~/` is the user's home), exact (no wildcard,
 /// variable, `.` or `..`) and narrow. Never the root or a top-level folder, the first two levels of `/Users`,
 /// `/Volumes` or `/Library`, another user's home or `/Users/Shared`, his home, one of its main folders or a
-/// `~/Library` folder itself, the Vault or a folder right inside it, the Keychains or the system. Compared without case,
+/// `~/Library` folder itself, the Work or a folder right inside it, the Keychains or the system. Compared without case,
 /// as APFS does.
 pub fn grant_path(raw: &str, user: &Path, vault: &Path) -> Result<PathBuf, String> {
     let raw = raw.trim();
@@ -237,7 +244,7 @@ pub fn user_uid(user: &Path) -> Option<u32> {
 
 /// A folder whose children one grant may delete as a batch, shown once on the card above their names: exact, as
 /// `grant_path` reads a path, and narrow. Never the root, a top-level folder or the first two levels of `/Users`,
-/// `/Volumes` or `/Library`, the user's home or a folder above it, the Vault, a folder above it or right inside it
+/// `/Volumes` or `/Library`, the user's home or a folder above it, the Work, a folder above it or right inside it
 /// (`~/Work/Projects`), nor a folder whose
 /// children a grant may not delete (`~/Library`, the Keychains, the system): every child must pass `grant_path`.
 pub fn batch_folder(raw: &str, user: &Path, vault: &Path) -> Result<PathBuf, String> {
@@ -249,7 +256,7 @@ pub fn batch_folder(raw: &str, user: &Path, vault: &Path) -> Result<PathBuf, Str
     let folder = child.parent().map(Path::to_path_buf).unwrap_or_default();
     let (f, home, v) = (folded(&folder), folded(user), folded(vault));
     let depth = folder.components().count().saturating_sub(1);
-    // Never the Vault nor a folder right inside it (`~/Work/Projects`): one click would delete many projects (review
+    // Never the Work nor a folder right inside it (`~/Work/Projects`): one click would delete many projects (review
     // 18 Nov). A project's own folders may still hold a batch.
     let in_vault_top = within(&f, &v) && depth <= v.matches('/').count() + 1;
     if depth < 2 || within(&home, &f) || within(&v, &f) || in_vault_top || SHALLOW.iter().any(|s| within(&f, s) && depth <= 2) { return broad(); }
@@ -360,7 +367,7 @@ pub fn grant_keychain(raw: &str, user: &Path, vault: &Path) -> Result<PathBuf, S
     let (fp, fv) = (folded(&parent), folded(vault));
     let in_keychains = fp == folded(&user.join("Library/Keychains"));
     let in_project = fp.strip_prefix(&fv).is_some_and(|r| r.starts_with("/projects/") && r.matches('/').count() >= 2);
-    if !in_keychains && !in_project { return bad("must be right inside ~/Library/Keychains or inside a Vault project"); }
+    if !in_keychains && !in_project { return bad("must be right inside ~/Library/Keychains or inside a Work project"); }
     if !in_keychains && within(&fp, &folded(&user.join("Library/Keychains"))) { return bad("must be right inside ~/Library/Keychains"); }
     if std::fs::canonicalize(&parent).is_ok_and(|real| real != parent) { return bad("has a symlinked folder on the way"); }
     Ok(path)
@@ -401,6 +408,46 @@ pub fn quit_thread(thread: &str) -> String {
     thread.trim().chars().filter(|c| !c.is_control()).take(1024).collect()
 }
 // --- end quit grant ---
+
+// ---- night1206 secret: sudo with a secret Heimdall issued (bug note 2026-12-06T23-47-01) ----
+/// How long a sudo grant for an issued secret lasts: the secret file's own lifetime (`app::secret_ask::LIFETIME`).
+pub const SUDO_LIFETIME_MS: u64 = 10 * 60 * 1000;
+/// Writes the grant that lets the relay thread `thread` run exactly `sudo -S -p '' <command> < <file>` once (the app
+/// only, when it issues the one-use secret file `file` for an `ask_secret` that named `command`). Lasts until
+/// `expires_ms` (at most `SUDO_LIFETIME_MS`), and the hook also needs the file still there (`live_secret`): read once,
+/// it is gone, and so is the grant.
+pub fn write_sudo_secret(data: &Path, card: &str, file: &Path, command: &str, thread: &str, now_ms: u64, expires_ms: u64) -> Result<PathBuf, String> {
+    if !on() { return Err("grants are switched off in this build (heimdall_emergency::grants::ENABLED)".into()); }
+    let command = command.trim();
+    if !crate::deny::sudo_command_ok(command) { return Err(format!("sudo grant: {command:?} is not one plain command (an absolute program path such as /usr/bin/powermetrics, then letters, digits, spaces and . / : = , + @ % _ - only)")); }
+    let raw = file.display().to_string();
+    if !crate::deny::secret_path_ok(&raw) { return Err(format!("sudo grant: {raw:?} is not a plain absolute path")); }
+    let thread = quit_thread(thread);
+    if thread.is_empty() { return Err("sudo grant: no relay thread to bind it to".into()); }
+    if expires_ms <= now_ms || expires_ms - now_ms > SUDO_LIFETIME_MS { return Err("sudo grant: its lifetime is at most ten minutes".into()); }
+    let scopes = [Scope::SudoSecret { file: file.to_path_buf(), command: command.to_owned() }];
+    let option = "sudo";
+    let dir = data.join(DIR);
+    private_dir(&dir)?;
+    prune_old(&dir, now_ms);
+    let key = key(&dir, true)?;
+    let mac = hex(&hmac(&key, signed_text_for(card, option, now_ms, expires_ms, &scopes, Some(&thread)).as_bytes()));
+    let id = hex(&sha(format!("{card}\n{option}\n{now_ms}").as_bytes())[..12]);
+    let body = json!({"card": card, "option": option, "clickedMs": now_ms, "expiresMs": expires_ms,
+        "sudoSecret": {"file": raw, "command": command, "thread": thread}, "mac": mac});
+    let path = dir.join(format!("{id}.json"));
+    write_private(&dir, &path, (serde_json::to_string_pretty(&body).map_err(|e| e.to_string())? + "\n").as_bytes())?;
+    Ok(path)
+}
+/// A secret file Heimdall issued that is still there to read: a pipe or plain file (never a link), one link, owned by
+/// `uid`, readable by its owner alone, in a folder only its owner may enter.
+fn live_secret(path: &Path, uid: Option<u32>) -> bool {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let Ok(m) = std::fs::symlink_metadata(path) else { return false };
+    let folder_private = path.parent().and_then(|p| std::fs::symlink_metadata(p).ok()).is_some_and(|d| d.is_dir() && d.mode() & 0o077 == 0 && Some(d.uid()) == uid);
+    (m.file_type().is_fifo() || m.file_type().is_file()) && m.nlink() == 1 && m.mode() & 0o077 == 0 && Some(m.uid()) == uid && folder_private
+}
+// ---- end night1206 secret ----
 
 /// What one clicked option granted.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -536,6 +583,8 @@ impl Ledger {
     pub fn covers(&self, scope: &Scope) -> bool {
         self.grants.iter().any(|g| g.scopes.contains(scope) && match scope {
             Scope::Keychain(p) => new_since(p, g.clicked_ms),
+            // ---- night1206 secret ---- the file must still be there, unread: one use, then no grant.
+            Scope::SudoSecret { file, .. } => live_secret(file, self.owner()) && self.free(g, scope),
             _ => self.free(g, scope),
         })
     }
@@ -581,6 +630,22 @@ impl Ledger {
         Ok(cards)
     }
     pub fn is_empty(&self) -> bool { self.grants.is_empty() }
+    // ---- night1206 secret ----
+    /// The user who owns Heimdall's data folder (the grant folder's owner): a secret file must be theirs.
+    fn owner(&self) -> Option<u32> {
+        use std::os::unix::fs::MetadataExt;
+        self.dir.ancestors().find_map(|d| std::fs::metadata(d).ok()).map(|m| m.uid())
+    }
+    /// Keeps a sudo grant only for the relay thread its secret was issued to, exactly (not its `delegate_task`
+    /// children: the secret was handed to the relay alone). A caller with no thread id finds none.
+    pub fn sudo_only_for(&mut self, caller: Option<&str>) {
+        let caller = caller.map(quit_thread).filter(|c| !c.is_empty());
+        for g in &mut self.grants {
+            if g.thread.is_none() || g.thread != caller { g.scopes.retain(|s| !matches!(s, Scope::SudoSecret { .. })); }
+        }
+        self.grants.retain(|g| !g.scopes.is_empty());
+    }
+    // ---- end night1206 secret ----
     // ---- night1201 system ----
     /// Keeps a launch agent's scopes only for the session its card was for (bug note 2026-11-30T15-01-46): the caller's
     /// T3 thread (`T3CODE_THREAD_ID`) is the grant's, or a `delegate_task` child of it at any depth
@@ -639,7 +704,7 @@ fn read(dir: &Path, key: &[u8], now_ms: u64) -> Vec<Grant> {
         if quit { scopes.push(Scope::QuitInstall); }
         // ---- night1201 system ---- in the order `write_grant` signs them.
         let agent = &v["launchAgent"];
-        let thread = agent["thread"].as_str().map(str::to_owned);
+        let mut thread = agent["thread"].as_str().map(str::to_owned);
         if let (Some(target), Some(plist)) = (agent["target"].as_str(), agent["plist"].as_str()) {
             scopes.push(Scope::Bootout(target.into()));
             scopes.push(Scope::LaunchAgentPlist(PathBuf::from(plist)));
@@ -650,9 +715,18 @@ fn read(dir: &Path, key: &[u8], now_ms: u64) -> Vec<Grant> {
             _ => {}
         }
         // ---- end night1201 system ----
+        // ---- night1206 secret ----
+        let sudo = &v["sudoSecret"];
+        let is_sudo = sudo.is_object();
+        if let (Some(file), Some(command), Some(t)) = (sudo["file"].as_str(), sudo["command"].as_str(), sudo["thread"].as_str()) {
+            if thread.is_some() { continue; }
+            scopes.push(Scope::SudoSecret { file: PathBuf::from(file), command: command.into() });
+            thread = Some(t.to_owned());
+        } else if is_sudo { continue; }
+        // ---- end night1206 secret ----
         let expected = hex(&hmac(key, signed_text_for(card, option, clicked_ms, expires_ms, &scopes, thread.as_deref()).as_bytes()));
         if !equal(expected.as_bytes(), mac.as_bytes()) { continue; }
-        let longest = if quit { QUIT_LIFETIME_MS } else { LIFETIME_MS };
+        let longest = if quit { QUIT_LIFETIME_MS } else if is_sudo { SUDO_LIFETIME_MS } else { LIFETIME_MS };
         if clicked_ms > now_ms + 60_000 || now_ms >= expires_ms || expires_ms.saturating_sub(clicked_ms) > longest { continue; }
         out.push(Grant { card: card.into(), clicked_ms, mac: mac.to_owned(), scopes, thread });
     }
@@ -945,7 +1019,7 @@ mod tests {
             (Some(hub), vec!["a", "A"], "the same name twice, in another case"),
             (Some("~"), vec!["a", "b"], "the home folder"),
             (Some("/Applications"), vec!["A.app", "B.app"], "a top-level folder"),
-            (Some("~/Work/Projects"), vec!["A", "B"], "the Vault's projects folder"),
+            (Some("~/Work/Projects"), vec!["A", "B"], "the Work's projects folder"),
             (None, vec!["~/.cache/*"], "a wildcard path"),
         ] {
             let d: Vec<String> = delete.iter().map(|s| s.to_string()).collect();

@@ -24,7 +24,20 @@ fn hooks_write_on_their_own_thread_once_per_notice_and_mask_tool_secrets() {
     // Drama 3's delivery tags (21 Nov): the spoken record reads clean, the tagged line the voice got sits in its data.
     hook::spoken_voiced("v1", "Fine. I'll rebuild it tonight.", "Fine. [sighs] I'll rebuild it <whisper>tonight</whisper>.", "en", "mac");
     hook::spoken("v2", "Plain.", "en", "phone");
+    // Bug note 2026-12-07T22-28-34: the verdict keeps every field but the decider's prompt, which the archive holds.
+    let decision = json!({"outcome": "send", "choice": "send", "prompt": {"questions": {"dispatch": {}}, "transcript": "long"}, "model_output": {"a": 1}, "latency_ms": 12.5});
+    hook::verdict("u-42", &decision);
     assert!(hook::flush(Duration::from_secs(5)));
+    let verdict = mem.query(&Query::default()).unwrap().into_iter().find(|r| r.key == "hd:verdict:u-42").unwrap();
+    assert!(verdict.data.get("prompt").is_none(), "{verdict:?}");
+    assert_eq!(verdict.data["prompt_ref"], json!({"in": "archive", "utterance": "u-42", "field": "decision.prompt"}));
+    let mut rest = decision.clone();
+    rest.as_object_mut().unwrap().remove("prompt");
+    let mut kept = verdict.data.clone();
+    kept.as_object_mut().unwrap().remove("prompt_ref");
+    assert_eq!(kept, rest, "every other field as it was");
+    assert_eq!((verdict.text.as_str(), verdict.refs.clone()), ("send", vec![json!({"utt": "u-42"})]));
+    assert!(hook::verdict_data("u", &json!({"outcome": "wait"})).get("prompt_ref").is_none(), "no prompt, no reference");
     let spoken = |key: &str| mem.query(&Query::default()).unwrap().into_iter().find(|r| r.key == key).unwrap();
     assert_eq!(spoken("hd:spoken:v1").text, "Fine. I'll rebuild it tonight.");
     assert_eq!(spoken("hd:spoken:v1").data["voiced"], "Fine. [sighs] I'll rebuild it <whisper>tonight</whisper>.");

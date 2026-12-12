@@ -734,7 +734,7 @@ fn mcp_tools_search_the_archive_take_screenshots_and_speak() {
     let full = full["content"][0]["text"].as_str().unwrap().to_owned();
     let head = full.lines().next().unwrap_or_else(|| panic!("{full}"));
     let handle = head.split("[").nth(1).unwrap().split("]").next().unwrap().to_owned();
-    // Preserve main's semantic archive search through the single timeline tool.
+    // Semantic search through the single timeline tool answers without error.
     let chunk_id = head.split("] ").nth(1).unwrap().to_owned();
     let opened = rt.block_on(rpc(&server, serde_json::json!({"name":"timeline_search","arguments":{"id":handle}})));
     assert!(opened["content"][0]["text"].as_str().unwrap().ends_with("look at this the chart is wrong"), "{opened}");
@@ -745,7 +745,9 @@ fn mcp_tools_search_the_archive_take_screenshots_and_speak() {
     let ranked=rt.block_on(rpc(&server,serde_json::json!({"name":"timeline_search","arguments":{"vector":{"model_id":"plumbing-test","model_version":"1","values":[1.,0.]},"tags":[{"key":"speaker","value":"User"}],"limit":1}})));
     assert!(ranked.get("isError").is_none(),"{ranked}");
     let ranked=ranked["content"][0]["text"].as_str().unwrap();
-    assert!(ranked.contains(" · 1.00 · [h")&&ranked.ends_with("] look at this the chart is wrong"),"{ranked}");
+    // 9 Dec: meaning search reads v2 alone; an old-index row is never found (v2 hits through this tool:
+    // `index::search_tests::relay_timeline_search_reads_v2_alone_with_a_list_per_hit`).
+    assert!(!ranked.contains("look at this the chart is wrong"),"{ranked}");
     let invalid = rt.block_on(rpc(&server, serde_json::json!({"name":"timeline_search","arguments":{"limit":0}})));
     assert_eq!(invalid["isError"], true);
 
@@ -991,6 +993,9 @@ fn talk_while_a_question_card_is_up_goes_through_d1_at_the_cards_lower_bar() {
         (30 * S, "Yes, but let's keep it as a separate project", 0.41),
         (200 * S, "Alex are you coming", 0.41),
     ] {
+        // ---- night1206 silentsend ---- the send at 30 s opened his turn (pipeline/silent_send.rs), which the hold
+        // times on the real clock: the 170 s before the last line pass here.
+        if start == 200 * S { a.tools.owner.close_turn("test: 170 s later"); }
         turn(&mut a, &mic, start, text, Detect::Final, 0, Some(p), 3 * S, |_| {});
     }
     a.agent.as_ref().unwrap().barrier().unwrap();
@@ -1066,6 +1071,52 @@ fn typed_send_is_a_barrier_in_the_same_conversation() {
     assert!(pending.contains("Another new thought") && !pending.contains("unfinished"));
     assert!(r.iter().any(|r|r.kind=="send_decision" && r.payload["trigger"]=="typed"));
 }
+
+// ---- night1206 chatmisc ----
+/// Bug note 2026-12-06T22-26-56 (correcting 2026-12-06T21-17-24 point 1, "stale pending speech"): the live app already
+/// clears the decider's pending speech when a spoken send is delivered (`Conversation::sent`, bridge/supervisor.rs), so
+/// a request Heimdall is already answering never shows as pending again; speech said while the agent works was never
+/// sent, so it stays pending (and rides the next send).
+#[test]
+#[cfg_attr(feature = "relay-only", ignore = "drives the built-in agent (the fake Pi); Heimdall T3 has none: its relay-only path is the heimdall_t3_* tests")]
+fn a_send_clears_pending_speech_and_speech_during_work_stays_pending() {
+    let (_t,mut a,mic)=rig(true);
+    a.ensure_agent().unwrap();
+    a.agent.as_ref().unwrap().barrier().unwrap();
+    // The fake Pi holds its reply: the agent is still working on the request.
+    let hold=a.data.join("hold-reply");
+    std::fs::write(&hold,b"hold").unwrap();
+    turn(&mut a,&mic,10*S,"So I was thinking about the codec",Detect::Final,0,Some(0.),3*S,|_|{});
+    turn(&mut a,&mic,14*S,"Check which codec keeps the tracks separate",Detect::Final,0,Some(1.),3*S,|_|{});
+    a.agent.as_ref().unwrap().barrier().unwrap();
+    let sent=records(&a).into_iter().filter(|r|r.kind=="send_decision").last().unwrap().payload;
+    assert_eq!(sent["outcome"],"send","{sent}");
+    {
+        let c=a.tools.send_context.lock().unwrap();
+        assert!(c.pending_text().is_empty(),"cleared by the send: {}",c.pending_text());
+        assert!(c.working);
+    }
+    // ---- night1206 silentsend ---- the send opened his turn (pipeline/silent_send.rs), and words in it would steer
+    // the run: the 16 s gap below is fake host time, so let the turn end for real before he goes on.
+    let began=std::time::Instant::now();
+    while a.tools.owner.turn_open() { assert!(began.elapsed()<std::time::Duration::from_secs(40),"the turn never ended"); std::thread::sleep(std::time::Duration::from_millis(10)); }
+    // ---- end ----
+    // While it works he goes on: never sent, so pending, and the answered request is history, not pending.
+    turn(&mut a,&mic,30*S,"Oh and the subtitles too",Detect::Final,0,Some(0.),3*S,|_|{});
+    turn(&mut a,&mic,34*S,"Maybe later",Detect::Final,0,Some(0.),3*S,|_|{});
+    let last=records(&a).into_iter().filter(|r|r.kind=="send_decision").last().unwrap().payload;
+    assert_eq!(last["outcome"],"wait","{last}");
+    let state=last["prompt"]["state"].as_str().unwrap();
+    assert!(state.contains("\nAgent: working\n"),"{state}");
+    let (history,pending)=state.split_once("Pending speech since last send (includes current sentence):\n").unwrap();
+    assert!(history.contains("Check which codec keeps the tracks separate") && history.contains("thinking about the codec"),"{history}");
+    assert!(pending.contains("Oh and the subtitles too") && pending.contains("Maybe later"),"{pending}");
+    assert!(!pending.contains("codec"),"the answered request is not pending: {pending}");
+    assert!(a.tools.send_context.lock().unwrap().pending_text().contains("Oh and the subtitles too"));
+    let _=std::fs::remove_file(&hold);
+    a.agent.as_ref().unwrap().barrier().unwrap();
+}
+// ---- end ----
 
 #[test]
 fn typed_barrier_suppresses_an_inference_result_queued_after_it() {

@@ -235,6 +235,28 @@ plays `VERIFY_MAX` (3 s) after its first look. Without a check (no encoder or pr
 counts as the user's at once. The reply waits `QUIET_AFTER` (2.2 s) past `SpeechEnd`. Each skip's log line names the
 source, how long it had been speaking and why it counted as the user's.
 
+## Silent send
+
+Bug note 2026-12-06T21-17-24, point 2. Code: `pipeline/silent_send.rs`, `bridge/hold.rs` (`open_turn`).
+
+1. The decider's `send` of the user's own line (agent on) wakes the agent at once, as before, and opens the user's
+   turn. Explicit cues (the name, "send it", a drop) open none, and none opens during a live call (the old behaviour
+   stays there).
+2. While the turn is open nothing is heard: replies, `speak` lines and the acknowledgement wait (`Held`), and are never
+   skipped or dropped meanwhile. The wake sound waits for the turn's end too, and is left out if a reply or an ack
+   is ready by then, or if the agent was switched off meanwhile.
+3. The user's further lines while it is open steer the same run (trigger `open_turn`) when the decider calls them
+   `send` or `wait` (an addition still forming), with no ack or sound of their own; a line that wakes by itself (the
+   name, "send it", a drop) steers at once. A line the decider calls `not_for_heimdall` is not steered: it is kept
+   as before, and the turn stays open for its remaining time. A steer's wake drops no line waiting for the turn's
+   end, even when the line's own final closed the turn a moment before the steer was marked.
+4. The turn ends when no speech of theirs is open, Smart Turn's final is in for each utterance (at most
+   `FINAL_WAIT`, 3 s, after its end of speech), and `TURN_RELEASE` (2.2 s, the same as `QUIET_AFTER`: 2.5 s after the
+   last voice) has passed since the last end of speech. It never lasts more than `TURN_MAX` (30 s) after the send;
+   Stop ends it at once. Then the lines held meanwhile play in their queue order by the reply hold above.
+5. Evidence: the opening `send_decision` carries `"turn_hold":"opened"`; a steer's has `"trigger":"open_turn"`; the
+   log says `Hold: the user's turn ended (…)`; a steer's `send_decision` has `"turn_hold":"steer"`.
+
 ## Agent Off at the MCP boundary
 
 The provider transport and the MCP server share one `DeliveryGate` (`crates/agent/src/delivery.rs`).

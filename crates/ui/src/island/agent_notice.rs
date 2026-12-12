@@ -220,6 +220,27 @@ pub const ACTIONS_RENDERED: bool = true;
 
 /// A T3 thread's question card's request id starts so (`islands::binding::card_id` in the app).
 pub const T3_CARD_PREFIX: &str = "t3:";
+// ---- night1206 secret ----
+/// Heimdall's secret card (`ask_secret`, bug note 2026-12-06T23-47-01): its request id starts so. Its one question is
+/// drawn as a secure field with OK and Cancel; what the user types never enters the card's state, only the native field,
+/// and leaves it once as `UiAction::AskSecret` (never `AgentNoticeAction::Answer`).
+pub const SECRET_CARD_PREFIX: &str = "secret:";
+pub fn is_secret_card(id: &str) -> bool { id.starts_with(SECRET_CARD_PREFIX) }
+/// A secret card's field when the agent gave no placeholder.
+pub const SECRET_CARD_PLACEHOLDER: &str = "Password";
+/// The secret card as the app sends it: `label` as its question, `reason` (and the sudo `command` it is for, written
+/// out) as its quiet line, the field's `placeholder` ("Password" when none). No options: Option and a digit answer
+/// nothing, and only its field, OK, Cancel and Esc act. Expires at `expires_ms`.
+pub fn secret_card(request_id: &str, label: &str, reason: &str, placeholder: Option<&str>, command: Option<&str>, expires_ms: u64) -> AgentNotice {
+    let context = match command { Some(c) => format!("{reason} Runs: sudo {c}"), None => reason.to_owned() };
+    let field = OtherField { placeholder: placeholder.unwrap_or(SECRET_CARD_PLACEHOLDER).into(), focus_until_ms: 0, after: 0 };
+    let q = AskQuestion { id: "q1".into(), header: None, text: label.into(), context: Some(context), multi_select: false, allow_other: false, field: Some(field), options: vec![] };
+    AgentNotice {
+        action: Some(NoticeAction::Ask { request_id: request_id.into(), questions: vec![q], expires_ms, countdown: false }),
+        ..AgentNotice::line(request_id, label, NoticeKind::Info)
+    }
+}
+// ---- end night1206 secret ----
 
 /// Compatibility health labels for the current card. New consumers use AgentNotice.id/outcome.
 pub const T3_CONNECTED: &str = "T3 connected";

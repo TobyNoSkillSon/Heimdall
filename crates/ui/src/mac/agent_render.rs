@@ -120,6 +120,83 @@ pub(crate) fn render_grants(dir: &Path) -> Vec<String> {
     run.failures
 }
 
+// ---- night1206 secret ----
+/// Heimdall's secret card (`ask_secret`, bug note 2026-12-06T23-47-01) drawn offscreen at real size: as it arrives,
+/// with something typed (OK lit), and OK and Cancel driven through the host. The value reaches the sink once as
+/// `UiAction::AskSecret` and never as a card answer; the native field is a secure one. Returns the failed checks.
+pub(crate) fn render_secret_card(dir: &Path) -> Vec<String> {
+    let mtm = MainThreadMarker::new().expect("render_secret_card runs on the main thread");
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
+    app.setAppearance(NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).as_deref());
+    std::fs::create_dir_all(dir).ok();
+    let actions: Actions = Default::default();
+    let sink = actions.clone();
+    let controller = super::Controller::new(mtm);
+    let menu = objc2_app_kit::NSMenu::new(mtm);
+    let options = crate::Options { fake_permissions: true, ..Default::default() };
+    let mut s = State::new(mtm, controller, options, Box::new(move |a| sink.lock().unwrap().push(a)), None, menu, None);
+    s.agent_autosave = false;
+    STATE.with(|cell| *cell.borrow_mut() = Some(s));
+    super::island::install_offscreen(mtm);
+    let island_sink = actions.clone();
+    super::island::set_sink(Box::new(move |a| island_sink.lock().unwrap().push(a)));
+    let mut run = Run { dir: dir.into(), failures: vec![], actions };
+    secret_card_states(&mut run);
+    run.failures
+}
+
+fn secret_card_states(run: &mut Run) {
+    use super::island::checks::advance;
+    use crate::island::object::Event;
+    const SENTINEL: &str = "SENTINEL-hunter2-render";
+    let later = super::now_ms() + 600_000;
+    let id = "secret:render-1";
+    let card = || agent_notice::secret_card(id, "Mac password", "powermetrics needs sudo for tonight's energy run.", None, Some("powermetrics --samplers cpu_power -i 1000 -n 1"), later);
+    apply(UiUpdate::AgentNotice(card()));
+    advance(1.2);
+    let ok = super::island::checks::snapshot(&run.dir.join("island-secret-card.png"));
+    run.check("island-secret-card: rendered", ok);
+    let texts = with_host_frame_texts().join(" | ");
+    run.check("island-secret-card: label, reason, command, placeholder, OK and Cancel drawn", ["Mac password", "powermetrics needs sudo", "sudo powermetrics --samplers cpu_power -i 1000 -n 1", "Password", "OK", "Cancel"].iter().all(|w| texts.contains(w)));
+    let secure = super::island::host::with_host(|h| {
+        h.fields.secret_card_field(id).is_some_and(|f| { use objc2::{ClassType, runtime::NSObjectProtocol}; f.isKindOfClass(objc2_app_kit::NSSecureTextField::class()) })
+    }).unwrap_or(false);
+    run.check("island-secret-card: its field is an NSSecureTextField", secure);
+    // Typed: the placeholder goes and OK lights.
+    super::island::host::with_host(|h| { h.fields.type_secret_for_check(id, SENTINEL); h.apply(Event::AskSecretEmpty { id: id.into(), empty: false }); });
+    advance(1.0);
+    let ok = super::island::checks::snapshot(&run.dir.join("island-secret-card-typed.png"));
+    run.check("island-secret-card-typed: rendered", ok);
+    let texts = with_host_frame_texts();
+    run.check("island-secret-card-typed: placeholder gone, value never drawn", !texts.iter().any(|t| t == "Password" || t.contains(SENTINEL)));
+    run.take();
+    // OK: the host reads the secure field; one AskSecret with the value, nothing else.
+    super::island::host::with_host(|h| h.apply(Event::Click(Target::AskSecretOk(id.into()))));
+    advance(1.0);
+    let got = run.take();
+    let sent = got.iter().filter(|a| matches!(a, UiAction::AskSecret { request_id, secret } if request_id == id && secret.expose() == SENTINEL)).count();
+    let answers = got.iter().filter(|a| matches!(a, UiAction::AgentNotice(_))).count();
+    run.check(&format!("island-secret-card OK: one UiAction::AskSecret with the value, no card answer ({sent} sent, {answers} notice actions)"), sent == 1 && answers == 0);
+    run.check("island-secret-card OK: no action prints the value", !format!("{got:?}").contains(SENTINEL));
+    run.check("island-secret-card OK: the field is empty again", super::island::host::with_host(|h| h.fields.secret_card_field(id).is_none_or(|f| f.stringValue().to_string().is_empty())).unwrap_or(false));
+    apply(UiUpdate::ClearAgentNotices);
+    advance(1.0);
+    // Cancel: dismissed, nothing else.
+    apply(UiUpdate::AgentNotice(agent_notice::secret_card("secret:render-2", "GitHub token", "To publish the draft release when you say so.", Some("Token"), None, later)));
+    advance(1.2);
+    let ok = super::island::checks::snapshot(&run.dir.join("island-secret-card-no-command.png"));
+    run.check("island-secret-card-no-command: rendered", ok);
+    run.take();
+    super::island::host::with_host(|h| h.apply(Event::Click(Target::AskSecretCancel("secret:render-2".into()))));
+    advance(1.0);
+    let got = run.take();
+    run.check("island-secret-card Cancel: one Dismiss", got.iter().filter(|a| matches!(a, UiAction::AgentNotice(AgentNoticeAction::Dismiss { request_id }) if request_id == "secret:render-2")).count() == 1 && !got.iter().any(|a| matches!(a, UiAction::AskSecret { .. })));
+    apply(UiUpdate::ClearAgentNotices);
+    advance(1.0);
+}
+// ---- end night1206 secret ----
+
 fn grant_batches(run: &mut Run) {
     use super::island::checks::advance;
     use crate::agent_notice::{AskOption, AskQuestion, GrantItem};

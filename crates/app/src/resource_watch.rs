@@ -1,4 +1,5 @@
-//! Heimdall's resource watch: swap and GPU time, read once a minute on its own thread.
+//! Heimdall's resource watch: swap and GPU time, read once a minute on its own thread, and power and disk writes by
+//! part every 10 minutes (`power_parts`, a `power:` line and `logs/power.jsonl`).
 //!
 //! - Swap (bug note 24 Oct 20:34: 16 GB of swap while several workers ran; bug note 2026-11-29T09-09-39: a fixed
 //!   2 GiB line sat under the Mac's standing 3.4 to 4.2 GB, so every restart warned of growth nobody measured): the
@@ -301,6 +302,10 @@ pub fn start(tools: std::sync::Arc<crate::bridge::Tools>, data: std::path::PathB
         if let Some(used) = swap_used() { swap.step(used, epoch()); }
         let read_gpu = || ioreg(&["-r", "-c", "AGXDeviceUserClient", "-w0", "-l"]).map(|t| parse_gpu_clients(&t));
         let mut window = read_gpu().map(|t| GpuWindow::new(Instant::now(), t));
+        // Power and disk writes by part (power_parts): a snapshot every `power_parts::WINDOW`, the breakdown between two.
+        let born = Instant::now();
+        let logs = data.join("logs");
+        let mut power = Some(crate::power_parts::snapshot(0.0, read_gpu().as_ref()));
         loop {
             std::thread::sleep(SWAP_TICK);
             tick = tick.wrapping_add(1);
@@ -332,6 +337,18 @@ pub fn start(tools: std::sync::Arc<crate::bridge::Tools>, data: std::path::PathB
                         Ok(_) => guard.told(),
                         Err(e) => crate::diagnostics::line("memory", &format!("swap warning not delivered: {e:#}")),
                     }
+                }
+            }
+            if power.as_ref().is_some_and(|p| born.elapsed().as_secs_f64() - p.at >= crate::power_parts::WINDOW.as_secs_f64()) {
+                let next = crate::power_parts::snapshot(born.elapsed().as_secs_f64(), read_gpu().as_ref());
+                if let Some(prev) = power.replace(next) {
+                    let b = crate::power_parts::breakdown(&prev, power.as_ref().unwrap());
+                    crate::diagnostics::line("power", &b.line());
+                    let epoch_ms = (epoch() * 1000.0) as u64;
+                    if let Err(e) = crate::power_parts::append_jsonl(&logs, &b.json(epoch_ms)) {
+                        crate::diagnostics::line("power", &format!("power.jsonl not written: {e}"));
+                    }
+                    crate::power_parts::set_latest(b);
                 }
             }
             if tick % GPU_EVERY != 0 { continue; }

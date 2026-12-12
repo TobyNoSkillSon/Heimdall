@@ -60,6 +60,8 @@ pub struct JournalWriter {
     flushing: Mutex<()>,
     /// Held for the writer's life: `flock` on `<journal>/.lock`.
     _lock: File,
+    /// Records appended, and forgets run, by this writer (`JournalRead::changes`).
+    changes: std::sync::atomic::AtomicU64,
 }
 
 /// The journal's single-writer lock, taken without waiting; an error when another writer (the app, a salvage) holds it.
@@ -90,7 +92,7 @@ impl JournalWriter {
             }
         };
         let forgets = Forgets::load(&root.join("forgotten.jsonl"))?;
-        let w = Arc::new(JournalWriter { root, policy, state: Mutex::new(State { forgets, ..State::default() }), flushing: Mutex::new(()), _lock: lock });
+        let w = Arc::new(JournalWriter { root, policy, state: Mutex::new(State { forgets, ..State::default() }), flushing: Mutex::new(()), _lock: lock, changes: Default::default() });
         if let SyncPolicy::Interval(every) = policy {
             let weak: Weak<JournalWriter> = Arc::downgrade(&w);
             std::thread::Builder::new().name("journal-flush".into()).spawn(move || loop {
@@ -168,6 +170,7 @@ impl JournalWriter {
         f.dirty = true;
         f.used = Instant::now();
         s.keys.get_mut(&path).unwrap().insert(record.key.clone());
+        self.changes.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         if self.policy == SyncPolicy::EveryAppend {
             sync_dirty(&mut s)?;
         }
@@ -317,6 +320,7 @@ impl JournalWriter {
     pub fn forget(&self, from_ms: u64, to_ms: u64, dry_run: bool) -> Result<Forgot> {
         let mut out = Forgot::default();
         if to_ms <= from_ms { return Ok(out); }
+        if !dry_run { self.changes.fetch_add(1, std::sync::atomic::Ordering::AcqRel); }
         let folder = self.root.join("images");
         let (mut local, mut archive): (HashSet<String>, HashSet<String>) = Default::default();
         let mut rewritten: HashMap<PathBuf, Vec<u8>> = HashMap::new();
@@ -545,6 +549,9 @@ fn write_line(file: &mut File, line: &[u8]) -> std::io::Result<()> {
 impl JournalRead for JournalWriter {
     fn query(&self, q: &Query) -> Result<Vec<Record>> {
         reader::Journal::at(self.root.clone()).query(q)
+    }
+    fn changes(&self) -> Option<u64> {
+        Some(self.changes.load(std::sync::atomic::Ordering::Acquire))
     }
 }
 

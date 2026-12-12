@@ -1,12 +1,44 @@
 # Install Heimdall by agent
 
-You are a coding agent, and the user asked you to install Heimdall on their Mac. You ask Setup's questions in chat,
-write Heimdall's config files yourself, install what is needed and start the app. No Setup window appears. The user
-answers your questions, makes the clicks only macOS lets them make, and hears the result. You finish with the
-**Verify** checklist and report each line.
+You are a coding agent, and the user asked you to install Heimdall on their Mac. Run this page as a careful interactive
+installer: one step at a time, one short question at a time, every step checked before the next. You download and
+verify the app, write its config, start it, connect it and test it end to end. The user answers your questions, makes
+the clicks only macOS lets them make, and says one sentence at the end. No Setup window appears.
 
-Heimdall is a voice assistant. Its agent is a thread in T3 Code, running on the agent account the user already has
-there. Audio, speech to text and memory stay on the Mac.
+Heimdall is a voice assistant. Its agent is a thread in T3 Code, running on an AI account the user has there or on
+their own model server. Audio, speech to text and memory stay on the Mac.
+
+## How to run this page
+
+**Each step**: say its number and, in one sentence, what it does. Ask its question, if it has one. Run it. Check it.
+Say the result in one line ("Step 3 done: Heimdall Alpha 0.2.2 is installed and its signature checks out."). Then go
+on. Never ask something you can find out yourself.
+
+**Questions** are yes/no or pick-one, one per message, with the default marked. A capital letter is the default:
+`[Y/n]` means yes, `[y/N]` means no. A numbered list marks its default. "Enter", "ok", "default" or "yes" takes the
+default. Example:
+
+```text
+Step 4 of 9: your choices (question 2 of 7)
+Which AI should answer you?
+  1) Claude, signed in to T3 Code   (default)
+  2) ChatGPT (Codex)
+  3) Grok
+  4) Antigravity
+  5) A local model on this Mac (LM Studio, Ollama, llama.cpp)
+  6) My own model server in the cloud
+  7) None for now
+```
+
+**Just install it.** When the user said "just install it", "use the defaults", "don't ask" or the like, ask nothing:
+take every default below, still say each step in one line, and still tell them each click only they can make. When a
+check fails, apply its fix yourself, check again, and go on; report what is still wrong only at the end (step 9).
+
+**Guided** (every other case): when a check fails, say what failed in one sentence, apply its fix, and check again. If
+it fails a second time, ask: "Try again, skip it, or stop? [T/s/x]".
+
+**Never**: `kill` Heimdall or T3 Code, reset permissions with `tccutil`, turn Gatekeeper off, put an API key in a file,
+a command argument or your reply, or open a download that failed its checks.
 
 ```sh
 APP="/Applications/Heimdall Alpha.app"
@@ -15,10 +47,12 @@ E="$APP/Contents/MacOS/heimdall-emergency"          # the CLI helper (harness ch
 PTR="$HOME/Library/Application Support/com.tobynoskillson.heimdall"   # holds home.json
 ```
 
-The steps run in this order: 1 Check the Mac, 2 Privacy notice, 3 Download and install, 4 Ask, 5 Write the config,
-6 Start and connect, 7 Verify, 8 Report.
+The steps: 1 Check the Mac, 2 Privacy, 3 Download and install, 4 Your choices, 5 Write the config, 6 Start and
+connect, 7 Permissions, 8 Verify, 9 Report.
 
 ## 1. Check the Mac
+
+No question. Run each check; stop only where the table says so.
 
 | Check | Command | Passes when | If not |
 |---|---|---|---|
@@ -27,276 +61,335 @@ The steps run in this order: 1 Check the Mac, 2 Privacy notice, 3 Download and i
 | Disk | `df -g "$HOME" \| awk 'NR==2{print $4}'` | 10 or more (GB free: models about 5, T3 Code, the app) | Stop and say how much to free. |
 | Memory | `sysctl -n hw.memsize` | 34359738368 or more (32 GB) | Say 32 GB is recommended and the models use about 4 GB, and go on. |
 | Microphone | `system_profiler SPAudioDataType \| grep -c "Input Source"` | 1 or more | Heimdall needs one: ask the user to connect one. |
-| Already set up | `cat "$PTR/home.json"` (no file: home is `$HOME`), then `test -f <home>/.heimdall/settings.json` | no settings file | An update: skip steps 4 and 5, never overwrite the settings file, install the new app (step 3), open it, and go to step 7. |
+| Already set up | `cat "$PTR/home.json"` (no file: home is `$HOME`), then `test -f <home>/.heimdall/settings.json` | no settings file | An update: skip steps 4 and 5, never overwrite the settings file, install the new app (step 3), open it (step 6) and go on from there. |
+| Homebrew | `command -v brew` | prints a path | Step 3 uses the release zip instead. |
 
-## 2. Privacy notice
+## 2. Privacy
 
-Say this once, before you install anything, and go on only when the user agrees:
+Say this once, before you install anything:
 
 "Heimdall records what it hears and what is on your screen, and keeps it on this Mac. Tell people around you."
 
+Guided: ask "Go on? [Y/n]" and stop on no. Just install it: say it and go on.
+
 ## 3. Download and install
 
-Releases are GitHub pre-releases, which `releases/latest` skips, so ask the API for the newest one:
-
-```sh
-D=$(mktemp -d)
-api=https://api.github.com/repos/TobyNoSkillSon/Heimdall/releases?per_page=1
-for f in $(curl -fsSL "$api" | grep -oE '"browser_download_url": *"https://[^"]+/(Heimdall-Alpha-[^"]+-arm64\.zip|SHA256SUMS)"' | grep -oE 'https://[^"]+'); do
-  curl -fL --proto '=https' -o "$D/${f##*/}" "$f"
-done
-(cd "$D" && shasum -a 256 -c SHA256SUMS)                 # must print "…zip: OK"
-ditto -x -k "$D"/Heimdall-Alpha-*-arm64.zip "$D/app"
-codesign --verify --deep --strict "$D/app/Heimdall Alpha.app" && echo signature ok
-codesign -dv "$D/app/Heimdall Alpha.app" 2>&1 | grep '^Identifier='   # must be com.tobynoskillson.heimdall
-```
-
-Stop and tell the user if any of these fails; never open a copy that failed. Only after all pass, clear the download
-flag (the app is ad-hoc signed, not notarised, so Gatekeeper would block it):
-`xattr -dr com.apple.quarantine "$D/app/Heimdall Alpha.app"`.
-
-Install it, but do not open it yet:
+No question: Homebrew when step 1 found it, else the release zip. Don't open the app yet.
 
 1. If Heimdall Alpha is running (`pgrep -f "$H"` prints a pid), ask the user to choose **Quit Heimdall** in its menu
-   (only that saves its archive cleanly); never `kill` it.
-2. `rm -rf "$APP"` (the bundle only; the user's files live in `<home>/.heimdall` and stay), then
-   `ditto "$D/app/Heimdall Alpha.app" "$APP"`, then `codesign --verify --deep --strict "$APP"`. Remove `$D`.
+   (only that saves its archive cleanly), and wait until `pgrep -f "$H"` prints nothing.
+2. With Homebrew (it checks the zip's SHA-256 and clears the download flag; Homebrew 7 loads casks only from taps you
+   trust, so the trust comes first):
 
-If the user prefers Homebrew: `brew trust tobynoskillson/tap && brew install --cask tobynoskillson/tap/heimdall` does this whole step (it checks the
-zip's SHA-256 and clears the flag) and does not open the app.
+   ```sh
+   brew trust tobynoskillson/tap && brew install --cask tobynoskillson/tap/heimdall
+   ```
 
-To go back to an older version later, install that release's zip the same way: the user's files stay as they were.
+   An update: `brew trust tobynoskillson/tap && brew upgrade --cask heimdall`.
 
-## 4. Ask
+3. Without Homebrew. Releases are GitHub pre-releases, which `releases/latest` skips, so ask the API for the newest:
 
-Ask the questions below **one at a time, in this order**. Wait for each answer before the next. Read the question as
-written, offer the choices, and say the default. The user may answer "default": take the default and go on. Keep each
-answer for step 5.
+   ```sh
+   D=$(mktemp -d)
+   api=https://api.github.com/repos/TobyNoSkillSon/Heimdall/releases?per_page=1
+   for f in $(curl -fsSL "$api" | grep -oE '"browser_download_url": *"https://[^"]+/(Heimdall-Alpha-[^"]+-arm64\.zip|SHA256SUMS)"' | grep -oE 'https://[^"]+'); do
+     curl -fL --proto '=https' -o "$D/${f##*/}" "$f"
+   done
+   (cd "$D" && shasum -a 256 -c SHA256SUMS)                 # must print "…zip: OK"
+   ditto -x -k "$D"/Heimdall-Alpha-*-arm64.zip "$D/app"
+   codesign --verify --deep --strict "$D/app/Heimdall Alpha.app" && echo signature ok
+   codesign -dv "$D/app/Heimdall Alpha.app" 2>&1 | grep '^Identifier='   # must be com.tobynoskillson.heimdall
+   ```
 
-| # | Ask | Key, in `<home>/.heimdall/settings.json` | Allowed values | Default |
-|---|---|---|---|---|
-| 1 | "What should I call you?" | `identity.user_name` | letters, digits, spaces, `-` and `'`; at most 32 characters, no leading or trailing space | `User` |
-| 2 | "Pick a mark for the menu bar, and a name for me. The name is also the wake word." Offer the marks table below. | `identity.icon`, `identity.name` | a mark below; a name with the same rules as 1, not only a greeting ("hey", "ok") | helmet, `Heimdall` |
-| 3 | "Which voice should I speak in?" Offer the voices below. | `speech_voice.phonon_preset` | one Phonon S voice, spelled exactly | the mark's voice; Edwin for the helmet |
-| 4 | "Which microphone should I listen to?" List the inputs from the command below. | `microphone` | `{"uid": …, "name": …}` of one input, or left out | left out: macOS's default input |
-| 5 | "Where should I keep my files? I'll make a hidden `.heimdall` folder there." | `home` in `$PTR/home.json` (not settings.json) | an existing folder, as an absolute path | the user's home folder, `$HOME` |
-| 6 | "Which agent subscription do you use in T3 Code: Claude, ChatGPT (Codex), Grok, Antigravity, or none?" Then: "Which model should my agent use: Automatic, or a specific one?" | `agent_relay_account`, `agent_relay_model` | a T3 provider instance id and a T3 model id (below), or left out | left out: Automatic |
-| 7 | "Do you want to use your own OpenAI-compatible server? If yes: its base URL, and its API key, or none." | none: a command in step 6 | `https://…`, or `http://` only for `localhost` / `127.0.0.1` | no |
-| 8 | "Which model should run background jobs, such as Goals and the island agent?" | `background_model` | `{"provider": "t3:<instance>", "id": "<model id>"}`, or left out | left out: Claude Haiku 5.5 on `claudeAgent`; with your own server (question 7), the server's model |
-| 9 | "How precise should my listening model be: 4-bit (1.37 GB, fastest), 8-bit (2.10 GB) or 16-bit (3.48 GB)?" | `decider_precision` | `"4bit"` (Decider V8), `"8bit"`, `"16bit"` (Decider V6) | `"4bit"` |
-| 10 | "Should coding agents on this Mac work without asking for permission? A short deny list still blocks deletes outside your home folder, disk erasing, Keychain access and system settings." | `harness_autonomy` | `true` (Setup's Set Up), `false` (Leave as Is) | `true` |
-| 11 | "Do you want dictation with Vella, Heimdall's dictation app?" | none: a command in step 6 | yes, no | no |
-| 12 | "Heimdall can also see your screen, act in apps, and hear your calls. Which of these do you want: Screen Recording, Accessibility, System Audio Recording?" | none: clicks in step 6 | any of the three, or none | none |
+   Stop and tell the user if any of these fails. Only after all pass, clear the download flag (the app is ad-hoc
+   signed, not notarised, so Gatekeeper would block it) and install it:
 
-### Marks (question 2)
+   ```sh
+   xattr -dr com.apple.quarantine "$D/app/Heimdall Alpha.app"
+   rm -rf "$APP"                     # the bundle only; the user's files live in <home>/.heimdall and stay
+   ditto "$D/app/Heimdall Alpha.app" "$APP" && rm -rf "$D"
+   ```
 
-A mark brings its own name and voice, unless the user names the assistant (question 2) or picks a voice (question 3).
-Write the resolved name and voice explicitly in step 5 either way.
+**Check**: `codesign --verify --deep --strict "$APP"` passes and
+`defaults read "$APP/Contents/Info" CFBundleShortVersionString` prints the version. To go back to an older version
+later, install that release's zip the same way: the user's files stay as they were.
 
-| Mark | `identity.icon` | Its name | Its voice |
+## 4. Your choices
+
+Ask these one at a time, in this order, and keep each answer for step 5. Just install it: take every default, ask
+nothing.
+
+| # | Ask | Answers | Default |
 |---|---|---|---|
-| helmet | `{"kind": "helmet"}` | Heimdall | Edwin |
-| sparkle | `{"kind": "symbol", "name": "sparkle"}` | Lumi | Lottie |
-| leaf | `{"kind": "symbol", "name": "leaf"}` | Ivy | Everly |
-| moon.stars | `{"kind": "symbol", "name": "moon.stars"}` | Selene | Bryony |
-| bird | `{"kind": "symbol", "name": "bird"}` | Wren | Juniper |
-| cat | `{"kind": "symbol", "name": "cat"}` | Felix | Hugh |
-| hare | `{"kind": "symbol", "name": "hare"}` | Hazel | Pippa |
-| flame | `{"kind": "symbol", "name": "flame"}` | Ember | Delia |
-| bolt | `{"kind": "symbol", "name": "bolt"}` | Volta | Russell |
-| crown | `{"kind": "symbol", "name": "crown"}` | Rex | Miles |
-| eye | `{"kind": "symbol", "name": "eye"}` | Argus | Preston |
-| atom | `{"kind": "symbol", "name": "atom"}` | Niko | Micah |
+| 1 | "What should I call you?" | a name: letters, digits, spaces, `-` and `'`; at most 32 characters | `User` |
+| 2 | "Which AI should answer you?" (the list in the example above) | 1 to 7 | the account T3 Code already has (below); with none, 1 (Claude) |
+| 3 | Only for 5 or 6: "What is your server's address?" For 5, first look for a running local server (below) and offer what answers: "Use LM Studio at http://localhost:1234/v1? [Y/n]" | an `https://` URL, or `http://` only for `localhost` / `127.0.0.1`; ask for an API key only if the server refuses without one | the local server found |
+| 4 | "Which model should I use?" For 1 to 4: "1) Automatic (default)  2) Let me name one". For 5 or 6: number the server's models (below) | a model | Automatic; for a server, its first model |
+| 5 | Only for 5 (a local model): "If your local model stalls, may I switch to a cloud account? 1) Ask me the first time (default)  2) Never, keep waiting". For 1, then: "Which cloud account? 1) Claude (default) 2) ChatGPT 3) Grok 4) Antigravity" | 1 or 2 | 1, Claude |
+| 6 | "Which voice should I speak in? 1) Edwin (default) 2) Spencer 3) Preston 4) Bryony 5) Hear the full list" | one of Phonon S's 25 voices, spelled exactly (below) | Edwin |
+| 7 | "My name is Heimdall, and it is also the wake word. Keep it? [Y/n]" On no: "What should I be called?" | a name, the rules of question 1, not only a greeting ("hey", "ok") | Heimdall |
+| 8 | "Listen on <the default input's name>? [Y/n]" On no, number the inputs (below) | one input | macOS's default input |
+| 9 | "Use the recommended settings for the rest? Files in your home folder, the 4-bit listening model, coding agents on this Mac work without asking for permission (a deny list still blocks deletes outside your home folder, disk erasing, Keychain access and system settings), no dictation app. [Y/n]" On no, ask each of the four (below) | yes, or the four answers | yes |
 
-### Voices (question 3)
+**Question 2.** The accounts T3 Code has are the keys of `providerInstances` in `~/.t3/userdata/settings.json` when
+T3 Code is installed; with exactly one, make it the default and name it ("Use Claude, from T3 Code? [Y/n]" replaces
+the list). The account ids: Claude `claudeAgent`, ChatGPT `codex`, Grok `grok`, Antigravity `antigravity`,
+your own server or local model `opencode` (a second Claude account has its own id: prefer the ids found). With 7, say
+once: "Heimdall will still listen, transcribe and search, but nobody answers until you add an AI."
 
-Phonon S's 25 voices: Edwin, Zoey, Juniper, Everly, Harper, Hadley, Delia, Maeve, Freya, Pippa, Elodie-Rose, Imogen,
-Lottie, Bryony, Easton, Micah, Trevor, Russell, Preston, Miles, Alfie, Hugh, Spencer, Toby, Teddy. In that order: Edwin,
-then US women, UK women, US men, UK men. Suggest Edwin, Spencer, Preston or Bryony if the user wants a short list.
+**Question 3.** A local server answers its model list without a key. Try, in order, and offer the first that answers:
+LM Studio `curl -fsS -m 2 http://localhost:1234/v1/models`, Ollama `curl -fsS -m 2 http://localhost:11434/v1/models`,
+llama.cpp `curl -fsS -m 2 http://localhost:8080/v1/models`. None: say "Start your model server, then tell me its
+address." The key, when one is needed, stays in an environment variable for one command in step 6, never in a file.
 
-### Microphones (question 4)
+**Question 4.** A T3 model id is T3's id for it, such as `claude-opus-5-5` or `claude-haiku-5-5`. A server's models:
+`curl -fsS "<address>/models" | grep -oE '"id": *"[^"]+"'` (with `-H "Authorization: Bearer $HEIMDALL_CUSTOM_KEY"`
+when it needs the key); its model `<id>` runs as `heimdall-custom/<id>`. A local model reads Heimdall's long first
+message before it answers, so its first answer can take minutes: say so once.
 
-```sh
-"$H" setup --list-microphones --json      # one JSON object per input: uid, name, default
-```
+**Question 5.** With a local model, Heimdall never moves to the cloud by itself. With 1, the first time the local model
+stalls it asks the user once whether to use the cloud account; a yes is remembered, and from then on it moves by itself
+when the local model stalls. With 2 it keeps waiting for the local model. Either way, the user can change it later.
 
-Read the names to the user, marking the default. For the one they pick, keep its `uid` and `name` exactly as printed.
-If they pick the default input, leave `microphone` out, so Heimdall follows macOS when the default changes.
+**Question 6.** Phonon S's voices: Edwin, Zoey, Juniper, Everly, Harper, Hadley, Delia, Maeve, Freya, Pippa,
+Elodie-Rose, Imogen, Lottie, Bryony, Easton, Micah, Trevor, Russell, Preston, Miles, Alfie, Hugh, Spencer, Toby, Teddy
+(Edwin, then US women, UK women, US men, UK men).
 
-### Account and model (question 6)
+**Question 8.** The inputs: `"$H" setup --list-microphones --json` prints one JSON object per input with `uid`, `name`
+and `default`. Keep the chosen input's `uid` and `name` exactly as printed; for the default input, keep nothing, so
+Heimdall follows macOS when the default changes.
 
-| They say | T3 provider instance id |
-|---|---|
-| Claude | `claudeAgent` |
-| ChatGPT or Codex | `codex` |
-| Grok | `grok` |
-| Antigravity | `antigravity` |
-| their own server (question 7) | `opencode` |
-
-- If T3 Code is already installed, the instance ids on this Mac are the keys of `providerInstances` in
-  `~/.t3/userdata/settings.json`; prefer those (a second Claude account has its own id).
-- A model id is T3's id for it, such as `claude-opus-5-5` or `claude-haiku-5-5`. Set `agent_relay_account` and
-  `agent_relay_model` only when the user names a specific model; otherwise leave both out (Automatic picks among
-  the accounts T3 Code has). The user can change it later in Heimdall's menu, Agent ▸ Agent and Model.
-- With none and no own server: Heimdall still listens, transcribes and searches, but nobody answers. Say so once.
-- If they use more than one account, ask one follow-up: "Which of these may Heimdall use by itself?" Write the ids
-  as `allowed_accounts` (a list). Default: left out, every account.
-
-### Own server (question 7)
-
-Keep the URL. Ask for the key only if the server needs one. The key never goes into a file, a command argument or
-your reply: in step 6 it is passed in an environment variable for one command. If the user picks no main model or
-background model, Heimdall makes the server's tested model both. See [custom-provider.md](custom-provider.md).
-
-### Background model (question 8)
-
-Suggest a small, fast model on the account from question 6, such as
-`{"provider": "t3:claudeAgent", "id": "claude-haiku-5-5"}`. With their own server and nothing chosen here, step 6
-sets it to the server's model.
+**Question 9, on no**: "Where should I keep my files? I'll make a hidden .heimdall folder there. (default: your home
+folder)"; "How precise should my listening model be? 1) 4-bit, 1.37 GB, fastest (default) 2) 8-bit, 2.10 GB 3) 16-bit,
+3.48 GB"; "Let coding agents on this Mac work without asking for permission? [Y/n]"; "Add Vella, Heimdall's dictation
+app? [y/N]".
 
 ## 5. Write the config
 
-Write two files, each to a temporary name and then `mv` over, so Heimdall never reads half a file. Write only the
-keys below; any key left out takes its default. Heimdall must not be running.
+No question. Heimdall must not be running. Write two files, each to a temporary name and then `mv` over, so Heimdall
+never reads half a file.
 
-1. The home pointer, with the absolute path from question 5 (no `"` or `\` in it):
+1. The home pointer (question 9's folder, an absolute path with no `"` or `\`):
 
    ```sh
-   HOMEDIR="$HOME"                                         # answer 5
+   HOMEDIR="$HOME"                                         # or question 9's folder
    mkdir -p "$PTR" "$HOMEDIR/.heimdall"
    printf '{"home":"%s"}\n' "$HOMEDIR" > "$PTR/home.json.tmp" && mv "$PTR/home.json.tmp" "$PTR/home.json"
+   DATA="$HOMEDIR/.heimdall"; LOG="$DATA/logs/heimdall.log"; TOOLS="$DATA/logs/tools.log"
    ```
 
-2. The settings file, `$HOMEDIR/.heimdall/settings.json`:
+2. `$DATA/settings.json`, with only these keys (any key left out takes its default):
 
    | Key | Value |
    |---|---|
-   | `setup_by_agent` | `true`, always. Tells Heimdall Setup's choices are made: no Setup window. |
-   | `identity` | `{"user_name": …, "name": …, "icon": …}` from questions 1 and 2 |
-   | `speech_voice` | `{"source": "local", "local": "phonon", "phonon_preset": "<voice>"}` from question 3 |
-   | `microphone` | from question 4, or left out |
-   | `decider_precision` | from question 9 |
-   | `t3_connect_allowed` | `true`, always. Consent for Heimdall to connect to T3 Code, where its agent runs; without it nobody answers. |
-   | `relay_entries_allowed` | `true`, always. Heimdall may write its `heimdall` MCP server entry into the coding agent its agent runs on. |
-   | `harness_autonomy` | from question 10 |
-   | `agent_relay_account`, `agent_relay_model` | from question 6, or left out |
-   | `background_model` | from question 8, or left out |
-   | `allowed_accounts` | from question 6's follow-up, or left out |
+   | `setup_by_agent` | `true`, always: Setup's choices are made, no Setup window |
+   | `identity` | `{"user_name": <question 1>, "name": <question 7>, "icon": {"kind": "helmet"}}` |
+   | `speech_voice` | `{"source": "local", "local": "phonon", "phonon_preset": <question 6>}` |
+   | `microphone` | `{"uid": …, "name": …}` from question 8, or left out for the default input |
+   | `decider_precision` | `"4bit"`, `"8bit"` or `"16bit"` (question 9) |
+   | `t3_connect_allowed` | `true`, always: consent to connect to T3 Code, where the agent runs |
+   | `relay_entries_allowed` | `true`, always: Heimdall may write its `heimdall` MCP entry into the agent's harness |
+   | `harness_autonomy` | `true` or `false` (question 9) |
+   | `agent_relay_account`, `agent_relay_model` | only when question 4 named a model: its account id (question 2) and model id; for a server, `"opencode"` and `"heimdall-custom/<id>"`. Automatic: both left out |
+   | `allowed_accounts` | local model (5): `["opencode", <the cloud account's id>]` with question 5's 1, `["opencode"]` with its 2. Otherwise left out (every account) |
 
-   A complete example (a user named Ada, the leaf mark with its own name and voice, a chosen microphone, Claude with
-   a set model):
+   Example: a user named Ada, Claude with a named model, the Bryony voice, a chosen microphone, the defaults otherwise:
 
    ```json
    {
      "setup_by_agent": true,
-     "identity": {"user_name": "Ada", "name": "Ivy", "icon": {"kind": "symbol", "name": "leaf"}},
-     "speech_voice": {"source": "local", "local": "phonon", "phonon_preset": "Everly"},
+     "identity": {"user_name": "Ada", "name": "Heimdall", "icon": {"kind": "helmet"}},
+     "speech_voice": {"source": "local", "local": "phonon", "phonon_preset": "Bryony"},
      "microphone": {"uid": "BuiltInMicrophoneDevice", "name": "MacBook Pro Microphone"},
      "decider_precision": "4bit",
      "t3_connect_allowed": true,
      "relay_entries_allowed": true,
      "harness_autonomy": true,
      "agent_relay_account": "claudeAgent",
-     "agent_relay_model": "claude-opus-5-5",
-     "background_model": {"provider": "t3:claudeAgent", "id": "claude-haiku-5-5"},
-     "allowed_accounts": ["claudeAgent"]
+     "agent_relay_model": "claude-opus-5-5"
    }
    ```
 
    Write it to `settings.json.tmp`, check it parses, then move it:
 
    ```sh
-   S="$HOMEDIR/.heimdall/settings.json"
+   S="$DATA/settings.json"
    osascript -l JavaScript -e 'function run(a){JSON.parse($.NSString.stringWithContentsOfFileEncodingError(a[0],4,null).js);return "valid"}' "$S.tmp" \
      && mv "$S.tmp" "$S"
    ```
 
-   An `identity` that breaks a name rule is ignored as a whole and Heimdall's defaults take its place, so check the
-   names against question 1's rules before writing.
+**Check**: it prints `valid`, and the names follow question 1's rules (an `identity` that breaks one is ignored as a
+whole and Heimdall's defaults take its place).
 
 ## 6. Start and connect
 
-Run these in order. Tell the user each thing only they can do as one plain sentence, when it comes up.
+No question. Tell the user each thing only they can do as one plain sentence, when it comes up.
 
-1. `open "$APP"`. Passes when `pgrep -f "$H"` prints a pid within 20 s and no Setup window opens. Heimdall starts the
-   model downloads (about 5 GB at 4-bit, each file checked against a pinned SHA-256) and raises the macOS microphone
-   prompt. Tell the user: "Click Allow on the microphone prompt."
-2. `"$H" setup --t3 connect --json`. It installs T3 Code from its makers' release if it is missing (Heimdall checks its
-   SHA-512 and signing team), connects it and opens it once in the background if it has never run, and returns once
-   Heimdall says T3 Code is connected and started (at most 15 minutes; `--timeout S`). Exit 2 means the user must act;
-   tell them its `detail`. Exit 1 with `failed`: when Heimdall stopped, `open "$APP"` first; when the install failed,
-   tell them its `detail`; then run it once more.
-3. Agent account (question 6, not none): if T3 Code shows no signed-in account, `open -a "T3 Code"` and tell the user:
-   "Sign in to your <subscription> account in T3 Code."
-4. Own server (question 7, yes):
+1. Mark the log, then open the app:
 
    ```sh
-   HEIMDALL_CUSTOM_KEY='<key>' "$H" setup --provider custom --custom-url '<base URL>' --custom-key-env HEIMDALL_CUSTOM_KEY --json
+   L0=$(cat "$LOG" 2>/dev/null | wc -l)                  # the lines before this launch; checks read only what follows
+   open "$APP"
+   ```
+
+   **Check**: `pgrep -f "$H"` prints a pid within 20 s and no Setup window opens. Heimdall starts the model downloads
+   (about 5 GB at 4-bit, three at once, the listening models first, each file checked against a pinned SHA-256) and
+   raises the microphone prompt. Tell the user: "Click Allow on the microphone prompt."
+2. `"$H" setup --t3 connect --json`. It installs T3 Code from its makers' release if it is missing (Heimdall checks its
+   SHA-512 and signing team), connects it, opens it once in the background if it never ran, and returns once T3 Code is
+   connected and started (at most 15 minutes; `--timeout S`). **Check**: exit 0. Exit 2: the user must act; tell them
+   its `detail`. Exit 1 with `failed`: when Heimdall stopped, `open "$APP"` first; when the install failed, tell them
+   its `detail`; then run it once more.
+3. An AI account (question 2 is 1 to 4, or question 5 named a cloud account): `"$H" setup --check --json`. When its
+   `agent` row needs the user (its fix is a sign-in), `open -a "T3 Code"` and tell the user: "Sign in to your <account>
+   account in T3 Code." **Check**: run it again after they say they did; the row is no longer waiting on them.
+4. Your own server or local model (question 2 is 5 or 6):
+
+   ```sh
+   HEIMDALL_CUSTOM_KEY='<key>' "$H" setup --provider custom --custom-url '<address>' --custom-key-env HEIMDALL_CUSTOM_KEY --json
    ```
 
    Leave out the variable and `--custom-key-env` when there is no key. It lists and tests the server's models, keeps
-   the URL and key in the login Keychain, installs OpenCode if it is missing, adds the `heimdall-custom` provider to
-   `~/.config/opencode/opencode.json` with every tool allowed (OpenCode's own `"permission": {"*": "allow"}`, so it
-   never prompts), turns on T3 Code's OpenCode instance, adds `opencode` to `allowed_accounts` when that list is set,
-   and makes the tested model the main and background model where none was chosen.
-   Its models show as `heimdall-custom/<model>` under Custom in Agent and Model and in Background Tasks ▸ Model.
-5. Vella (question 11, yes): with Homebrew (`command -v brew`), `brew trust tobynoskillson/tap && brew install --cask tobynoskillson/tap/vella`.
-   Without it, give the user https://tobynoskillson.com/vella.
-6. Optional permissions (question 12), one at a time:
-
-   | Permission | You run | Tell the user |
-   |---|---|---|
-   | Screen Recording | `open "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"` | "Turn on Heimdall Alpha under Screen Recording." |
-   | Accessibility | `open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"` | "Turn on Heimdall Alpha under Accessibility." |
-   | System Audio Recording | `"$H" setup --open-permissions --json` (raises the prompt) | "Click Allow on the system audio prompt." |
-
-   Never reset permissions with `tccutil`, and never turn Gatekeeper off.
-7. Wait for the downloads: `"$H" setup --wait --timeout 1800 --json`, repeated after each thing the user does. Exit 0
-   means every row is ready; exit 2 means a row needs the user (tell them its `detail`); exit 4 means the agent
-   failed (Verify items 5 and 6 say why).
+   the address and key in the login Keychain, installs OpenCode if it is missing, adds the `heimdall-custom` provider
+   to `~/.config/opencode/opencode.json` with every tool allowed (so it never prompts), turns on T3 Code's OpenCode
+   instance, adds `opencode` to `allowed_accounts` when that list is set, and makes the tested model the main and
+   background model where none was chosen. **Check**: exit 0, and its line names the model.
+5. Vella (question 9, yes): with Homebrew, `brew trust tobynoskillson/tap && brew install --cask tobynoskillson/tap/vella`;
+   without it, give the user https://tobynoskillson.com/vella.
+6. Wait for the downloads: `"$H" setup --wait --timeout 1800 --json`, again after each thing the user does. **Check**:
+   exit 0, every row ready. Exit 2: a row needs the user (tell them its `detail`). Exit 4: the agent failed; step 8
+   says why.
 
 Once the agent runs, Heimdall sends it its first greeting by itself, and the user hears it.
 
-## 7. Verify
+## 7. Permissions
 
-Run the checklist in order and tell the user each result as you get it: the item, PASS, FAIL or SKIP, and its detail.
-On a FAIL, apply its fix, then run the checklist again.
+The microphone is required (step 6). Three more are optional. Guided: ask each, one at a time. Just install it: take
+the defaults.
+
+| Ask | Default | You run | Tell the user |
+|---|---|---|---|
+| "Let me see your screen? I use it when you ask about what's on it. [Y/n]" | yes | `open "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"` | "Turn on Heimdall Alpha under Screen Recording." |
+| "Let me act in apps for you (Accessibility)? [Y/n]" | yes | `open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"` | "Turn on Heimdall Alpha under Accessibility." |
+| "Let me hear your calls and other apps' sound? [y/N]" | no | `"$H" setup --open-permissions --json` (raises the prompt) | "Click Allow on the system audio prompt." |
+
+**Check**: after each, `"$H" setup --verify --json` shows its item as PASS (step 8, items 3 and 4; System Audio has no
+item: its prompt's answer is the check). macOS may ask the user to quit and reopen Heimdall for Screen Recording: they
+choose **Quit Heimdall** in its menu, then you `open "$APP"`.
+
+## 8. Verify
+
+Run every check in order, even when an earlier one failed. Guided: tell the user each result as you get it, one line:
+the check, PASS, FAIL or SKIP, and its detail. A local model needs longer: use the longer waits given.
+
+**8.1 The self-check.** One command checks the app, the permissions, T3 Code, the agent, a live test turn, your own
+server, the listening model, the voice, the background model and the downloads:
 
 ```sh
-"$H" setup --verify --ask          # exit 0: every required item passed; 1: one failed. --json: one object per line
+"$H" setup --verify --ask --json          # a local model: add --timeout 900
 ```
 
-It prints one line per item, `PASS|FAIL|SKIP <n> <key>: <detail>`, and a `fix:` line under each failure. `--ask` sends
-the agent one typed test turn, "Self-check from the installer: reply with one short sentence.", and waits up to 120 s for its spoken reply;
-tell the user they will hear it. Then run item 13 yourself. The log, for evidence, is
-`<home>/.heimdall/logs/heimdall.log`.
+It prints one JSON object per item (`n`, `key`, `state` PASS|FAIL|SKIP, `detail`, and `fix` on a failure) and exits 0
+when every required item passed, 1 when one failed. `--ask` sends the agent one typed turn, "Self-check from the
+installer: reply with one short sentence.", and waits up to 120 s (`--timeout S`) for its spoken answer: tell the user
+they will hear it.
 
 | # | Key | Pass looks like | If it fails |
 |---|---|---|---|
-| 1 | `running` | Heimdall is running and no Setup window is open | Not running: `open "$APP"`. A Setup window: settings.json was not read. Have the user quit Heimdall from its menu, check `$PTR/home.json` points at the home folder and settings.json parses with `"setup_by_agent": true`, then open it again. |
-| 2 | `microphone` | the permission is granted | The user clicks Allow, or turns on Heimdall Alpha in `open "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"`. |
-| 3 | `screen-recording` | granted (optional) | Only if the user wanted it: open its pane (step 6) and ask them to turn on Heimdall Alpha. Declined is not a failure. |
-| 4 | `accessibility` | granted (optional) | As item 3, with the Accessibility pane. |
+| 1 | `running` | Heimdall is running and no Setup window opened | Not running: `open "$APP"`. A Setup window: settings.json was not read. The user quits Heimdall from its menu; check `$PTR/home.json` names the home folder and settings.json parses with `"setup_by_agent": true`; open it again. |
+| 2 | `microphone` | granted | The user clicks Allow, or turns on Heimdall Alpha in `open "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"`. |
+| 3 | `screen-recording` | granted | SKIP is a FAIL when the user said yes in step 7: open its pane again and ask them to turn on Heimdall Alpha. |
+| 4 | `accessibility` | granted | As item 3, with the Accessibility pane. |
 | 5 | `t3` | T3 Code is connected and answering | `open -a "T3 Code"` once, then `"$H" setup --t3 connect --json` again. |
-| 6 | `agent` | names the account or custom model that runs the main agent | No account: the user signs in in T3 Code. A chosen model T3 Code does not offer: quit Heimdall, remove `agent_relay_model` and `agent_relay_account` (Automatic), open it. Own server: run step 6.4 again. |
-| 7 | `turn` | the test turn was answered (SKIP without `--ask`) | Fix items 5 and 6 first. Look for `agent: woke` in the log; run `--verify --ask` again. |
-| 8 | `custom` | the own server answers a tiny test request (SKIP when none is set) | Check the server is up and the URL and key are right, then run step 6.4 again. |
-| 9 | `decider` | downloaded and loaded; names the model, such as Decider V8 4-bit | Still downloading: `"$H" setup --wait --json`. Failed: `"$H" setup --check --json` gives the `decider` row's detail. Log: `decider: … loaded in`. |
-| 10 | `voice` | Phonon S is loaded and the agent's reply was spoken | Log: `voice: Phonon S loaded in` and `speech: the agent asked to speak N words`. Check `phonon_preset` is spelled exactly and the Mac's volume is up. |
-| 11 | `background` | the last background job ran on the chosen model, not a fallback (SKIP with no background model or no job yet) | Its `provider` must be `t3:<instance>` for an account T3 Code has and, if `allowed_accounts` is set, one in that list. Log: `Background tasks · <job>: <model> answered`. |
-| 12 | `models` | every first-run model downloaded and its SHA-256 matched | `"$H" setup --wait --json`; a failed file retries by itself. Check free disk and the network. |
-| 13 | harness check | `"$E" harness check` prints `All set: …` and exits 0 (only when question 10 was yes) | It prints a `drift <harness>: …` line per difference and exits 1: run `"$E" harness apply`, then check again. |
+| 6 | `agent` | names the account or server model that runs the agent | No account: the user signs in in T3 Code. A named model T3 Code does not offer: the user quits Heimdall, you remove `agent_relay_model` and `agent_relay_account` (Automatic), open it. Own server: step 6.4 again. |
+| 7 | `turn` | the test turn was answered and spoken | Items 5 and 6 first; then 8.2 says whether the agent is bound; run `--verify --ask` again. A local model: `--timeout 900`. |
+| 8 | `custom` | your server answers a tiny test request (SKIP when you have none) | Is the server up, the address and key right? Step 6.4 again. |
+| 9 | `decider` | downloaded and loaded, such as Decider V8 4-bit | Still downloading: `"$H" setup --wait --json`. Failed: `"$H" setup --check --json` gives the `decider` row's detail. |
+| 10 | `voice` | Phonon S is loaded and a reply was spoken | Check `phonon_preset` is spelled exactly; in the log, `voice: Phonon S loaded in`. |
+| 11 | `background` | the last background job ran on the chosen model, not a fallback (SKIP before the first job) | Its account must be signed in and, when `allowed_accounts` is set, in that list. |
+| 12 | `models` | every first-run model downloaded, each SHA-256 matched | `"$H" setup --wait --json`; a failed model retries by itself. Check free disk and the network. |
 
-What these checks cannot see: whether the user can hear the voice in the room, and whether the wake word works by
-voice. Ask the user to say "<name>, hello" and confirm they hear an answer.
+**8.2 The agent is bound, on the account and model chosen.** Heimdall's agent thread is in its state file; the
+connection file names the one thread Heimdall's tools serve. It also holds a secret token: read only its `thread`,
+never print the file.
 
-## 8. Report
+```sh
+ST="$DATA/emergency/state.json"
+plutil -extract phase raw -o - "$ST"                    # covering
+plutil -extract route.instance raw -o - "$ST"           # the account id
+plutil -extract route.model raw -o - "$ST"              # the model id
+test "$(plutil -extract thread raw -o - "$ST")" = "$(plutil -extract thread raw -o - "$DATA/emergency/connection.json")" && echo bound
+```
 
-- All required items passed: "Heimdall is installed and listening." Name any optional permission they declined, in one
-  line.
-- Something failed: each failed item, what you tried, and what the user must do. Run `"$H" setup --verify` again after
-  they act.
-- Later updates: paste the same prompt again (step 1 sees the existing setup and keeps it), or
-  `brew upgrade --cask heimdall`.
+Passes when the phase is `covering`, it prints `bound`, and the account and model are the chosen ones: question 2's
+account and question 4's model; with Automatic, any account T3 Code has (one in `allowed_accounts` when that is set);
+for your own server or local model, `opencode` and `heimdall-custom/<id>`. A different account or model: the agent is
+not on what the user chose. Say which it is on, then check item 6 and step 6.3 or 6.4. Not `covering`, or no `bound`:
+the agent has not answered yet; a local model may need minutes, so check again every 30 s for up to 15 minutes, then
+look at the agent's thread in T3 Code.
+
+**8.3 A live round trip with a tool call.** Heimdall wakes its agent with a message, as it does for a reminder; the
+agent must call one of Heimdall's tools and answer aloud. The tools log has one line per call; the app log has one
+line per spoken reply.
+
+```sh
+N=$(cat "$TOOLS" 2>/dev/null | wc -l); L=$(cat "$LOG" | wc -l)
+"$H" --schedule-wake --in 5 --id "installer-check-$(date +%s)" \
+  --message "Installer self-check: call your look tool once, then say in one short sentence which app is in front."
+```
+
+With no Screen Recording (step 7, no), ask for the `list_wakes` tool instead ("…call your list_wakes tool once, then
+say in one short sentence how many wakes are scheduled."). Then check every 10 s, for up to 3 minutes (15 with a
+local model):
+
+```sh
+tail -n +$((N+1)) "$TOOLS" | grep -E '  (look|list_wakes)  (ok|ERROR)  '
+tail -n +$((L+1)) "$LOG" | grep 'speech: the agent asked to speak'
+```
+
+Passes when the tool's line says `ok` and a `speech:` line follows without "not spoken". If it fails: the tool's line
+says `ERROR` with "Refused … another thread": the agent is not bound (8.2). `ERROR` for `look` otherwise: Screen
+Recording (item 3). No tool line at all: the wake never reached the agent; look at its thread in T3 Code. "Speaking is
+off, not spoken": the user turns on Speak Replies in Heimdall's menu.
+
+**8.4 Speech in and out.** The one thing only the user can test: their voice reaching Heimdall. Mark the log, then
+tell the user: 'Say: "<the name from question 7>, what time is it?"' (both modes). Check every 5 s for up to 2 minutes
+(5 with a local model):
+
+```sh
+L=$(cat "$LOG" | wc -l)
+tail -n +$((L+1)) "$LOG" | grep -E 'decider: woke the agent|speech: the agent asked to speak'
+```
+
+Passes with a `decider: woke the agent (trigger …)` line (heard and understood; the trigger is usually `name`) and then a `speech:` line (the
+answer was spoken). Guided: also ask "Did you hear my answer? [Y/n]"; no means the sound is not reaching them: the
+Mac's volume, its output device. No `decider:` line: the microphone (item 2), the chosen input (question 8), and
+whether the user said the name. `decider: decision failed`: item 9. The user didn't speak: SKIP, and say speech in is
+untested.
+
+**8.5 Nothing moved off the chosen AI since launch.**
+
+```sh
+tail -n +$((L0+1)) "$LOG" | grep -E 'emergency: (T3 ran the relay on|the relay goes to|.+ took over in new thread)'
+```
+
+Passes when it prints nothing, or only lines that name the chosen account and model. Any other line: the agent ran on
+something else; say which, from the line.
+
+**8.6 Coding agents** (question 9's autonomy, yes): `"$E" harness check` prints `All set: …` and exits 0. It prints a
+`drift <harness>: …` line per difference and exits 1: run `"$E" harness apply`, then check again.
+
+What these checks cannot see: a sound the user did not report hearing, and the wake word in a noisy room.
+
+## 9. Report
+
+End with one short summary, as a CLI installer would:
+
+- Everything passed: "Heimdall is installed and answering on <account> · <model>." One more line names any permission
+  the user declined.
+- Something failed: one line per failed check, what you tried, and the one thing the user must do. Just install it:
+  this is the first time you report those, after you tried each fix.
+- Later updates: paste the same request again (step 1 sees the existing setup and keeps it), or
+  `brew trust tobynoskillson/tap && brew upgrade --cask heimdall`.
 
 Every `Heimdall setup` command, flag and exit code: [setup.md](setup.md#heimdall-setup-setup-from-a-coding-agent).

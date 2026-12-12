@@ -54,8 +54,12 @@ clears it). Rows marked *file* are not arguments: the app writes them into the i
 Open, a job island shows its content and one bottom row: the open target's chip on the left; the stage, a live graphic
 and the duration on the right. A thread's job island (with Heimdall's `band` part) is a status card instead
 (`crates/islands/src/mac/steps.rs`, 22 Nov): the now line first (what it is doing, the question it waits on, or why it
-failed, in its state's colour, up to three lines; night1130), then the graphic, a meta row (model, how long), a thin bar
-of its stages and the step list (newest at the bottom, past tense once finished, each with its length). Closed it is a
+failed, in its state's colour, up to three lines; night1130), then the graphic, the plan's step in hand ("3/5 Benchmark
+32 lines") and the last three things the job did ("Edited pocket_engine.mm", "Ran tests, 12 passed"), one compact row
+each, a meta row (model and how much it did, "42 tools · 6 files", on the left; how long on the right), a thin bar of its
+stages and the step list (newest at the bottom, past tense once finished, each with its length; three rows under a
+log). Every provider's thread gives these: Claude's tools and TodoWrite, Codex's commands, reasoning and plan,
+Antigravity's reasoning, multi-line commands and todo list (bug notes 2026-12-07T21-28-57 and 21-30-06). Closed it is a
 one-line pill: the provider badge, the title and one word ("Failed", "Stopped", the stage or share). A `kv` value that is a share (`7/12`, `42%`) gets a bar; a number the agent rewrites
 (`41 GB`, `31 it/s`) grows a sparkline. The full file format: [islands/README.md](../islands/README.md).
 
@@ -104,7 +108,9 @@ The island agent: its `state` is ignored; a body with a failure mark (✗, `clas
 failed is refused (one repair turn); its goal is the brief itself, never Heimdall's task preamble
 (`stages::brief_of`); the previous island comes with `age_min` and `old` (10 min), and the island draws an old now line
 dimmed with its age. It is woken by anything new the agent says, any helper's state changing, a stage, a picture, a
-question, the end, and every 10 min while the job works (never at rest).
+question, the end, the first moment a working job has something to show (a job that never leaves Reading, Editing
+or Building was never drawn: bug note 2026-12-07T21-28-57), its plan's next step, and every 10 min while the job works
+(never at rest). It reads the job's last actions, its plan, its latest reasoning line and its tool and file counts.
 
 ## The islands journal
 
@@ -180,7 +186,7 @@ Consecutive buttons share a row, at most three.
 | `slider` | `{type, id, min, max, step, value, unit}` | a value; the change comes back as a notice |
 | `progress` | `{type, value}` | a bar from 0 to 1 |
 | `html` | a fragment with a `fallback` | a model-drawn body ([model-html.md](../islands/docs/model-html.md)) |
-| `band` (code only) | `{type, code: true, state, helpers: [{title, state}], segments: [{title, secs}]}` | a thread island's helper rows and stage ribbon |
+| `band` (code only) | `{type, code: true, state, helpers: [{title, state}], segments: [{title, secs}], log, plan: {step, total, title}, tally: {tools, files}}` | a thread island's helper rows, stage ribbon, last actions (`log`, while running), plan step and counts (`stages::worklog`) |
 | `timeline` | `{type, from, now, blocks: [{start, end, kind, title, line}]}` | the Day Timeline (`crates/islands/src/model/timeline.rs`) |
 | `crew` (code only) | `{type, mates: [{name, role, state, next, last, icon}]}` | the Crew island (`crates/islands/src/model/crew.rs`, [crew.md](crew.md)) |
 

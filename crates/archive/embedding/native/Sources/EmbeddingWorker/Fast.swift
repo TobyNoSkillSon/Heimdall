@@ -87,6 +87,8 @@ enum Attention {
     /// Global layers switch to the flash kernel or query blocks from this many query rows on.
     nonisolated(unsafe) static var longRows = 1024
     static let blockRows = 512
+    /// Query rows from which MLX 0.33 picks its broken NAX dsplit kernel for masked head-dim-256 attention.
+    static let dsplitRows = 1024
 
     /// Bidirectional attention, scale 1; `mask` bool, broadcastable to [B, H, Lq, Lk].
     static func full(queries: MLXArray, keys: MLXArray, values: MLXArray, mask: MLXArray?, fast: Fast) -> MLXArray {
@@ -98,7 +100,13 @@ enum Attention {
             return MLXFast.scaledDotProductAttention(queries: queries, keys: keys, values: values, scale: 1,
                                                      mask: mask.map { .array($0) } ?? .none, forceFused: true)
         }
-        if fast.blocked, rows >= longRows {
+        // MLX 0.33 sends masked head-dim-256 attention with 1,024+ query rows on an M5 to its NAX "dsplit" kernel, and
+        // the JIT source for that kernel names nine template arguments for an eight-parameter template (`bv`), so the
+        // Metal build fails and the worker dies (night check 8 Dec: texts of about 1,000-1,250 words, whose
+        // sliding-window layers take a full mask, and any padded batch holding a text of 1,024+ tokens). Query blocks
+        // below 1,024 rows take MLX's unfused path, the one MLX 0.32.3 always used here.
+        let avoidsDsplit = headDim == 256 && rows >= Self.dsplitRows && mask != nil
+        if (fast.blocked && rows >= longRows) || avoidsDsplit {
             // Softmax is per query row; only the GEMM tiling (BF16 rounding) differs from one call.
             let perRowMask = mask.map { $0.ndim == 4 && $0.dim(2) == rows } ?? false
             var outputs: [MLXArray] = []

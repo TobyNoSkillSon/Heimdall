@@ -976,3 +976,55 @@ fn a_quit_wait_shows_only_while_the_newest_lines_say_it() {
         assert_eq!(c.summary.as_deref(), Some("Re-reviewing the Loki fixes"));
     }
 }
+
+/// Bug note 2026-12-07T21-28-57: the Neon task's island stayed in the Preparing stages (Reading, Editing, Building)
+/// and showed no picture, so its writer was never called (no first call, so no heartbeat after it): "Reading" alone for
+/// 80 minutes. A working job is drawn once it has something to show; then its heartbeat and its plan's steps follow.
+#[test]
+fn a_working_job_that_never_leaves_preparing_is_drawn_once_it_has_work_to_show() {
+    let mut t = Triggers::default();
+    let mut s = snap("n", "Reading", "running");
+    s.raw.read = json!({"thread": {"status": "running"}});
+    t.observe(s.clone(), 0.0);
+    assert_eq!(t.next(1000.0), None, "nothing to show yet");
+    s.signals.thought = Some("Compilation yielded a clean 123 KB binary".into());
+    s.signals.actions = vec![(90.0, "Compiled pocket_kernels.metal".into())];
+    t.observe(s.clone(), 100.0);
+    assert_eq!(t.next(100.0 + COALESCE), Some(("n".into(), Reason::Work)));
+    t.begin("n", 100.0 + COALESCE).unwrap();
+    let beat = 100.0 + COALESCE + HEARTBEAT + 1.0;
+    t.observe(s.clone(), beat);
+    assert_eq!(t.next(beat + COALESCE), Some(("n".into(), Reason::Heartbeat)), "then the heartbeat while it works");
+    t.begin("n", beat + COALESCE).unwrap();
+    s.signals.plan = vec![("Optimize FlowLM".into(), "done".into()), ("Optimize Mimi".into(), "now".into())];
+    t.observe(s.clone(), beat + 200.0);
+    assert_eq!(t.next(beat + 200.0 + COALESCE), Some(("n".into(), Reason::Plan)), "a new plan step is news");
+    // A job at rest with something to show is not called on first sight (its turn is over).
+    let mut r = Triggers::default();
+    let mut rest = s.clone();
+    rest.raw.read = json!({"thread": {"status": "completed"}});
+    r.observe(rest, 0.0);
+    assert_eq!(r.next(1000.0), None);
+}
+
+/// Bug note 2026-12-07T21-30-06: the writer reads what the job did lately, its plan, its reasoning and its counts.
+#[test]
+fn the_writer_reads_the_actions_the_plan_the_reasoning_and_the_counts() {
+    let mut s = snap("n", "Building", "running");
+    s.signals.thought = Some("Initial custom engine execution yields a correlation of 0.999992".into());
+    s.signals.actions = vec![(60.0, "Edited pocket_engine.mm".into()), (120.0, "Compiled pocket_kernels.metal".into())];
+    s.signals.plan = vec![("Optimize FlowLM".into(), "done".into()), ("Optimize Mimi".into(), "now".into()), ("Benchmark".into(), "todo".into())];
+    s.signals.tools = 42;
+    s.signals.files = 6;
+    let v = signals(&s, &Map::new(), None);
+    assert_eq!(v["thinking"], "Initial custom engine execution yields a correlation of 0.999992");
+    assert_eq!(v["actions"].as_array().unwrap().len(), 2);
+    assert!(v["actions"][1].as_str().unwrap().ends_with("Compiled pocket_kernels.metal"));
+    assert_eq!(v["plan"]["now"], "Optimize Mimi");
+    assert_eq!((v["plan"]["step"].clone(), v["plan"]["done"].clone(), v["plan"]["total"].clone()), (json!(2), json!(1), json!(3)));
+    assert_eq!((v["counters"]["tool_calls"].clone(), v["counters"]["files_touched"].clone()), (json!(42), json!(6)));
+    // Nothing empty: a job with none of it carries none of the keys.
+    let bare = signals(&snap("b", "Building", "running"), &Map::new(), None);
+    assert!(bare.get("thinking").is_none() && bare.get("plan").is_none() && bare["counters"].get("tool_calls").is_none());
+    assert!(bare.get("actions").is_none());
+}

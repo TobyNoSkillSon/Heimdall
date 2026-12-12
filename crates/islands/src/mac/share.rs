@@ -1,7 +1,8 @@
 //! The viewer's drag handle: the open file's own document icon in the title row, left of the close button (
 //! "something at the top that I can drag into a chat, which copies the entire file"). Dragged, it hands any app a real
-//! file (a file URL on the drag pasteboard: chats, Mail and Finder attach or copy it); clicked, it puts the same file on
-//! the clipboard. An HTML page with local files goes as its self-contained copy (`model/share.rs`), never made on the
+//! file (a file URL on the drag pasteboard: chats, Mail and Finder attach or copy it); clicked, it puts the document as it
+//! is drawn on the clipboard, rich text and plain text (bug note 2026-12-07T15-36-29), and the file only when that could
+//! not be read. An HTML page with local files goes as its self-contained copy (`model/share.rs`), never made on the
 //! main thread (`model/share_build.rs`, review 22 Nov S11): a click before it is done copies when it is, the icon
 //! pulsing meanwhile, and a drag starts at the first move after it is.
 //!
@@ -20,7 +21,8 @@ use objc2_app_kit::{
     NSWorkspace,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_foundation::{NSArray, NSString, NSURL};
+use objc2_app_kit::NSTextView;
+use objc2_foundation::{NSArray, NSData, NSString, NSURL};
 use objc2_quartz_core::CALayer;
 
 use super::look::*;
@@ -28,7 +30,7 @@ use super::sys::{self, Work1};
 use crate::model::geometry::{Point, Rect};
 use crate::model::share::{self, Shared};
 use crate::model::share_build::{Builds, Made, SHORT_WAIT};
-use crate::model::share_copy::{self, Answer, Clipboard, Copied};
+use crate::model::share_copy::{self, Answer, Clipboard, Copied, Document};
 use crate::model::Paths;
 
 /// The handle's hit and hover box (points).
@@ -50,8 +52,20 @@ thread_local! {
     pub static LAB_ENDED: Cell<Option<(f64, f64, usize)>> = const { Cell::new(None) };
 }
 
+/// What the viewer draws, asked for at a click: its web view (a page) or its text view (Markdown, text).
+#[derive(Default)]
+pub struct Source {
+    pub web: Option<Retained<NSView>>,
+    pub text: Option<Retained<NSTextView>>,
+}
+
+/// How long a page may take to hand over its text before the file goes instead.
+const READ_WAIT: f64 = 3.0;
+
 pub struct Handle {
     path: PathBuf,
+    /// What the viewer draws now (set by the island; none in a lab that makes a handle alone).
+    source: RefCell<Option<Box<dyn Fn() -> Source>>>,
     pub layer: Retained<CALayer>,
     backdrop: Retained<CALayer>,
     icon: Retained<CALayer>,
@@ -97,7 +111,7 @@ fn made(path: &Path) -> Option<Made> {
 
 fn make(path: &Path) -> std::io::Result<Made> {
     // Stamped before it is read: a change while it is made shows as stale next time.
-    // What the viewer lets the page read is what the copy may carry (a Vault report's `../` sidecars too): the copy
+    // What the viewer lets the page read is what the copy may carry (a Work report's `../` sidecars too): the copy
     // holds what the user saw (bug note 2026-11-21T17-14-13).
     let scope = super::viewer::viewer_read_scope(path);
     let (s, deps) = share::shareable_with_deps_in(path, &Paths::shares(), Some(&scope))?;
@@ -158,6 +172,7 @@ impl Handle {
         l.addSublayer(&check);
         Handle {
             path: path.to_path_buf(),
+            source: RefCell::new(None),
             layer: l,
             backdrop,
             icon,
@@ -176,6 +191,11 @@ impl Handle {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Where a click reads the drawn document from.
+    pub fn set_source(&self, f: Box<dyn Fn() -> Source>) {
+        *self.source.borrow_mut() = Some(f);
     }
 
     /// The handle in the island view's coordinates (flipped), given the shape's frame there.
@@ -296,13 +316,7 @@ impl Handle {
 
     /// The copy if it is current, else the build's answer to come.
     fn ready_or_started(&self) -> Result<PathBuf, mpsc::Receiver<Option<PathBuf>>> {
-        if let Some(p) = self.builds.current() {
-            return Ok(p);
-        }
-        let (tx, rx) = mpsc::channel();
-        let path = self.path.clone();
-        self.builds.start(move || made(&path), Box::new(move |p| drop(tx.send(p))));
-        Err(rx)
+        ready_or_started_in(&self.builds, &self.path)
     }
 
     /// Lab: what goes out for the file now, waited for (the app itself never waits).
@@ -341,26 +355,33 @@ impl Handle {
         true
     }
 
-    /// The file on the clipboard as a file URL (what Finder's Copy puts there and chats paste as a file), then a check.
+    /// The document as it is drawn on the clipboard (HTML, rich text and plain text), then a check. Bug note
+    /// 2026-12-07T15-36-29: it put only the file's URL there, which pastes as nothing usable into a chat or a text
+    /// field. A page's words are read from its rendered DOM (`share_copy::EXTRACT_JS`), so a page a script draws copies
+    /// whole; a text view's from its text. The file goes (as before) only when neither can be read.
     pub fn copy(&self) {
         if let Some(old) = self.copy_wait.borrow_mut().take() {
             old.cancel();
         }
-        // Night1203 islands (bug note 2026-12-02T11-09-23): every answer ends on the clipboard or in the log; a lost
-        // build copies the file itself (it did nothing before, silently).
-        let rx = match self.ready_or_started() {
-            Ok(path) => return self.paste_out().deliver(Answer::Made(path), None),
-            Err(rx) => rx,
-        };
-        match rx.recv_timeout(SHORT_WAIT) {
-            Ok(Some(path)) => self.paste_out().deliver(Answer::Made(path), None),
-            Ok(None) => self.paste_out().deliver(Answer::Refused, None),
-            Err(mpsc::RecvTimeoutError::Disconnected) => self.paste_out().deliver(Answer::Lost, None),
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                fade(&self.icon, REST / 2.0, 0.1, 0.0);
-                copy_when_made(self.paste_out(), rx, self.copy_wait.clone(), pasteboard().changeCount(), false);
+        if share::refuses(&self.path) {
+            return self.paste_out().deliver(Answer::Refused, None);
+        }
+        let src = self.source.borrow().as_ref().map(|f| f()).unwrap_or_default();
+        if let Some(web) = src.web {
+            return read_page(&web, self.paste_out(), self.file_route());
+        }
+        if let Some(tv) = src.text {
+            match text_document(&tv) {
+                Some(doc) => return self.paste_out().deliver(Answer::Document(doc), None),
+                None => eprintln!("share: {} shows no words to copy; the file goes", self.path.display()),
             }
         }
+        self.file_route().copy(None);
+    }
+
+    /// The old way: the file (its self-contained copy when made) on the clipboard.
+    fn file_route(&self) -> FileRoute {
+        FileRoute { path: self.path.clone(), builds: self.builds.clone(), out: self.paste_out(), wait: self.copy_wait.clone() }
     }
 
     fn paste_out(&self) -> PasteOut {
@@ -375,6 +396,125 @@ impl Handle {
             w.cancel();
         }
         self.layer.removeFromSuperlayer();
+    }
+}
+
+fn ready_or_started_in(builds: &Builds, path: &Path) -> Result<PathBuf, mpsc::Receiver<Option<PathBuf>>> {
+    if let Some(p) = builds.current() {
+        return Ok(p);
+    }
+    let (tx, rx) = mpsc::channel();
+    let path = path.to_path_buf();
+    builds.start(move || made(&path), Box::new(move |p| drop(tx.send(p))));
+    Err(rx)
+}
+
+/// The file on the clipboard as a file URL (what Finder's Copy puts there): what a click copies when the drawn
+/// document could not be read.
+struct FileRoute {
+    path: PathBuf,
+    builds: Builds,
+    out: PasteOut,
+    wait: std::rc::Rc<RefCell<Option<Work1>>>,
+}
+
+impl FileRoute {
+    /// `asked_at`: the clipboard's change count at the click, when the click already waited (for the page's text).
+    fn copy(self, asked_at: Option<isize>) {
+        // Night1203 islands (bug note 2026-12-02T11-09-23): every answer ends on the clipboard or in the log; a lost
+        // build copies the file itself (it did nothing before, silently).
+        let rx = match ready_or_started_in(&self.builds, &self.path) {
+            Ok(path) => return self.out.deliver(Answer::Made(path), asked_at),
+            Err(rx) => rx,
+        };
+        match rx.recv_timeout(SHORT_WAIT) {
+            Ok(Some(path)) => self.out.deliver(Answer::Made(path), asked_at),
+            Ok(None) => self.out.deliver(Answer::Refused, asked_at),
+            Err(mpsc::RecvTimeoutError::Disconnected) => self.out.deliver(Answer::Lost, asked_at),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                fade(&self.out.icon, REST / 2.0, 0.1, 0.0);
+                let before = asked_at.unwrap_or_else(|| pasteboard().changeCount());
+                copy_when_made(self.out, rx, self.wait, before, false);
+            }
+        }
+    }
+}
+
+/// The page's drawn document read in its web view (in the app's own script world, so the page's scripts cannot change
+/// what the reading script sees of the language; the DOM is the same), then on the clipboard. No answer, an error or
+/// no words within `READ_WAIT`: the file goes. Whichever comes first wins; a clipboard changed meanwhile is his.
+fn read_page(web: &NSView, out: PasteOut, file: FileRoute) {
+    let before = pasteboard().changeCount();
+    let pending = std::rc::Rc::new(RefCell::new(Some((out, file))));
+    let p2 = pending.clone();
+    let block = block2::RcBlock::new(move |v: *mut AnyObject, e: *mut AnyObject| {
+        let Some((out, file)) = p2.borrow_mut().take() else { return };
+        let reply = (!v.is_null()).then(|| {
+            // SAFETY: a live object handed to the completion; `description` of an NSString is itself.
+            let s: Retained<NSString> = unsafe { msg_send![&*v, description] };
+            s.to_string()
+        });
+        match reply.as_deref().and_then(share_copy::document_from_reply) {
+            Some(doc) => out.deliver(Answer::Document(doc), Some(before)),
+            None => {
+                let why = if e.is_null() {
+                    "no words".to_owned()
+                } else {
+                    // SAFETY: an NSError.
+                    let d: Retained<NSString> = unsafe { msg_send![&*e, localizedDescription] };
+                    d.to_string()
+                };
+                eprintln!("share: {}: the page's text could not be read ({why}); the file goes", out.file.display());
+                file.copy(Some(before));
+            }
+        }
+    });
+    let late = pending.clone();
+    sys::after(READ_WAIT, move || {
+        if let Some((out, file)) = late.borrow_mut().take() {
+            eprintln!("share: {}: the page did not hand over its text in {READ_WAIT} s; the file goes", out.file.display());
+            file.copy(Some(before));
+        }
+    });
+    // SAFETY: WKWebView's documented methods; the frame is the main frame (nil) and the world is the app's own.
+    unsafe {
+        let world: Option<Retained<AnyObject>> = objc2::runtime::AnyClass::get(c"WKContentWorld").and_then(|c| msg_send![c, defaultClientWorld]);
+        let js = NSString::from_str(share_copy::EXTRACT_JS);
+        match world {
+            Some(w) => {
+                let _: () = msg_send![web, evaluateJavaScript: &*js, inFrame: std::ptr::null::<AnyObject>(), inContentWorld: &*w, completionHandler: &*block];
+            }
+            None => {
+                let _: () = msg_send![web, evaluateJavaScript: &*js, completionHandler: &*block];
+            }
+        }
+    }
+}
+
+/// A text view's words as a document: plain text, and HTML made by AppKit from its text with the viewer's colours
+/// taken off (white words on a dark island would paste invisible on a white page). `None` when it holds no words.
+fn text_document(tv: &NSTextView) -> Option<Document> {
+    use objc2_app_kit::NSAttributedStringDocumentFormats;
+    use objc2_foundation::NSMutableCopying;
+    // SAFETY: AppKit's documented text system calls, on the main thread; the dictionary holds the documented types.
+    unsafe {
+        let storage = tv.textStorage()?;
+        let text = storage.string().to_string();
+        if text.trim().is_empty() {
+            return None;
+        }
+        let copy = storage.mutableCopy();
+        let all = objc2_foundation::NSRange::new(0, copy.length());
+        copy.removeAttribute_range(objc2_app_kit::NSForegroundColorAttributeName, all);
+        copy.removeAttribute_range(objc2_app_kit::NSBackgroundColorAttributeName, all);
+        let attrs = objc2_foundation::NSDictionary::<NSString, AnyObject>::from_slices(&[objc2_app_kit::NSDocumentTypeDocumentAttribute], &[any(objc2_app_kit::NSHTMLTextDocumentType)]);
+        let html = copy
+            .dataFromRange_documentAttributes_error(all, &attrs)
+            .ok()
+            .map(|d| String::from_utf8_lossy(&d.to_vec()).into_owned())
+            .filter(|h| !h.trim().is_empty())
+            .unwrap_or_else(|| share_copy::html_of_text(&text));
+        Some(Document { html, text })
     }
 }
 
@@ -421,17 +561,18 @@ impl PasteOut {
         // Always logged (Heimdall keeps the helper's stderr): the 2 Dec click left no line at all.
         eprintln!("{}", share_copy::line(&self.file, &copied));
         match copied {
-            Copied::Put(path) => self.put(&path),
+            Copied::Put(path) => self.put("copy", &path),
+            Copied::Document { .. } => self.put("copy-text", &self.file.clone()),
             Copied::Refused | Copied::HisOwnSince => self.rest(),
         }
     }
 
-    /// The check, once the file is on the clipboard.
-    fn put(&self, path: &Path) {
+    /// The check, once the document or the file is on the clipboard.
+    fn put(&self, what: &str, path: &Path) {
         #[cfg(feature = "lab")]
-        LAB_LAST.with(|l| *l.borrow_mut() = Some(("copy".into(), path.to_path_buf())));
+        LAB_LAST.with(|l| *l.borrow_mut() = Some((what.into(), path.to_path_buf())));
         #[cfg(not(feature = "lab"))]
-        let _ = path;
+        let _ = (what, path);
         fade(&self.icon, 0.0, 0.1, 0.0);
         fade(&self.check, 1.0, 0.1, 0.0);
         let (icon, check, hovered) = (self.icon.clone(), self.check.clone(), self.hovered.clone());
@@ -467,6 +608,60 @@ impl Clipboard for Pasteboard {
     fn put_file(&self, path: &Path) {
         write_file(&self.0, path);
     }
+    fn put_document(&self, doc: &Document) {
+        write_document(&self.0, doc);
+    }
+}
+
+/// Puts `doc` on `pb` as one item: HTML (`public.html`), rich text made from it (`public.rtf`, for Notes, Pages,
+/// TextEdit and Mail) and plain text (`public.utf8-plain-text`). No file URL: an app that sees one pastes the file.
+pub fn write_document(pb: &NSPasteboard, doc: &Document) {
+    pb.clearContents();
+    let item = objc2_app_kit::NSPasteboardItem::new();
+    // SAFETY: framework constants.
+    let (html_t, rtf_t, text_t) = unsafe { (objc2_app_kit::NSPasteboardTypeHTML, objc2_app_kit::NSPasteboardTypeRTF, objc2_app_kit::NSPasteboardTypeString) };
+    item.setString_forType(&NSString::from_str(&doc.html), html_t);
+    if let Some(rtf) = rtf_of_html(&share_copy::without_images(&doc.html)) {
+        item.setData_forType(&rtf, rtf_t);
+    }
+    item.setString_forType(&NSString::from_str(&doc.text), text_t);
+    let writer: Retained<ProtocolObject<dyn NSPasteboardWriting>> = ProtocolObject::from_retained(item);
+    pb.writeObjects(&NSArray::from_retained_slice(&[writer]));
+}
+
+/// RTF from HTML through AppKit's HTML reader (main thread). Pictures are taken out first by the caller, so the reader
+/// loads nothing; a document too large to convert at a click goes without RTF (HTML and plain text still go).
+fn rtf_of_html(html: &str) -> Option<Retained<NSData>> {
+    use objc2_app_kit::{NSAttributedStringAppKitDocumentFormats, NSAttributedStringDocumentFormats};
+    if html.len() > 4 << 20 {
+        return None;
+    }
+    let data = NSData::with_bytes(html.as_bytes());
+    let utf8 = objc2_foundation::NSNumber::new_usize(4); // NSUTF8StringEncoding
+    // SAFETY: AppKit's documented HTML import and RTF export, on the main thread; the dictionaries hold the documented
+    // types.
+    unsafe {
+        let opts = objc2_foundation::NSDictionary::<NSString, AnyObject>::from_slices(
+            &[objc2_app_kit::NSDocumentTypeDocumentOption, objc2_app_kit::NSCharacterEncodingDocumentOption],
+            &[any(objc2_app_kit::NSHTMLTextDocumentType), any(&*utf8)],
+        );
+        let s = objc2_foundation::NSAttributedString::initWithData_options_documentAttributes_error(objc2_foundation::NSAttributedString::alloc(), &data, &opts, None).ok()?;
+        let empty = objc2_foundation::NSDictionary::<NSString, AnyObject>::new();
+        s.RTFFromRange_documentAttributes(objc2_foundation::NSRange::new(0, s.length()), &empty)
+    }
+}
+
+/// What a click put on a pasteboard as text: (HTML, plain text, RTF bytes) of its first item.
+#[cfg(feature = "lab")]
+pub fn read_document(pb: &NSPasteboard) -> Option<(String, String, usize)> {
+    let items = pb.pasteboardItems()?;
+    let i = items.iter().next()?;
+    // SAFETY: framework constants.
+    let (html_t, rtf_t, text_t) = unsafe { (objc2_app_kit::NSPasteboardTypeHTML, objc2_app_kit::NSPasteboardTypeRTF, objc2_app_kit::NSPasteboardTypeString) };
+    let html = i.stringForType(html_t).map(|s| s.to_string()).unwrap_or_default();
+    let text = i.stringForType(text_t).map(|s| s.to_string()).unwrap_or_default();
+    let rtf = i.dataForType(rtf_t).map(|d| d.length()).unwrap_or(0);
+    Some((html, text, rtf))
 }
 
 /// Puts `path` on `pb` as a file.

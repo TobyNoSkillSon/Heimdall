@@ -39,13 +39,87 @@ pub fn bounded_output(command: &mut Command) -> Result<String> {
     );
     Ok(String::from_utf8(output.stdout)?)
 }
+/// The gate as callers poll it, often once per decoded block (the old embedder's backlog `more`).,
+/// on a sample with `IOPSCopyPowerSourcesInfo` at 45% of the embedding thread: "It's absolutely ridiculous." So the
+/// power source is read only when the system posts a power-source change (`notify_check`, a shared-memory read, no
+/// IPC), and idle time at most every `IDLE_CACHE`. Fail-closed as before: an unreadable or unknown source is never
+/// cached and denies.
 #[cfg(target_os = "macos")]
 pub fn state() -> Result<State> {
+    use std::sync::Mutex;
+    struct Cache {
+        on_ac: Option<bool>,
+        idle: Option<(Instant, f64)>,
+    }
+    static CACHE: Mutex<Cache> = Mutex::new(Cache { on_ac: None, idle: None });
+    let changed = power_changed();
+    let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let on_ac = match c.on_ac {
+        Some(v) if !changed => v,
+        _ => {
+            c.on_ac = None;
+            let v = power_on_ac()?;
+            // Without a notification token every call reads again (the old behaviour), never a stale value.
+            if notify_token().is_some() {
+                c.on_ac = Some(v);
+            }
+            v
+        }
+    };
+    let idle_seconds = match c.idle {
+        Some((at, v)) if at.elapsed() < IDLE_CACHE => v,
+        _ => {
+            let v = idle_seconds();
+            c.idle = Some((Instant::now(), v));
+            v
+        }
+    };
+    Ok(State { on_ac, idle_seconds })
+}
+/// How long an idle-time reading is reused (the gate opens work at 300 s idle; 250 ms of staleness is harmless).
+pub const IDLE_CACHE: Duration = Duration::from_millis(250);
+/// The gate read straight from the system on every call (the behaviour before 8 Dec), for measurement and tests.
+#[cfg(target_os = "macos")]
+pub fn state_uncached() -> Result<State> {
+    Ok(State { on_ac: power_on_ac()?, idle_seconds: idle_seconds() })
+}
+#[cfg(target_os = "macos")]
+fn idle_seconds() -> f64 {
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
         fn CGEventSourceSecondsSinceLastEventType(state: i32, event: u32) -> f64;
     }
-    let idle_seconds = unsafe { CGEventSourceSecondsSinceLastEventType(0, u32::MAX) };
+    unsafe { CGEventSourceSecondsSinceLastEventType(0, u32::MAX) }
+}
+/// The notify(3) token for `kIOPSNotifyPowerSource` ("com.apple.system.powersources.source"), registered once.
+#[cfg(target_os = "macos")]
+fn notify_token() -> Option<i32> {
+    static TOKEN: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    *TOKEN.get_or_init(|| {
+        unsafe extern "C" {
+            fn notify_register_check(name: *const std::ffi::c_char, out_token: *mut i32) -> u32;
+        }
+        let mut token = 0i32;
+        let status = unsafe { notify_register_check(c"com.apple.system.powersources.source".as_ptr(), &mut token) };
+        (status == 0).then_some(token)
+    })
+}
+/// Whether the power source changed since the last call (true on the first check, and when no token exists).
+#[cfg(target_os = "macos")]
+fn power_changed() -> bool {
+    unsafe extern "C" {
+        fn notify_check(token: i32, check: *mut i32) -> u32;
+    }
+    let Some(token) = notify_token() else { return true };
+    let mut check = 0i32;
+    let status = unsafe { notify_check(token, &mut check) };
+    status != 0 || check != 0
+}
+/// Power-source reads since launch (tests and the gate benchmark count them).
+pub static POWER_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "macos")]
+fn power_on_ac() -> Result<bool> {
+    POWER_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     use std::{
         ffi::{c_void, CStr},
         ptr,
@@ -80,10 +154,7 @@ pub fn state() -> Result<State> {
         ["AC Power", "Battery Power", "UPS Power"].contains(&kind),
         "unknown power source"
     );
-    Ok(State {
-        on_ac: kind == "AC Power",
-        idle_seconds,
-    })
+    Ok(kind == "AC Power")
 }
 #[cfg(not(target_os = "macos"))]
 pub fn state() -> Result<State> {
@@ -93,6 +164,20 @@ pub fn state() -> Result<State> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A polling caller reads the power source once, then only on a posted change; the answer matches a direct read.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_gate_reads_power_on_change_not_on_every_call() {
+        let direct = state_uncached().expect("this Mac reports its power source");
+        let first = state().unwrap();
+        assert_eq!(first.on_ac, direct.on_ac);
+        let before = POWER_READS.load(std::sync::atomic::Ordering::Relaxed);
+        for _ in 0..10_000 {
+            assert_eq!(state().unwrap().on_ac, direct.on_ac);
+        }
+        let reads = POWER_READS.load(std::sync::atomic::Ordering::Relaxed) - before;
+        assert!(reads <= 1, "{reads} power reads for 10,000 polls (one allowed for a real power change)");
+    }
     #[test]
     fn power_and_idle_fail_closed() {
         for s in [
@@ -134,6 +219,25 @@ pub fn background_thread() -> Result<()> {
 #[cfg(not(target_os = "macos"))]
 pub fn background_thread() -> Result<()> {
     Ok(())
+}
+/// The calling thread at utility QoS (performance cores, normal I/O) until the guard drops, then background again.
+/// For a job the user asked to run fast in the day (the v2 backfill); the scoped
+/// threads it starts inherit it.
+pub struct Utility(());
+impl Utility {
+    pub fn raise() -> Utility {
+        #[cfg(target_os = "macos")]
+        unsafe {
+            unsafe extern "C" {
+                fn pthread_set_qos_class_self_np(class: u32, priority: i32) -> i32;
+            }
+            pthread_set_qos_class_self_np(0x11, 0);
+        }
+        Utility(())
+    }
+}
+impl Drop for Utility {
+    fn drop(&mut self) { let _ = background_thread(); }
 }
 pub fn background() -> Result<()> {
     background_thread()?;

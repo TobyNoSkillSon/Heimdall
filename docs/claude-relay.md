@@ -175,6 +175,22 @@ T3 threads take no system prompt, so the first message (`em::Brief`) carries it 
 A thread counts as answering at its first sign of life: its first CLI call, its first real assistant message, or its
 run still working after `ANSWER_WAIT` (90 s). A harness error reply (`harness_error_reply`) fails it at once.
 
+On a harness whose MCP sessions do not name their T3 thread (Codex, Grok, OpenCode; Heimdall T3 and the relay-only
+public edition), the thread answers only by a Heimdall tool call, and the binding's one-time token is the last line of
+its brief, its first message (bug note 2026-12-06T13-26-58: a second message reached a slow local model only after its
+first turn). While T3 says that first turn is still running, Heimdall starts no other thread: it waits up to
+`FIRST_TURN_CAP` (20 min; the token lasts `binding::TTL_MS`, 30 min), then stops the turn and gives the thread up. A
+first turn that failed is given up at once, and one that ended without a call after `ANSWER_WAIT`.
+
+A thread whose grant moved to another thread is remembered (`<data>/emergency/retired.json`). Its late calls are told
+it was replaced and should stop (`retired::SUPERSEDED`). A late `bind_session` with a replaced binding's token gets
+`binding::OLD_TOKEN`. An older token of the same thread (re-briefed, or its session restarted) gets
+`binding::NEWER_TOKEN`, which says to use the newest. A session that calls before it bound gets `binding::NOT_BOUND`,
+which says to bind first.
+Any other thread gets `NOT_RELAY`. Every one of these answers says the refusal is expected, so the model does not
+report Heimdall as broken. OpenCode's sessions all come from one shared OpenCode server, so a bound session answers
+for every OpenCode thread. Heimdall therefore keeps one OpenCode relay thread at a time and stops a hung one.
+
 ## Context continuity
 
 The tool sets differ, so no tool call is ever replayed: messages go across whole, and each action as one plain line

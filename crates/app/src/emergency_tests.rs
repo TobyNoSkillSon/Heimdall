@@ -277,7 +277,9 @@ pub(super) struct FakeSide { pub(super) cues: Mutex<Vec<ui::HealthCue>>, pub(sup
     #[cfg(feature = "relay-only")]
     pub(super) logins: Arc<outage::tests::FakeLogins>,
     /// Replies and the host's `speak` lines in the order they came (`FakeHost`).
-    heard: Arc<Mutex<Vec<String>>> }
+    heard: Arc<Mutex<Vec<String>>>,
+    /// ---- night1206 fallback ---- how many times the yes to a cloud model was handed on to be remembered.
+    pub(super) remembered: Mutex<u32> }
 impl Side for FakeSide {
     #[cfg(feature = "relay-only")]
     fn move_relay(&self, thread: &str, route: &Route, _: u64) { self.moves.lock().unwrap().push((thread.into(), route.instance.clone())); }
@@ -291,6 +293,7 @@ impl Side for FakeSide {
     #[cfg(feature = "relay-only")]
     fn accounts(&self) -> Arc<dyn crate::account_watch::Accounts> { self.logins.clone() }
     fn unsaid(&self, note: &str) { self.unsaid.lock().unwrap().push(note.into()); }
+    fn remember_cloud_fallback(&self) { *self.remembered.lock().unwrap() += 1; } // ---- night1206 fallback ----
     fn indicator(&self, state: ui::RelayIndicator) { self.indicators.lock().unwrap().push(state); }
     fn sent(&self) { *self.sent.lock().unwrap() += 1; }
     fn working(&self, on: bool) { self.working.lock().unwrap().push(on); }
@@ -2672,8 +2675,10 @@ fn a_relay_started_on_codex_is_bound_at_once_and_acts_only_after_a_tool_call() {
     lab.t3.complete.store(true, Ordering::SeqCst); // it replies at once, with no tool call
     lab.em.choose(true);
     lab.until("launched on Codex", |l| l.t3.log.lock().unwrap().iter().any(|e| e == "launch:codex"));
-    lab.until("the binding's token is sent", |l| l.t3.sent.lock().unwrap().iter().any(|(t, m)| t == "thread-codex" && m.contains("bind_session") && m.contains("hb-")));
-    assert!(heimdall_emergency::binding::pending(&lab.data, "thread-codex", agent::now_ms()).is_some_and(|b| b["harness"] == "codex"));
+    // ---- night1206 relay ---- the binding's token rides in the brief, its first message (no second message).
+    let brief = lab.t3.first.lock().unwrap().iter().find(|(t, _)| t == "thread-codex").unwrap().1.clone();
+    assert!(brief.contains("bind_session") && brief.contains("hb-"), "{brief}");
+    lab.until("the binding is the thread's", |l| heimdall_emergency::binding::pending(&l.data, "thread-codex", agent::now_ms()).is_some_and(|b| b["harness"] == "codex" && b["thread"] == "thread-codex"));
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(lab.em.phase(), Phase::Starting, "a reply alone does not make it the agent");
     assert_eq!(lab.call("emergency_status", json!({})).0, 0);
@@ -2749,19 +2754,137 @@ fn a_relay_on_codex_whose_binding_cannot_be_issued_fails_at_once_and_never_acts(
     let _ = lab.stop.send(true);
 }
 
-/// ---- t3native ---- Review r3 (neon S9): the binding's message that does not reach the Codex thread fails the attempt
-/// at once, instead of waiting `ANSWER_WAIT` (90 s) for a tool call that cannot come.
+/// ---- t3native ---- Review r3 (neon S9) asked that a binding message which never reached the Codex thread fail the
+/// attempt at once. ---- night1206 relay (bug note 2026-12-06T13-26-58, point 1) ---- there is no such message any more:
+/// the token rides in the brief, so a send that fails cannot strand the binding, and the thread binds and acts.
 #[cfg(feature = "relay-only")]
 #[test]
-fn a_relay_on_codex_whose_binding_message_fails_is_given_up_at_once() {
+fn a_relay_on_codex_needs_no_binding_message_after_its_brief() {
     let lab = Lab::new(&[]);
     lab.em.configure(Options { order: em::default_order(), skip_relay: false, relay_model: Some("codex-a".into()), relay_account: Some("codex".into()) });
     lab.t3.send_fails.store(true, Ordering::SeqCst);
     lab.em.choose(true);
-    lab.until("the Codex attempt is given up at once", |l| l.t3.log.lock().unwrap().iter().any(|e| e == "archive:thread-codex"));
-    assert_ne!(lab.em.state.lock().unwrap().thread.as_deref(), Some("thread-codex"));
+    lab.until("launched on Codex", |l| l.t3.log.lock().unwrap().iter().any(|e| e == "launch:codex"));
+    assert!(lab.t3.first.lock().unwrap().iter().any(|(t, m)| t == "thread-codex" && m.contains("bind_session") && m.contains("hb-")));
+    lab.until_covering("covering after its first tool call");
+    assert_eq!(lab.em.covering_thread().as_deref(), Some("thread-codex"));
+    assert!(!lab.t3.sent.lock().unwrap().iter().any(|(t, m)| t == "thread-codex" && m.contains("bind_session")), "no second message carries the token");
+    assert!(!lab.t3.log.lock().unwrap().iter().any(|e| e == "archive:thread-codex"));
     let _ = lab.stop.send(true);
 }
+
+// ---- night1206 relay (bug note 2026-12-06T13-26-58, point 1) ----
+/// The Custom provider: T3 Code's OpenCode instance serving a local model (morgen, 6 Dec: Qwen 4 35B, 8-bit).
+#[cfg(feature = "relay-only")]
+fn opencode_lab() -> Lab {
+    let lab = Lab::new(&[]);
+    lab.t3.extra.lock().unwrap().push(json!({"providerInstanceId":"opencode","driverKind":"opencode","displayName":"OpenCode","models":[{"id":"heimdall-custom/qwen4-35b-8bit","label":"Qwen 4 35B"}],"runtimeModes":["full-access"],"constraints":[]}));
+    // "90 s" is 150 ms here, and the hung-turn cap 4 s.
+    lab.em.set_answer_waits(Duration::from_millis(150), Duration::from_secs(4));
+    lab.em.configure(Options { order: em::default_order(), skip_relay: false, relay_model: Some("heimdall-custom/qwen4-35b-8bit".into()), relay_account: Some("opencode".into()) });
+    lab
+}
+/// What Heimdall did to give a starting relay thread up: archived it, stopped its turn, took its grant away, briefed it
+/// again, or started another.
+#[cfg(feature = "relay-only")]
+fn given_up(l: &Lab, thread: &str) -> bool {
+    let log = l.t3.log.lock().unwrap().clone();
+    log.iter().any(|e| *e == format!("archive:{thread}") || *e == format!("interrupt:{thread}"))
+        || log.iter().filter(|e| e.starts_with("launch:")).count() > 1
+        || l.t3.sent.lock().unwrap().iter().any(|(t, _)| t == thread)
+        || !l.connection().is_some_and(|c| c["thread"] == thread)
+}
+/// OpenCode's MCP sessions come from one shared OpenCode server and carry no T3 thread id: the session binds with the
+/// token from its brief, then calls a tool, as the relay's session does there.
+#[cfg(feature = "relay-only")]
+fn opencode_session_checks_in(l: &Lab, brief: &str) -> Value {
+    use heimdall_emergency::mcp;
+    let token = brief.rsplit("with token ").next().and_then(|r| r.split_whitespace().next()).map(|t| t.trim_end_matches([',', '.'])).unwrap().to_owned();
+    assert!(token.starts_with("hb-"), "{token}");
+    mcp::handle(&json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"opencode","version":"1.15.13"}}}), &l.data, None);
+    let bound = mcp::handle(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bind_session","arguments":{"token":token}}}), &l.data, None).unwrap()["result"].clone();
+    assert_eq!(bound["isError"], false, "{bound}");
+    mcp::handle(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"emergency_status","arguments":{}}}), &l.data, None).unwrap()["result"].clone()
+}
+
+/// morgen, 6 Dec: a relay on OpenCode with a local model reads the brief and about 100 tool schemas for minutes before
+/// its first call. While T3 says that first turn runs, Heimdall starts no other thread and keeps its binding; the
+/// late bind and tool call from that same thread are accepted, and it becomes the agent.
+#[cfg(feature = "relay-only")]
+#[test]
+fn a_slow_first_turn_on_opencode_keeps_its_thread_and_its_late_call_is_accepted() {
+    let lab = opencode_lab();
+    lab.em.choose(true);
+    lab.until("launched on OpenCode", |l| l.t3.log.lock().unwrap().iter().any(|e| e == "launch:opencode"));
+    let brief = lab.t3.first.lock().unwrap().iter().find(|(t, _)| t == "thread-opencode").unwrap().1.clone();
+    assert!(brief.contains("This thread runs on OpenCode") && brief.contains("bind_session"), "the token is in the first message");
+    // Over "90 s" (ten times the scaled wait) with the turn still running and no call: nothing is replaced.
+    std::thread::sleep(Duration::from_millis(1_500));
+    assert!(!given_up(&lab, "thread-opencode"), "{:?}", lab.t3.log.lock().unwrap());
+    assert_eq!(lab.t3.log.lock().unwrap().iter().filter(|e| e.starts_with("launch:")).count(), 1, "no second relay thread");
+    assert_eq!(lab.em.phase(), Phase::Starting);
+    assert!(heimdall_emergency::binding::pending(&lab.data, "thread-opencode", agent::now_ms()).is_some(), "its token is still good");
+    // The slow model's first call comes: accepted, and it acts as the agent.
+    let answer = opencode_session_checks_in(&lab, &brief);
+    assert_ne!(answer["isError"], true, "{answer}");
+    lab.until("the slow thread is the agent", |l| l.em.covering_thread().as_deref() == Some("thread-opencode"));
+    assert_eq!(lab.t3.log.lock().unwrap().iter().filter(|e| e.starts_with("launch:")).count(), 1);
+    let _ = lab.stop.send(true);
+}
+
+/// A first turn that ended without a single Heimdall tool call is dead: given up after "90 s", never made the agent.
+#[cfg(feature = "relay-only")]
+#[test]
+fn an_opencode_first_turn_that_ends_without_a_call_is_still_given_up() {
+    let lab = opencode_lab();
+    lab.t3.complete.store(true, Ordering::SeqCst);
+    lab.em.choose(true);
+    lab.until("launched on OpenCode", |l| l.t3.log.lock().unwrap().iter().any(|e| e == "launch:opencode"));
+    lab.until("the dead thread is given up", |l| given_up(l, "thread-opencode"));
+    assert_ne!(lab.em.covering_thread().as_deref(), Some("thread-opencode"));
+    let _ = lab.stop.send(true);
+}
+
+/// A first turn still running at the cap is hung: Heimdall stops it (so no late call can come from it) and gives the
+/// thread up.
+#[cfg(feature = "relay-only")]
+#[test]
+fn an_opencode_first_turn_still_running_at_the_cap_is_stopped_and_given_up() {
+    let lab = opencode_lab();
+    lab.em.set_answer_waits(Duration::from_millis(150), Duration::from_millis(600));
+    lab.em.choose(true);
+    lab.until("launched on OpenCode", |l| l.t3.log.lock().unwrap().iter().any(|e| e == "launch:opencode"));
+    lab.until("the hung turn is stopped", |l| l.t3.log.lock().unwrap().iter().any(|e| e == "interrupt:thread-opencode"));
+    lab.until("the hung thread is given up", |l| given_up(l, "thread-opencode"));
+    assert_ne!(lab.em.covering_thread().as_deref(), Some("thread-opencode"));
+    let _ = lab.stop.send(true);
+}
+
+/// A relay thread Heimdall replaced that calls late is told it was replaced and to stop, in words that cannot be
+/// retold as "relay is broken"; a thread that never was the relay is told it is another thread.
+#[cfg(feature = "relay-only")]
+#[test]
+fn a_replaced_relay_threads_late_call_is_told_to_stop() {
+    let lab = Lab::new(&[]);
+    lab.t3.configures.store(true, Ordering::SeqCst);
+    lab.em.choose(true);
+    lab.until("the relay acts on Claude", |l| l.em.phase() == Phase::Covering);
+    lab.em.switch_requested("Codex (codex-a)".into(), true);
+    lab.em.configure(Options { order: em::default_order(), skip_relay: false, relay_model: Some("codex-a".into()), relay_account: Some("codex".into()) });
+    lab.em.choose(true);
+    lab.until("launched on Codex", |l| l.t3.log.lock().unwrap().iter().any(|e| e == "launch:codex"));
+    assert!(lab.t3.first.lock().unwrap().iter().any(|(t, m)| t == "thread-codex" && m.contains("bind_session") && m.contains("hb-")), "the hop's brief carries the token");
+    lab.until("Codex takes over", |l| {
+        if l.em.state.lock().unwrap().trying.as_ref().is_some_and(|(t, _)| t == "thread-codex") { let _ = l.call("islands_list", json!({})); }
+        l.em.covering_thread().as_deref() == Some("thread-codex")
+    });
+    let call_as = |thread: &str| heimdall_emergency::run_as(&["call".into(), "islands_list".into(), "{}".into()], Some(lab.data.clone()), Some(thread));
+    assert_eq!(call_as("thread-claudeAgent"), (2, heimdall_emergency::retired::SUPERSEDED.into()));
+    assert_eq!(call_as("thread-worker"), (2, heimdall_emergency::mcp::NOT_RELAY.into()));
+    assert!(heimdall_emergency::retired::SUPERSEDED.contains("not a fault") && heimdall_emergency::retired::SUPERSEDED.contains("stop here"));
+    let _ = lab.stop.send(true);
+}
+// ---- end ----
 
 
 /// ---- t3native ---- "we can use any provider that we have signed into T3 Code, because I would

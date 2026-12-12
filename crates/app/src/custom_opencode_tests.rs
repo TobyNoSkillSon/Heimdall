@@ -534,6 +534,45 @@ fn a_custom_connect_puts_its_opencode_instance_on_the_allowed_accounts() {
     assert!(is_custom_model("heimdall-custom/unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M") && !is_custom_model("heimdall-customer/x") && !is_custom_model("opencode-go/glm-5.3-flash"));
 }
 
+// ---- night1206 fallback ---- (bug note 2026-12-06T13-26-58 point 3)
+/// OpenCode titles a thread on the chosen local model, never one it picks for itself: connect names the endpoint's
+/// model when no title model is set, the relay's start names the model it runs, a cloud title model the user chose
+/// stays, and Disconnect takes the Custom one away.
+#[test]
+fn opencodes_title_model_is_the_chosen_local_model() {
+    assert_eq!(with_small_model(json!({"model": "x"}), Some("heimdall-custom/qwen")), json!({"model": "x", "small_model": "heimdall-custom/qwen"}));
+    assert_eq!(with_small_model(json!({"small_model": "heimdall-custom/old"}), Some("heimdall-custom/qwen"))["small_model"], "heimdall-custom/qwen");
+    assert_eq!(with_small_model(json!({"small_model": "ollama/qwen3"}), Some("heimdall-custom/qwen"))["small_model"], "heimdall-custom/qwen", "local to local follows the choice");
+    assert_eq!(with_small_model(json!({"small_model": "anthropic/claude-haiku"}), Some("heimdall-custom/qwen"))["small_model"], "anthropic/claude-haiku", "his own cloud pick stays");
+    assert!(with_small_model(json!({"small_model": "heimdall-custom/qwen", "a": 1}), None).get("small_model").is_none());
+    assert_eq!(with_small_model(json!({"small_model": "ollama/qwen3"}), None)["small_model"], "ollama/qwen3", "Disconnect takes only the Custom one");
+    // Connect: the tested model, in both generations' files.
+    let server = good();
+    for generation in [Generation::V1, Generation::V2] {
+        let (_d, env) = home();
+        connect(&env, &server.base, "", &FakeHost { generation: Some(generation), ..FakeHost::default() }).unwrap();
+        let config: Value = serde_json::from_str(&std::fs::read_to_string(opencode_config(&env.home)).unwrap()).unwrap();
+        assert_eq!(config["small_model"], "heimdall-custom/qwen3-coder", "{generation:?}");
+        // The relay starts on another of its models: titles follow; written once.
+        assert!(set_title_model(&env, "heimdall-custom/text-embedding-3").unwrap());
+        assert!(!set_title_model(&env, "heimdall-custom/text-embedding-3").unwrap(), "unchanged: not written again");
+        let config: Value = serde_json::from_str(&std::fs::read_to_string(opencode_config(&env.home)).unwrap()).unwrap();
+        assert_eq!(config["small_model"], "heimdall-custom/text-embedding-3");
+        disconnect(&env, &FakeHost::default()).unwrap();
+        let config: Value = serde_json::from_str(&std::fs::read_to_string(opencode_config(&env.home)).unwrap()).unwrap();
+        assert!(config.get("small_model").is_none(), "no title model left pointing at a provider that is gone");
+    }
+    // A title model he set is kept by connect; no OpenCode file: nothing is made.
+    let (_d, env) = home();
+    write_settings(&opencode_config(&env.home), &json!({"small_model": "anthropic/claude-haiku"})).unwrap();
+    connect(&env, &server.base, "", &FakeHost::default()).unwrap();
+    let config: Value = serde_json::from_str(&std::fs::read_to_string(opencode_config(&env.home)).unwrap()).unwrap();
+    assert_eq!(config["small_model"], "anthropic/claude-haiku");
+    let (_d, env) = home();
+    assert!(!set_title_model(&env, "heimdall-custom/qwen").unwrap());
+    assert!(!opencode_config(&env.home).exists());
+}
+
 /// VM run C, 5 Dec: T3's short list per provider left the Custom models out; the search's are added to the same
 /// instance, once, and nothing else moves.
 #[test]

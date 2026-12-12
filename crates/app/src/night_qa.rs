@@ -273,10 +273,12 @@ pub fn replay(data: PathBuf, models: PathBuf, wav: &Path) -> Result<()> {
             .into_iter()
             .flat_map(|b| b.samples)
             .collect::<Vec<_>>();
+        // Since 8 Dec capture keeps audio at 16 bits (`audio::encode_hot`, bug note 2026-12-08T00-06-09): a value matches
+        // as itself (a float second) or at the kept precision.
         mismatches += expected_pcm
             .iter()
             .zip(actual)
-            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .filter(|(a, b)| a.to_bits() != b.to_bits() && heimdall_archive::audio::kept16(**a).to_bits() != b.to_bits())
             .count();
     }
     let events = app.index.evidence.records()?;

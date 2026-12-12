@@ -159,6 +159,9 @@ pub fn print(root: &Path, opt: &Options, out: &mut impl Write) -> Result<usize> 
             "archive compactor busy; retry timeline"
         );
     }
+    // Run inside the app (or any process writing this store), open voice-detector blocks are written first; elsewhere
+    // nothing is open and this returns at once. The read itself stays read-only.
+    crate::vad::flush_open(root, std::time::Duration::from_secs(5));
     let db = readonly(&root.join(store::INDEX))?;
     db.execute_batch("CREATE TEMP TABLE event_evidence AS SELECT * FROM main.evidence WHERE 0; CREATE UNIQUE INDEX temp.event_id ON event_evidence(id); CREATE TEMP TABLE event_payloads AS SELECT id,raw_bytes,codec,data FROM main.payloads WHERE 0; CREATE UNIQUE INDEX temp.event_payload_id ON event_payloads(id);")?;
     db.execute("INSERT INTO temp.event_evidence SELECT * FROM main.evidence WHERE wall_ns>=?1 AND wall_ns<?2 AND (?3 OR kind!='model_output')",params![opt.since as i64,opt.until as i64,opt.problems || opt.kinds.contains("model_output")])?;
@@ -178,6 +181,20 @@ pub fn print(root: &Path, opt: &Options, out: &mut impl Write) -> Result<usize> 
         )?;
     }
     db.execute_batch("INSERT OR IGNORE INTO temp.event_payloads SELECT id,raw_bytes,codec,data FROM main.payloads WHERE id IN (SELECT payload_id FROM temp.event_evidence)")?;
+    // Voice-detector frames stored in blocks (vad.rs), each as the row it was, with a synthetic id and payload id.
+    if opt.problems || opt.kinds.contains("model_output") {
+        let until = opt.until.saturating_sub(1);
+        if opt.until > opt.since {
+            for (id, session, source, generation, frame) in crate::vad::frames_between(&db, None, opt.since, until)? {
+                let r = crate::vad::record(&source, generation, &frame);
+                let payload_id = format!("vad:{}", -id);
+                let body = crate::vad::payload_bytes(&source, generation, &frame);
+                db.execute("INSERT INTO temp.event_evidence(id,session,kind,source,utterance_ids,host_ns,wall_ns,payload_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                    params![id, session, r.kind, r.source, serde_json::to_string(&r.utterance_ids)?, r.host_ns as i64, r.wall_ns as i64, payload_id])?;
+                db.execute("INSERT OR IGNORE INTO temp.event_payloads VALUES(?1,?2,'json-raw-chunk-v1',?3)", params![payload_id, body.len() as i64, body])?;
+            }
+        }
+    }
     // The final transcript projection is independent of model evidence. Include its
     // decoded decision and actual utterance time in the same chronological stream.
     db.execute("INSERT INTO temp.event_evidence SELECT -rowid,session,'utterance',source_id,json_array(id),start_ns,wall_ms*1000000,'utterance:'||session||':'||id FROM main.utterances WHERE wall_ms*1000000>=?1 AND wall_ms*1000000<?2",params![opt.since as i64,opt.until as i64])?;

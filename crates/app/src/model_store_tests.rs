@@ -84,7 +84,7 @@ fn row(path: &str, data: &[u8]) -> FileRow {
 }
 
 fn options(server: &Server) -> Options {
-    Options { attempts: 3, backoff: Duration::from_millis(1), request_timeout: Duration::from_secs(10), retry_after: Duration::from_millis(30), origin: Some(server.origin.clone()) }
+    Options { attempts: 3, backoff: Duration::from_millis(1), request_timeout: Duration::from_secs(10), retry_after: Duration::from_millis(30), origin: Some(server.origin.clone()), parallel: PARALLEL }
 }
 
 fn client() -> reqwest::blocking::Client {
@@ -495,4 +495,172 @@ fn a_plain_http_download_is_refused_unless_it_is_the_test_mirror() {
     assert!(!dir.path().join("p/a.bin").exists() && !part_path(&dir.path().join("p/a.bin")).exists());
     let mirrored = Options { origin: mirror(Some("http://192.168.64.1:8800".into())), ..Options::default() };
     assert!(!mirrored.https_only(), "the VM's test mirror");
+}
+
+// ---- night1206 install (bug note 2026-12-06T13-26-58 point 5): groups download in parallel ----
+
+/// A fake network for `Downloads::with_fetch`: each file takes `ms`, counts the files in flight (and the most seen at
+/// once), records which group started in what order, and fails the groups named in `fail`.
+struct Fake {
+    now: AtomicUsize,
+    most: AtomicUsize,
+    started: Mutex<Vec<String>>,
+    fail: Vec<&'static str>,
+    ms: u64,
+    /// Groups that take this long instead of `ms`.
+    slow: Vec<(&'static str, u64)>,
+}
+
+impl Fake {
+    fn new(fail: Vec<&'static str>, ms: u64) -> Arc<Fake> {
+        Arc::new(Fake { now: AtomicUsize::new(0), most: AtomicUsize::new(0), started: Mutex::new(vec![]), fail, ms, slow: vec![] })
+    }
+    fn fetch(self: &Arc<Self>) -> Arc<FetchFile> {
+        let me = self.clone();
+        Arc::new(move |file: &FileRow, progress: &mut dyn FnMut(u64), cancelled: &dyn Fn() -> bool| {
+            let group = file.path.split('/').next().unwrap_or_default().to_string();
+            me.started.lock().unwrap().push(group.clone());
+            let now = me.now.fetch_add(1, Ordering::SeqCst) + 1;
+            me.most.fetch_max(now, Ordering::SeqCst);
+            let ms = me.slow.iter().find(|(g, _)| *g == group).map_or(me.ms, |(_, ms)| *ms);
+            let until = Instant::now() + Duration::from_millis(ms);
+            let mut out = Ok(());
+            while Instant::now() < until {
+                if cancelled() { out = Err(anyhow::anyhow!("cancelled")); break; }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            me.now.fetch_sub(1, Ordering::SeqCst);
+            if out.is_ok() && me.fail.contains(&group.as_str()) { out = Err(anyhow::anyhow!("HTTP 503 Service Unavailable")); }
+            if out.is_ok() { progress(file.bytes); }
+            out
+        })
+    }
+}
+
+fn first_run_lock() -> Lock {
+    let f = |p: &str| row(p, b"x");
+    lock_of(vec![("night", vec![f("night/n")]), ("embedding", vec![f("embedding/e")]), ("parakeet", vec![f("parakeet/p")]),
+        ("speakers", vec![f("speakers/s")]), ("decider-4bit", vec![f("decider-4bit/d")]), ("reranker", vec![f("reranker/r")])])
+}
+
+fn fake_options() -> Options {
+    Options { attempts: 1, backoff: Duration::from_millis(1), request_timeout: Duration::from_secs(10), retry_after: Duration::from_secs(600), origin: None, parallel: PARALLEL }
+}
+
+/// Morgen, 6 Dec: "you should do parallel downloading". Three groups download at once, never more, and a group
+/// listening waits for that is asked for later (the decider at the precision Setup's listening page picks) takes the
+/// next free slot before the models listening does not need.
+#[test]
+fn three_groups_download_at_once_and_a_later_listening_group_goes_next() {
+    let dir = tempfile::tempdir().unwrap();
+    // Parakeet frees its slot first, the speakers next, so the order the rest start in is the order they are taken.
+    let fake = Arc::new(Fake { slow: vec![("speakers", 300), ("night", 600)], ..Arc::try_unwrap(Fake::new(vec![], 80)).ok().unwrap() });
+    let downloads = Downloads::with_fetch(dir.path().into(), first_run_lock(), fake_options(), fake.fetch());
+    downloads.want(&["parakeet".into(), "speakers".into(), "night".into(), "embedding".into(), "reranker".into()]);
+    downloads.choose_decider("decider-4bit");
+    let rows = wait_for(&downloads, |r| r.iter().all(|r| r.state == State::Done));
+    assert!(rows.iter().all(|r| r.state == State::Done && r.done == r.total), "{rows:?}");
+    assert_eq!(rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["parakeet", "speakers", "decider-4bit", "night", "embedding", "reranker"]);
+    assert_eq!(fake.most.load(Ordering::SeqCst), 3, "at most three at once, and three were");
+    let started = fake.started.lock().unwrap().clone();
+    let mut first = started[..3].to_vec();
+    first.sort();
+    assert_eq!(first, ["night", "parakeet", "speakers"], "{started:?}");
+    assert_eq!(started[3..], ["decider-4bit", "embedding", "reranker"], "the decider takes the first free slot");
+}
+
+/// The same with every group asked for at once (Setup's `first_run_groups`): the listening three start first, together.
+#[test]
+fn asked_together_the_listening_groups_take_the_first_three_slots() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::new(vec![], 80);
+    let downloads = Downloads::with_fetch(dir.path().into(), first_run_lock(), fake_options(), fake.fetch());
+    downloads.want(&["parakeet".into(), "speakers".into(), "decider-4bit".into(), "night".into(), "embedding".into(), "reranker".into()]);
+    // Right after `want`: the three listening rows are downloading, the rest wait.
+    let states: Vec<(String, State)> = downloads.rows().into_iter().map(|r| (r.id, r.state)).collect();
+    assert_eq!(states[..3].iter().map(|(_, s)| s.clone()).collect::<Vec<_>>(), [State::Downloading, State::Downloading, State::Downloading], "{states:?}");
+    assert!(states[3..].iter().all(|(_, s)| *s == State::Waiting), "{states:?}");
+    wait_for(&downloads, |r| r.iter().all(|r| r.state == State::Done));
+    let mut first = fake.started.lock().unwrap()[..3].to_vec();
+    first.sort();
+    assert_eq!(first, ["decider-4bit", "parakeet", "speakers"]);
+    assert!(fake.most.load(Ordering::SeqCst) <= 3);
+}
+
+/// A group that fails shows its reason and frees its slot: every other group still lands, and the folder's lock is
+/// given back once the last thread ends.
+#[test]
+fn a_failing_group_does_not_stall_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::new(vec!["speakers"], 40);
+    let downloads = Downloads::with_fetch(dir.path().into(), first_run_lock(), fake_options(), fake.fetch());
+    downloads.want(&["parakeet".into(), "speakers".into(), "decider-4bit".into(), "night".into(), "embedding".into(), "reranker".into()]);
+    let rows = wait_for(&downloads, |r| r.iter().all(|r| matches!(r.state, State::Done | State::Failed(_))));
+    for r in &rows {
+        if r.id == "speakers" { assert!(matches!(&r.state, State::Failed(why) if why.contains("503")), "{r:?}") } else { assert_eq!(r.state, State::Done, "{r:?}") }
+    }
+    assert!(fake.most.load(Ordering::SeqCst) <= 3);
+    // Every thread has ended and the folder is free for another process.
+    let until = Instant::now() + Duration::from_secs(5);
+    while downloads.inner.lock().unwrap().workers > 0 && Instant::now() < until { std::thread::sleep(Duration::from_millis(5)); }
+    assert_eq!(downloads.inner.lock().unwrap().workers, 0);
+    assert!(folder_lock(dir.path()).is_some(), "the folder's lock was given back");
+    // Retry takes only the failed one.
+    downloads.retry();
+    wait_for(&downloads, |r| r.iter().all(|r| matches!(r.state, State::Done | State::Failed(_))) && fake.started.lock().unwrap().len() == 7);
+    assert_eq!(fake.started.lock().unwrap().iter().filter(|g| *g == "speakers").count(), 2);
+}
+
+/// Quit stops every thread at its next chunk: the groups in flight end as cancelled, the waiting ones are not
+/// started, and no thread is left running.
+#[test]
+fn quit_stops_every_download_thread_and_starts_nothing_new() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::new(vec![], 2_000);
+    let downloads = Downloads::with_fetch(dir.path().into(), first_run_lock(), fake_options(), fake.fetch());
+    downloads.want(&["parakeet".into(), "speakers".into(), "decider-4bit".into(), "night".into(), "embedding".into()]);
+    std::thread::sleep(Duration::from_millis(50));
+    downloads.stop();
+    let rows = wait_for(&downloads, |r| r.iter().filter(|r| matches!(r.state, State::Failed(_))).count() == 3);
+    assert!(rows[..3].iter().all(|r| matches!(&r.state, State::Failed(why) if why.contains("cancelled"))), "{rows:?}");
+    assert!(rows[3..].iter().all(|r| r.state == State::Waiting), "{rows:?}");
+    let until = Instant::now() + Duration::from_secs(5);
+    while downloads.inner.lock().unwrap().workers > 0 && Instant::now() < until { std::thread::sleep(Duration::from_millis(5)); }
+    assert_eq!(downloads.inner.lock().unwrap().workers, 0);
+    downloads.tick();
+    std::thread::sleep(Duration::from_millis(30));
+    assert_eq!(fake.started.lock().unwrap().len(), 3, "nothing new after Quit");
+}
+
+/// Progress stays per group with three in flight: each row counts only its own bytes, up to its total.
+#[test]
+fn progress_counts_each_groups_own_bytes_while_three_download() {
+    let data = body(200_000);
+    let server = serve(data.clone(), Faults::default());
+    let dir = tempfile::tempdir().unwrap();
+    let lock = lock_of(vec![("parakeet", vec![row("p/a.bin", &data)]), ("speakers", vec![row("s/a.bin", &data), row("s/b.bin", &data)]), ("decider-4bit", vec![row("d/a.bin", &data)])]);
+    let downloads = Downloads::new(dir.path().into(), lock, options(&server), || {});
+    downloads.want(&["parakeet".into(), "speakers".into(), "decider-4bit".into()]);
+    let rows = wait_for(&downloads, |r| r.iter().all(|r| r.state == State::Done));
+    assert_eq!(rows.iter().map(|r| (r.id.as_str(), r.done, r.total)).collect::<Vec<_>>(),
+        [("parakeet", 200_000, 200_000), ("speakers", 400_000, 400_000), ("decider-4bit", 200_000, 200_000)]);
+    assert!(["p/a.bin", "s/a.bin", "s/b.bin", "d/a.bin"].iter().all(|p| std::fs::read(dir.path().join(p)).unwrap() == data));
+}
+
+/// Groups finishing at the same moment on different threads each land in the manifest (found writing these tests: two
+/// writers shared `downloads.json.tmp`, so one rename failed and its group showed "No such file or directory").
+#[test]
+fn groups_finishing_together_all_land_in_the_manifest() {
+    for _ in 0..5 {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = first_run_lock();
+        let fake = Fake::new(vec![], 1);
+        let downloads = Downloads::with_fetch(dir.path().into(), lock.clone(), Options { parallel: 6, ..fake_options() }, fake.fetch());
+        let ids: Vec<String> = lock.groups.iter().map(|g| g.id.clone()).collect();
+        downloads.want(&ids);
+        let rows = wait_for(&downloads, |r| r.iter().all(|r| matches!(r.state, State::Done | State::Failed(_))));
+        assert!(rows.iter().all(|r| r.state == State::Done), "{rows:?}");
+        let manifest = Manifest::load(dir.path());
+        assert_eq!(manifest.done.keys().cloned().collect::<Vec<_>>().len(), ids.len(), "every group in the manifest");
+    }
 }

@@ -14,12 +14,12 @@ Code: `crates/decide/src/`, `crates/decide/questions/`, `crates/decide/engine-v5
 |---|---|
 | `src/lib.rs` | `LocalDecider` (`load`, `load_pick`, `send_decision_interruptible`, `suggest_decision_interruptible`, `command_decision_at`), `DecisionInput`, `Turn`, `Question`, `Answer`, limits (`MAX_CONTEXT` = 20 turns) |
 | `src/d1.rs` | the dylib loader `D1`: `DEFAULT_MODEL` (`d1/d1-2B-heimdall-v6`), `DEFAULT_LIBRARY` (`runtime-v5/libd1v5_engine.dylib`), `check_version` (accepts only `d1v5-engine@…`) |
-| `src/send.rs` | `Conversation`, `Snapshot`, `WINDOW` (2,000 tokens), `Trigger`, `explicit_trigger`, `addressed_by_name`, the call rules (`CALL_ACTIVE_NS`, `CALL_NOT_FOR`, `farewell`, `off_call`, `says_back`), `d1_gate` and `NEAR_TIE` |
+| `src/send.rs` | `Conversation`, `Snapshot`, `WINDOW` (2,000 tokens), `WINDOW_V9` (3,584, V9's state alone), `Window` (how the loaded decider's requests are fitted), `Trigger`, `explicit_trigger`, `addressed_by_name`, the call rules (`CALL_ACTIVE_NS`, `CALL_NOT_FOR`, `farewell`, `off_call`, `says_back`), `d1_gate` and `NEAR_TIE` |
 | `src/send_v3.rs` | the wake question (`questions/dispatch-v5.json`), its fit (`fit_v5`) and parse (`parse_v5`), `Generation` |
 | `src/suggest.rs` | the suggest question (`questions/suggest-v5.json`) |
 | `src/tabs.rs` | the `tab_switch` question over Ego Lite's open tabs, its parse and the switch (`switch_to`); asked only of a decider whose `DeciderModel::reads_tabs` is true (none shipped). |
 | `src/command.rs` | `CommandCandidate`, `CommandIntent`, `CommandSelection`, `command_chain_at`, `COMMAND_POLICY` |
-| `src/precision.rs` | `DeciderModel` (V8 default since 4 Dec 2026, 4-bit only; V7 the rollback, V6 and V5 older), `Precision` (16-bit, 8-bit, 4-bit default), `Pick` (V8 4-bit default), `resolve` (missing-folder fallback) |
+| `src/precision.rs` | `DeciderModel` (V9 mmBERT default since 7 Dec 2026, one 16-bit folder; V8 the rollback, 4-bit only; V7, V6 and V5 older), `Precision` (16-bit, 8-bit, 4-bit default), `Pick` (V9 default), `resolve` (missing-folder fallback; V9 falls back to V8) |
 | `src/names.rs` | the configured assistant and user names in the context header and the wake spotter |
 | `src/archive.rs` | `TrainingArchive`, `ArchiveSink`: the append-only decision archive |
 | `src/bin/heimdall-send-replay.rs` | replays the production send path on a JSONL export (arguments `LIBRARY MODEL PROJECTOR 2000`); opens no profile |
@@ -33,6 +33,16 @@ Questions are sent byte for byte as the model was trained on them; do not reword
 
 `src/lib.rs` also compiles `crates/speak/src/gpu_recovery.rs` in through `#[path]`; the crate has no workspace
 dependencies in `Cargo.toml`.
+
+## Decider V9 mmBERT
+
+The engine runs a ModernBERT folder (config.json `model_type` "modernbert", `d1/mmbert-heimdall-v9`) as an encoder with
+heads (`engine-v5/src/mmbert.rs`): one forward over the state text answers the wake (decision head, with the
+acknowledgement head's pick carrying the whole send probability), suggest (the same forward, reused) and the two
+screen-command checks (a marker line first, own forward). The app fits its requests in `send::Window::ENCODER`
+(3,584 tokens counted with `<bos>` and `<eos>`, no question), the rule its training rows were cut by. Parity with the
+Python scorer: `engine-v5/src/bin/mmbert_parity.rs` (11 rows on 7 Dec: identical token ids and picks, largest
+probability difference 0.00014 at BF16; FP16 drifted to 0.0045 and is off). Model test: `tests/v9_load.rs`.
 
 ## The runtime
 

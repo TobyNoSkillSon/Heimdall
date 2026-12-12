@@ -29,6 +29,11 @@ impl Pipeline {
 
     /// The menu's and Setup's picture of the decider.
     pub(crate) fn decider_status(&self) -> ui::DeciderStatus {
+        // [night1208-ui] The personal edition picks a version (bug note 2026-12-07T14-57-40); the public edition, which
+        // downloads its decider by precision, keeps the precision picker.
+        if !crate::edition::PUBLIC {
+            return self.decider_versions_status();
+        }
         let models = self.models.join("decide");
         let chosen = self.decider_pick();
         let running = self.send_worker.as_ref().and_then(|w| w.choice.running());
@@ -61,6 +66,52 @@ impl Pipeline {
             reason: self.decider_reason.clone().or_else(|| resolved.model_fell_back().then(|| resolved.reason()).flatten()),
             state,
             downloadable: downloads.is_some(),
+        }
+    }
+
+    // [night1208-ui] Decider version picker (bug note 2026-12-07T14-57-40). "right now we have the
+    // mmBERTs in 4-bit, 8-bit and 16-bit... That will be for the night pass." V9 runs its one 16-bit folder whatever
+    // the precision setting says, so the menu's rows are the versions, V9 mmBERT and its rollback V8 (4-bit, the only
+    // V8 that ships), each with its own memory; a version only the settings file names (V7, V6, V5) gets a row of its
+    // own while it is chosen. A row's key is the version's settings name; `SetDeciderPrecision` takes it
+    // (`version_pick`), so the menu's Confirm and Setup's choice need nothing new.
+    pub(crate) fn decider_versions_status(&self) -> ui::DeciderStatus {
+        let models = self.models.join("decide");
+        let chosen = self.decider_pick();
+        let running = self.send_worker.as_ref().and_then(|w| w.choice.running());
+        let key = |p: Pick| p.model.key().to_string();
+        let state = match (&self.decider_swapping, &self.decider_phase) {
+            (Some((_, to)), _) => ui::DeciderState::Swapping { to: key(*to) },
+            (None, Phase::Off) => ui::DeciderState::Off,
+            (None, Phase::Loading) => ui::DeciderState::Loading,
+            (None, Phase::Ready) => ui::DeciderState::Ready,
+            (None, Phase::Failed(why)) => ui::DeciderState::Failed(why.clone()),
+        };
+        let resolved = precision::resolve(chosen, |p| precision::present(&models, p));
+        let shown = running.unwrap_or(resolved.used);
+        let row = |p: Pick| ui::DeciderOption {
+            key: key(p),
+            label: p.label(),
+            disk_bytes: p.disk_bytes(),
+            memory_bytes: p.memory_bytes(),
+            present: precision::present(&models, p),
+        };
+        // The row of the version chosen (or running) is that pick (V8 at an 8-bit setting shows what it resolves to).
+        let mut picks: Vec<Pick> = versions_offered().into_iter().map(|p| if p.model == chosen.model { chosen } else if p.model == shown.model { shown } else { p }).collect();
+        for extra in [chosen, shown] {
+            if !picks.iter().any(|p| p.model == extra.model) { picks.push(extra); }
+        }
+        // A version's row shows the folder that would run for it (V8 at any precision setting runs its 4-bit).
+        let options = picks.into_iter().map(|p| row(precision::resolve(p, |q| q.model == p.model && precision::present(&models, q)).used)).collect();
+        ui::DeciderStatus {
+            version: precision::version_label(shown),
+            options,
+            chosen: key(chosen),
+            running: running.map(key),
+            fallback: (resolved.model_fell_back() && self.decider_swapping.is_none()).then(|| key(resolved.used)),
+            reason: self.decider_reason.clone(),
+            state,
+            downloadable: false,
         }
     }
 
@@ -216,4 +267,19 @@ mod swap_again_tests {
         assert!(!swap_again(v6_4, v6_8, |_| false), "still downloading: the landing swaps it in later");
         assert!(!swap_again(v6_8, v6_8, |_| true), "it loaded itself");
     }
+}
+
+// [night1208-ui] Decider version picker (bug note 2026-12-07T14-57-40).
+/// The versions the personal edition's menu offers, newest first: V9 mmBERT and its rollback V8 (4-bit).
+pub(crate) fn versions_offered() -> Vec<Pick> {
+    vec![Pick::new(decide::precision::DeciderModel::V9, Precision::Int4), Pick::new(decide::precision::DeciderModel::V8, Precision::Int4)]
+}
+
+/// A version row's key (`decider_versions_status`) as the pick it sets: the version, and V8's one shipped precision;
+/// V9 keeps the precision setting it has (its one folder answers every one). None for a precision key or an unknown one.
+pub(crate) fn version_pick(key: &str, current: Precision) -> Option<Pick> {
+    if crate::edition::PUBLIC { return None; }
+    let model = decide::precision::DeciderModel::from_key(key)?;
+    let precision = if model.is_encoder() { current } else { versions_offered().into_iter().find(|p| p.model == model).map_or(current, |p| p.precision) };
+    Some(Pick::new(model, precision))
 }

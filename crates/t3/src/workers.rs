@@ -124,6 +124,8 @@ pub struct Workers {
     hold: Mutex<(u64, u64, u64)>,
     /// `TRAIL_MS`; tests shorten it (`set_trail`).
     trail: Mutex<u64>,
+    /// `MIN_RUN_MS`; tests shorten it (`set_min_run`).
+    min_run: Mutex<i64>,
     /// The store's path: the restart notice is once per app process and store (`announce_restart`).
     path: std::path::PathBuf,
     /// One pass at a time: the watcher's passes and wait completions, and `heartbeat` from an app tick.
@@ -142,7 +144,7 @@ pub struct Workers {
     /// The default system prompt for tasks (docs/skills.md, `agent::harness::WORKER_PROMPT`): put above every
     /// `delegate_task` brief, so the rules every brief carries never depend on Heimdall writing them.
     brief_preamble: Mutex<Option<String>>,
-    /// Review 1111: rules put under the preamble for a task whose folder is outside the Vault (no Vault CLAUDE.md there).
+    /// Review 1111: rules put under the preamble for a task whose folder is outside the Work (no Work CLAUDE.md there).
     outside_vault: Mutex<Option<(String, PathBuf)>>,
     /// A task's project folder when `delegate_task` names none: Heimdall's home folder (`set_default_folder`).
     default_folder: Mutex<Option<PathBuf>>,
@@ -273,7 +275,8 @@ impl Workers {
         // failure's time, when its one automatic retry is due and when it went out; and Heimdall's own messages still
         // queued on a thread (`queued_sends`), which a later send joins instead of stacking another turn.
         db.execute_batch("CREATE TABLE IF NOT EXISTS auth_failures(thread TEXT PRIMARY KEY,run TEXT NOT NULL,failed_ms INTEGER NOT NULL,due_ms INTEGER NOT NULL,retried_ms INTEGER,reason TEXT NOT NULL);
-          CREATE TABLE IF NOT EXISTS queued_sends(thread TEXT NOT NULL,run TEXT NOT NULL,text TEXT NOT NULL,PRIMARY KEY(thread,run));")?;
+          CREATE TABLE IF NOT EXISTS queued_sends(thread TEXT NOT NULL,run TEXT NOT NULL,text TEXT NOT NULL,PRIMARY KEY(thread,run));
+          CREATE TABLE IF NOT EXISTS send_modes(op TEXT PRIMARY KEY,mode TEXT NOT NULL);")?;
         // Review 21 Oct: turns that ended without a notice of their own because a later turn superseded them (T3's
         // hand-over turn, a held turn's successor, runs that ended between passes). Their replies ride in the next
         // notice of the thread, in order (`collect_final`), so no result is lost.
@@ -339,6 +342,11 @@ impl Workers {
         // Review 19 Nov (S1): a kill line in a notice whose first delivery failed waits here until the outbox delivers
         // that notice (`retire_carried`); only then is it marked said, and meanwhile no other notice repeats it.
         db.execute_batch("CREATE TABLE IF NOT EXISTS killed_pending(notice TEXT NOT NULL,thread TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(notice,thread,id));")?;
+        // Bug note 2026-12-07T14-32-33 (job islands, "when would it be done"): how long each background command that
+        // finished on its own took, by its command's shape (`command_key`), so a job island can say when the same
+        // command running now should end (`background_eta`). Killed ones are no measure.
+        db.execute_batch("CREATE TABLE IF NOT EXISTS background_runs(key TEXT NOT NULL,ms INTEGER NOT NULL,at_ms INTEGER NOT NULL);
+             CREATE INDEX IF NOT EXISTS background_runs_key ON background_runs(key,at_ms);")?;
         let column = |name: &str| -> Result<bool> {
             Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('workers') WHERE name=?)", [name], |r| r.get(0))?)
         };
@@ -371,6 +379,7 @@ impl Workers {
             connection: Mutex::new(super::observer::ConnectionState::Unknown),
             hold: Mutex::new((CLEAR_GRACE_MS, BACKGROUND_HOLD_MS, SUBAGENT_HOLD_MS)),
             trail: Mutex::new(TRAIL_MS),
+            min_run: Mutex::new(MIN_RUN_MS),
             path: path.to_owned(),
             pass: tokio::sync::Mutex::new(()),
             audit_drain_failing: std::sync::atomic::AtomicBool::new(false),
@@ -699,10 +708,10 @@ impl Workers {
     pub fn set_brief_preamble(&self, text: &str) {
         *self.brief_preamble.lock().unwrap() = Some(text.trim().to_owned()).filter(|t| !t.is_empty());
     }
-    /// Review 1111 (worker preamble): rules added under the preamble when the task's folder is outside the Vault
-    /// (`agent::harness::WORKER_OUTSIDE_VAULT`), `vault` being the Vault's root; "" sets none.
+    /// Review 1111 (worker preamble): rules added under the preamble when the task's folder is outside the Work
+    /// (`agent::harness::WORKER_OUTSIDE_VAULT`), `vault` being the Work's root; "" sets none.
     /// The project folder of a task started without `path`: the home folder the user picked (docs/home.md; the owner's
-    /// is `~/Vault`). Unset, `delegate_task` asks for a path.
+    /// is `~/Work`). Unset, `delegate_task` asks for a path.
     pub fn set_default_folder(&self, folder: &Path) {
         *self.default_folder.lock().unwrap() = Some(folder.to_owned());
     }
@@ -773,6 +782,10 @@ impl Workers {
     /// A shorter `TRAIL_MS` for lab and test runs.
     pub fn set_trail(&self, ms: u64) {
         *self.trail.lock().unwrap() = ms;
+    }
+    /// A shorter `MIN_RUN_MS` for lab and test runs.
+    pub fn set_min_run(&self, ms: i64) {
+        *self.min_run.lock().unwrap() = ms;
     }
     /// A shorter `AUTH_RETRY_MS` for lab and test runs.
     pub fn set_auth_retry(&self, ms: u64) {
@@ -1054,7 +1067,7 @@ impl Workers {
             }
             cursor = Some(page["nextCursor"].clone());
         }
-        best.with_context(|| format!("PROJECT_NOT_FOUND: no registered T3 project contains {}; use the Vault or another registered project folder", path.display()))
+        best.with_context(|| format!("PROJECT_NOT_FOUND: no registered T3 project contains {}; use the Work or another registered project folder", path.display()))
     }
     pub async fn execute(&self, name: &str, a: Value, op: &str, permit: &DeliveryPermit) -> Result<String> {
         permit.check()?;
@@ -1090,6 +1103,44 @@ impl Workers {
                     let done: Option<(String, Option<String>)> = self.db.lock().unwrap().query_row("SELECT kind,result FROM operations WHERE id=?", [op], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
                     if let Some(("t3_thread_join", Some(result))) = done.as_ref().map(|(k, r)| (k.as_str(), r.clone())) {
                         return Ok(serde_json::from_str::<Value>(&result)?["text"].as_str().unwrap_or_default().to_owned());
+                    }
+                    // Bug note 2026-12-04T20-21-01 (his lines go into the running turn): a send with no
+                    // mode into a thread whose turn is active goes as a steer. T3's automatic choice queues behind a
+                    // turn still starting (20:20:50, four seconds after the send that started it; the same message
+                    // with mode steer went in). Not while Heimdall's own message waits in the queue (it joins that).
+                    // The choice is kept per operation, so a replay sends the same call; a steer T3 refuses (the turn
+                    // ended meanwhile) goes the usual way under its own operation id.
+                    if a.get("mode").is_none_or(|m| m.is_null() || m == "auto") {
+                        let kept: Option<String> = self.db.lock().unwrap().query_row("SELECT mode FROM send_modes WHERE op=?", [op], |r| r.get(0)).optional()?;
+                        let mode = match kept {
+                            Some(m) => m,
+                            None => {
+                                let queued: bool = self.db.lock().unwrap().query_row("SELECT EXISTS(SELECT 1 FROM queued_sends WHERE thread=?)", [thread], |r| r.get(0))?;
+                                let active = !queued && done.is_none() && self.client.call("t3_thread_read", json!({"threadId":thread,"limit":1,"maxCharsPerItem":1,"runLimit":1})).await
+                                    .is_ok_and(|r| r["thread"]["activeRunId"].is_string() && r["thread"]["archived"] != true);
+                                let m = if active { "steer" } else { "auto" };
+                                self.db.lock().unwrap().execute("INSERT OR IGNORE INTO send_modes VALUES(?,?)", params![op, m])?;
+                                m.to_owned()
+                            }
+                        };
+                        if mode == "steer" {
+                            let call = json!({"tool":"t3_thread_send","args":{"threadId":a["threadId"],"message":a["message"],"mode":"steer"}});
+                            match self.t3_call(call, op, permit).await {
+                                Ok(sent) => return Ok(sent),
+                                Err(e) => {
+                                    let text = format!("{e:#}");
+                                    if !(text.contains("T3_TOOL_FAILED") && text.contains("thread_not_sendable")) {
+                                        return Err(e);
+                                    }
+                                    eprintln!("t3: steer into {thread} refused (its turn ended); sent the usual way");
+                                    self.db.lock().unwrap().execute("UPDATE send_modes SET mode='refused' WHERE op=?", [op])?;
+                                }
+                            }
+                        }
+                        if mode == "steer" || mode == "refused" {
+                            let call = json!({"tool":"t3_thread_send","args":{"threadId":a["threadId"],"message":a["message"]}});
+                            return self.t3_call(call, &format!("{op}:auto"), permit).await;
+                        }
                     }
                     if done.is_none() && !matches!(a["mode"].as_str(), Some("steer" | "restart")) {
                         if let Some(joined) = self.join_queued(thread, unmarked(a["message"].as_str().unwrap_or("")), permit).await? {
@@ -1301,6 +1352,14 @@ impl Workers {
             .prepare("SELECT id,output,label FROM children WHERE thread=? AND kind='background' AND output IS NOT NULL")?
             .query_map([thread], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?;
+        let min_run = *self.min_run.lock().unwrap();
+        let since: std::collections::HashMap<String, i64> = self
+            .db
+            .lock()
+            .unwrap()
+            .prepare("SELECT id,since_ms FROM children WHERE thread=? AND kind='background'")?
+            .query_map([thread], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
         // Only files that exist: their real paths are what lsof reports.
         let files: Vec<(String, String, String)> = rows
             .into_iter()
@@ -1321,9 +1380,53 @@ impl Workers {
             db.execute("INSERT OR REPLACE INTO closes VALUES(?,?)", params![thread, crate::now_ms() as i64])?;
             if killed {
                 db.execute("INSERT OR IGNORE INTO killed(thread,id,label,ms) VALUES(?,?,?,?)", params![thread, id, label, crate::now_ms() as i64])?;
+            } else if let (Some(key), Some(from)) = (command_key(label), since.get(id)) {
+                // A finished command's time, for the next run of the same command (`background_eta`).
+                let now = crate::now_ms() as i64;
+                let took = now - from;
+                if took >= min_run {
+                    db.execute("INSERT INTO background_runs(key,ms,at_ms) VALUES(?,?,?)", params![key, took, now])?;
+                }
             }
         }
         Ok(())
+    }
+    /// Bug note 2026-12-07T14-32-33: background commands of `thread` that Claude killed after `after_ms` (its session
+    /// restarted: T3 restarting, the task moved to another account): the work did not finish, so its job island says
+    /// stopped instead of done.
+    pub fn killed_after(&self, thread: &str, after_ms: u64) -> Result<usize> {
+        let n: i64 = self.db.lock().unwrap().query_row("SELECT COUNT(*) FROM killed WHERE thread=? AND ms>?", params![thread, after_ms as i64], |r| r.get(0))?;
+        Ok(n.max(0) as usize)
+    }
+    /// Bug note 2026-12-07T14-32-33 ("when would it be done"): when the background commands `thread` still runs should
+    /// end, from how long the same commands took before (`background_runs`, the last `ETA_SAMPLES` of each). Only when
+    /// every open command (monitors aside: they watch, they do not work) has at least two past runs and has not yet
+    /// outrun the longest of them; otherwise there is no basis and nothing is said. The latest end of them, in ms.
+    pub fn background_eta(&self, thread: &str, now_ms: u64) -> Result<Option<u64>> {
+        let open: Vec<(String, i64)> = self
+            .db
+            .lock()
+            .unwrap()
+            .prepare("SELECT label,since_ms FROM children WHERE thread=? AND kind='background' AND until_ms IS NULL")?
+            .query_map([thread], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        if open.is_empty() {
+            return Ok(None);
+        }
+        let mut latest = 0u64;
+        for (label, since) in open {
+            let Some(key) = command_key(&label) else { return Ok(None) };
+            let past: Vec<i64> = self
+                .db
+                .lock()
+                .unwrap()
+                .prepare("SELECT ms FROM background_runs WHERE key=? ORDER BY at_ms DESC LIMIT ?")?
+                .query_map(params![key, ETA_SAMPLES as i64], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let Some(end) = past_end(since.max(0) as u64, &past, now_ms) else { return Ok(None) };
+            latest = latest.max(end);
+        }
+        Ok(Some(latest))
     }
     /// Bug note 2026-11-18T15-03-35: the line naming the background commands of `thread` that were killed and that
     /// no notice has named yet, with their ids (marked once the notice carrying the line is recorded, `killed_said`).
@@ -2069,6 +2172,14 @@ impl Workers {
                         db.execute("DELETE FROM withheld WHERE thread=? AND run=?", params![w.thread, done])?;
                     }
                     db.execute("DELETE FROM pending_finals WHERE thread=? AND run=?", params![w.thread, run])?;
+                    drop(db);
+                    // Bug note 2026-12-05T18-37-42: a crewmate turn that ended and went to the crew's history (a routine
+                    // or interim result) has nothing more to tell: its job island goes as after a delivered result. A
+                    // failure the next pass resumes is not over.
+                    if state == "completed" {
+                        let hook = self.result_hook.lock().unwrap().clone();
+                        if let Some(h) = hook { h(&w.thread) }
+                    }
                     return Ok(());
                 }
             }
@@ -4248,7 +4359,7 @@ fn started_line(r: &Value) -> String {
 fn launch_kind(kind: &str) -> bool {
     matches!(kind, "delegate_task" | "t3_worker_start")
 }
-/// Review 1111: whether `path` (a real path) is inside the Vault at `vault`, where Claude Code loads its CLAUDE.md.
+/// Review 1111: whether `path` (a real path) is inside the Work at `vault`, where Claude Code loads its CLAUDE.md.
 fn in_vault(path: &Path, vault: &Path) -> bool {
     std::fs::canonicalize(vault).is_ok_and(|r| path.starts_with(&r) && r.join("CLAUDE.md").is_file())
 }
@@ -4299,11 +4410,11 @@ pub const AVOID_APPROVALS: &str = "\
 /// the task (its folder and branch), if any. T3 binds a thread to its project's root, to an existing worktree of the
 /// project's own repository, or to a new worktree made from that repository; a thread has no other working folder,
 /// and T3 provisions a worktree by running git at the project root (bug note 02-50-34: `path` Projects/Heimdall,
-/// isolation worktree, failed in T3's "GitWorkflowService.hasCommit (<the Vault>)": the Vault is no
+/// isolation worktree, failed in T3's "GitWorkflowService.hasCommit (<the Work>)": the Work is no
 /// repository). So:
 /// - isolation worktree, `path` inside the project's own repository (the root is that repository's top): T3's own
 ///   worktree from it.
-/// - isolation worktree, `path` in another repository (a project inside the Vault without a T3 project of its own):
+/// - isolation worktree, `path` in another repository (a project inside the Work without a T3 project of its own):
 ///   Heimdall makes the worktree from the repository holding `path` (`make_worktree`); the thread runs at the root and
 ///   the brief starts by naming the folder in that worktree. Outside any repository: refused (nothing to isolate).
 /// - shared: the root, or the existing worktree of the project's repository that holds `path`. A folder in another
@@ -4352,7 +4463,7 @@ fn main_checkout(top: &Path, common: &Path) -> PathBuf {
     }
 }
 /// A new git worktree of the repository holding `path` (checkout `top`, common git folder `common`): a new branch starts
-/// from the HEAD of that checkout, an existing `branch` is checked out as it is, beside the repository's main checkout as `<main>-<branch>` (the Vault's convention: Projects/Heimdall
+/// from the HEAD of that checkout, an existing `branch` is checked out as it is, beside the repository's main checkout as `<main>-<branch>` (the Work's convention: Projects/Heimdall
 /// and Projects/Heimdall-agent). The branch is `branch`, or `heimdall/<title>-<id>` from the action id, so a replay of
 /// the same call finds the worktree it made and reuses it. Returns the folder matching `path` inside the worktree.
 async fn make_worktree(top: &Path, common: &Path, path: &Path, branch: Option<&str>, title: &str, op: &str) -> Result<(PathBuf, String)> {
@@ -4593,9 +4704,96 @@ fn flat(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// A finished background command shorter than this is no measure of a long job (`background_runs`).
+pub const MIN_RUN_MS: i64 = 30_000;
+/// Past runs of a command read for its estimate (`background_eta`): the latest ones, as the machine is now.
+pub const ETA_SAMPLES: usize = 5;
+
+/// When a command started at `since` should end, from past runs of it (`past`, ms each): the median run when it has
+/// not reached that yet, else the longest one; none with fewer than two runs or once it outran them all.
+pub fn past_end(since: u64, past: &[i64], now_ms: u64) -> Option<u64> {
+    let mut v: Vec<u64> = past.iter().filter(|m| **m > 0).map(|m| *m as u64).collect();
+    if v.len() < 2 {
+        return None;
+    }
+    v.sort_unstable();
+    let median = v[v.len() / 2];
+    let longest = *v.last()?;
+    [median, longest].into_iter().map(|d| since + d).find(|end| *end > now_ms)
+}
+
+/// The shape of a background command line, so two runs of the same command compare (`background_runs`): the first
+/// working part (past `cd …`, `export`, env assignments and wrappers such as `nohup`, `env -u X`, `time`), its program's
+/// name and up to three plain words or flags after it, up to the first redirect. Paths become their last part; numbers,
+/// quoted text and `key=value` words are left out. `None` when nothing is left (`sleep 60`, a bare `cd`).
+pub fn command_key(label: &str) -> Option<String> {
+    const SKIP: [&str; 9] = ["cd", "export", "source", ".", "set", "echo", "sleep", "true", "wait"];
+    const WRAP: [&str; 7] = ["nohup", "exec", "time", "caffeinate", "nice", "command", "stdbuf"];
+    for part in label.split("&&").flat_map(|p| p.split(';')).flat_map(|p| p.split("||")) {
+        let part = part.split('|').next().unwrap_or("");
+        let mut words = part.split_whitespace().peekable();
+        // Leading assignments, wrappers and `env` with its options.
+        while let Some(w) = words.peek().copied() {
+            if w.contains('=') && !w.starts_with('-') || WRAP.contains(&w) || w.starts_with('-') {
+                words.next();
+            } else if w == "env" {
+                words.next();
+                while let Some(o) = words.peek().copied() {
+                    if o == "-u" { words.next(); words.next(); } else if o.starts_with('-') || o.contains('=') { words.next(); } else { break }
+                }
+            } else {
+                break;
+            }
+        }
+        let Some(program) = words.next() else { continue };
+        let program = program.rsplit('/').next().unwrap_or(program);
+        if SKIP.contains(&program) || program.is_empty() {
+            continue;
+        }
+        let mut key = vec![program.to_owned()];
+        for w in words {
+            if w.starts_with('>') || w.starts_with('<') || w.starts_with("2>") || w.starts_with("&>") || w == "&" {
+                break;
+            }
+            if w.contains(['"', '\'', '=', '$', '`']) || w.chars().all(|c| c.is_ascii_digit() || c == '.' || c == ',') {
+                continue;
+            }
+            key.push(w.trim_end_matches('/').rsplit('/').next().unwrap_or(w).to_owned());
+            if key.len() == 4 {
+                break;
+            }
+        }
+        return Some(key.join(" "));
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Bug note 2026-12-07T14-32-33: the same command, however it is wrapped, is one shape; runs compare by it.
+    #[test]
+    fn a_command_has_one_shape_however_it_is_wrapped() {
+        assert_eq!(command_key("jobboard refresh --full").as_deref(), Some("jobboard refresh --full"));
+        assert_eq!(command_key("cd /Users/t/Work/Projects/JobBoard && nohup jobboard refresh --full > /tmp/r.log 2>&1 &").as_deref(), Some("jobboard refresh --full"));
+        assert_eq!(command_key("cd ~/x; env -u CLAUDE_CONFIG_DIR RUST_LOG=info cargo build -p app --release 2>&1 | tail -5").as_deref(), Some("cargo build -p app"));
+        assert_eq!(command_key("python3 -I /Users/t/lab/bench.py results.jsonl --rounds 5").as_deref(), Some("python3 -I bench.py results.jsonl"));
+        assert_eq!(command_key("/usr/local/bin/blender -b b29.blend -a"), command_key("blender -b b29.blend -a"));
+        assert_eq!(command_key("sleep 60"), None);
+        assert_eq!(command_key("cd /tmp"), None);
+    }
+
+    /// The end from past runs: the median while it has not been reached, then the longest, then nothing.
+    #[test]
+    fn past_runs_give_an_end_only_while_they_still_can() {
+        let past = [600_000, 900_000, 700_000];
+        assert_eq!(past_end(1_000_000, &past, 1_100_000), Some(1_700_000), "the median, 700 s");
+        assert_eq!(past_end(1_000_000, &past, 1_750_000), Some(1_900_000), "past the median: the longest");
+        assert_eq!(past_end(1_000_000, &past, 2_000_000), None, "it outran every past run: no basis");
+        assert_eq!(past_end(1_000_000, &[600_000], 1_100_000), None, "one run is no basis");
+        assert_eq!(past_end(1_000_000, &[], 1_100_000), None);
+    }
+
     #[test]
     fn notification_quotes_and_flat_commands() {
         assert_eq!(quoted("Command \"cd /Users/t/lab/round2; pms…\" finished", "Command ").unwrap(), "cd /Users/t/lab/round2; pms");

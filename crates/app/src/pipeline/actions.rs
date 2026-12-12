@@ -181,12 +181,29 @@ impl Pipeline {
             // Decider ▸ a precision confirmed, or Setup's choice: the decider hot-swaps to it (pipeline/decider.rs). A key
             // this build does not offer, or the one already chosen, changes nothing and the menu is told what holds.
             ui::UiAction::SetDeciderPrecision(key) => {
+                // [night1208-ui] Decider version picker (bug note 2026-12-07T14-57-40): the personal menu's rows are
+                // versions ("v9", "v8"); a version key sets the version (and V8's one shipped precision) in one swap.
+                if let Some(pick) = super::decider::version_pick(&key, self.settings.decider_precision) {
+                    if pick == self.decider_pick() { self.publish_decider(); return Ok(()); }
+                    let mut next = self.settings.clone();
+                    next.decider_model = pick.model;
+                    next.decider_precision = pick.precision;
+                    self.apply_menu_settings(next)?;
+                } else {
                 match decide::precision::Precision::from_key(&key).filter(|p| *p != self.settings.decider_precision) {
                     Some(p) => {
                         let mut next = self.settings.clone(); next.decider_precision = p; self.apply_menu_settings(next)?;
                         // The public edition: a precision not on this Mac downloads (it loads when it lands).
                         self.decider_precision_chosen(p);
                     }
+                    None => { self.publish_decider(); return Ok(()); }
+                }
+                }
+            }
+            // The decider's version (the `settings` tool): it hot-swaps like a precision change (pipeline/decider.rs).
+            ui::UiAction::SetDeciderModel(key) => {
+                match decide::precision::DeciderModel::from_key(&key).filter(|m| *m != self.settings.decider_model) {
+                    Some(m) => { let mut next = self.settings.clone(); next.decider_model = m; self.apply_menu_settings(next)?; }
                     None => { self.publish_decider(); return Ok(()); }
                 }
             }
@@ -459,6 +476,17 @@ impl Pipeline {
                 crate::diagnostics::line("accounts", &line);
                 self.note_line(&line);
             }
+            // ---- night1206 fallback ---- the local relay's remembered yes to a cloud model (`local_fallback`).
+            ui::UiAction::SetLocalCloudFallback(on) => {
+                if self.settings.local_cloud_fallback == on { return Ok(()); }
+                let mut next = self.settings.clone();
+                next.local_cloud_fallback = on;
+                self.apply_menu_settings(next)?;
+                let line = if on { "Local model: a cloud model stands in from now on when it does not answer" } else { "Local model: never replaced by a cloud model by itself" };
+                crate::diagnostics::line("relay", line);
+                self.note_line(line);
+            }
+            // ---- end ----
             // ---- agent install ---- The paste is the choice to use the endpoint: where no model is chosen (the public
             // edition's blank start, an agent's install with a Custom endpoint only), its tested model runs the agent and
             // the background jobs. A model already chosen stays (a connection is not a pick, 30 Oct).
@@ -538,6 +566,12 @@ impl Pipeline {
             ui::UiAction::SpeechVoice(action) => {
                 let mut next = self.settings.clone();
                 if next.speech_voice.apply(&action) { self.apply_menu_settings(next)?; }
+                // ---- night1208 voice (bug note 2026-12-07T23-06-34) ---- choosing Drama ends a memory hold at once
+                // when memory has room for Jarvis now, and otherwise says why Phonon S still speaks (speak/drama3.rs `pick`).
+                if matches!(action, ui::speech_voice::SpeechVoiceAction::SetLocal(ui::speech_voice::LocalVoice::Drama3)) && !self.replay {
+                    self.tools.drama3.pick();
+                }
+                // ---- end ----
                 match action {
                     ui::speech_voice::SpeechVoiceAction::DisconnectElevenLabs => {
                         if let Err(e) = self.tools.speech_voices.disconnect_elevenlabs() { self.note_line(&format!("Disconnect failed: {e:#}")); }

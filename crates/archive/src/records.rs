@@ -129,8 +129,10 @@ impl Journal {
     }
     /// The session's complete journal, live and packed rows, under the shared lifetime lock.
     pub fn open_read_only(session: &Path) -> Result<Self> {
-        // What this process handed to the store's writer is read too.
-        crate::live::settle(&store::locate(session)?.0, Duration::from_secs(60));
+        // What this process handed to the store's writer is read too, open voice-detector blocks included.
+        let root = store::locate(session)?.0;
+        crate::vad::flush_open(&root, Duration::from_secs(60));
+        crate::live::settle(&root, Duration::from_secs(60));
         let view = crate::View::session(session)?;
         view.evidence()?;
         let (root, _) = store::locate(session)?;
@@ -300,6 +302,7 @@ impl Journal {
     pub fn for_each_record(&self, consume: impl FnMut(Record) -> Result<()>) -> Result<()> {
         // Notes and events may still wait in the writer: read what this journal wrote, as before.
         if let Some(queue) = &self.queue {
+            crate::vad::flush_open(&self.root, Duration::from_secs(60));
             queue.settle(Duration::from_secs(60));
         }
         let own;
@@ -313,16 +316,25 @@ impl Journal {
         view.for_each_record(consume)
     }
     /// Live (hot) records whose wall clock lies in `[start_wall_ns, end_wall_ns]`, in
-    /// append order. Rows already packed into cold chunks are not included; a bug-note
+    /// append order (voice-detector frames stored in blocks by their wall time). Rows already packed into cold chunks are not included; a bug-note
     /// window is minutes old, never cold.
     pub fn records_between_wall(&self, start_wall_ns: u64, end_wall_ns: u64) -> Result<Vec<Record>> {
+        // A bug note's window ends just now: this process's open voice-detector blocks (up to ~10 s of each source's
+        // frames) go to the writer first and are read with the rest. Bounded: a stuck writer costs at most 5 s.
+        crate::vad::flush_open(&self.root, Duration::from_secs(5));
         let mut stmt = self.db.prepare(
             "SELECT e.kind,e.source,e.utterance_ids,e.host_ns,e.wall_ns,e.payload_id,COALESCE(p.raw_bytes,0),COALESCE(p.data,X''),COALESCE(p.codec,'json-packed-v1') FROM main.evidence e INDEXED BY evidence_time LEFT JOIN main.payloads p ON p.id=e.payload_id WHERE e.wall_ns BETWEEN ?1 AND ?2 AND e.session=?3 ORDER BY e.id",
         )?;
         let mut rows = stmt.query(params![start_wall_ns as i64, end_wall_ns as i64, self.session])?;
         let mut dec = zstd::bulk::Decompressor::with_dictionary(DICTIONARY)?;
         let mut out = vec![];
+        // Voice-detector frames stored in blocks (vad.rs) join the rows in wall-time order, as their rows did.
+        let mut frames = crate::vad::records_between(&self.db, Some(self.session), start_wall_ns, end_wall_ns)?.into_iter().map(|(_, _, r)| r).peekable();
         while let Some(r) = rows.next()? {
+            let wall = r.get::<_, i64>(4)? as u64;
+            while let Some(f) = frames.next_if(|f| f.wall_ns < wall) {
+                out.push(f);
+            }
             let id: String = r.get(5)?;
             let body = payload_body(&self.db, &self.root, &id, r.get::<_, i64>(6)? as usize, &r.get::<_, String>(8)?, r.get(7)?, &mut dec)?;
             out.push(Record {
@@ -334,6 +346,7 @@ impl Journal {
                 payload: serde_json::from_slice(&body)?,
             });
         }
+        out.extend(frames);
         Ok(out)
     }
     /// Exact encoded-byte hash; perceptual merging would discard text/cursor changes.
@@ -465,6 +478,8 @@ pub struct Writer {
     session: i64,
     drops: std::sync::Arc<std::sync::atomic::AtomicU64>,
     backlog: usize,
+    /// Voice-detector frames, held per source and written as one block per ~10 s (vad.rs).
+    vad: std::sync::Arc<crate::vad::Batcher>,
 }
 impl Writer {
     pub fn open(session: &Path) -> Result<Self> {
@@ -473,7 +488,11 @@ impl Writer {
     /// `open` keeping at most `backlog` queued notes (tests saturate a small one).
     pub fn open_bounded(session: &Path, backlog: usize) -> Result<Self> {
         let journal = Journal::open(session)?;
-        Ok(Self { queue: journal.queue()?.clone(), root: journal.root, session: journal.session, drops: Default::default(), backlog })
+        let queue = journal.queue()?.clone();
+        let drops: std::sync::Arc<std::sync::atomic::AtomicU64> = Default::default();
+        let vad = std::sync::Arc::new(crate::vad::Batcher::new(queue.clone(), journal.session, drops.clone(), backlog));
+        crate::vad::register(&journal.root, &vad);
+        Ok(Self { queue, root: journal.root, session: journal.session, drops, backlog, vad })
     }
     pub fn event(&self, kind: &str, source: &str, ids: &[String], host_ns: u64, payload: Value) -> Result<()> {
         let record = Record { kind: kind.into(), source: source.into(), utterance_ids: ids.to_vec(), host_ns, wall_ns: wall_ns(), payload };
@@ -496,6 +515,12 @@ impl Writer {
     }
     fn push(&self, record: Record) {
         use std::sync::atomic::Ordering;
+        // A voice-detector frame waits in its source's block (vad.rs) when the block form gives back this exact record.
+        if let Some((generation, frame)) = crate::vad::frame_of(&record).filter(|_| crate::diagnostics::enrich(&record).is_none()) {
+            self.vad.push(&record.source, generation, frame);
+            return;
+        }
+        self.vad.close_stale(record.wall_ns);
         if self.queue.notes() >= self.backlog {
             self.drops.fetch_add(1, Ordering::Relaxed);
             crate::live::lost_write();
@@ -529,14 +554,16 @@ impl Writer {
             crate::live::lost_write();
         }
     }
-    /// Waits until everything handed over is committed (15 s at most).
+    /// Waits until everything handed over is committed (15 s at most), open voice-detector blocks included.
     pub fn flush(&self) -> Result<()> {
+        self.vad.flush();
         self.publish_drops();
         ensure!(self.queue.settle(Duration::from_secs(15)), "archive evidence still queued: {} writes", self.queue.pending());
         Ok(())
     }
 }
 
+/// `audio_activity` for a voice-detector frame stored as an evidence row (blocks do theirs in `vad::insert_block`).
 fn record_activity(db: &Connection, session: i64, r: &Record) -> Result<()> {
     if r.payload["model"] != "silero" {
         return Ok(());
@@ -550,24 +577,7 @@ fn record_activity(db: &Connection, session: i64, r: &Record) -> Result<()> {
     let Some(p) = r.payload["probability"].as_f64() else {
         return Ok(());
     };
-    if !p.is_finite() || end <= start {
-        return Ok(());
-    }
-    let speech = p >= 0.1;
-    let prior: Option<(i64, i64, bool)> = db
-        .prepare_cached("SELECT start_ns,end_ns,speech FROM main.audio_activity WHERE session=?1 AND source=?2 ORDER BY start_ns DESC LIMIT 1")?
-        .query_row(params![session, r.source], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .optional()?;
-    if let Some((a, b, s)) = prior {
-        if s == speech && start.abs_diff(b as u64) <= 62500 {
-            db.prepare_cached("UPDATE main.audio_activity SET end_ns=?4 WHERE session=?1 AND source=?2 AND start_ns=?3")?
-                .execute(params![session, r.source, a, end as i64])?;
-            return Ok(());
-        }
-    }
-    db.prepare_cached("INSERT OR REPLACE INTO main.audio_activity VALUES(?1,?2,?3,?4,?5)")?
-        .execute(params![session, r.source, start as i64, end as i64, speech])?;
-    Ok(())
+    crate::vad::activity(db, session, &r.source, std::iter::once((start, end, p)))
 }
 /// Low-probability VAD runs of one source, shrunk by the 250 ms speech-quality guards.
 pub fn non_speech_ranges_in(db: &Connection, session: i64, source: &str, start: u64, end: u64) -> Result<Vec<(u64, u64)>> {
@@ -579,12 +589,12 @@ pub fn non_speech_ranges_in(db: &Connection, session: i64, source: &str, start: 
         .collect::<rusqlite::Result<_>>()?;
     Ok(rows)
 }
-/// VAD projections are discarded only after the audio they classify is committed cold, at most `limit` rows per
-/// call (one writer job). Returns the rows discarded.
-pub fn discard_activity_in(db: &Connection, session: i64, source: &str, end: u64, limit: usize) -> Result<usize> {
-    Ok(db
-        .prepare_cached("DELETE FROM main.audio_activity WHERE (session,source,start_ns) IN (SELECT session,source,start_ns FROM main.audio_activity WHERE session=?1 AND source=?2 AND end_ns<=?3 LIMIT ?4)")?
-        .execute(params![session, source, end as i64, limit as i64])?)
+/// Compaction called this after the audio a source's VAD runs classify went cold, and the runs were deleted. Since
+/// 8 Dec they are kept (embedding SPEC, "Dependencies on the SSD-write bug note": the speech runs are what presence and
+/// the audio chunks are cut from), so it removes nothing and returns 0: the caller's loop ends at once. Rows deleted
+/// before then are gone; nothing is rebuilt.
+pub fn discard_activity_in(_db: &Connection, _session: i64, _source: &str, _end: u64, _limit: usize) -> Result<usize> {
+    Ok(0)
 }
 
 #[cfg(test)]

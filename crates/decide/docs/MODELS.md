@@ -62,7 +62,7 @@ questions and engine as V5; `-8bit` and `-4bit` from `runs/v6/quant/v6/int8` and
 precision are the settings `decider_model` and `decider_precision` (`src/precision.rs`). V6's weights are published at
 https://huggingface.co/Toby-NoSkillSon/heimdall-d1-v6 and are not in the repo.
 
-V5, kept in the bundle as the rollback (`decider_model: "v5"`), live from 29 October to 4 November: `d1/d1-2B-heimdall-v5`, local fine-tune of `LiquidAI/d1-2B` at
+V5, the rollback until 5 Dec 2026, when its weights were deleted on the user's yes (`decider_model: "v5"` now runs V7), live from 29 October to 4 November: `d1/d1-2B-heimdall-v5`, local fine-tune of `LiquidAI/d1-2B` at
 `cfe5760ff5d5998f91d9ac56bd4b2dbd96996d41`, `training-material/d1/runs/v5/final` (step 2000), trained on
 `data/v5` (dispatch with English ack lines, command_check, suggest; names header on
 every row). The folder holds the five files the engine reads: config.json, tokenizer.json, tokenizer_config.json,

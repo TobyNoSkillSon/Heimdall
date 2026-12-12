@@ -505,7 +505,7 @@
                         },
                         "grant": {
                           "additionalProperties": false,
-                          "description": "{user}'s yes for what Heimdall's deny list refuses: delete (exact paths outside the Vault and scratch, absolute or ~/, no wildcard or variable, never a home or top-level folder; up to 8 paths, or up to 64 as a batch: folder names the one folder they all lie right inside, and delete may then list just their names) loginItems (login item names to remove) and/or keychain (one new file to make for signing: ~/Library/Keychains/<name>.keychain-db or inside a Vault project, never login or an existing file). The card draws each path and item in full under this option (a batch as its folder once with the names under it, count and size), so a reviewed clean-up is one option, not several cards (the paths of one question fill at most 8 lines of 56 characters on the card), and only {user}'s own click on it grants (never their voice, a key or ask_close); a question saying the path grants nothing. Use the questions form: the short question with options carries no grant. After their click, for 30 minutes, run each delete once as a plain rm of absolute paths written from / (rm -rf \"/Users/name/x\" \"/Users/name/y\", alone or beside du, ls or echo; a batch may go in one rm), and a login item's removal as osascript -e 'tell application \"System Events\" to delete login item \"Name\"'. A keychain grant lets security create-keychain, set-keychain-settings, unlock-keychain, import (-k) and set-key-partition-list name that file by its absolute path from /, with no -P and no other security call in the line. launchAgent {label, plist, thread?}: removing one of {user}'s own launch agents, so ask with it from the start whenever a launch agent should go (never grant.delete for a plist, never a launch daemon or /Library): label as launchctl list shows it, plist right inside ~/Library/LaunchAgents, thread the T3 thread that will remove it (a worker's; omitted, your own thread and its delegate_task children). After the click, that thread runs exactly launchctl bootout gui/<uid>/<label> with the number from id -u written out (not $(id -u)), and one plain rm of the plist's absolute path from /, once each, within 30 minutes. pruneTranscripts \"once\" or \"daily\": removing Claude Code and Antigravity transcripts whose archived copy is byte-exact, each checked when it runs (never a list of transcript paths under delete); after the click run heimdall-emergency prune-transcripts once in the background (it can take an hour; its last line says what it removed and freed); daily also runs it every morning from then on (heimdall-emergency prune-transcripts schedule off stops that). heimdall-emergency prune-transcripts --check reports what it would remove, with no click.",
+                          "description": "{user}'s yes for what Heimdall's deny list refuses: delete (exact paths outside the Work and scratch, absolute or ~/, no wildcard or variable, never a home or top-level folder; up to 8 paths, or up to 64 as a batch: folder names the one folder they all lie right inside, and delete may then list just their names) loginItems (login item names to remove) and/or keychain (one new file to make for signing: ~/Library/Keychains/<name>.keychain-db or inside a Work project, never login or an existing file). The card draws each path and item in full under this option (a batch as its folder once with the names under it, count and size), so a reviewed clean-up is one option, not several cards (the paths of one question fill at most 8 lines of 56 characters on the card), and only {user}'s own click on it grants (never their voice, a key or ask_close); a question saying the path grants nothing. Use the questions form: the short question with options carries no grant. After their click, for 30 minutes, run each delete once as a plain rm of absolute paths written from / (rm -rf \"/Users/name/x\" \"/Users/name/y\", alone or beside du, ls or echo; a batch may go in one rm), and a login item's removal as osascript -e 'tell application \"System Events\" to delete login item \"Name\"'. A keychain grant lets security create-keychain, set-keychain-settings, unlock-keychain, import (-k) and set-key-partition-list name that file by its absolute path from /, with no -P and no other security call in the line. launchAgent {label, plist, thread?}: removing one of {user}'s own launch agents, so ask with it from the start whenever a launch agent should go (never grant.delete for a plist, never a launch daemon or /Library): label as launchctl list shows it, plist right inside ~/Library/LaunchAgents, thread the T3 thread that will remove it (a worker's; omitted, your own thread and its delegate_task children). After the click, that thread runs exactly launchctl bootout gui/<uid>/<label> with the number from id -u written out (not $(id -u)), and one plain rm of the plist's absolute path from /, once each, within 30 minutes. pruneTranscripts \"once\" or \"daily\": removing Claude Code and Antigravity transcripts whose archived copy is byte-exact, each checked when it runs (never a list of transcript paths under delete); after the click run heimdall-emergency prune-transcripts once in the background (it can take an hour; its last line says what it removed and freed); daily also runs it every morning from then on (heimdall-emergency prune-transcripts schedule off stops that). heimdall-emergency prune-transcripts --check reports what it would remove, with no click.",
                           "properties": {
                             "delete": {
                               "items": {
@@ -642,6 +642,47 @@
       "type": "object"
     },
     "name": "ask_close"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "Ask for a secret"
+    },
+    "description": "Ask {user} for a password, key or token on Heimdall's own private card in the notch, with the same notice as a question card. label says what it is (\"Mac password\"), reason in one line what it is for and what happens next, placeholder is the field's hint (optional), and command, when the secret is for sudo, is the exact command you will run (one plain command: letters, digits, spaces and . / : = , + @ % _ - only), shown on the card. They type it into a secure field: the value never reaches you, the conversation, the logs or the archive. Returns pending with request_id at once; a notice then brings the path of a one-use file only they can read, deleted after its first read or after 10 minutes, or says they cancelled or it timed out (then do without it or ask in your reply; never ask again unprompted). Read the file once, inside the command that needs it: KEY=\"$(cat <path>)\" or as stdin, never as an argument; with command, run exactly sudo -S -p '' <command> < <path>. Never print, log or repeat the value. This is the only way to ask {user} for a secret: never T3 Code's request_secret, never a question card or the chat.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "command": {
+          "maxLength": 200,
+          "minLength": 1,
+          "type": "string"
+        },
+        "label": {
+          "maxLength": 60,
+          "minLength": 1,
+          "type": "string"
+        },
+        "placeholder": {
+          "maxLength": 40,
+          "minLength": 1,
+          "type": "string"
+        },
+        "reason": {
+          "maxLength": 160,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "label",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "name": "ask_secret"
   },
   {
     "annotations": {

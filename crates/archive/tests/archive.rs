@@ -639,25 +639,42 @@ fn planar_hot_round_trip_keeps_every_float_bit_in_multichannel_geometry() {
     assert_eq!(restored.channels, 4);
     assert_eq!(audio::pcm_bytes(&restored.samples), audio::pcm_bytes(&samples));
 }
+/// Bug note 2026-12-08T00-06-09 item 4: routine compaction no longer runs `incremental_vacuum` on the live files (it
+/// moved live pages and wrote them twice, about 115 GB a day on the hot pack). Freed pages stay in the file for the next
+/// inserts; the pages go back to the disk only when the disk is nearly full, or from the explicit `collect_now`.
 #[test]
-fn index_and_packs_reclaim_pages_incrementally() {
-    let t = tempfile::tempdir().unwrap();
-    let (db, seg) = segment(t.path());
-    for i in 0..8u64 {
-        block(&db, seg, "mic", i * 40_000_000_000, &speech());
+fn routine_compaction_keeps_freed_pages_and_reclaims_only_when_the_disk_is_tight() {
+    for tight in [false, true] {
+        let t = tempfile::tempdir().unwrap();
+        let (db, seg) = segment(t.path());
+        for i in 0..8u64 {
+            block(&db, seg, "mic", i * 40_000_000_000, &speech());
+        }
+        assert_eq!(db.query_row("PRAGMA auto_vacuum", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+        let hot = store::pack_path(t.path(), store::HOT).unwrap();
+        store::with_pack(t.path(), store::HOT, |p| Ok(p.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?)).unwrap();
+        let before = std::fs::metadata(&hot).unwrap().len();
+        store::set_reclaim_below_for_tests(Some(if tight { u64::MAX } else { 0 }));
+        let receipt = compact::compact_once(t.path(), DAY_NS * 2).unwrap();
+        store::set_reclaim_below_for_tests(None);
+        assert!(receipt.audio_groups > 0, "{receipt:?}");
+        let free = store::with_pack(t.path(), store::HOT, |p| {
+            assert_eq!(p.query_row("PRAGMA auto_vacuum", [], |r| r.get::<_, i64>(0))?, 2);
+            p.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+            Ok(p.query_row("PRAGMA freelist_count", [], |r| r.get::<_, i64>(0))?)
+        })
+        .unwrap();
+        let after = std::fs::metadata(&hot).unwrap().len();
+        if tight {
+            assert!(after < before, "a nearly full disk gets the hot pack's pages back: {before} -> {after}");
+        } else {
+            assert!(after >= before && free > 0, "no vacuum on the live path: {before} -> {after}, {free} free pages kept");
+            // The explicit reclaim (CLI, a night job) still gives them back.
+            compact::collect_now(t.path()).unwrap();
+            store::with_pack(t.path(), store::HOT, |p| Ok(p.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?)).unwrap();
+            assert!(std::fs::metadata(&hot).unwrap().len() < before, "collect_now reclaims");
+        }
     }
-    assert_eq!(db.query_row("PRAGMA auto_vacuum", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
-    let hot = store::pack_path(t.path(), store::HOT).unwrap();
-    store::with_pack(t.path(), store::HOT, |p| Ok(p.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?)).unwrap();
-    let before = std::fs::metadata(&hot).unwrap().len();
-    compact::compact_once(t.path(), DAY_NS * 2).unwrap();
-    store::with_pack(t.path(), store::HOT, |p| {
-        assert_eq!(p.query_row("PRAGMA auto_vacuum", [], |r| r.get::<_, i64>(0))?, 2);
-        p.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
-        Ok(())
-    })
-    .unwrap();
-    assert!(std::fs::metadata(&hot).unwrap().len() < before, "hot pack pages were returned");
 }
 #[test]
 fn mixed_speech_non_speech_chunks_cover_every_original_frame() {
@@ -686,6 +703,97 @@ fn mixed_speech_non_speech_chunks_cover_every_original_frame() {
     view.capture().unwrap();
     assert_eq!(view.db.query_row("SELECT sum(frames) FROM blocks", [], |r| r.get::<_, i64>(0)).unwrap(), 192000);
     assert_eq!(count(&db, "SELECT count(*) FROM blocks"), 0, "every row lives in its chunk");
+}
+/// One view captures span after span through `reset_capture` (the v2 backfill keeps a view per burst, 8 Dec) and
+/// reads exactly the rows a fresh view reads for each span, cold chunks included.
+#[test]
+fn a_reused_view_captures_each_span_as_a_fresh_view_does() {
+    let t = tempfile::tempdir().unwrap();
+    let (db, seg) = segment(t.path());
+    let pcm = speech()[..16000].to_vec();
+    for i in 0..12u64 {
+        block(&db, seg, "mic", i * 1_000_000_000, &pcm);
+        block(&db, seg, "app", i * 1_000_000_000 + 500_000_000, &pcm);
+    }
+    let journal = Journal::open(&session(t.path())).unwrap();
+    for i in 0..375u64 {
+        journal.append(&Record{kind:"model_output".into(),source:"mic".into(),utterance_ids:vec![],host_ns:i*32_000_000,wall_ns:1,payload:json!({"model":"silero","input":{"source":"mic","start_ns":i*32_000_000,"end_ns":(i+1)*32_000_000},"probability":if i<187 {0.01}else{0.99}})}).unwrap();
+    }
+    compact::compact_audio(t.path(), DAY_NS + 30_000_000_000, 32000, 32).unwrap();
+    compact::compact_metadata(t.path(), DAY_NS + 30_000_000_000, true).unwrap();
+    assert_eq!(count(&db, "SELECT count(*) FROM blocks"), 0, "every row lives in its chunk");
+    let rows = |view: &View| -> Vec<(i64, String, i64, i64)> {
+        view.db.prepare("SELECT id,source_id,host_ns,frames FROM temp.blocks ORDER BY id").unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+    };
+    let spans = [("mic", 2_000_000_000u64, 5_000_000_000u64), ("app", 0, 3_000_000_000), ("mic", 8_000_000_000, 11_000_000_000), ("mic", 2_000_000_000, 5_000_000_000)];
+    let reused = View::session(&session(t.path())).unwrap();
+    for (source, start, end) in spans {
+        let fresh = View::session(&session(t.path())).unwrap();
+        fresh.capture_span(source, start, end).unwrap();
+        reused.reset_capture().unwrap();
+        reused.capture_span(source, start, end).unwrap();
+        let want = rows(&fresh);
+        assert!(!want.is_empty() && want.iter().all(|r| r.1 == source), "{want:?}");
+        assert_eq!(rows(&reused), want, "{source} {start}..{end}");
+    }
+    // Without a reset the view still refuses a second span.
+    assert!(reused.capture_span("mic", 0, 1).is_err());
+}
+/// Audio chunks that capture real audio plan the same on eight threads as on one (8 Dec: `plan_many`, a view per lane).
+#[test]
+fn audio_chunks_capture_the_same_samples_on_eight_threads_as_on_one() {
+    use heimdall_archive::embed_v2::{self, queue::{Plan, Source}, source::ArchiveSource, Item, Kind, Media, Params};
+    let t = tempfile::tempdir().unwrap();
+    let (db, seg) = segment(t.path());
+    let session_id: i64 = db.query_row("SELECT session FROM segments WHERE id=?1", [seg], |r| r.get(0)).unwrap();
+    for i in 0..12u64 {
+        let pcm: Vec<f32> = (0..16000).map(|j| (((i * 16000 + j) as f32) * 0.013).sin() * 0.25).collect();
+        block(&db, seg, "process", i * 1_000_000_000, &pcm);
+    }
+    let items: Vec<Item> = (0..10u64)
+        .map(|i| {
+            let (a, b) = (i * 1_100_000_000, i * 1_100_000_000 + 1_700_000_000);
+            let it = Item {
+                id: embed_v2::chunk_id(session_id, "process", a),
+                kind: Kind::AudioChunk,
+                session: session_id,
+                source: "process".into(),
+                start_ns: a,
+                end_ns: Some(b),
+                start_wall_ns: 1_000_000_000 + a,
+                end_wall_ns: Some(1_000_000_000 + b),
+                anchor: Some(json!({"session": session_id, "source_ids": ["process"]}).to_string()),
+                title: None,
+                presence_rule: Some("app_sound".into()),
+                words_missing: false,
+                state: "ready".into(),
+                embed_key: format!("key:{i}"),
+            };
+            assert!(it.insert(&db).unwrap());
+            it
+        })
+        .collect();
+    let describe = |p: anyhow::Result<Plan>| match p {
+        Ok(Plan::Embed { input, .. }) => input.parts.iter().map(|m| match m {
+            Media::Audio { samples, rate } => format!("audio {rate} {} {:08x}", samples.len(), samples.iter().fold(0u32, |h, x| h.rotate_left(5) ^ x.to_bits())),
+            _ => "other".into(),
+        }).collect::<Vec<_>>().join(","),
+        Ok(_) => "not embed".into(),
+        Err(e) => format!("error {e:#}"),
+    };
+    let params = Params { sound_only: true, ..Params::default() };
+    let mut one = ArchiveSource::with_params(t.path(), params.clone());
+    let want: Vec<String> = items.iter().map(|i| describe(one.plan(&db, i))).collect();
+    one.release();
+    assert!(want.iter().all(|d| d.starts_with("audio 16000 ")), "{want:?}");
+    let mut many = ArchiveSource::with_params(t.path(), params);
+    let refs: Vec<&Item> = items.iter().collect();
+    for _ in 0..2 {
+        let got: Vec<String> = many.plan_many(&db, &refs).into_iter().map(describe).collect();
+        assert_eq!(got, want);
+        many.release();
+    }
 }
 #[test]
 fn model_tensor_references_roundtrip_across_chunk_boundaries_and_deduplicate() {

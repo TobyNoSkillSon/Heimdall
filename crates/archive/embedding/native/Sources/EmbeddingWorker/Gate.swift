@@ -185,10 +185,10 @@ enum Gate {
 
     /// `--self-test <weights> <parts>`: one {"part","ok","metric"} line per part, in order.
     static func selfTest(runtime: Runtime, parts: [String]) throws {
-        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("heimdall-embed-selftest-\(getpid())")
-        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: scratch) }
-        let samples = try SelfTestInputs(directory: scratch)
+        // In memory, like serving (no temporary files): the inputs name the runtime's blobs.
+        let samples = try SelfTestInputs()
+        runtime.blobs = samples.blobs
+        defer { runtime.blobs = [] }
         for part in parts {
             emit(["part": part, "start": true])
             var ok = false, metric = 0.0, note = ""
@@ -242,31 +242,34 @@ enum Gate {
     }
 }
 
-/// Synthetic inputs for the whole-model checks: two texts, two same-size images, one audio clip.
+/// Synthetic inputs for the whole-model checks: two texts, two same-size images, one audio clip, their media as blobs.
 struct SelfTestInputs {
     let items: [Input]
-    init(directory: URL) throws {
-        func png(_ name: String, seed: UInt8) throws -> String {
+    let blobs: [Data]
+    init() throws {
+        var blobs: [Data] = []
+        func png(_ name: String, seed: UInt8) throws -> Int {
             let width = 320, height = 200
             var rgba = [UInt8](repeating: 255, count: width * height * 4)
             for y in 0..<height { for x in 0..<width {
                 let i = (y * width + x) * 4
                 rgba[i] = UInt8((x * 3 + Int(seed) * 40) & 255); rgba[i + 1] = UInt8((y * 5) & 255); rgba[i + 2] = UInt8(((x ^ y) + Int(seed)) & 255)
             } }
-            let url = directory.appendingPathComponent(name)
-            try Media.writePNG(rgba: rgba, width: width, height: height, to: url)
-            return url.path
+            blobs.append(try Media.pngData(rgba: rgba, width: width, height: height))
+            return blobs.count - 1
         }
         var pcm = [Float](repeating: 0, count: 16000 * 3)
         for i in pcm.indices { pcm[i] = 0.2 * sin(Float(i) * 0.05) + 0.05 * sin(Float(i) * 0.31) }
-        let audio = directory.appendingPathComponent("tone.f32")
-        try pcm.withUnsafeBytes { Data($0) }.write(to: audio)
+        let (a, b) = (try png("a.png", seed: 1), try png("b.png", seed: 2))
+        blobs.append(pcm.withUnsafeBytes { Data($0) })
+        let audio = blobs.count - 1
+        self.blobs = blobs
         items = [
             Input(parts: [Part(type: "text", text: "Heimdall self-test: the quick brown fox jumps over the lazy dog.", path: nil, frames: nil)], query: false, weight: 1),
             Input(parts: [Part(type: "text", text: "kernel parity check", path: nil, frames: nil)], query: true, weight: 1),
-            Input(parts: [Part(type: "text", text: "\nTerminal", path: nil, frames: nil), Part(type: "image", text: nil, path: try png("a.png", seed: 1), frames: nil)], query: false, weight: 1),
-            Input(parts: [Part(type: "text", text: "\nSafari", path: nil, frames: nil), Part(type: "image", text: nil, path: try png("b.png", seed: 2), frames: nil)], query: false, weight: 1),
-            Input(parts: [Part(type: "audio", text: nil, path: audio.path, frames: nil)], query: false, weight: 1),
+            Input(parts: [Part(type: "text", text: "\nTerminal", path: nil, frames: nil), Part(type: "image", text: nil, path: nil, frames: nil, blob: a)], query: false, weight: 1),
+            Input(parts: [Part(type: "text", text: "\nSafari", path: nil, frames: nil), Part(type: "image", text: nil, path: nil, frames: nil, blob: b)], query: false, weight: 1),
+            Input(parts: [Part(type: "audio", text: nil, path: nil, frames: nil, blob: audio)], query: false, weight: 1),
         ]
     }
 }

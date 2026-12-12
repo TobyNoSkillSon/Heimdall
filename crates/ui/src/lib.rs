@@ -415,6 +415,16 @@ pub fn render_grants(dir: &std::path::Path) -> Vec<String> {
     mac::agent_render::render_grants(dir)
 }
 
+// ---- night1206 secret ----
+/// Heimdall's secret card (`ask_secret`, bug note 2026-12-06T23-47-01) drawn offscreen into `dir`, and its OK and
+/// Cancel driven through the island host. Returns the failed checks.
+#[cfg(target_os = "macos")]
+#[cfg(feature = "lab")]
+pub fn render_secret_card(dir: &std::path::Path) -> Vec<String> {
+    mac::agent_render::render_secret_card(dir)
+}
+// ---- end night1206 secret ----
+
 /// The island checked offscreen: stills of every card's states (`island-*.png` in `dir`), its windows' properties,
 /// clicks through its real event path, and its cost at rest. Returns the failed checks.
 /// The island chat's composer and ⌃⌘H checked offscreen (renders into `dir`). Returns the failed checks.

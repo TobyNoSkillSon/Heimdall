@@ -192,7 +192,7 @@ async fn mcp(State(s): State<Arc<Fake>>, _h: HeaderMap, Json(v): Json<Value>) ->
     let fail = |text: &str| Json(json!({"jsonrpc":"2.0","id":id,"result":{"isError":true,"content":[{"type":"text","text":text}]}})).into_response();
     let result = match name.as_str() {
         "orchestrator_capabilities" => capabilities(&s),
-        "t3_project_list" => json!({"projects":[{"id":"p-vault","title":"Vault","workspaceRoot":*s.root.lock().unwrap()},{"id":"p-scratch","title":"No project","workspaceRoot":"/nonexistent-scratch"}],"nextCursor":null}),
+        "t3_project_list" => json!({"projects":[{"id":"p-vault","title":"Work","workspaceRoot":*s.root.lock().unwrap()},{"id":"p-scratch","title":"No project","workspaceRoot":"/nonexistent-scratch"}],"nextCursor":null}),
         "t3_thread_list" => {
             let statuses: Vec<Value> = a["statuses"].as_array().cloned().unwrap_or_default();
             let mut rows: Vec<Value> = s.threads.lock().unwrap().iter()
@@ -654,11 +654,11 @@ async fn delegate_task_starts_a_thread_in_one_call() {
     assert_eq!(l.calls("t3_thread_launch")[3]["message"], format!("Rules every task follows.\n\n{}\n\n---\n\nFix it.", t3::workers::AVOID_APPROVALS));
     l.call("delegate_task", json!({"task":"Fix it.","title":"Ruled tree","target":{"model":"claude-opus-5-5"},"path":l.dir.path(),"isolation":"worktree"})).await.unwrap();
     assert_eq!(l.calls("t3_thread_launch")[4]["message"], format!("Rules every task follows.\n\n{}\n\n---\n\nFix it.", t3::workers::AVOID_APPROVALS));
-    // Review 1111: outside the Vault (no Vault CLAUDE.md loads there) the preamble keeps the two rules the Vault's
+    // Review 1111: outside the Work (no Work CLAUDE.md loads there) the preamble keeps the two rules the Work's
     // contract carries; inside it, it stays trimmed.
     let vault = l.dir.path().join("vault");
     std::fs::create_dir_all(&vault).unwrap();
-    std::fs::write(vault.join("CLAUDE.md"), "# Vault Agent Contract\n").unwrap();
+    std::fs::write(vault.join("CLAUDE.md"), "# Work Agent Contract\n").unwrap();
     l.w.set_outside_vault_rules("- Done means checked the way User will meet it.\n", &vault);
     l.call("delegate_task", json!({"task":"Fix it.","title":"Outside","target":{"model":"claude-opus-5-5"},"path":l.dir.path()})).await.unwrap();
     assert_eq!(l.calls("t3_thread_launch")[5]["message"], format!("Rules every task follows.\n- Done means checked the way User will meet it.\n\n{}\n\n---\n\nFix it.", t3::workers::AVOID_APPROVALS));
@@ -2681,9 +2681,9 @@ async fn a_reply_held_only_for_a_background_waiter_arrives_within_minutes() {
 }
 
 /// Bug note 02-50-34 (tools.log 22 Oct 02:49:45: `path` Projects/Heimdall with isolation worktree; T3 failed in
-/// "GitWorkflowService.hasCommit (<the Vault>)", the Vault being no repository): `path` in a project's
+/// "GitWorkflowService.hasCommit (<the Work>)", the Work being no repository): `path` in a project's
 /// own repository gets T3's worktree isolation; another repository inside a project that is no repository
-/// (Projects/Heimdall inside the Vault) never reaches T3 as a worktree, so nothing runs git at the project root:
+/// (Projects/Heimdall inside the Work) never reaches T3 as a worktree, so nothing runs git at the project root:
 /// Heimdall makes the worktree from the repository holding `path`, beside it, and the thread is told to work there.
 /// A shared task there runs at the root told which folder to work in. An existing worktree of the project's
 /// repository binds as one.
@@ -3424,7 +3424,7 @@ async fn a_finished_task_closes_itself_with_its_notice_unless_something_is_open(
     assert!(!l.calls("t3_thread_organize").iter().any(|c| c["threadId"] == json!(asks) && c["action"] == "archive"));
 }
 
-/// Review 1111 S1: Vault workers put their question for the user in the final reply, not as a T3 question, so T3 shows
+/// Review 1111 S1: Work workers put their question for the user in the final reply, not as a T3 question, so T3 shows
 /// nothing open. A reply ending in a question, one putting a decision to the user, and one reporting a staged build keep
 /// the task open (archiving it would remove its build before he answers); a plain done reply still closes it.
 #[cfg_attr(feature = "public", ignore = "personal edition: the owner's wording and labels (public says the user)")]
@@ -3833,6 +3833,10 @@ async fn a_crewmate_whose_sub_agent_ended_within_its_turn_is_not_woken() {
 async fn a_crewmates_interim_turns_of_its_own_wake_nobody() {
     let l = Lab::new().await;
     let crew = l.crew();
+    // Bug note 2026-12-05T18-37-42: every ended turn, spoken or kept quiet, tells the islands its result is in.
+    let told = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let t = told.clone();
+    l.w.on_result_delivered(std::sync::Arc::new(move |thread: &str| t.lock().unwrap().push(thread.to_owned())));
     l.call("crew_add", json!({"name":"App","role":"runs the Heimdall app","message":"Run tonight's pass with three workers."})).await.unwrap();
     let thread = l.crew_thread("App");
     l.reply(&thread, "Started; waiting on the three workers.", "completed");
@@ -3853,6 +3857,7 @@ async fn a_crewmates_interim_turns_of_its_own_wake_nobody() {
         l.pass().await;
         l.crew_pass(&crew).await;
         assert_eq!(l.deliveries().len(), 1, "interim turn {n} woke the agent: {:?}", l.deliveries());
+        assert_eq!(told.lock().unwrap().len(), n + 2, "interim turn {n} still ends its island");
     }
     let status = l.call("crew_status", json!({"name":"App"})).await.unwrap();
     assert!(status.contains("result: completed: Still waiting on the crew island branch; nothing else to act on."), "{status}");
@@ -5481,4 +5486,78 @@ async fn a_background_waiter_or_an_old_close_is_not_a_cut_off() {
     let got = l.deliveries();
     assert!(got.len() == 1 && got[0].1.contains("Developer Mode"), "{got:?}");
     assert!(l.calls("t3_thread_send").is_empty(), "no resume: {:?}", l.calls("t3_thread_send"));
+}
+
+/// Bug note 2026-12-04T20-21-01: the relay's correction four seconds after the send that started a turn went out with
+/// no mode, and T3 queued it behind that turn still starting; the same message with mode steer went in. A send with
+/// no mode into a thread whose turn is active is a steer; into an idle thread it starts a turn; an explicit mode is
+/// kept.
+#[tokio::test]
+async fn a_send_with_no_mode_into_an_active_turn_is_a_steer() {
+    let l = Lab::new().await;
+    let task = l.delegate("Atlas report v2").await;
+    let got = l.call("t3_thread_send", json!({"threadId":task,"message":"Edit v2 in place instead."})).await.unwrap();
+    assert!(got.contains("(steered, running)"), "{got}");
+    assert_eq!(l.calls("t3_thread_send").last().unwrap()["mode"], "steer");
+    let queued = l.call("t3_thread_send", json!({"threadId":task,"message":"Then the map.","mode":"queue"})).await.unwrap();
+    assert!(queued.contains("(queued, queued)"), "{queued}");
+    // Idle: a new turn, as before.
+    let idle = l.delegate("Disk report").await;
+    l.item(&idle, "assistant_message", "completed", "Done.", json!({}));
+    l.end_run(&idle, "completed");
+    l.pass().await;
+    let started = l.call("t3_thread_send", json!({"threadId":idle,"message":"One more folder."})).await.unwrap();
+    assert!(started.contains("(started,"), "{started}");
+}
+
+/// Bug note 2026-12-07T14-32-33: a background command that finished on its own leaves its time, so the next run of the
+/// same command gets an estimate once two runs are known; a killed one leaves none and is counted killed after the turn.
+#[tokio::test]
+async fn finished_background_commands_give_the_next_run_an_estimate_and_kills_are_counted() {
+    let l = Lab::new().await;
+    l.w.set_self_close(false);
+    l.w.set_min_run(0);
+    let task = l.delegate("Job search").await;
+    let command = "cd /Users/t/Work/Projects/JobBoard && jobboard refresh --full > /tmp/r.log 2>&1";
+    for (k, id) in ["bjr1", "bjr2"].into_iter().enumerate() {
+        if k > 0 {
+            l.call("t3_thread_send", json!({"threadId":task,"message":"Refresh again."})).await.unwrap();
+        }
+        let mut run = Background::start(l.dir.path(), id);
+        l.item(&task, "command_execution", "completed", &run.item(command, id), json!({}));
+        l.item(&task, "assistant_message", "completed", "The refresh runs in the background.", json!({}));
+        l.end_run(&task, "completed");
+        l.pass().await;
+        assert_eq!(l.w.background_work(&task).unwrap(), 1, "{id} runs");
+        assert_eq!(l.w.background_eta(&task, agent::now_ms()).unwrap(), None, "fewer than two past runs: no basis");
+        run.finish();
+        l.pass().await;
+        assert_eq!(l.w.background_work(&task).unwrap(), 0, "{id} finished");
+    }
+    l.call("t3_thread_send", json!({"threadId":task,"message":"Once more, and score them."})).await.unwrap();
+    let mut third = Background::start(l.dir.path(), "bjr3");
+    l.item(&task, "command_execution", "completed", &third.item(command, "bjr3"), json!({}));
+    l.item(&task, "assistant_message", "completed", "Refreshing.", json!({}));
+    l.end_run(&task, "completed");
+    l.pass().await;
+    let now = agent::now_ms();
+    let eta = l.w.background_eta(&task, now).unwrap().expect("two past runs of the same command");
+    assert!(eta > now && eta < now + 60_000, "its past runs took moments: {eta} vs {now}");
+    // Another command with no history: the job's end is unknown, so nothing is said.
+    l.call("t3_thread_send", json!({"threadId":task,"message":"Score them too."})).await.unwrap();
+    let mut other = Background::start(l.dir.path(), "bx1");
+    l.item(&task, "command_execution", "completed", &other.item("python3 -I score.py", "bx1"), json!({}));
+    l.item(&task, "assistant_message", "completed", "Scoring.", json!({}));
+    l.end_run(&task, "completed");
+    l.pass().await;
+    assert_eq!(l.w.background_work(&task).unwrap(), 2);
+    assert_eq!(l.w.background_eta(&task, agent::now_ms()).unwrap(), None);
+    // Killed (T3 restarted the session): counted after the turn's end, and it leaves no time.
+    let before = agent::now_ms();
+    third.killed();
+    other.killed();
+    l.pass().await;
+    assert_eq!(l.w.killed_after(&task, before - 1).unwrap(), 2);
+    assert_eq!(l.w.killed_after(&task, agent::now_ms() + 1).unwrap(), 0, "a kill before the turn ended is not counted");
+    assert_eq!(l.w.background_work(&task).unwrap(), 0);
 }

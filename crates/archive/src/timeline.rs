@@ -366,6 +366,7 @@ fn project_utterance(db: &Connection, session: i64, id: &str) -> Result<()> {
         }
     }
     put(db, &mut c)?;
+    if v2_owns(db, c.start_wall_ns) { return Ok(()); } // embedding v2 seam: the text/utterance row only
     moments(db, &c)?;
     let mut audio = c.clone();
     audio.id = format!("{session}:speech_audio:utterance:{id}");
@@ -427,6 +428,18 @@ fn project_utterance(db: &Connection, session: i64, id: &str) -> Result<()> {
 }
 /// The speaker of Heimdall's own voice on a microphone (the app's label for its echo and its wake sound).
 pub const HEIMDALL_SPEAKER: &str = "Heimdall";
+// ---- embedding v2 cutover seam (lab/embedding-map-1207/SPEC.md §4) ----
+/// `T_cut` when embedding v2 is on for this index. From `T_cut` the old projection writes no moments, turns,
+/// speech_audio, other_audio or screen-state chunks (v2 items replace them); text/utterance and text/command rows and
+/// `video_screen_events` keep being written. Dark (no T_cut in this process): one flag test, nothing else.
+pub(crate) fn v2_cut(db: &Connection) -> Option<u64> {
+    if !crate::embed_v2::state::any_on() { return None; }
+    crate::embed_v2::state::t_cut(db).ok().flatten()
+}
+/// Whether something starting at wall `wall` belongs to v2's side of the cut (a line belongs to the side holding
+/// its first word).
+pub(crate) fn v2_owns(db: &Connection, wall: u64) -> bool { v2_cut(db).is_some_and(|t| wall >= t) }
+// ---- end embedding v2 cutover seam ----
 /// The longest silence a turn chunk reaches back across for the previous utterance's last sentence.
 pub const TURN_OVERLAP_MAX_GAP_NS: u64 = 30_000_000_000;
 fn last_sentence(text: &str) -> &str {
@@ -603,6 +616,7 @@ fn speaker_delta(db: &Connection, session: i64, evidence: i64, r: &Record) -> Re
             );
             c.link("evidence", evidence);
             anchor_wall(db, &mut c)?;
+            if v2_owns(db, c.start_wall_ns) { continue; } // embedding v2 seam: no speaker_turn after T_cut
             base_tags(db, &mut c)?;
             put(db, &mut c)?;
             moments(db, &c)?;
@@ -685,6 +699,8 @@ pub(crate) fn wall_at(db: &Connection, session: i64, host_ns: u64) -> Result<Opt
 }
 
 fn moments(db: &Connection, member: &Chunk) -> Result<()> {
+    let cut = v2_cut(db); // embedding v2 seam: no moment window from T_cut
+    if cut.is_some_and(|t| member.start_wall_ns >= t) { return Ok(()); }
     let previous: Vec<String> = db
         .prepare_cached(
             "SELECT chunk_id FROM main.chunk_links WHERE relation='member' AND target=?1",
@@ -702,6 +718,7 @@ fn moments(db: &Connection, member: &Chunk) -> Result<()> {
         / MOMENT_NS;
     for bucket in first..=last {
         let wall = bucket * MOMENT_NS;
+        if cut.is_some_and(|t| wall >= t) { break; } // embedding v2 seam
         let id = format!("{}:moment:window:{bucket}", member.session);
         db.execute(
             "INSERT OR IGNORE INTO main.chunk_links VALUES(?1,'member',?2)",
@@ -780,9 +797,15 @@ pub fn audio_span(
     if end <= start || source == "mic" || source.starts_with("mic:") || source.starts_with("phone:") {
         return Ok(());
     }
+    let cut = v2_cut(db); // embedding v2 seam: no other_audio from T_cut; a bucket crossing it ends there
     for bucket in start / SOUND_NS..=(end - 1) / SOUND_NS {
         let a = start.max(bucket * SOUND_NS);
-        let b = end.min((bucket + 1) * SOUND_NS);
+        let mut b = end.min((bucket + 1) * SOUND_NS);
+        if let Some(t) = cut {
+            let wall_a = wall.saturating_add(a - start);
+            if wall_a >= t { break; }
+            b = b.min(a + (t - wall_a));
+        }
         let key = format!("{source}:{bucket}");
         let mut c = Chunk::new(
             session,
@@ -876,6 +899,7 @@ fn screen_frame_inner(db: &Connection, session: i64, frame: &ScreenFrame) -> Res
         "representative frame must be committed"
     );
     let prior:Option<String>=db.query_row("SELECT id FROM main.timeline_chunks WHERE session=?1 AND source=?2 AND kind='screen' ORDER BY start_ns DESC LIMIT 1",params![session,frame.display],|r|r.get(0)).optional()?;
+    if v2_owns(db, frame.wall_ns) { return Ok(prior.unwrap_or_default()); } // embedding v2 seam: no screen state from T_cut
     if let Some(id) = prior {
         let mut old = load(db, &id)?;
         ensure!(
@@ -1086,7 +1110,7 @@ fn is_interrupt(e: &anyhow::Error) -> bool {
 }
 fn search_memory(db: &Connection, q: &Search, v: &VectorSearch, stats: &mut SearchStats) -> Result<Option<Vec<Chunk>>> {
     use crate::vector_index as vi;
-    let key = vi::Key { model_id: v.model_id.clone(), model_version: v.model_version.clone(), dimensions: v.values.len() };
+    let key = vi::Key { model_id: v.model_id.clone(), model_version: v.model_version.clone(), dimensions: v.values.len(), scheme: vi::Scheme::Chunks };
     let (sql, args) = filters(q, Some(v))?;
     // Time, text and tag filters select ids in SQL (indexed, ids only); kind and session filter in memory.
     let ids = if q.start_wall_ns.is_some() || q.end_wall_ns.is_some() || q.text.is_some() || !q.tags.is_empty() {
@@ -1823,7 +1847,10 @@ fn embed_selected(
             let vector = hash(&bytes);
             let data = zstd::bulk::compress(&bytes, 1)?;
             let (id, model_id, version, dimensions, hash) = (id.clone(), model.id.clone(), model.version.clone(), model.dimensions as i64, chunk.content_hash.clone());
-            let stored = queue.call(move |db| {
+            let wall = crate::wall_ns() as i64;
+            // At NORMAL (bug note 2026-12-08T00-06-09 item 6): a vector lost to a power cut is computed again, and
+            // nothing is deleted on the strength of this commit. About 35 a minute were full-sync commits.
+            let stored = queue.call_relaxed(move |db| {
                 // Retracted or revised during inference: the vector describes old content.
                 if find(db, &id)?.is_none_or(|c| c.content_hash != hash) {
                     return Ok(false);
@@ -1831,11 +1858,12 @@ fn embed_selected(
                 db.execute("INSERT OR IGNORE INTO main.vectors VALUES(?1,?2,?3)", params![vector, dimensions, data])?;
                 db.execute(
                     "INSERT OR REPLACE INTO main.chunk_embeddings VALUES(?1,?2,?3,?4,?5,?6,?7)",
-                    params![id, model_id, version, dimensions, vector, hash, crate::wall_ns() as i64],
+                    params![id, model_id, version, dimensions, vector, hash, wall],
                 )?;
                 db.execute("DELETE FROM main.chunk_embedding_errors WHERE chunk_id=?1 AND model_id=?2 AND model_version=?3", params![id, model_id, version])?;
                 Ok(true)
             })?;
+            if stored { remember_store(root, &model, wall); }
             done += usize::from(stored);
         }
     }
@@ -1876,16 +1904,37 @@ pub fn embedding_error_status(root:&Path,model:&Model)->Result<Option<String>> {
         let (why,model_wide)=failure_cause(&error);
         if why==UNREADABLE_SCREENSHOTS {continue;}
         if model_wide {
-            let last=match last_ok {Some(t)=>t,None=>{
-                let t=db.query_row("SELECT coalesce(max(created_wall_ns),0) FROM chunk_embeddings WHERE model_id=?1 AND model_version=?2",params![model.id,model.version],|r|r.get::<_,i64>(0))?;
-                *last_ok.insert(t)
-            }};
+            let last=match last_ok {Some(t)=>t,None=>*last_ok.insert(last_embedded_wall_ns(root,&db,model)?)};
             if last>retry.saturating_sub(RETRY_AFTER_NS as i64) {continue;}
         }
         return Ok(Some(failure_sentence(why)));
     }
     Ok(None)
 }
+/// When this model last stored a vector in this archive, as this process remembers it: every store through
+/// `embed_selected` records its `created_wall_ns` (`remember_store`), and the first question per archive and model
+/// reads `max(created_wall_ns)` once. Until 8 Dec that full scan (no index on model or time) ran on each idle pass
+/// with a model-wide failure on record, 3.86 s each time (bug note 2026-12-07T22-26-50 item 4). A store this process
+/// remembers but a forget has since removed still counts: the model did work then, which is what the check asks.
+fn last_embedded_wall_ns(root:&Path,db:&Connection,model:&Model)->Result<i64> {
+    let key=(root.to_path_buf(),model.id.clone(),model.version.clone());
+    if let Some(&t)=LAST_STORED.lock().unwrap().get(&key) {return Ok(t);}
+    let scanned=db.query_row("SELECT coalesce(max(created_wall_ns),0) FROM main.chunk_embeddings WHERE model_id=?1 AND model_version=?2",params![model.id,model.version],|r|r.get::<_,i64>(0))?;
+    let mut last=LAST_STORED.lock().unwrap();
+    let entry=last.entry(key).or_insert(scanned);
+    *entry=(*entry).max(scanned);
+    Ok(*entry)
+}
+/// A vector of `model` stored at `wall` in the archive at `root` (`last_embedded_wall_ns`).
+fn remember_store(root:&Path,model:&Model,wall:i64) {
+    // `wall` is the store's own time, never older than a stored row, so it can stand in for the first scan too (a store
+    // committed between that scan's read and its insert is then not lost).
+    let mut last=LAST_STORED.lock().unwrap();
+    let t=last.entry((root.to_path_buf(),model.id.clone(),model.version.clone())).or_insert(wall);
+    *t=(*t).max(wall);
+}
+type StoreKey=(std::path::PathBuf,String,String);
+static LAST_STORED:std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<StoreKey,i64>>>=std::sync::LazyLock::new(Default::default);
 /// `failure_cause`'s words for a screenshot that cannot be read.
 const UNREADABLE_SCREENSHOTS:&str="some screenshots cannot be read";
 /// The unreadable screenshots `embedding_error_status` counted last (its log line names each new count once).
@@ -1944,6 +1993,41 @@ pub fn audio_refs_from_view(view:&crate::View,chunk:&Chunk) -> Result<Vec<Value>
     Ok(out)
 }
 
+#[cfg(test)]
+mod last_embedded_tests {
+    use super::*;
+    /// Bug note 2026-12-07T22-26-50 item 4: the latest store is scanned once per archive and model, then remembered
+    /// and kept current by the stores themselves; another model's rows on the same chunks never move it.
+    #[test]
+    fn the_last_store_is_scanned_once_then_remembered() {
+        let t = tempfile::tempdir().unwrap();
+        let db = store::open(t.path()).unwrap();
+        let (a, b) = (Model { id: "m".into(), version: "1".into(), dimensions: 2 }, Model { id: "m".into(), version: "2".into(), dimensions: 2 });
+        let put = |chunk: &str, model: &Model, wall: i64| db.execute("INSERT OR REPLACE INTO main.chunk_embeddings VALUES(?1,?2,?3,2,'v','h',?4)", params![chunk, model.id, model.version, wall]).unwrap();
+        put("y", &a, 150);
+        put("x", &a, 100);
+        // Model b writes the same chunk later (v2 backfill, or a deletion of old vectors would do the same).
+        put("x", &b, 900);
+        assert_eq!(last_embedded_wall_ns(t.path(), &db, &a).unwrap(), 150);
+        assert_eq!(last_embedded_wall_ns(t.path(), &db, &b).unwrap(), 900);
+        // Remembered: a row written behind the embedder's back is not rescanned, a store through it is recorded.
+        put("z", &a, 5_000);
+        assert_eq!(last_embedded_wall_ns(t.path(), &db, &a).unwrap(), 150, "no second scan");
+        remember_store(t.path(), &a, 6_000);
+        assert_eq!(last_embedded_wall_ns(t.path(), &db, &a).unwrap(), 6_000);
+        remember_store(t.path(), &a, 10);
+        assert_eq!(last_embedded_wall_ns(t.path(), &db, &a).unwrap(), 6_000, "never goes back");
+        // A store before any question seeds the memory without a scan.
+        let fresh = tempfile::tempdir().unwrap();
+        let db3 = store::open(fresh.path()).unwrap();
+        remember_store(fresh.path(), &a, 42);
+        assert_eq!(last_embedded_wall_ns(fresh.path(), &db3, &a).unwrap(), 42);
+        // Another archive has its own memory.
+        let other = tempfile::tempdir().unwrap();
+        let db2 = store::open(other.path()).unwrap();
+        assert_eq!(last_embedded_wall_ns(other.path(), &db2, &a).unwrap(), 0);
+    }
+}
 #[cfg(test)]
 mod slice_tests {
     use super::*;

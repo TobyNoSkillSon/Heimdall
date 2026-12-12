@@ -92,7 +92,8 @@ define_class!(
         /// dismissed, as the x does. Only while the field has focus, so no other app's Esc is taken.
         #[unsafe(method(control:textView:doCommandBySelector:))]
         fn command_by_selector(&self, _control: &AnyObject, _text: &AnyObject, selector: objc2::runtime::Sel) -> Bool {
-            let Target::AskOther { id, .. } = &self.ivars().owner else { return Bool::NO };
+            // night1206 secret: Esc in a secret card's field cancels it the same way.
+            let (Target::AskOther { id, .. } | Target::AskSecret(id)) = &self.ivars().owner else { return Bool::NO };
             if selector != sel!(cancelOperation:) {
                 return Bool::NO;
             }
@@ -152,6 +153,8 @@ const TEXT_SHIFT: (f64, f64) = (-1.75, 1.5);
 const COMPOSER: &str = "Composer";
 /// Night 1111 [input]: the locked composer's owner key (`Target::ComposerSecret`).
 const SECRET: &str = "ComposerSecret";
+/// night1206 secret: whether an owner key is a secret card's secure field (`Target::AskSecret`).
+fn is_secret_card_field(key: &str) -> bool { key.starts_with("AskSecret(") }
 
 impl Fields {
     /// Places the frame's fields on their slots (`parent` is the click target's content view, `size` the window's
@@ -217,8 +220,8 @@ impl Fields {
                 let released = remove(&fv.view);
                 self.released |= released && !switching;
             }
-            // Night 1111 [input]: a secret never waits off screen in its field.
-            if key == SECRET && !shown.contains(key) && !fv.view.stringValue().is_empty() {
+            // Night 1111 [input]: a secret never waits off screen in its field (night1206 secret: a secret card's neither).
+            if (key == SECRET || is_secret_card_field(key)) && !shown.contains(key) && !fv.view.stringValue().is_empty() {
                 fv.view.setStringValue(&ns(""));
             }
         }
@@ -260,7 +263,7 @@ impl Fields {
             if unsafe { fv.view.superview() }.is_some() {
                 self.released |= remove(&fv.view);
             }
-            if key == SECRET {
+            if key == SECRET || is_secret_card_field(key) {
                 fv.view.setStringValue(&ns(""));
             }
         }
@@ -314,6 +317,27 @@ impl Fields {
         std::mem::take(&mut self.released)
     }
 
+    // ---- night1206 secret ----
+    /// Secret card `id`'s value, taken out of its secure field (which is left empty): its OK was clicked. Empty when the
+    /// field is gone or holds nothing.
+    pub(crate) fn take_secret(&mut self, id: &str) -> crate::model::SecretText {
+        let key = format!("{:?}", Target::AskSecret(id.to_owned()));
+        let Some(fv) = self.views.get(&key) else { return crate::model::SecretText::new("") };
+        let value = fv.view.stringValue().to_string();
+        fv.view.setStringValue(&ns(""));
+        crate::model::SecretText::new(value)
+    }
+    /// Checks and renders: secret card `id`'s native field (placed or not).
+    pub(crate) fn secret_card_field(&self, id: &str) -> Option<Retained<NSTextField>> {
+        self.views.get(&format!("{:?}", Target::AskSecret(id.to_owned()))).map(|fv| fv.view.clone())
+    }
+    /// Checks and renders: types `text` into secret card `id`'s secure field, as the user would.
+    pub(crate) fn type_secret_for_check(&self, id: &str, text: &str) -> bool {
+        let key = format!("{:?}", Target::AskSecret(id.to_owned()));
+        self.views.get(&key).is_some_and(|fv| { fv.view.setStringValue(&ns(text)); true })
+    }
+    // ---- end night1206 secret ----
+
     /// Checks: the composer's native field (placed or not).
     pub(crate) fn composer(&self) -> Option<Retained<NSTextField>> {
         self.views.get(COMPOSER).map(|fv| fv.view.clone())
@@ -345,7 +369,8 @@ fn new_view(owner: &Target, font: crate::island::object::Font, mtm: MainThreadMa
     let target = FieldTarget::new(owner.clone(), mtm);
     // Night 1111 [input]: the locked composer is a secure field: bullets on screen (and in the archive's screen
     // recording), and AppKit refuses copy and cut from it.
-    let view: Retained<NSTextField> = if *owner == Target::ComposerSecret {
+    // night1206 secret: a secret card's field is a secure one too.
+    let view: Retained<NSTextField> = if matches!(owner, Target::ComposerSecret | Target::AskSecret(_)) {
         objc2_app_kit::NSSecureTextField::initWithFrame(objc2_app_kit::NSSecureTextField::alloc(mtm), rect(0.0, 0.0, 10.0, 10.0)).into_super()
     } else {
         NSTextField::initWithFrame(NSTextField::alloc(mtm), rect(0.0, 0.0, 10.0, 10.0))
@@ -377,7 +402,7 @@ fn new_view(owner: &Target, font: crate::island::object::Font, mtm: MainThreadMa
         );
     }
     let card = match owner {
-        Target::AskOther { id, .. } => Some(id.clone()),
+        Target::AskOther { id, .. } | Target::AskSecret(id) => Some(id.clone()),
         _ => None,
     };
     FieldView { view, card, seen: String::new(), _target: target }
@@ -394,6 +419,11 @@ fn changed(owner: &Target, text: String) {
         Target::Composer | Target::ComposerSecret => {
             let empty = text.is_empty();
             with_host(|h| h.apply(Event::ComposerEmpty(empty)));
+        }
+        // night1206 secret: only whether it holds something reaches the island, never what.
+        Target::AskSecret(id) => {
+            let (id, empty) = (id.clone(), text.is_empty());
+            with_host(|h| h.apply(Event::AskSecretEmpty { id, empty }));
         }
         _ => {}
     }
@@ -417,6 +447,13 @@ fn returned(owner: &Target, field: &NSTextField) {
             let secret = crate::model::SecretText::new(field.stringValue().to_string().trim());
             field.setStringValue(&ns(""));
             with_host(|h| h.apply(Event::SecretSent(secret)));
+        }
+        // night1206 secret: Return sends the secret card's value once, to the app only, and empties the field.
+        Target::AskSecret(id) => {
+            let secret = crate::model::SecretText::new(field.stringValue().to_string());
+            field.setStringValue(&ns(""));
+            let id = id.clone();
+            with_host(|h| h.apply(Event::AskSecretSent { id, secret }));
         }
         _ => {}
     }

@@ -109,6 +109,62 @@ struct Epoch {
     #[cfg(target_os = "macos")]
     encoder: Option<video::native::Encoder>,
 }
+/// One frame's pixels on their way into the archive: packed RGB (replays, tests, an idle segment's first frame
+/// re-read from the archive) or the screen's own 4:2:0 buffer.
+enum Pixels<'a> {
+    Rgb(&'a [u8]),
+    #[cfg(target_os = "macos")]
+    Native(&'a objc2_core_video::CVPixelBuffer),
+}
+impl Pixels<'_> {
+    /// Hardware HEVC. RGB is encoded as BT.709 4:2:0 converted here, the way ScreenCaptureKit delivers the screen, so
+    /// every frame of a segment carries the same colour signalling.
+    #[cfg(target_os = "macos")]
+    fn encode(&self, encoder: &mut video::native::Encoder, ns: u64, end: u64) -> Result<(video::Format, video::Sample)> {
+        match self {
+            Pixels::Rgb(rgb) => encoder.encode_420(
+                rgb,
+                video::native::is_420(video::native::SCREEN_PIXEL_FORMAT) == Some(true),
+                ns,
+                end,
+            ),
+            Pixels::Native(pixel) => {
+                video::native::untag(pixel);
+                encoder.encode_pixels(pixel, ns, end)
+            }
+        }
+    }
+    fn observe(&self, detector: &mut Detector, ns: u64, width: u32, height: u32, context: ScreenContext) -> Result<Option<Observation>> {
+        match self {
+            Pixels::Rgb(rgb) => detector.observe(ns, width, height, rgb, context),
+            #[cfg(target_os = "macos")]
+            Pixels::Native(pixel) => {
+                if !detector.due(ns) {
+                    return Ok(None);
+                }
+                let points = video::native::Yuv420Points::lock(pixel)?;
+                detector.observe_sampled(ns, width, height, &|x, y| points.rgb(x, y), context)
+            }
+        }
+    }
+    /// The frame as packed RGB, for the lossless replay store only (a 4:2:0 buffer is converted whole there).
+    fn rgb_frame(&self, display: &DisplayInfo, ns: u64, width: u32, height: u32) -> Result<Frame> {
+        match self {
+            Pixels::Rgb(rgb) => Frame::new(display.clone(), ns, width, height, rgb.to_vec()),
+            #[cfg(target_os = "macos")]
+            Pixels::Native(pixel) => {
+                let points = video::native::Yuv420Points::lock(pixel)?;
+                let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
+                for y in 0..height as usize {
+                    for x in 0..width as usize {
+                        rgb.extend_from_slice(&points.rgb(x, y));
+                    }
+                }
+                Frame::new(display.clone(), ns, width, height, rgb)
+            }
+        }
+    }
+}
 /// Compatibility name for the command facade. It retains NO RGB history: live
 /// frames are hardware HEVC in the one store; replay fixtures are lossless PNGs
 /// in an isolated temporary store and never invoke native capture/permissions.
@@ -410,9 +466,18 @@ impl ScreenBuffer {
         self.set_displays(vec![]);
         true
     }
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn publish_capture_frame(&mut self, g: u64, frame: Frame) -> Result<()> {
         if self.is_capture_generation(g) {
             self.push(frame)
+        } else {
+            Ok(())
+        }
+    }
+    #[cfg(target_os = "macos")]
+    pub(crate) fn publish_native_frame(&mut self, g: u64, display: DisplayInfo, ns: u64, pixel: &objc2_core_video::CVPixelBuffer) -> Result<()> {
+        if self.is_capture_generation(g) {
+            self.push_native(display, ns, pixel)
         } else {
             Ok(())
         }
@@ -423,12 +488,29 @@ impl ScreenBuffer {
                 && frame.rgb.len() <= 128 << 20,
             "invalid RGB frame"
         );
-        if self.guard.as_ref().is_some_and(|g| !g(frame.rgb.len())) {
+        let Frame { display, host_time_ns, width, height, rgb } = frame;
+        self.push_pixels(display, host_time_ns, width, height, Pixels::Rgb(&rgb))
+    }
+    /// A capture frame straight from ScreenCaptureKit's 4:2:0 buffer (bug note 2026-12-07T22-18-57): the hardware
+    /// encoder takes the buffer as it is and the change detector reads its few points from it; no RGB copy is made.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn push_native(&mut self, display: DisplayInfo, ns: u64, pixel: &objc2_core_video::CVPixelBuffer) -> Result<()> {
+        use objc2_core_video::*;
+        ensure!(
+            video::native::is_420(CVPixelBufferGetPixelFormatType(pixel)).is_some(),
+            "unexpected screen pixel format"
+        );
+        let (w, h) = (CVPixelBufferGetWidth(pixel), CVPixelBufferGetHeight(pixel));
+        ensure!(w > 0 && h > 0 && w * h * 3 <= 128 << 20, "invalid screen buffer dimensions");
+        self.push_pixels(display, ns, w as u32, h as u32, Pixels::Native(pixel))
+    }
+    fn push_pixels(&mut self, display: DisplayInfo, ns: u64, width: u32, height: u32, pixels: Pixels) -> Result<()> {
+        // The disk guard is asked about the frame's RGB size whatever form it came in, as before.
+        if self.guard.as_ref().is_some_and(|g| !g(width as usize * height as usize * 3)) {
             self.close_epochs()?;
             anyhow::bail!("screen recording below disk floor");
         }
-        let id = frame.display.id;
-        let ns = frame.host_time_ns;
+        let id = display.id;
         let period = 1_000_000_000 / self.config.fps as u64;
         // SCK callback timestamps vary around cadence. Cover at most half a period
         // of jitter, equally for live tails, in-segment samples and rotation.
@@ -444,8 +526,8 @@ impl ScreenBuffer {
         let forgotten = self.forget_generation();
         let new = self.epochs.get(&id).is_none_or(|e| {
             ns - e.start >= video::SEGMENT_NS
-                || e.width != frame.width
-                || e.height != frame.height
+                || e.width != width
+                || e.height != height
                 || e.fps != self.config.fps
                 // A forget closed or cut epochs since this one began: start a new one with a keyframe.
                 || e.forgotten != forgotten
@@ -459,10 +541,10 @@ impl ScreenBuffer {
         let (format, sample) = if self.native {
             if new {
                 let mut encoder =
-                    video::native::Encoder::new(frame.width, frame.height, self.config.fps, 0.8)?;
-                let (f, s) = encoder.encode(&frame.rgb, ns, ns + coverage)?;
+                    video::native::Encoder::new(width, height, self.config.fps, 0.8)?;
+                let (f, s) = pixels.encode(&mut encoder, ns, ns + coverage)?;
                 let sid = match writer.begin(
-                    &geometry(&frame.display),
+                    &geometry(&display),
                     &f,
                     ns,
                     heimdall_archive::wall_ns(),
@@ -478,8 +560,8 @@ impl ScreenBuffer {
                         start: ns,
                         last: ns,
                         end: ns,
-                        width: frame.width,
-                        height: frame.height,
+                        width: width,
+                        height: height,
                         fps: self.config.fps,
                         forgotten,
                         encoder: Some(encoder),
@@ -487,22 +569,16 @@ impl ScreenBuffer {
                 );
                 (f, s)
             } else {
-                self.epochs
-                    .get_mut(&id)
-                    .unwrap()
-                    .encoder
-                    .as_mut()
-                    .unwrap()
-                    .encode(&frame.rgb, ns, ns + coverage)?
+                pixels.encode(self.epochs.get_mut(&id).unwrap().encoder.as_mut().unwrap(), ns, ns + coverage)?
             }
         } else {
-            synthetic(&frame, coverage)?
+            synthetic(&pixels.rgb_frame(&display, ns, width, height)?, coverage)?
         };
         #[cfg(not(target_os = "macos"))]
-        let (format, sample) = synthetic(&frame, coverage)?;
+        let (format, sample) = synthetic(&pixels.rgb_frame(&display, ns, width, height)?, coverage)?;
         if !self.epochs.contains_key(&id) {
             let sid = match writer.begin(
-                &geometry(&frame.display),
+                &geometry(&display),
                 &format,
                 ns,
                 heimdall_archive::wall_ns(),
@@ -518,8 +594,8 @@ impl ScreenBuffer {
                     start: ns,
                     last: ns,
                     end: ns,
-                    width: frame.width,
-                    height: frame.height,
+                    width: width,
+                    height: height,
                     fps: self.config.fps,
                     forgotten,
                     #[cfg(target_os = "macos")]
@@ -529,7 +605,7 @@ impl ScreenBuffer {
         }
         let context = self.screen_context(id, ns);
         let mut detector = self.detectors.get(&id).cloned().unwrap_or_default();
-        let mut observation = detector.observe(ns, frame.width, frame.height, &frame.rgb, context.clone())?;
+        let mut observation = pixels.observe(&mut detector, ns, width, height, context.clone())?;
         if new && observation.is_none() { observation = Some(Observation {context, change: heimdall_archive::timeline::ScreenChange::Unchanged}); }
         let (epoch_id, began) = self.epochs.get(&id).map(|e| (e.id, e.forgotten)).unwrap();
         if let Err(e) = writer.append_screen(epoch_id, &sample, observation.as_ref()) {
@@ -547,7 +623,7 @@ impl ScreenBuffer {
         epoch.end = ns + coverage;
         epoch.last = ns;
         self.newest.insert(id, ns);
-        self.displays.insert(id, frame.display);
+        self.displays.insert(id, display);
         Ok(())
     }
     /// This store's forget generation (`video::forget_generation`).
@@ -717,6 +793,8 @@ impl ScreenBuffer {
         let Ok((root, name)) = store::locate(&self.session) else {
             return 0;
         };
+        // The recorder's last second waits in its batch (`video::Writer`): committed first.
+        video::visible(&root);
         let Ok(db) = store::read_index(&root) else {
             return 0;
         };
@@ -815,14 +893,23 @@ mod tests {
         b.push(frame(1, first, 7)).unwrap();
         let generation = b.capture_generation();
         db.execute_batch("CREATE TRIGGER fail_video_publication BEFORE INSERT ON video_samples BEGIN SELECT RAISE(ABORT,'database is locked'); END;").unwrap();
-        let error = b.publish_capture_frame(generation, frame(1, first+200_000_000, 8)).unwrap_err();
-        assert!(format!("{error:#}").contains("database is locked"));
+        // Frames are written in batches of about a second (`video::Writer`): the failure reaches the recorder at its
+        // batch's hand-over, within a second of frames.
+        let mut failed = None;
+        for k in 1..=6u64 {
+            if let Err(e) = b.publish_capture_frame(generation, frame(1, first + k * 200_000_000, 8)) {
+                failed = Some((k, e));
+                break;
+            }
+        }
+        let (last, error) = failed.expect("the failed write reaches the recorder within a second of frames");
+        assert!(format!("{error:#}").contains("database is locked"), "{error:#}");
         // The native callback runs this exact retirement before asking its owner to retry.
         assert!(b.retire_capture_generation(generation));
         assert!(b.select(first+200_000_000, first+200_000_000).frames.is_empty());
         db.execute_batch("DROP TRIGGER fail_video_publication").unwrap();
         b.set_displays(vec![display]);
-        let recovered = first+400_000_000;
+        let recovered = first + (last + 1) * 200_000_000;
         b.publish_capture_frame(b.capture_generation(), frame(1, recovered, 9)).unwrap();
         let selected = b.select(recovered, recovered);
         assert_eq!(&*selected.frames[0].rgb, &[9;6]);
@@ -869,13 +956,15 @@ mod tests {
         let mut b = ScreenBuffer::new(Default::default()).unwrap();
         b.push(frame(1, 1_000_000_000, 17)).unwrap();
         let root = store::locate(&b.session).unwrap().0;
+        video::visible(&root);
         let db = store::open(&root).unwrap();
         let sha: String = db.query_row("SELECT sha256 FROM video_samples", [], |row| row.get(0)).unwrap();
         let shared = Arc::new(Mutex::new(b));
         let hold = crate::ScreenHold::pin(&shared, "mic", 1_000_000_000, Some(1_000_000_000), 1_000_000_000, None);
         db.execute("UPDATE video_samples SET sha256='missing-for-retrieval-test'", []).unwrap();
         let selected = hold.select(1_000_000_000);
-        assert!(selected.errors[0].contains("archive blob hot/v/missing-for-retrieval-test missing"));
+        // The frame's bytes are in its epoch's file (8 Dec): the changed hash no longer matches them.
+        assert!(selected.errors[0].contains("archive blob") && selected.errors[0].contains("/v/missing-for-retrieval-test "), "{}", selected.errors[0]);
         let matched = crate::PhraseMatch { source:"mic".into(), phrase:"screenshot this".into(), start_ns:1_000_000_000, trigger_ns:1_000_000_000 };
         let shots = tempfile::tempdir().unwrap();
         let error = crate::commands::write_ring_action(shared.lock().unwrap().select(1_000_000_000, 1_000_000_000), &matched, 1_000_000_000, shots.path()).unwrap_err();
@@ -1045,5 +1134,34 @@ mod tests {
                 0
             )
             .is_err());
+    }
+    /// Bug note 2026-12-07T22-18-57: the screen's 4:2:0 buffers go into the hardware recording without an RGB copy,
+    /// after an RGB frame in the same segment, and come back out of the archive as the picture that went in.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_420_frames_record_and_read_back_like_rgb() {
+        let (w, h) = (320u32, 180u32);
+        let display = DisplayInfo { id: 3, x: 0., y: 0., width: w * 2, height: h * 2 };
+        let picture = |shade: u8| -> Vec<u8> {
+            (0..w * h).flat_map(|i| if (i % w) < w / 2 { [shade, 40, 200] } else { [128, 128, 128] }).collect()
+        };
+        let mut b = ScreenBuffer::lab(ScreenConfig::default()).unwrap();
+        b.push(Frame::new(display.clone(), 1_000_000_000, w, h, picture(10)).unwrap()).unwrap();
+        let full = video::native::is_420(video::native::SCREEN_PIXEL_FORMAT).unwrap();
+        for i in 1..4u64 {
+            let pixel = video::native::yuv420_from_rgb(&picture(10 + i as u8 * 40), w, h, full).unwrap();
+            b.push_native(display.clone(), 1_000_000_000 + i * 200_000_000, &pixel).unwrap();
+        }
+        let got = b.select(1_650_000_000, 1_700_000_000);
+        assert!(got.errors.is_empty(), "{:?}", got.errors);
+        let f = &got.frames[0];
+        assert_eq!((f.width, f.height, f.host_time_ns), (w, h, 1_600_000_000));
+        // A grey pixel and a coloured one, well inside their halves: the last native frame's shade.
+        let px = |x: u32, y: u32| { let i = ((y * w + x) * 3) as usize; [f.rgb[i], f.rgb[i + 1], f.rgb[i + 2]] };
+        let grey = px(240, 90);
+        assert!(grey.iter().all(|v| v.abs_diff(128) <= 2), "grey {grey:?}");
+        let blue = px(80, 90);
+        // The last frame's red (130; the one before had 90), with the decoder's usual shift on saturated colour.
+        assert!(blue[0] > 110 && blue[2] > 180, "last frame's colour {blue:?}");
     }
 }

@@ -12,10 +12,12 @@ page; follow a page's link rather than restating it.
 
 ## Install
 
-Heimdall is installed by a coding agent: give it [install-by-agent.md](install-by-agent.md). It checks the Mac,
-downloads and verifies the release, installs Heimdall and T3 Code, and tells you each click only you can make.
+To install, ask your coding agent to do it: give it [install-by-agent.md](install-by-agent.md). It runs as an
+interactive installer, one short question at a time (or none, when you say "just install it"), downloads and verifies
+the release, installs Heimdall and T3 Code, and tests the result end to end.
 
-- Install Heimdall and T3 Code, verify the download and finish Setup → [install-by-agent.md](install-by-agent.md)
+- Install Heimdall and T3 Code, verify the download, set it up and test it → [install-by-agent.md](install-by-agent.md)
+- By hand, with Homebrew or the zip, then Setup's window → [setup.md](setup.md#install-and-first-run)
 
 ## Start here
 

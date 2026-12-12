@@ -151,7 +151,9 @@ impl Pipeline {
                 record["reason"] = json!("decider_too_late");
                 tools.speech_gate.journal.write(&journal_source, &journal_utterance, record);
                 // A path that leaves no sound says why (bug note 2026-11-21T20-13-04).
-                if tools.is_speaking() { tools.speech_policy.wake_skipped("owner_talking_at_the_acks_moment"); }
+                // night1208 voice (bug note 2026-12-07T15-52-56): he is talking at the ack's moment: the sound waits
+                // for a gap in his speech (pipeline/silent_send.rs `cue_after_his_talk`) instead of being lost.
+                if tools.is_speaking() { super::silent_send::wake_sound_after_his_talk(&tools); }
                 else { tools.speech_policy.wake_sent(capture::host_now_ns()); }
             }
         });
@@ -190,6 +192,10 @@ impl Pipeline {
         // No line: the wake sound it held plays now, unless he is talking again.
         if !started && !talked && !self.settings.dry_run {
             self.tools.speech_policy.wake_sent(capture::host_now_ns());
+        } else if !started && talked && !self.settings.dry_run {
+            // night1208 voice (bug note 2026-12-07T15-52-56): no line over him, but the send keeps its cue: the
+            // sound waits for a gap in his speech (pipeline/silent_send.rs `cue_after_his_talk`).
+            super::silent_send::wake_sound_after_his_talk(&self.tools);
         } else if !started && talked {
             self.tools.speech_policy.wake_skipped("owner_talked_again");
         }

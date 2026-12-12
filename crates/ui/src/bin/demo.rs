@@ -136,6 +136,7 @@ const HELP: &str = "heimdall-ui-demo: Heimdall's UI with fake data, offscreen un
   --menu-live <dir>     LIVE: the real menu on screen a few seconds: a row's expansion frame by frame, in-menu clicks keep it open
   --agent <dir>         the Agent window and the island's questions, in process
   --grants <dir>        the question card's grant well for batches of deletes, in process
+  --secret-card <dir>   the secret card (ask_secret): empty, typed, OK and Cancel, in process
   --chrome <dir>        the menu's chrome and transcript naming, in process
   --menu-rows <dir>     the menu's rows under synthetic pointer events, and models added while it is open
   --claude-relay <dir>  Background Tasks paused in emergency mode and Agent ▸ Model ▸ Claude Code subscription, with checks
@@ -249,6 +250,7 @@ fn main() {
             "--submenus-left" => finish(ui::render_submenus_left(&dir(&mut args, "--submenus-left"))),
             "--agent" => finish(ui::render_agent(&dir(&mut args, "--agent"))),
             "--grants" => finish(ui::render_grants(&dir(&mut args, "--grants"))),
+            "--secret-card" => finish(ui::render_secret_card(&dir(&mut args, "--secret-card"))), // night1206 secret
             "--chrome" => finish(ui::render_chrome(&dir(&mut args, "--chrome"))),
             "--menu-rows" => finish(ui::render_menu_rows(&dir(&mut args, "--menu-rows"))),
             "--claude-relay" => finish(ui::render_claude_relay(&dir(&mut args, "--claude-relay"))),

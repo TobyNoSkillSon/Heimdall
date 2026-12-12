@@ -310,7 +310,8 @@ mod tests {
             enabled.lock().unwrap().insert(i.id.0.clone(), false);
             let mut raw = RawArchive::new(&t.path().join("session-raw"), &settings, status.clone(), enabled).unwrap();
             raw.add_source(&i, 0).unwrap();
-            let pcm = [0.1, -0., f32::from_bits(1)];
+            // A value outside [-1, 1] keeps the second float, bit-exact (inside, capture keeps 16 bits since 8 Dec).
+            let pcm = [0.1, -0., f32::from_bits(1), 1.5];
             raw.append(&i.id, 0, i.format, &pcm, false).unwrap();
             raw.flush().unwrap();
             assert_eq!(

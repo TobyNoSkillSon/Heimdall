@@ -34,7 +34,13 @@ struct Media {
               bytes.intValue % 4 == 0, bytes.intValue <= 16000 * 240 * 4 else {
             throw WorkerError.invalid("invalid or unbounded mono 16 kHz audio")
         }
-        let data = try Data(contentsOf: URL(fileURLWithPath: path))
+        return try samples(data: Data(contentsOf: URL(fileURLWithPath: path)))
+    }
+    /// Mono 16 kHz little-endian f32 samples (a blob, or a file's bytes).
+    static func samples(data: Data) throws -> [Float] {
+        guard data.count > 0, data.count % 4 == 0, data.count <= 16000 * 240 * 4 else {
+            throw WorkerError.invalid("invalid or unbounded mono 16 kHz audio")
+        }
         // Little-endian f32 on arm64: one copy, no per-sample conversion.
         var values = [Float](repeating: 0, count: data.count / 4)
         values.withUnsafeMutableBytes { target in data.withUnsafeBytes { source in target.copyMemory(from: source) } }
@@ -80,13 +86,21 @@ struct Media {
         }
     }
     static func image(_ path: String, budget: Int) throws -> MLXArray {
-        let (pixels, height, width) = try imagePixels(path, budget: budget)
+        let (pixels, height, width) = try imagePixels(.path(path), budget: budget)
         return MLXArray(pixels, [1, 3, height, width])
+    }
+
+    /// Where an image comes from: a file (fallback), encoded bytes in memory, or RGB the app already resized to the
+    /// model size with this file's arithmetic (`crates/archive/src/embedding_media.rs`, bit-exact port).
+    enum Source {
+        case path(String)
+        case encoded(Data)
+        case pixels(Data, width: Int, height: Int)
     }
 
     /// Decode + resample several images on parallel threads (CPU only; MLX arrays are
     /// created by the caller). Results keep the input order.
-    static func imagePixels(_ requests: [(String, Int)]) throws -> [([Float], Int, Int)] {
+    static func imagePixels(_ requests: [(Source, Int)]) throws -> [([Float], Int, Int)] {
         // One image: decode inline so its row-parallel resample keeps the whole pool.
         if requests.count <= 1 { return try requests.map { try imagePixels($0.0, budget: $0.1) } }
         var results = [Result<([Float], Int, Int), Error>?](repeating: nil, count: requests.count)
@@ -99,8 +113,32 @@ struct Media {
         return try results.map { try $0!.get() }
     }
 
-    static func imagePixels(_ path: String, budget: Int) throws -> ([Float], Int, Int) {
-        guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
+    /// Model-size RGB from the app: each byte scaled exactly as after the resize below. The geometry must be the
+    /// processor's grid (multiples of 48, at most `budget` pooled tokens).
+    static func pixels(_ data: Data, width: Int, height: Int, budget: Int) throws -> ([Float], Int, Int) {
+        guard width > 0, height > 0, width % 48 == 0, height % 48 == 0, (width / 48) * (height / 48) <= budget,
+              data.count == width * height * 3 else { throw WorkerError.invalid("model-size pixels have an invalid geometry") }
+        let plane = width * height
+        var pixels = [Float](repeating: 0, count: 3 * plane)
+        data.withUnsafeBytes { source in pixels.withUnsafeMutableBufferPointer { target in
+            let (src, dst) = (source.bindMemory(to: UInt8.self).baseAddress!, target.baseAddress!)
+            for o in 0..<plane {
+                dst[o] = Float(src[o * 3]) * Float(1.0 / 255)
+                dst[plane + o] = Float(src[o * 3 + 1]) * Float(1.0 / 255)
+                dst[2 * plane + o] = Float(src[o * 3 + 2]) * Float(1.0 / 255)
+            }
+        } }
+        return (pixels, height, width)
+    }
+
+    static func imagePixels(_ request: Source, budget: Int) throws -> ([Float], Int, Int) {
+        let source: CGImageSource?
+        switch request {
+        case .pixels(let data, let width, let height): return try pixels(data, width: width, height: height, budget: budget)
+        case .path(let path): source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil)
+        case .encoded(let data): source = CGImageSourceCreateWithData(data as CFData, nil)
+        }
+        guard let source,
               let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
               image.width > 0, image.height > 0, image.width <= 16384, image.height <= 16384,
               image.width * image.height <= 32_000_000 else { throw WorkerError.invalid("invalid or unbounded image") }
@@ -196,15 +234,17 @@ struct Media {
 }
 
 extension Media {
-    /// Self-test fixtures only: an sRGB RGBA8 buffer as PNG.
-    static func writePNG(rgba: [UInt8], width: Int, height: Int, to url: URL) throws {
+    /// Self-test fixtures only: an sRGB RGBA8 buffer as PNG bytes, in memory (no temporary file).
+    static func pngData(rgba: [UInt8], width: Int, height: Int) throws -> Data {
+        let output = NSMutableData()
         guard let provider = CGDataProvider(data: Data(rgba) as CFData),
               let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
                                   space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
                                   provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent),
-              let destination = CGImageDestinationCreateWithURL(url as CFURL, "public.png" as CFString, 1, nil)
+              let destination = CGImageDestinationCreateWithData(output as CFMutableData, "public.png" as CFString, 1, nil)
         else { throw WorkerError.invalid("self-test image") }
         CGImageDestinationAddImage(destination, image, nil)
         guard CGImageDestinationFinalize(destination) else { throw WorkerError.invalid("self-test image") }
+        return output as Data
     }
 }

@@ -145,6 +145,31 @@ fn the_wake_key_just_after_his_words_went_out_still_sounds() {
     if let Some(agent) = a.agent.as_ref() { agent.barrier().unwrap(); }
 }
 
+// ---- night1206 chatmisc ----
+/// Bug note 2026-12-06T21-17-22 (live 20:53:53: his line, decided `held_not_user`, pushed through with ⌃⌘\, never showed
+/// as his bubble): the key marks the line it carried `carried` in its archived decision, which the chat reads as his
+/// turn, and a decision written after the mark (a line still being decided at the press) keeps it.
+#[test]
+fn the_wake_key_marks_the_line_it_carried_for_the_chat() {
+    let (_t, mut a, mic) = rig(false);
+    a.hooks.send_probs.push_back((0.2, 0.05, 0.75));
+    turn(&mut a, &mic, 10 * S, "Yeah, that's okay. So we have a new test.", Detect::Final, 0, None, 3 * S, |_| {});
+    let row = |a: &Pipeline| a.index.utterances_between(0, u64::MAX / 2).unwrap().into_iter().find(|r| r["speaker"] == "User").unwrap();
+    assert_eq!(row(&a)["decision"]["outcome"], "not_for_heimdall");
+    assert!(row(&a)["decision"]["carried"].is_null(), "kept, not pushed: no mark");
+    a.action(ui::UiAction::ForceWake).unwrap();
+    assert!(a.dispatched_through > 0, "the key woke the agent");
+    let d = row(&a)["decision"].clone();
+    assert_eq!((d["outcome"].as_str(), d["carried"].as_str()), (Some("not_for_heimdall"), Some("wake_key")), "{d:#}");
+    // The decision lands after the press: the mark stays.
+    let id = row(&a)["id"].as_str().unwrap().to_owned();
+    a.index.decision(&id, &serde_json::json!({"schema":1,"outcome":"wait","choice":"wait"})).unwrap();
+    let d = row(&a)["decision"].clone();
+    assert_eq!((d["outcome"].as_str(), d["carried"].as_str()), (Some("wait"), Some("wake_key")), "{d:#}");
+    if let Some(agent) = a.agent.as_ref() { agent.barrier().unwrap(); }
+}
+// ---- end ----
+
 /// ⌃⌘' labels the current line `suggest` with V5's suggest input and answer (asked on the snapshot V5 saw), and asks
 /// for a pass now.
 #[test]

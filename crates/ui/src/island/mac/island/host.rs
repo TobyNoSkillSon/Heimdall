@@ -486,6 +486,14 @@ impl Host {
 
     /// The one way anything reaches the island.
     pub(crate) fn apply(&mut self, ev: Event) {
+        // ---- night1206 secret ---- a secret card's OK: its value is read from the native secure field here (the
+        // island's model never holds it) and sent as Return would send it.
+        if let Event::Click(Target::AskSecretOk(id)) | Event::HardwareClick(Target::AskSecretOk(id)) = &ev {
+            let id = id.clone();
+            let secret = self.fields.take_secret(&id);
+            return self.apply(Event::AskSecretSent { id, secret });
+        }
+        // ---- end night1206 secret ----
         // Night 1111 [input]: the lock swaps the composer's field (or a secret's Return swaps it back): the keyboard
         // goes to the new field, not back to the app the user was in.
         if matches!(ev, Event::Click(Target::ComposerLock) | Event::SecretSent(_)) {
@@ -1082,6 +1090,7 @@ pub(crate) fn dispatch(o: Output) {
         Output::PersonaTyped(text) => emit(UiAction::PersonaTyped(text)),
         Output::StopSpeech => emit(UiAction::StopSpeaking),
         Output::Secret(secret) => emit(UiAction::Secret(secret)),
+        Output::AskSecret { id, secret } => emit(UiAction::AskSecret { request_id: id, secret }), // night1206 secret
         Output::Copy(text) => {
             let board = objc2_app_kit::NSPasteboard::generalPasteboard();
             board.clearContents();

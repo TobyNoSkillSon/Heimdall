@@ -140,7 +140,14 @@ pub fn client_line(data: &Path) -> Option<String> {
 }
 // ---- end MCP rebuild ----
 /// Why a call was refused: not the relay's thread.
-pub const NOT_RELAY: &str = "Refused: Heimdall's tools are only for the T3 thread acting as Heimdall's agent (the relay), and this is another thread.";
+/// ---- night1206 relay ---- it also says what to do, so a model does not retell it as "relay is broken" (bug note
+/// 2026-12-06T13-26-58, point 1).
+pub const NOT_RELAY: &str = "Refused: Heimdall's tools are only for the T3 thread acting as Heimdall's agent (the relay), and this is another thread. This is expected, not a fault: leave Heimdall's tools alone in this thread.";
+/// ---- night1206 relay ---- Why a caller with a thread id that is not the relay's is refused: a relay thread Heimdall
+/// replaced is told so and to stop (`retired`); any other thread gets `NOT_RELAY`.
+fn other_thread(data: &Path, caller: &str) -> String {
+    if crate::retired::is_retired(data, caller) { crate::retired::SUPERSEDED.into() } else { NOT_RELAY.into() }
+}
 const PROTOCOLS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 /// How long a call waits for the grant to settle: T3 naming a launched thread (`pending`), or a new token replacing the
@@ -163,7 +170,14 @@ fn holds(data: &Path, caller: Option<&str>, wait: Duration) -> Result<Connection
             // A session of the harness the relay was moved to, refused: its session may have restarted; Heimdall
             // issues a fresh binding when nobody live holds the current one (`binding::health`).
             #[cfg(feature = "relay-only")]
-            (Ok(c), None) => { crate::binding::want(data, &c.thread, client_name().as_deref(), now_ms()); return Err(NOT_RELAY.into()) }
+            (Ok(c), None) => {
+                crate::binding::want(data, &c.thread, client_name().as_deref(), now_ms());
+                // ---- night1206 relay ---- a session of the harness a binding waits for, calling before it bound (a
+                // slow model's first call): told to bind with its thread's token, not that it is another thread.
+                let fits = |b: &Value| crate::binding::client_fits(b["harness"].as_str().unwrap_or_default(), client_name().as_deref());
+                if crate::binding::pending(data, &c.thread, now_ms()).is_some_and(|b| fits(&b)) { return Err(crate::binding::NOT_BOUND.into()) }
+                return Err(NOT_RELAY.into())
+            }
             // ---- end t3native ----
             #[cfg(not(feature = "relay-only"))]
             (Ok(_), None) => return Err(NOT_RELAY.into()),
@@ -171,7 +185,7 @@ fn holds(data: &Path, caller: Option<&str>, wait: Duration) -> Result<Connection
             (Err(off), Some(_)) => return Err(off),
             (Ok(c), Some(me)) if c.thread == me => return Ok(c),
             (Ok(c), Some(_)) if c.thread == PENDING && settling => {}
-            (Ok(_), Some(_)) => return Err(NOT_RELAY.into()),
+            (Ok(_), Some(me)) => return Err(other_thread(data, me)),
         }
         std::thread::sleep(Duration::from_millis(200));
     }
@@ -673,7 +687,8 @@ mod tests {
         grant(d.path(), &url, "t-relay");
         let names: Vec<String> = handle(&list, d.path(), None).unwrap()["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect();
         assert_eq!(names, ["islands_list", crate::binding::BIND_TOOL]);
-        assert_eq!(handle(&call("islands_list"), d.path(), None).unwrap()["result"]["content"][0]["text"], NOT_RELAY);
+        // ---- night1206 relay ---- told to bind first, not that it is another thread.
+        assert_eq!(handle(&call("islands_list"), d.path(), None).unwrap()["result"]["content"][0]["text"], crate::binding::NOT_BOUND);
         // A thread of its own cannot bind, and a wrong token binds nothing.
         let bind = |t: &str, caller: Option<&str>| handle(&json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":crate::binding::BIND_TOOL,"arguments":{"token":t}}}), d.path(), caller).unwrap()["result"].clone();
         assert_eq!(bind(&token, Some("t-worker"))["isError"], true);
@@ -714,8 +729,8 @@ mod tests {
         assert_eq!(handle(&list, d.path(), None).unwrap()["result"]["tools"], json!([]));
         handle(&json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"codex-mcp-client","version":"0.170.0"}}}), d.path(), None).unwrap();
         assert_eq!(handle(&list, d.path(), None).unwrap()["result"]["tools"].as_array().unwrap().len(), 2);
-        // A refused call from the Codex session: the want marker.
-        assert_eq!(handle(&call("islands_list"), d.path(), None).unwrap()["result"]["content"][0]["text"], NOT_RELAY);
+        // A refused call from the Codex session: the want marker. ---- night1206 relay ---- and the words to bind first.
+        assert_eq!(handle(&call("islands_list"), d.path(), None).unwrap()["result"]["content"][0]["text"], crate::binding::NOT_BOUND);
         assert!(d.path().join(crate::binding::WANTED).exists());
         let bind = json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":crate::binding::BIND_TOOL,"arguments":{"token":token}}});
         assert_eq!(handle(&bind, d.path(), None).unwrap()["result"]["isError"], false);
@@ -735,6 +750,38 @@ mod tests {
         grant(d.path(), &url, "t-relay");
         handle(&call("islands_list"), d.path(), None).unwrap();
         assert_eq!(client_record(d.path()).unwrap()["session"].as_str(), Some(session()));
+    }
+
+    /// ---- night1206 relay (bug note 2026-12-06T13-26-58, point 1) ---- A relay thread Heimdall replaced calls late (a
+    /// slow local model): it is told it was replaced and to stop; a thread that never was the relay gets `NOT_RELAY`;
+    /// and an OpenCode session that calls before it bound is told to bind with its thread's token first.
+    #[test]
+    fn a_replaced_relay_thread_is_told_to_stop_and_an_unbound_session_to_bind_first() {
+        let _one = client_test();
+        let d = tempfile::tempdir().unwrap();
+        grant(d.path(), "http://127.0.0.1:9/mcp", "t-old");
+        crate::retired::record_move(d.path(), Some("t-old"), "t-new", 1);
+        grant(d.path(), "http://127.0.0.1:9/mcp", "t-new");
+        assert_eq!(handle(&call("islands_list"), d.path(), Some("t-old")).unwrap()["result"]["content"][0]["text"], crate::retired::SUPERSEDED);
+        assert_eq!(handle(&call("islands_list"), d.path(), Some("t-worker")).unwrap()["result"]["content"][0]["text"], NOT_RELAY);
+        assert_eq!(cli_holds(d.path(), Some("t-old")).err().as_deref(), Some(crate::retired::SUPERSEDED));
+        for part in ["expected, not a fault", "leave Heimdall's tools alone"] { assert!(NOT_RELAY.contains(part), "{part}"); }
+        #[cfg(feature = "relay-only")]
+        {
+            handle(&json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"opencode","version":"1.15.13"}}}), d.path(), None).unwrap();
+            // No binding waits: an OpenCode session is another thread.
+            assert_eq!(handle(&call("islands_list"), d.path(), None).unwrap()["result"]["content"][0]["text"], NOT_RELAY);
+            let old = crate::binding::issue(d.path(), "t-new", "opencode", now_ms()).unwrap();
+            assert_eq!(handle(&call("islands_list"), d.path(), None).unwrap()["result"]["content"][0]["text"], crate::binding::NOT_BOUND);
+            // Heimdall replaced that thread (a new relay thread, its own binding): the late bind with the old token is
+            // told to stop.
+            crate::retired::record_move(d.path(), Some("t-new"), "t-newer", 2);
+            grant(d.path(), "http://127.0.0.1:9/mcp", "t-newer");
+            let fresh = crate::binding::issue(d.path(), "t-newer", "opencode", now_ms()).unwrap();
+            let bind = |t: &str| handle(&json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":crate::binding::BIND_TOOL,"arguments":{"token":t}}}), d.path(), None).unwrap()["result"].clone();
+            assert_eq!(bind(&old)["content"][0]["text"], crate::binding::OLD_TOKEN);
+            assert_eq!(bind(&fresh)["isError"], false);
+        }
     }
 
     /// Review 20 Nov: the personal and public guides do not name `bind_session`; Heimdall T3's does.

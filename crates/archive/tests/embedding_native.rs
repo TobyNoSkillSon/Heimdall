@@ -10,7 +10,7 @@ use rusqlite::params;
 use serde_json::Value;
 use std::{path::{Path, PathBuf}, process::Command, time::{Duration, Instant}};
 
-/// The helper's MLX buffer cache: capped at 256 MB and cleared after every request (the `legacy` A/B switch keeps the
+/// The helper's MLX buffer cache: capped at 256 MB and cleared once a burst of requests ends (the `legacy` A/B switch keeps the
 /// old 2 GiB, never cleared). `--cache-policy` loads no weights and runs no inference: MLX reports the limit it set.
 #[test]
 fn native_cache_policy_without_model() {
@@ -58,6 +58,124 @@ fn native_default_query_and_cancellation_restart() {
     assert_eq!(query.values, restarted.values);
     assert_eq!(provider.pid(), pid);
     provider.unload();
+}
+
+/// Synthetic text of `words` words (fixed vocabulary, fixed sequence): no archive data.
+fn synthetic_text(words: usize) -> String {
+    const VOCAB: &[&str] = &["the", "a", "meeting", "with", "Anna", "about", "release", "notes", "moved", "to", "Thursday",
+        "because", "build", "seventeen", "failed", "on", "signing", "step", "and", "nobody", "had", "certificate", "so", "we",
+        "decided", "rotate", "keys", "tomorrow", "morning", "before", "lunch"];
+    let mut state = 7u64;
+    (0..words).map(|_| { state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); VOCAB[(state >> 33) as usize % VOCAB.len()] })
+        .collect::<Vec<_>>().join(" ")
+}
+
+/// Opt-in model check (GPU lock and gpu-ok first): long texts embed. MLX 0.33 sent masked head-dim-256 attention with
+/// 1,024+ query rows to a NAX kernel whose JIT build fails, and the worker died on texts of about 1,000-1,250 words
+/// (sliding-window layers with a full mask) and on padded batches holding a text of 1,024+ tokens (night check 8 Dec;
+/// `Attention.full` now splits those calls into query blocks). Each length alone, then a padded batch.
+#[test]
+#[ignore = "runs the model: HEIMDALL_EMBED_NATIVE_LAB_MODELS, GPU lock"]
+fn native_long_texts_embed() {
+    use heimdall_archive::embedding::Part;
+    let root = PathBuf::from(std::env::var_os("HEIMDALL_EMBED_NATIVE_LAB_MODELS").expect("isolated lab models"));
+    let state = tempfile::tempdir().unwrap();
+    let mut provider = MlxEmbedder::with_state(&root, Some(state.path().join("state")));
+    let text = |words: usize| vec![Input { parts: vec![Part::Text { text: synthetic_text(words) }], query: false, weight: 1. }];
+    let mut single = std::collections::HashMap::new();
+    for words in [600, 1000, 1100, 1248, 1400] {
+        let got = provider.embed_batch(vec![text(words)], &mut || true).remove(0);
+        let vector = got.unwrap_or_else(|e| panic!("{words} words: {e:#}")).vector;
+        assert_eq!(vector.len(), DIMENSIONS);
+        let norm: f32 = vector.iter().map(|v| v * v).sum();
+        assert!((norm - 1.).abs() < 1e-3, "{words} words: norm² {norm}");
+        single.insert(words, vector);
+    }
+    let batch = provider.embed_batch(vec![text(1100), vec![Input { parts: vec![Part::Text { text: "short line".into() }], query: false, weight: 1. }], text(1248)], &mut || true);
+    for (n, (item, words)) in batch.into_iter().zip([Some(1100), None, Some(1248)]).enumerate() {
+        let vector = item.unwrap_or_else(|e| panic!("batch item {n}: {e:#}")).vector;
+        if let Some(words) = words {
+            let cos: f32 = vector.iter().zip(&single[&words]).map(|(a, b)| a * b).sum();
+            assert!(cos >= 0.999, "batch item {n} ({words} words) vs alone: cos {cos}");
+        }
+    }
+    provider.unload();
+}
+
+/// The worker's guard against MLX 0.33's broken NAX dsplit kernel (`native_long_texts_embed`) must match the rule by
+/// which MLX picks that kernel: masked head-dim-256 attention from 1,024 query rows. Checked against the MLX source the
+/// worker was built from when that checkout is present, so an MLX update that moves the threshold fails here.
+#[test]
+fn the_dsplit_guard_matches_mlx_dispatch() {
+    let native = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("embedding/native");
+    let fast = std::fs::read_to_string(native.join("Sources/EmbeddingWorker/Fast.swift")).unwrap();
+    assert!(fast.contains("static let dsplitRows = 1024\n"), "Fast.swift dsplitRows");
+    assert!(fast.contains("let avoidsDsplit = headDim == 256 && rows >= Self.dsplitRows && mask != nil"), "Fast.swift guard");
+    assert!(fast.contains("|| avoidsDsplit {"), "Fast.swift guard used");
+    let sdpa = native.join(".build/checkouts/mlx-swift/Source/Cmlx/mlx/mlx/backend/metal/scaled_dot_product_attention.cpp");
+    let Ok(source) = std::fs::read_to_string(&sdpa) else {
+        eprintln!("MLX checkout not present ({}): Swift side checked only", sdpa.display());
+        return;
+    };
+    let rule = "query_sequence_length >= 1024 && query_head_dim == 256 &&\n      (do_causal || has_arr_mask)) {\n    return false;";
+    assert!(source.contains(rule), "MLX's dsplit dispatch changed: re-check Attention.dsplitRows against {}", sdpa.display());
+}
+
+/// Opt-in model check for the in-memory media path (runs the model: GPU lock and gpu-ok first). Embeds the speed
+/// study's fixed sample (`lab/embed-speed-1207/sample`: real screens as RGB PNG, 20 s audio chunks with their words,
+/// transcript lines) at batch 8 through `embed_batch`, twice: media in memory (frames resized here, samples as blobs)
+/// and the old file parts (PNG and `.f32` paths). Writes both sets of vectors to `HEIMDALL_EMBED_PARITY_OUT` (JSON)
+/// for comparison with the installed worker's reference vectors (`ref.npz`, batch 1, MLX 0.32.3) and asserts that
+/// the two media paths give the same vectors.
+#[test]
+#[ignore = "runs the model: HEIMDALL_EMBED_NATIVE_LAB_MODELS, HEIMDALL_EMBED_PARITY_SAMPLE, HEIMDALL_EMBED_PARITY_OUT"]
+fn native_in_memory_media_parity() {
+    use heimdall_archive::embedding::{Part, Embedded};
+    let root = PathBuf::from(std::env::var_os("HEIMDALL_EMBED_NATIVE_LAB_MODELS").expect("isolated lab models"));
+    let sample = PathBuf::from(std::env::var_os("HEIMDALL_EMBED_PARITY_SAMPLE").expect("sample folder"));
+    let out = PathBuf::from(std::env::var_os("HEIMDALL_EMBED_PARITY_OUT").expect("output JSON"));
+    let state = out.with_extension("state");
+    let items: Vec<Value> = serde_json::from_slice(&std::fs::read(sample.join("items.json")).unwrap()).unwrap();
+    let mut provider = MlxEmbedder::with_state(&root, Some(state));
+    let mut result = serde_json::Map::new();
+    for kind in ["screen", "audio_chunk", "line_text"] {
+        let group: Vec<&Value> = items.iter().filter(|i| i["kind"] == kind).collect();
+        let build = |memory: bool| -> Vec<Vec<Input>> { group.iter().map(|item| {
+            let parts = item["parts"].as_array().unwrap().iter().map(|p| {
+                let path = || PathBuf::from(p["path"].as_str().unwrap());
+                match (p["type"].as_str().unwrap(), memory) {
+                    ("text", _) => Part::Text { text: p["text"].as_str().unwrap().to_owned() },
+                    ("image", false) => Part::Image { path: path() },
+                    ("audio", false) => Part::Audio { path: path() },
+                    ("image", true) => {
+                        let image = image::open(path()).unwrap().to_rgb8();
+                        Part::frame(image.width() as usize, image.height() as usize, image.as_raw()).unwrap()
+                    },
+                    ("audio", true) => Part::Pcm { samples: std::sync::Arc::new(heimdall_archive::audio::pcm_from_bytes(&std::fs::read(path()).unwrap()).unwrap()) },
+                    (other, _) => panic!("part {other}"),
+                }
+            }).collect();
+            vec![Input { parts, query: false, weight: 1. }]
+        }).collect() };
+        let mut run = |memory: bool| -> (Vec<Vec<f32>>, Vec<String>, f64) {
+            let started = Instant::now();
+            let got: Vec<Embedded> = provider.embed_batch(build(memory), &mut || true).into_iter().map(|r| r.unwrap()).collect();
+            (got.iter().map(|e| e.vector.clone()).collect(), got.iter().map(|e| e.runtime.clone()).collect(), started.elapsed().as_secs_f64())
+        };
+        // Warm-up (first shapes compile), then each path once.
+        run(true);
+        let (memory, runtimes, memory_s) = run(true);
+        let (files, file_runtimes, files_s) = run(false);
+        let (memory_path, file_path) = if kind == "line_text" {(":media-none", ":media-none")} else {(":media-memory", ":media-files")};
+        assert!(runtimes.iter().all(|r| r.ends_with(memory_path)) && runtimes[0].contains(":batch8:"), "{runtimes:?}");
+        assert!(file_runtimes.iter().all(|r| r.ends_with(file_path)), "{file_runtimes:?}");
+        let worst = memory.iter().zip(&files).map(|(a, b)| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>()).fold(f32::INFINITY, f32::min);
+        eprintln!("{kind}: {} items, memory {memory_s:.2}s, files {files_s:.2}s, worst memory-vs-files cosine {worst:.6}, runtime {}", memory.len(), runtimes[0]);
+        result.insert(kind.into(), serde_json::json!({"memory": memory, "files": files, "runtime": runtimes, "memory_s": memory_s, "files_s": files_s, "worst_memory_vs_files": worst}));
+        assert!(worst >= 0.99999, "{kind}: the media path changed a vector ({worst})");
+    }
+    provider.unload();
+    std::fs::write(out, serde_json::to_vec(&result).unwrap()).unwrap();
 }
 
 /// Text decides behaviour: "n:K" → one-hot vector at K, "fail" → worker-reported error,

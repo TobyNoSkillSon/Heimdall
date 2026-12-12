@@ -561,6 +561,9 @@ impl Running {
         let mut spent: BTreeMap<String, u64> = s.spent_now(now).map(|x| (x.instance.clone(), x.reset_ms.unwrap_or(u64::MAX))).collect();
         for (i, until) in &o.down.limits { spent.entry(i.clone()).or_insert(*until); }
         let order = self.em.options.lock().unwrap().order.clone();
+        // ---- night1206 fallback ---- a local relay without the yes checks only its own app: no cloud check, no switch.
+        let order = if self.local_hold(&o) { vec![failed.driver.clone().unwrap_or_default()] } else { order };
+        // ---- end ----
         let (port, em, id, ends) = (self.t3.clone(), self.em.clone(), self.live.scan_id, crate::account_watch::ends(&self.em.data));
         self.em.set_outage(|o| o.scans += 1);
         tokio::spawn(async move {
@@ -645,6 +648,8 @@ impl Running {
             .filter(|c| o.down.failed.get(&c.route.instance).is_none_or(|t| c.at_ms > *t))
             // night1130 relay-switch: a blank check proves nothing of a handover that just failed there.
             .filter(|c| handover_failed.get(&c.route.instance).is_none_or(|at| now.saturating_sub(*at) >= FAILED_MS))
+            // ---- night1206 fallback ---- a local relay without the yes is offered only local models.
+            .filter(|c| !self.local_hold(o) || crate::local_fallback::is_local(&c.route.instance, &c.route.model))
             .map(|c| (c.route.clone(), !o.stopped && failures.get(&c.route.instance).is_none_or(|at| now.saturating_sub(*at) >= FAILED_MS))).collect();
         list.sort_by_key(|(_, auto)| !auto);
         list
@@ -671,6 +676,26 @@ impl Running {
         // He waits for this account, and it works again.
         if o.waiting && from_works { return self.go(from, false); }
         if o.waiting { return self.later(&o, now); }
+        // ---- night1206 fallback ---- (bug note 2026-12-06T13-26-58 point 3) a local relay: its own model when it
+        // answers its check; else, without the yes, one ask and a standing wait; with it, the first that works, no card.
+        if crate::local_fallback::is_local(&from.instance, &from.model) {
+            if self.local_hold(&o) {
+                if from_works { return self.go(from, false); }
+                if !self.live.scanning {
+                    let next = self.em.local_hold.lock().unwrap().stalled(now, true, vec![]);
+                    if let crate::local_fallback::Next::Ask(id) = next {
+                        eprintln!("emergency: the local relay model is down; asking whether a cloud model stands in");
+                        self.side.cue(ui::HealthCue::Notice { part: ui::Part::Agent, label: "Your local model isn't answering".into() });
+                        self.speak(crate::local_fallback::LINE);
+                        self.side.notice(crate::local_fallback::card(&id, now));
+                    }
+                }
+                return self.later(&o, now);
+            }
+            // The yes is remembered: the first that works, even while the local model's own check is out.
+            if let Some((r, _)) = self.passed(&o).into_iter().find(|(_, auto)| *auto) { return self.go(r, false); }
+        }
+        // ---- end ----
         let clock = |t: u64| agent::limits::when(t, now);
         let sign_in = |r: &Route, label: String| rec::Choice { label, description: None, pick: Pick::SignIn(r.clone()) };
         let dead_sign_in = o.down.kind == Down::SignIn;
@@ -993,7 +1018,9 @@ impl Running {
         if self.live.say_at.is_some_and(|t| t <= now) {
             let (o, s) = (self.em.outage().unwrap(), self.em.state.lock().unwrap().clone());
             let from = self.route_for(&o.down, &s);
-            self.speak(&format!("{} can't answer: {}. I'm checking what else works.", rec::spoken_route(&from), said(o.down.kind)));
+            // ---- night1206 fallback ---- a local relay without the yes is checked alone.
+            let what = if self.local_hold(&o) { "I'm checking it again" } else { "I'm checking what else works" };
+            self.speak(&format!("{} can't answer: {}. {what}.", rec::spoken_route(&from), said(o.down.kind)));
         }
         if self.live.show_at.is_some_and(|t| t <= now) {
             (self.live.show_at, self.live.early) = (None, true);
@@ -1075,6 +1102,28 @@ impl Running {
         self.put_away();
         self.consider();
     }
+    // ---- night1206 fallback ----
+    /// The outage's relay runs a local model and he has not said yes to a cloud model.
+    fn local_hold(&self, o: &Outage) -> bool {
+        crate::local_fallback::is_local(&o.down.from.instance, &o.down.from.model) && !self.em.local_hold.lock().unwrap().cloud_ok()
+    }
+    /// His answer to the local card during an outage: yes looks at everything now (and goes to the first that works),
+    /// wait holds for the local model. False: no outage is open.
+    pub(super) fn local_outage_answer(&mut self, cloud: bool) -> bool {
+        let Some(o) = self.em.outage() else { return false };
+        if cloud {
+            self.em.set_outage(|o| { o.waiting = false; o.stopped = false; });
+            self.live.scanning = false;
+            self.rescan();
+        } else {
+            (self.live.say_at, self.live.show_at) = (None, None);
+            self.em.set_outage(|o| o.waiting = true);
+            self.side.notice(crate::local_fallback::waiting());
+            self.later(&o, agent::now_ms());
+        }
+        true
+    }
+    // ---- end ----
     fn close_outage(&mut self) {
         self.stop_sign_in();
         self.put_away();
@@ -1095,6 +1144,7 @@ impl Running {
     async fn outage_over(&mut self) {
         let Some(o) = self.em.outage() else { return };
         self.close_outage();
+        self.local_answered(); // ---- night1206 fallback ----
         self.side.indicator(self.em.indicator());
         eprintln!("emergency: the relay works again");
         match o.moving {

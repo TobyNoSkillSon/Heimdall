@@ -234,16 +234,19 @@ impl DecisionInput {
     /// refused.
     pub fn fit_text(
         &self,
+        tokens: impl FnMut(&str) -> Result<usize>,
+    ) -> Result<serde_json::Value> {
+        self.fit_text_in(send::Window::D1, tokens)
+    }
+    /// `fit_text` inside the loaded decider's window (V9 mmBERT: `send::Window::ENCODER_COMMAND`).
+    pub fn fit_text_in(
+        &self,
+        window: send::Window,
         mut tokens: impl FnMut(&str) -> Result<usize>,
     ) -> Result<serde_json::Value> {
         self.validate()?;
         let questions = D1::questions(self);
-        let overhead = tokens(&questions.to_string())? + 128;
-        ensure!(
-            overhead < send::WINDOW,
-            "question/options exceed 2000-token window"
-        );
-        let budget = send::WINDOW - overhead;
+        let budget = window.budget(&questions, &mut tokens)?;
         // Text only: don't clone obsolete PCM or images into the fitting loop.
         let mut fitted = Self {
             source: self.source,
@@ -461,6 +464,18 @@ impl LocalDecider {
         Ok(Self { d1:D1::load(library, m.join(folder))?, archive:TrainingArchive::open(archive)? })
     }
     pub fn last_send_request(&self)->Option<&send::Fitted>{self.d1.last_send_request.as_ref()}
+    // [night1208-ui] Decider V9 warm-up (bug note 2026-12-07T14-58-30).
+    /// One throwaway send decision on a long made-up conversation (`warm_up_conversation`), so the GPU's graph and
+    /// kernel setup is paid at load rather than by the first real decision (V9 mmBERT: 1,294 ms first, 45-47 ms after,
+    /// 7 Dec 2026). Called right after a load, before the archive sink is set: nothing is archived, and the request it
+    /// leaves behind is cleared, so the first real decision reads as if it were the first.
+    pub fn warm_up(&mut self) -> Result<std::time::Duration> {
+        let started = std::time::Instant::now();
+        let out = self.d1.send_decision(&warm_up_conversation().snapshot()).map(|_| ());
+        self.d1.last_send_request = None;
+        self.d1.last_output = None;
+        out.map(|_| started.elapsed())
+    }
     pub fn send_decision(&mut self, snapshot:&send::Snapshot) -> Result<(send::Fitted,send::Prediction)> {
         self.d1.send_decision(snapshot)
     }
@@ -513,6 +528,17 @@ impl LocalDecider {
         })();
         (result, self.d1.last_output.clone())
     }
+}
+/// [night1208-ui] The warm-up's conversation: about as long as a live V9 request (it reads up to `send::WINDOW_V9`
+/// tokens), so the shapes the GPU sets up for are the live ones, ending on a plain line nobody would wake for.
+pub fn warm_up_conversation() -> send::Conversation {
+    let mut c = send::Conversation::default();
+    for i in 0..400 {
+        c.append(if i % 2 == 0 { "User" } else { "Morgan" }, &format!("line {i} about the weekend plans and the train times"), true);
+    }
+    c.sent(c.snapshot().through);
+    c.append("User", "Okay.", true);
+    c
 }
 impl Decider for LocalDecider {
     fn decide(&mut self, input: &DecisionInput) -> Result<Decision> {
@@ -629,5 +655,19 @@ mod input_bound_tests {
         let input: DecisionInput = serde_json::from_str(old).unwrap();
         assert!(matches!(input.questions[..], [Question::Legacy]));
         assert!(input.validate().unwrap_err().to_string().contains("legacy question"));
+    }
+}
+
+/// [night1208-ui] Bug note 2026-12-07T14-58-30: the warm-up's conversation is a live-sized V9 request (more words than
+/// the encoder's 3,584-token window holds, so the fit fills it) ending on one plain pending line nobody wakes for.
+#[cfg(test)]
+mod warm_up_tests {
+    #[test]
+    fn the_warm_up_reads_a_full_v9_window_and_ends_on_a_plain_pending_line() {
+        let s = super::warm_up_conversation().snapshot();
+        assert_eq!(s.pending.len(), 1);
+        assert_eq!((s.pending[0].speaker.as_str(), s.pending[0].text.as_str()), ("User", "Okay."));
+        let words: usize = s.turns.iter().map(|t| t.text.split_whitespace().count() + 1).sum();
+        assert!(words > super::send::WINDOW_V9, "{words} words: the window is full, as live");
     }
 }

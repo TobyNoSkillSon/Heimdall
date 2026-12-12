@@ -90,6 +90,18 @@ impl Index {
         );
         let (session, root, journal) = (self.session, self.root.clone(), self.evidence.session_id());
         let (o, source_id, decision) = (o.clone(), source_id.to_owned(), decision.clone());
+        // ---- night1208 voice (bug note 2026-12-07T22-33-56) ---- the row's span is its speech: an onset left open
+        // with no words of its own gave the next line a span of minutes to hours (the moments embedded hours of room
+        // audio through it). Going forward only: rows already written are never edited. The binding keeps the
+        // listen onset it joins on, and names the clamp.
+        let (speech_start, speech_end) = listen::onset::speech_span(start, end, words);
+        let mut bound = json!({"utterance_id":o.id,"listen_id":format!("listen:{source_id}:{start}"),"start_ns":start,"end_ns":end});
+        if (speech_start, speech_end) != (start, end) {
+            bound["speech_start_ns"] = json!(speech_start);
+            bound["speech_end_ns"] = json!(speech_end);
+        }
+        let (start, end) = (speech_start, speech_end);
+        // ---- end ----
         let (words, notes) = (serde_json::to_string(words)?, serde_json::to_string(notes)?);
         let binding = heimdall_archive::Record {
             kind: "utterance_binding".into(),
@@ -97,7 +109,7 @@ impl Index {
             utterance_ids: vec![o.id.clone()],
             host_ns: start,
             wall_ns: heimdall_archive::wall_ns(),
-            payload: json!({"utterance_id":o.id,"listen_id":format!("listen:{source_id}:{start}"),"start_ns":start,"end_ns":end}),
+            payload: bound,
         };
         self.queue.write(move |db| {
             heimdall_archive::timeline::transaction(db, || {
@@ -228,6 +240,25 @@ impl Index {
         self.queue.write(move |db| heimdall_archive::timeline::transaction(db, || set_decision(db, session, &id, &decision)))?;
         Ok(())
     }
+    // ---- night1206 chatmisc ----
+    /// Bug note 2026-12-06T21-17-22: the final `id` reached the agent although its decision kept it (the user's wake key,
+    /// ⌃⌘\, pushed it through): `carried` (`by`, e.g. `wake_key`) is merged into its decision, and kept when the
+    /// decision lands later (`set_decision`), so the chat shows the line as his turn (`chat_history::utterances`).
+    pub fn carried(&self, id:&str, by:&str) -> Result<()> {
+        ensure!(self.guard.allows(1024*1024),"transcript archive stopped below free-space floor");
+        let (session, id, by) = (self.session, id.to_owned(), by.to_owned());
+        self.queue.write(move |db| heimdall_archive::timeline::transaction(db, || {
+            let prefix = format!("{id}:speech:");
+            db.execute("UPDATE utterances SET decision=json_set(CASE WHEN json_valid(decision) THEN decision ELSE '{}' END,'$.carried',?5) WHERE session=?1 AND (id=?2 OR substr(id,1,?3)=?4)",
+                params![session,id,prefix.len() as i64,prefix,by])?;
+            let mut query = db.prepare("SELECT id FROM utterances WHERE session=?1 AND (id=?2 OR substr(id,1,?3)=?4)")?;
+            let ids = query.query_map(params![session,id,prefix.len() as i64,prefix], |r| r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            for projection in ids { heimdall_archive::timeline::utterance(db,session,&projection)?; }
+            Ok(())
+        }))?;
+        Ok(())
+    }
+    // ---- end ----
     pub fn event(&self, kind: &str, source: &str, ns: u64, payload: &Value) -> Result<()> {
         self.event_with(kind, source, ns, payload, true)
     }
@@ -337,8 +368,11 @@ impl Index {
 /// Sets a final's disposition on it and its speech runs, keeping its transcript revision. Inside a transaction.
 fn set_decision(db: &Connection, session: i64, id: &str, decision: &Value) -> Result<()> {
     let previous:Option<String>=db.query_row("SELECT decision FROM utterances WHERE session=?1 AND id=?2",params![session,id],|r|r.get(0)).optional()?;
-    let revision=previous.and_then(|s|serde_json::from_str::<Value>(&s).ok()).and_then(|v|v["transcript_revision"].as_u64());
+    let previous=previous.and_then(|s|serde_json::from_str::<Value>(&s).ok());
+    let revision=previous.as_ref().and_then(|v|v["transcript_revision"].as_u64());
     let mut decision=decision.clone();if let Some(revision)=revision {decision["transcript_revision"]=json!(revision);}
+    // Night 1206 (bug note 2026-12-06T21-17-22): a wake key that carried the line before its decision landed (`carried`).
+    if let Some(by)=previous.as_ref().map(|v|v["carried"].clone()).filter(|c|!c.is_null()) { if decision["carried"].is_null() { decision["carried"]=by; } }
     let prefix = format!("{id}:speech:");
     db.execute("UPDATE utterances SET decision=?5 WHERE session=?1 AND (id=?2 OR substr(id,1,?3)=?4)",params![session,id,prefix.len() as i64,prefix,decision.to_string()])?;
     let mut query = db.prepare("SELECT id FROM utterances WHERE session=?1 AND (id=?2 OR substr(id,1,?3)=?4)")?;
@@ -475,8 +509,8 @@ impl Drop for CancelSearch {
         if let Some(handle) = self.0.active.lock().unwrap().as_ref() { handle.interrupt(); }
     }
 }
-/// Load (or build) the memory-search vector copy on a background thread shortly after start, so the first search
-/// does not wait for it. Logs what it did and what it holds.
+/// Load (or build) the memory-search vector copy (the v2 index's; the old index's copy is never loaded again) on a
+/// background thread shortly after start, so the first search does not wait for it. Logs what it did and what it holds.
 pub fn warm_vector_copy(root: PathBuf) {
     let _ = std::thread::Builder::new().name("heimdall-vector-copy".into()).spawn(move || {
         let _ = heimdall_night::gate::background_thread();
@@ -484,23 +518,12 @@ pub fn warm_vector_copy(root: PathBuf) {
         let index = root.join(heimdall_archive::store::INDEX);
         if !index.is_file() { return; }
         let m = heimdall_archive::embedding::model();
-        let key = heimdall_archive::vector_index::Key { model_id: m.id, model_version: m.version, dimensions: m.dimensions };
+        let key = heimdall_archive::vector_index::Key { model_id: m.id, model_version: m.version, dimensions: m.dimensions, scheme: heimdall_archive::vector_index::Scheme::V2 };
         match heimdall_archive::vector_index::warm(&index, &key) {
             Ok(line) => eprintln!("memory search: {line}"),
             Err(e) => eprintln!("memory search: vector copy not loaded ahead ({e:#}); the first search loads it"),
         }
     });
-}
-/// The search log's first half (docs/chunk-index.md, "Search log"): how the candidates were found and what it cost.
-pub(crate) fn search_log(s:&heimdall_archive::timeline::SearchStats)->String {
-    let mut line=format!("memory search: {} candidates by {}",s.returned,s.path);
-    match s.path {
-        "memory"=>line.push_str(&format!(" ({} vectors scored in {:.1} ms, {} re-scored exactly in {:.1} ms, copy ready in {:.1} ms{})",
-            s.scored,s.scan_ms,s.rescored,s.verify_ms,s.prepare_ms,s.prepared.as_ref().map_or(String::new(),|e|format!(": {e}")))),
-        _=>line.push_str(&format!(" in {:.0} ms",s.scan_ms)),
-    }
-    if let Some(why)=&s.fallback {line.push_str(&format!("; vector copy unavailable, scanned instead: {why}"));}
-    line
 }
 /// Rerank the first `n` worded hits with `service`; every failure keeps the embedding order. Returns the rows and the
 /// log's second half.
@@ -613,7 +636,9 @@ impl ArchiveSearch {
                 Err(e)=>return Err(e),
             };
             let rows=ranked.as_array().unwrap();
-            query["_ranked"]=json!(rows.iter().map(|r|json!([r["id"],r["similarity"]])).collect::<Vec<_>>());
+            // v2 on (T_cut set): each row also names its list and what its line shows (`v2_rows`); dark, today's pairs.
+            query["_ranked"]=json!(rows.iter().map(|r|if r.get("list").is_some() {json!([r["id"],r["similarity"],r["list"],r["v2"]])} else {json!([r["id"],r["similarity"]])}).collect::<Vec<_>>());
+            if rows.iter().any(|r|r.get("list").is_some()) { query["_worded_keep"]=json!(heimdall_archive::embed_v2::params::current().rerank_keep); }
             // Reranked: similarity no longer falls down the list, so the page's floor reads the best one (mcp_timeline).
             if rows.iter().any(|r|r.get("rerank").is_some()) { query["_reranked"]=json!(true); }
         }
@@ -645,19 +670,100 @@ impl ArchiveSearch {
               ensure!(!cancellation.cancelled.load(std::sync::atomic::Ordering::Acquire), "archive search cancelled");
               permit.check()?; *active=Some(c.get_interrupt_handle()); }
             install_search_cancellation(&c,cancellation.clone(),permit.clone())?;
-            let (mut rows,stats)=heimdall_archive::timeline::search_with_stats(&c,&query)?;
+            // Meaning search reads the v2 index alone ("we are keeping the new way, so we can get rid of
+            // the old indexes"): embedding search, then the reranker over the worded list. Literal word search below.
+            if query.vector.is_some() {
+                let rows=Self::v2_rows(&c,&query,query_text.as_deref(),
+                    &mut || !cancellation.cancelled.load(std::sync::atomic::Ordering::Acquire) && permit.check().is_ok() && !speak::compute_flag::yield_asked())?;
+                permit.check()?;
+                ensure!(!cancellation.cancelled.load(std::sync::atomic::Ordering::Acquire), "archive search cancelled");
+                return Ok(Value::Array(rows));
+            }
+            let rows=heimdall_archive::timeline::search(&c,&query)?;
             permit.check()?;
             ensure!(!cancellation.cancelled.load(std::sync::atomic::Ordering::Acquire), "archive search cancelled");
-            let mut log=search_log(&stats);
-            if let Some(text)=&query_text {
-                let (reranked,note)=rerank(rows,text,heimdall_archive::rerank::installed().as_deref(),heimdall_archive::rerank::candidates(),
-                    &mut || !cancellation.cancelled.load(std::sync::atomic::Ordering::Acquire) && permit.check().is_ok() && !speak::compute_flag::yield_asked());
-                rows=reranked;log.push_str("; ");log.push_str(&note);
-            }
-            if query.vector.is_some() {eprintln!("{log}");}
-            permit.check()?;
             Ok(serde_json::to_value(rows)?)
         }).await?
+    }
+    /// Meaning search (SPEC §2.6, v2 alone since 9 Dec): three lists by raw cosine, worded first: worded (v2 lines and
+    /// spoken chunks, reranked), screens (best `screens_returned` over the screen floor), sounds (likewise). Every row
+    /// carries `list` and, under `v2`, what the page shows beside it (weak, seen, the lines a screen names, the screen
+    /// under a line). Only the current model has v2 vectors: a vector of another model finds nothing.
+    fn v2_rows(c:&Connection,query:&heimdall_archive::timeline::Search,query_text:Option<&str>,more:&mut dyn FnMut()->bool)->Result<Vec<Value>> {
+        use heimdall_archive::{embed_v2::{params,search as v2},timeline};
+        let p=params::current();
+        // Session, literal words and tags filter after v2 picks its candidates (they are not columns of its items): with
+        // one set, v2 hands back four times as many, so a filtered search still fills its page; the page keeps `p`'s
+        // caps (review of 260e5b9d).
+        let mut wide=p.clone();
+        if query.session.is_some() || query.text.is_some() || !query.tags.is_empty() {
+            wide.worded_candidates_lines*=4; wide.worded_candidates_chunks*=4; wide.screen_candidates*=4; wide.sound_candidates*=4;
+            wide.screens_returned*=4; wide.sounds_returned*=4;
+        }
+        let vector:timeline::VectorSearch=serde_json::from_value(query.vector.clone().unwrap_or_default())?;
+        let model=heimdall_archive::embedding::model();
+        let now=heimdall_archive::wall_ns();
+        let mut log="memory search (v2): ".to_owned();
+        let mut lists=v2::Lists::default();
+        if vector.model_id==model.id && vector.model_version==model.version && query.start_wall_ns.zip(query.end_wall_ns).is_none_or(|(s,e)|s<=e) {
+            let q=v2::Query{vector:vector.values.clone(),text:query_text.map(str::to_owned),start_wall_ns:query.start_wall_ns,end_wall_ns:query.end_wall_ns,kinds:query.kinds.clone(),limit:query.limit};
+            lists=v2::lists(c,&q,&wide,now)?;
+        } else {
+            log.push_str("query vector is not the current model's; ");
+        }
+        // Filters v2 rows cannot answer in SQL: the session, the literal `query` words, speaker and app tags.
+        let literal=query.text.as_ref().map(|t|t.to_lowercase());
+        let keep=|h:&v2::Hit|->bool {
+            query.session.is_none_or(|s|s==h.session)
+            && literal.as_ref().is_none_or(|t|h.text.iter().chain(h.line_texts.iter()).any(|x|x.to_lowercase().contains(t.as_str())))
+            && query.tags.iter().all(|t|match t.key.as_str() {
+                "speaker"=>h.speaker.as_deref()==Some(t.value.as_str()),
+                "app"=>h.app.as_deref()==Some(t.value.as_str()),
+                "source"=>h.source==t.value,
+                "window_title"=>h.screen_title.as_deref()==Some(t.value.as_str()),
+                // A tag v2 items do not carry (`language`): not a filter here rather than an empty page.
+                _=>true,
+            })
+        };
+        let (mut worded,screens,sounds)=(vec![],lists.screens.into_iter().filter(|h|keep(h)).collect::<Vec<_>>(),lists.sounds.into_iter().filter(|h|keep(h)).collect::<Vec<_>>());
+        let mut extra:std::collections::HashMap<String,Value>=std::collections::HashMap::new();
+        for h in lists.worded.into_iter().filter(|h|keep(h)) {
+            let screen=match (&h.app,&h.screen_title) {
+                (Some(a),Some(t)) if !t.is_empty()=>Some(format!("{} — {t}",crate::day_timeline::app_name(a))),
+                (Some(a),_)=>Some(crate::day_timeline::app_name(a)),
+                (None,Some(t)) if !t.is_empty()=>Some(t.clone()),
+                _=>None,
+            };
+            extra.insert(h.item_id.clone(),json!({"screen":screen,"chunk":h.chunk}));
+            worded.push(timeline::Chunk{id:h.item_id.clone(),session:h.session,kind:if h.kind=="audio_chunk" {"speech_audio".into()} else {"text".into()},role:h.kind.clone(),
+                source:h.source.clone(),start_ns:0,end_ns:0,start_wall_ns:h.start_wall_ns,end_wall_ns:h.end_wall_ns.unwrap_or(now.max(h.start_wall_ns)),text:h.text.clone().unwrap_or_default(),
+                details:json!({}),tags:h.speaker.iter().map(|s|timeline::Tag{key:"speaker".into(),value:s.clone()}).collect(),links:vec![],content_hash:String::new(),
+                similarity:Some(h.similarity as f64),rerank:None});
+        }
+        // Raw cosine, then the reranker reorders the worded list.
+        worded.sort_by(|a,b|b.similarity.unwrap_or(0.).total_cmp(&a.similarity.unwrap_or(0.)).then_with(||a.id.cmp(&b.id)));
+        worded.truncate(query.limit);
+        if let Some(text)=query_text {
+            let (reranked,note)=rerank(worded,text,heimdall_archive::rerank::installed().as_deref(),heimdall_archive::rerank::candidates(),more);
+            worded=reranked;log.push_str("; ");log.push_str(&note);
+        }
+        // The best screen and sound always come back, marked weak under their floor (`embed_v2::search` §4).
+        let screens=v2::pick(screens,p.screens_returned,p.screen_floor,true);
+        let sounds=v2::pick(sounds,p.sounds_returned,p.sound_floor,true);
+        log.push_str(&format!("; {} worded, {} screens, {} sounds",worded.len(),screens.len(),sounds.len()));
+        eprintln!("{log}");
+        let mut out=Vec::with_capacity(worded.len()+screens.len()+sounds.len());
+        for r in worded {
+            let mut v=serde_json::to_value(&r)?;
+            v["list"]=json!(v2::WORDED);
+            v["v2"]=extra.remove(&r.id).unwrap_or_else(||json!({}));
+            out.push(v);
+        }
+        for h in screens.into_iter().chain(sounds) {
+            out.push(json!({"id":h.item_id,"kind":h.kind,"source":h.source,"start_wall_ns":h.start_wall_ns,"end_wall_ns":h.end_wall_ns,"text":h.text,"similarity":h.similarity as f64,
+                "list":h.list,"v2":{"weak":h.weak,"seen":h.seen,"lines":h.line_texts}}));
+        }
+        Ok(out)
     }
 }
 
@@ -678,6 +784,106 @@ mod search_tests {
             let error = db.query_row("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<100000000) SELECT sum(x) FROM n", [], |r| r.get::<_, i64>(0)).unwrap_err();
             assert!(matches!(error, rusqlite::Error::SqliteFailure(e, _) if e.code == rusqlite::ErrorCode::OperationInterrupted));
         }
+        Ok(())
+    }
+
+    /// Embedding v2 (lab/embedding-map-1207 SPEC §2.3, A1 "relay timeline_search shape"), through the relay's real
+    /// `timeline_search` (`TranscriptSearch::timeline`). Meaning search reads v2 alone (9 Dec): rows of the old index
+    /// never come back, with or without T_cut, in today's page shape, every hit naming its list, worded first; a v2
+    /// handle opens its detail. No inference: a caller's raw vector and fixed unit vectors.
+    #[tokio::test]
+    async fn relay_timeline_search_reads_v2_alone_with_a_list_per_hit() -> Result<()> {
+        use agent::mcp::TranscriptSearch;
+        use heimdall_archive::embed_v2::{self, state, Item, Kind};
+        use rusqlite::params;
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("archive");
+        let db = heimdall_archive::store::open(&root)?;
+        let m = heimdall_archive::embedding::model();
+        const S: u64 = 1_000_000_000;
+        let now = heimdall_archive::wall_ns();
+        let t_cut = now - 3_600 * S;
+        let qv = embed_v2::unit_from_seed(b"question");
+        let at = |c: f32, seed: &str| -> Vec<f32> {
+            let mut o = embed_v2::unit_from_seed(seed.as_bytes());
+            let d: f32 = o.iter().zip(&qv).map(|(a, b)| a * b).sum();
+            o.iter_mut().zip(&qv).for_each(|(x, y)| *x -= d * y);
+            embed_v2::normalize(&mut o);
+            let mut v: Vec<f32> = qv.iter().zip(&o).map(|(a, b)| c * a + (1. - c * c).sqrt() * b).collect();
+            embed_v2::normalize(&mut v);
+            v
+        };
+        let put = |values: &[f32]| -> Result<String> {
+            let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let id = heimdall_archive::hash(&bytes);
+            db.execute("INSERT OR IGNORE INTO vectors VALUES(?1,?2,?3)", params![id, values.len() as i64, heimdall_archive::compress_log(&bytes)?])?;
+            Ok(id)
+        };
+        // The old index: two utterances before T_cut with old embeddings, closer to the question than the v2 line's
+        // neighbours. Search never reads them.
+        for (i, (id, text, c)) in [("1:text:utterance:old-a", "the budget for next year", 0.82f32), ("1:text:utterance:old-b", "lunch plans with Morgan", 0.78)].into_iter().enumerate() {
+            let wall = (t_cut - (i as u64 + 2) * 600 * S) as i64;
+            db.execute("INSERT INTO timeline_chunks VALUES(?1,1,'text','utterance','mic',0,1,?2,?2,?3,'{}','h')", params![id, wall, text])?;
+            let v = put(&at(c, id))?;
+            db.execute("INSERT INTO chunk_embeddings VALUES(?1,?2,?3,?4,?5,'h',1)", params![id, m.id, m.version, m.dimensions as i64, v])?;
+        }
+        // v2 side after T_cut: a line, the screen it was said over, a sound.
+        let wall = t_cut + 600 * S;
+        let item = |kind: Kind, id: &str, source: &str, start: u64, end: Option<u64>, anchor: String, title: Option<&str>| Item {
+            id: id.into(), kind, session: 1, source: source.into(), start_ns: start - t_cut, end_ns: end.map(|e| e - t_cut), start_wall_ns: start, end_wall_ns: end,
+            anchor: Some(anchor), title: title.map(str::to_owned), presence_rule: None, words_missing: false, state: "closed".into(), embed_key: id.into(),
+        };
+        let words = json!([{"text":"the"},{"text":"budget"},{"text":"spreadsheet"},{"text":"is"},{"text":"done"}]).to_string();
+        db.execute("INSERT INTO utterances(session,id,wall_ms,source_id,source,speaker,start_ns,end_ns,text,words) VALUES(1,'u1',?1,'mic','mic','User',0,1,'the budget spreadsheet is done',?2)", params![(wall / 1_000_000) as i64, words])?;
+        let rows = [
+            (item(Kind::LineText, "line:1:a", "mic", wall, Some(wall + 3 * S), json!({"session":1,"utterance":"u1","first_word":0,"end_word":5}).to_string(), None), 0.9f32),
+            (item(Kind::ScreenSpan, "span:1:a", "display:1", wall - 60 * S, Some(wall + 60 * S), json!({"segment":1,"host_ns":0,"display":1,"app":"com.apple.Safari","window_id":3}).to_string(), Some("Budget sheet")), 0.4),
+            (item(Kind::AudioChunk, "chunk:1:snd", "com.spotify.client", wall + 120 * S, Some(wall + 140 * S), json!({"session":1,"source_ids":["x"]}).to_string(), None), 0.3),
+        ];
+        for (it, c) in &rows {
+            it.insert(&db)?;
+            let v = put(&at(*c, &it.id))?;
+            db.execute("INSERT INTO embed_vectors(item_id,model_id,model_version,dimensions,runtime,embed_key,vector_id,origin_item,created_wall_ns) VALUES(?1,?2,?3,?4,'fake',?1,?5,?1,1)",
+                params![it.id, m.id, m.version, m.dimensions as i64, v])?;
+            db.execute("INSERT INTO embed_changes(item_id,op) VALUES(?1,'put')", [&it.id])?;
+        }
+        let search = ArchiveSearch { root: root.clone(), embeddings: Arc::new(heimdall_archive::embedding::Service::new(&dir.path().join("models"))) };
+        let gate = Arc::new(agent::delivery::DeliveryGate::new(true));
+        let permit = gate.permit()?;
+        let query = json!({"vector":{"model_id":m.id,"model_version":m.version,"values":qv},"limit":10});
+        // No T_cut: v2 alone, the old rows nowhere.
+        let dark = search.timeline(query.clone(), &permit).await?;
+        let lists: Vec<&str> = dark["hits"].as_array().unwrap().iter().map(|h| h["list"].as_str().expect("every hit names its list")).collect();
+        assert_eq!(lists, ["worded", "screen", "sound"], "{dark}");
+        assert!(!dark.to_string().contains("the budget for next year") && !dark.to_string().contains("Morgan"), "{dark}");
+        // With T_cut: the same.
+        state::set(&db, state::T_CUT, &t_cut.to_string())?;
+        let page = search.timeline(query.clone(), &permit).await?;
+        assert_eq!(page["search_mode"], "semantic", "{page}");
+        assert!(page.as_object().unwrap().contains_key("next_cursor"), "{page}");
+        let hits = page["hits"].as_array().unwrap();
+        let lists: Vec<&str> = hits.iter().map(|h| h["list"].as_str().expect("every hit names its list")).collect();
+        assert_eq!(lists, ["worded", "screen", "sound"], "{page}");
+        for h in hits {
+            assert!(h["h"].as_str().is_some_and(|h| h.starts_with('h')) && h["label"].is_string() && h["start"].is_string() && h["end"].is_string() && h["similarity"].is_number(), "{h}");
+        }
+        assert_eq!((hits[0]["label"].as_str(), hits[0]["text"].as_str()), (Some("Mic · User"), Some("the budget spreadsheet is done")), "{page}");
+        assert!(hits[0]["screen"].as_str().is_some_and(|s| s.contains("Budget sheet")), "a worded hit names the screen under it: {page}");
+        assert!(!page.to_string().contains("the budget for next year"), "the old index is never read: {page}");
+        assert!(hits[1]["lines"][0].as_str().is_some_and(|l| l.contains("budget spreadsheet")), "a screen names its lines: {page}");
+        let plain = agent::plain::timeline(&page, &chrono::Utc);
+        assert!(plain.contains("screen") && plain.contains("said: User: the budget spreadsheet is done"), "{plain}");
+        // A v2 handle opens its detail.
+        let detail = search.timeline(json!({"id":hits[0]["h"]}), &permit).await?;
+        assert_eq!((detail["search_mode"].as_str(), detail["hits"][0]["text"].as_str()), (Some("detail"), Some("the budget spreadsheet is done")), "{detail}");
+        // A tag filters v2 hits after their candidates: only the sound's source.
+        let tagged = json!({"vector":query["vector"],"limit":10,"tags":[{"key":"source","value":"com.spotify.client"}]});
+        let only = search.timeline(tagged, &permit).await?;
+        assert_eq!(only["hits"].as_array().unwrap().iter().map(|h| h["list"].as_str().unwrap()).collect::<Vec<_>>(), ["sound"], "{only}");
+        // A one-hour range after T_cut: its best screen comes back even under a floor.
+        let ranged = json!({"vector":query["vector"],"limit":10,"kinds":["screen"],"start":agent::mcp_contract::utc(t_cut),"end":agent::mcp_contract::utc(t_cut + 3_600 * S)});
+        let screens = search.timeline(ranged, &permit).await?;
+        assert_eq!(screens["hits"].as_array().unwrap().iter().map(|h| h["list"].as_str().unwrap()).collect::<Vec<_>>(), ["screen"], "{screens}");
         Ok(())
     }
 }
@@ -744,6 +950,35 @@ mod live_lock_tests {
     }
     fn kinds(index: &Index) -> Result<Vec<String>> {
         Ok(index.evidence.records()?.into_iter().map(|r| r.kind).filter(|k| k != "timeline_settings").collect())
+    }
+
+    /// Bug note 2026-12-07T22-33-56 (7 Dec: "To" archived with a 601 s span, a Polish line with 40,036 s): an onset left
+    /// open with no words of its own is kept by the next final, which then starts long before its words. Its row is
+    /// clamped to its speech, so its moments (one per window it covers) are those of its words, not of every window
+    /// back to the stale onset; the binding still names the listen onset and records the clamp.
+    #[test]
+    fn a_final_with_a_stale_onset_is_archived_with_its_speech_span() -> Result<()> {
+        const S: u64 = 1_000_000_000;
+        let dir = tempfile::tempdir()?;
+        std::fs::create_dir_all(dir.path().join("archive"))?;
+        let index = Index::open(&dir.path().join("archive/session-span"), 0, Arc::new(Mutex::new(None)))?;
+        // The onset an hour before the words; the words 3600.0–3601.15 s; the final ends 3601.5 s.
+        let all = words("to jest test", 3_600 * S);
+        let o = agent::protocol::Observation { id: "s:1".into(), timestamp_ms: 1_800_000_000, source: "Mic".into(), speaker: "User".into(), language: "pl".into(), text: "to jest test".into() };
+        index.record(&o, "mic", S, 3_601 * S + 500_000_000, &all, &[], &json!({"status":"pending_decision"}))?;
+        index.decision("s:1", &json!({"status":"sent"}))?;
+        assert!(index.settle_for_test());
+        let row = &index.utterances_between(0, u64::MAX / 2)?[0];
+        assert_eq!((row["start_ns"].as_u64(), row["end_ns"].as_u64()), (Some(3_598 * S), Some(3_601 * S + 500_000_000)), "{row}");
+        let moments: i64 = index.db.query_row("SELECT count(*) FROM timeline_chunks WHERE kind='moment'", [], |r| r.get(0))?;
+        assert!((1..=2).contains(&moments), "{moments} moments for 3.5 s of speech");
+        let spans: Vec<(i64, i64)> = index.db.prepare("SELECT start_ns,end_ns FROM timeline_chunks WHERE kind<>'moment'")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        assert!(!spans.is_empty() && spans.iter().all(|&(a, b)| b - a <= 4 * S as i64), "{spans:?}");
+        let binding = index.evidence.records()?.into_iter().find(|r| r.kind == "utterance_binding").unwrap().payload;
+        assert_eq!((binding["listen_id"].as_str(), binding["start_ns"].as_u64(), binding["speech_start_ns"].as_u64()),
+            (Some(format!("listen:mic:{S}").as_str()), Some(S), Some(3_598 * S)), "{binding}");
+        Ok(())
     }
 
     /// Review 1202 #1: a final split into speaker runs. Each run's row and timeline chunk end at the wall time its own
@@ -881,16 +1116,5 @@ mod rerank_tests {
         assert!(out.iter().all(|c| c.rerank.is_none()));
         let (_, note) = rerank(vec![chunk("s", "")], "q", Some(&service), 100, &mut || true);
         assert_eq!(note, "rerank skipped: no hit has words");
-    }
-
-    #[test]
-    fn the_search_log_names_the_path_costs_and_fallback() {
-        let stats = heimdall_archive::timeline::SearchStats { path: "memory", scored: 402_337, rescored: 400, returned: 125,
-            scan_ms: 5.2, verify_ms: 19.8, prepare_ms: 0.1, prepared: Some("3 changed".into()), ..Default::default() };
-        let line = search_log(&stats);
-        assert!(line.starts_with("memory search: 125 candidates by memory (402337 vectors scored in 5.2 ms, 400 re-scored exactly in 19.8 ms"), "{line}");
-        assert!(line.contains(": 3 changed"), "{line}");
-        let scan = heimdall_archive::timeline::SearchStats { path: "scan", scan_ms: 27_000., returned: 100, fallback: Some("disk full".into()), ..Default::default() };
-        assert_eq!(search_log(&scan), "memory search: 100 candidates by scan in 27000 ms; vector copy unavailable, scanned instead: disk full");
     }
 }

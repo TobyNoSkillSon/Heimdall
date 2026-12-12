@@ -7,6 +7,9 @@
 //! another precision only marks it (the soft accent) and shows the glowing Confirm under the list; Confirm swaps. A click
 //! on the current one, Escape or closing the menu cancels. Nothing is clickable while a swap runs, nor a precision
 //! whose folder is missing.
+//!
+//! [night1208-ui] In the personal edition the rows are the versions (V9 mmBERT, always 16-bit, and V8 4-bit, each with
+//! its own memory; bug note 2026-12-07T14-57-40), keyed by their settings names; the public edition keeps precisions.
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -126,7 +129,10 @@ pub(crate) fn sync(state: &super::State) {
         let short = d.version.strip_prefix("Decider ").unwrap_or(&d.version);
         // Open, its lit row names the precision: the header keeps the version alone (climb 2: no value said twice).
         let open = !state.settings_value.collapsed.contains(&crate::model::MenuSection::Decider);
-        let text = if short.is_empty() || l.header.1 != StatusTone::Grey { l.header.0.clone() } else if open { short.to_string() } else { format!("{short} \u{b7} {}", l.header.0) };
+        // [night1208-ui] Version rows (bug note 2026-12-07T14-57-40): the row's label already names the version ("V9
+        // mmBERT", "V8 4-bit"), so it is said once.
+        let names_version = header_names_version(short, &l.header.0);
+        let text = if short.is_empty() || l.header.1 != StatusTone::Grey || (names_version && (!open || l.spinning)) { l.header.0.clone() } else if open { short.to_string() } else { format!("{short} \u{b7} {}", l.header.0) };
         header.set_status(Some((&text, l.header.1)), l.spinning.then_some(None));
         header.setToolTip((!d.version.is_empty()).then(|| super::util::ns(&d.version)).as_deref());
     }
@@ -151,6 +157,13 @@ pub(crate) fn sync(state: &super::State) {
         row.set_tint(ink, fill);
     }
     if let Some((item, _)) = &rows.confirm { item.setHidden(l.pending.is_none()); }
+}
+
+/// [night1208-ui] Whether the header's row label already names the version (`short`, "V9 mmBERT" or "V8"): a version
+/// row ("V9 mmBERT", "V8 4-bit") rather than a precision ("4-bit").
+pub(crate) fn header_names_version(short: &str, label: &str) -> bool {
+    let version_label = label.starts_with('V') && label[1..].starts_with(|c: char| c.is_ascii_digit());
+    !short.is_empty() && version_label
 }
 
 impl super::State {

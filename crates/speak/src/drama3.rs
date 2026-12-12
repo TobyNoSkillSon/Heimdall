@@ -1339,6 +1339,34 @@ impl Service {
             (crate::memory_line::Action::Stay, _) => {}
         }
     }
+    // ---- night1208 voice: the user's pick of Jarvis (bug note 2026-12-07T23-06-34) ----
+    /// The user chose Jarvis (the menu, the agent's settings tool, the phone), whether or not the setting changed. Held out
+    /// for memory with room for him now, the hold ends at once and he loads (if wanted); without room the log says why
+    /// Phonon S still speaks (`memory_pick`), so a second click is never silent. Not held: nothing (he loads as usual).
+    pub fn pick(self: &Arc<Self>) {
+        let picked = self.memory_gate.lock().unwrap().as_mut().and_then(|g| g.pick());
+        let Some((pick, sample)) = picked else { return };
+        match pick {
+            crate::memory_line::Pick::Free => {}
+            crate::memory_line::Pick::Released => {
+                self.giving_way.store(false, Ordering::Release);
+                self.memory_wait.lock().unwrap().take();
+                self.memory_note.lock().unwrap().take();
+                self.return_pending.store(true, Ordering::Release);
+                self.event(json!({"event":"memory_pick","outcome":"released","used_bytes":sample.used,"available_bytes":sample.available,
+                    "line_bytes":crate::memory_line::LINE}));
+                if self.wanted.load(Ordering::Acquire) {
+                    self.start_if_down();
+                }
+            }
+            crate::memory_line::Pick::Held(reason) => {
+                self.note(Some(NOTE_MEMORY));
+                self.event(json!({"event":"memory_pick","outcome":"held","reason":reason,"used_bytes":sample.used,
+                    "available_bytes":sample.available,"line_bytes":crate::memory_line::LINE}));
+            }
+        }
+    }
+    // ---- end ----
     /// New lines stop taking Jarvis at once; he is unloaded as soon as no line holds him (a line in flight ends in
     /// his voice, never cut mid-sentence).
     fn give_way(&self, reason: &str, sample: Option<&crate::memory_line::Sample>) {

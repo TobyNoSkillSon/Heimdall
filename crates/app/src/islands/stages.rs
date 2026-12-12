@@ -7,8 +7,10 @@
 //! table): each item maps to a signal; a stage changes when a signal arrives, and a weak stage (Reading, Editing) must
 //! hold `WEAK_HOLD_S` before it replaces the current one, so the pill does not flicker. Training comes only from a live
 //! trainlog run (round 1: command text alone called edits to `train_v5.py` training), Paused from a stopped one.
-//! Counters (files changed, commits, tests passed, sub-agents, background commands), the agent's latest sentence and
-//! the latest picture accumulate beside it. The compact history is round 2's (`key_phases`/`collapse` in
+//! Counters (files changed, commits, tests passed, sub-agents, background commands, tool calls), the agent's latest
+//! sentence or reasoning line, the latest picture, a rolling log of its actions and its plan accumulate beside it
+//! (`worklog`; bug notes 2026-12-07T21-28-57 and 21-30-06: Antigravity's and Codex's threads say what they do in
+//! reasoning items and multi-line commands, and every job island now carries its last actions, counts and plan step). The compact history is round 2's (`key_phases`/`collapse` in
 //! `tools/build_round2.py`), drawn as look A's rail of steps (the user has not picked a round-2 look; A is the default).
 //!
 //! Items are the activity view's (`t3_thread_read` `view: "activity"`): `{type, status, title, text, updatedAt, runId,
@@ -20,8 +22,14 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 
+#[path = "stages_log.rs"]
+pub mod worklog;
+use worklog::{plan_of_input, plan_of_list};
+
 /// A weak stage replaces the current one only once it has held this long.
 pub const WEAK_HOLD_S: f64 = 45.0;
+/// Edits this far apart are still one run of editing (reads in between or not).
+pub const EDIT_GAP_S: f64 = 300.0;
 const WEAK: [&str; 2] = ["Reading", "Editing"];
 /// Stages the compact history folds into one "Preparing" (round 2).
 const PREPARING: [&str; 5] = ["Reading", "Checking", "Editing", "Committing", "Building"];
@@ -75,9 +83,15 @@ fn followed(s: &str, pat: &str, class: impl Fn(char) -> bool, tails: &[&str]) ->
     false
 }
 
+/// Compilers whose run is a build (`xcrun metal` reads as `metal`, `programs`).
+const COMPILERS: [&str; 11] = ["clang", "clang++", "gcc", "g++", "cc", "swiftc", "rustc", "metal", "metallib", "nvcc", "ninja"];
+
 /// `BUILD = \b(cargo (build|run)|xcodebuild|swift build|scripts/(build|bundle)[\w_]*\.sh|make\b|npm run build)`
 pub fn is_build(c: &str) -> bool {
-    ["cargo build", "cargo run", "xcodebuild", "swift build", "npm run build"].iter().any(|p| bounded(c, p, false))
+    // A compiler run as the program (bug note 2026-12-07T21-28-57: the Neon task compiled Metal kernels and a native
+    // engine with `xcrun metal` and `clang++`, and its island read "Reading").
+    programs(c).iter().any(|(p, _)| COMPILERS.contains(&p.as_str()))
+        || ["cargo build", "cargo run", "xcodebuild", "swift build", "npm run build", "cmake --build"].iter().any(|p| bounded(c, p, false))
         || (bounded(c, "make", true) && !c.contains("make.") && !c.contains("make/"))
         || ["scripts/build", "scripts/bundle"].iter().any(|p| {
             let mut from = 0;
@@ -108,15 +122,30 @@ pub fn is_test(c: &str) -> bool {
 /// when the program is an interpreter (`node test/e2e.mjs` → ("node", "test/e2e.mjs")); otherwise the program twice.
 /// Words inside quotes or after `cat`, `grep` or `sed` are arguments, never programs.
 pub fn programs(c: &str) -> Vec<(String, String)> {
+    commands(c).into_iter().map(|(p, s, _)| (p, s)).collect()
+}
+
+/// `programs` with each command's remaining words (its arguments after the script, as written).
+pub fn commands(c: &str) -> Vec<(String, String, Vec<String>)> {
     let mut out = Vec::new();
     for seg in c.split(['\n', ';', '|', '&', '(', ')']) {
         let mut w = seg.split_whitespace().peekable();
         while let Some(t) = w.peek() {
             let t = *t;
-            if t.contains('=') && !t.starts_with('-') && !t.contains('/') { w.next(); continue }
+            // An env assignment (`HF_HOME=$PWD/hf python …`): a name, then `=`, whatever the value holds.
+            if t.split_once('=').is_some_and(|(k, _)| !k.is_empty() && !k.starts_with(|c: char| c.is_ascii_digit()) && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')) { w.next(); continue }
             if matches!(t, "nice" | "exec" | "time" | "command" | "env" | "sudo") { w.next(); continue }
             if t == "-n" || t.parse::<f64>().is_ok() { w.next(); continue }
             if t == "timeout" { w.next(); w.next(); continue }
+            // `xcrun -sdk macosx metal …`: the tool xcrun runs is the program (bug note 2026-12-07T21-28-57).
+            if t == "xcrun" {
+                w.next();
+                while let Some(f) = w.peek().copied().filter(|f| f.starts_with('-')) {
+                    w.next();
+                    if matches!(f, "-sdk" | "--sdk" | "--toolchain") { w.next(); }
+                }
+                continue;
+            }
             break;
         }
         let Some(prog) = w.next() else { continue };
@@ -125,7 +154,7 @@ pub fn programs(c: &str) -> Vec<(String, String)> {
         let script = if matches!(base.as_str(), "node" | "python" | "python3" | "bash" | "sh" | "zsh" | "deno" | "bun") {
             w.find(|a| !a.starts_with('-')).map(|a| a.trim_start_matches("./").to_owned()).unwrap_or_default()
         } else { prog.clone() };
-        out.push((base, script));
+        out.push((base, script, w.map(str::to_owned).collect()));
     }
     out
 }
@@ -313,13 +342,25 @@ pub fn drafted(c: &str) -> Option<String> {
     toks.into_iter().find(|t| (t.ends_with(".html") || t.ends_with(".md")) && (t.contains("Assistant/") || is_draft_path(t)) && !t.starts_with('-')).map(str::to_owned)
 }
 
-/// `WRITE = cat > ([^\s<]+) <<`: the file a heredoc writes.
+/// `WRITE = cat > ([^\s<]+) <<` or `cat <<MARK > (\S+)`: the file a heredoc writes.
 pub fn written(c: &str) -> Option<String> {
     let mut from = 0;
     while let Some(i) = c[from..].find("cat > ") {
         let start = from + i + 6;
         let tok: String = c[start..].chars().take_while(|ch| !ch.is_whitespace() && *ch != '<').collect();
         if !tok.is_empty() && c[start + tok.len()..].starts_with(" <<") { return Some(tok) }
+        from = start;
+    }
+    // The marker first (`cat <<'EOF' > path`, Antigravity's way).
+    from = 0;
+    while let Some(i) = c[from..].find("cat <<") {
+        let start = from + i + 6;
+        let rest = c[start..].lines().next().unwrap_or("");
+        let marker: String = rest.trim_start_matches('-').chars().take_while(|ch| !ch.is_whitespace()).collect();
+        if let Some(gt) = rest.find(" > ").filter(|_| !marker.is_empty() && !marker.starts_with('<')) {
+            let tok: String = rest[gt + 3..].chars().take_while(|ch| !ch.is_whitespace()).collect();
+            if !tok.is_empty() { return Some(tok) }
+        }
         from = start;
     }
     None
@@ -384,6 +425,11 @@ pub fn image_in(s: &str) -> Option<String> {
 /// trailing backslash or an open quote carry on to (the activity view joins them as `"$ cmd\noutput"`).
 pub fn split_command(text: &str) -> (String, String) {
     let t = text.strip_prefix("$ ").unwrap_or(text);
+    // Antigravity's output opens with its own header (`Created At: 2026-…`, `Completed At: …`, `Command exited with
+    // code 0.`), and its commands run over several lines (`cd …/pocket_metal`, then the compile, with no `&&`): the
+    // command is everything before that header (bug note 2026-12-07T21-28-57: "Ran command: $ cd …/pocket_metal" was
+    // all the island read of a Metal compile, and called it Reading).
+    if let Some(i) = antigravity_output(t) { return (t[..i].to_owned(), t[i + 1..].to_owned()) }
     let lines: Vec<&str> = t.split('\n').collect();
     let mut n = 0;
     let mut markers: Vec<String> = Vec::new();
@@ -417,10 +463,32 @@ pub fn split_command(text: &str) -> (String, String) {
             }
             i += 1;
         }
-        if markers.is_empty() && !single && !double && !line.trim_end().ends_with('\\') { break }
+        // A lone `cd …` prints nothing: the next line is more of the command (Antigravity writes `cd` on a line of its
+        // own, and the binding's cut can drop the output header that `antigravity_output` finds).
+        if markers.is_empty() && !single && !double && !line.trim_end().ends_with('\\') && !(lone_cd(line) && lines.get(n).is_some_and(|l| !l.trim().is_empty())) { break }
     }
     let n = n.min(lines.len());
     (lines[..n].join("\n"), lines[n..].join("\n"))
+}
+
+/// A line that only changes directory (`cd /x/y`, `cd "$DIR"`): no output of its own.
+fn lone_cd(line: &str) -> bool {
+    let l = line.trim();
+    l.strip_prefix("cd ").is_some_and(|rest| !rest.trim().is_empty() && !rest.contains(['&', ';', '|']) && rest.split_whitespace().count() == 1)
+}
+
+/// Where Antigravity's output header starts in a command item's text (the newline before `Created At: <date>`).
+fn antigravity_output(t: &str) -> Option<usize> {
+    const MARK: &str = "\nCreated At: ";
+    let mut from = 0;
+    while let Some(i) = t[from..].find(MARK) {
+        let at = from + i;
+        let date = &t[at + MARK.len()..];
+        let b = date.as_bytes();
+        if b.len() >= 5 && b[..4].iter().all(u8::is_ascii_digit) && b[4] == b'-' { return Some(at) }
+        from = at + MARK.len();
+    }
+    None
 }
 
 /// A heredoc's end line that opens another (rare): carried on.
@@ -449,6 +517,11 @@ enum Sig {
     Build,
     Commit,
     Say(String),
+    /// A reasoning item: Antigravity's and Codex's running account of the work, Claude's thinking summary (bug note
+    /// 2026-12-07T21-28-57: the Neon thread said what it did only there).
+    Think(String),
+    /// The worker's plan: a todo list item, Claude's `TodoWrite`, Codex's `update_plan`; (step, `done`/`now`/`todo`).
+    Plan(Vec<(String, String)>),
     None,
 }
 
@@ -494,8 +567,9 @@ fn classify(it: &Value) -> Sig {
         "approval_request" | "user_input_request" => Sig::Question,
         "web_search" => Sig::Research,
         "file_change" => Sig::Edit(text.lines().next().unwrap_or("").trim().to_owned()),
-        "dynamic_tool" => {
+"dynamic_tool" => {
             let (n, i) = tool_parts(text);
+            if matches!(n.as_str(), "TodoWrite" | "update_plan" | "todo_write") { return Sig::Plan(plan_of_input(&i)) }
             if n == "WebFetch" || n == "WebSearch" { return Sig::Research }
             if n.contains("html_preview") || n.contains("html_render") || n.to_lowercase().contains("screenshot") || n.contains("preview_snapshot") { return Sig::Check(None) }
             if n == "Read" { if let Some(p) = image_in(&i) { return Sig::Image(p) } }
@@ -521,6 +595,8 @@ fn classify(it: &Value) -> Sig {
             Sig::Read
         }
         "assistant_message" => Sig::Say(text.to_owned()),
+        "reasoning" => Sig::Think(text.to_owned()),
+        "todo_list" => Sig::Plan(plan_of_list(text)),
         _ => Sig::None,
     }
 }
@@ -618,7 +694,28 @@ pub struct Reducer {
     /// The deliverable the newest agent message naming one named (`kept_report::named_in`), not checked on disk.
     delivered: Option<String>,
     // ---- end lane R ----
+    // ---- bug note 2026-12-07T14-32-33: when it should end (`eta`) ----
+    /// The share the run's measured progress gave at each change: (when, share), oldest first.
+    progress_seen: Vec<(f64, f64)>,
+    /// The count the latest agent message gave of something countable (`eta::counted`).
+    said_count: Option<(f64, f64)>,
+    /// The end the newest agent message that gave an estimate named (`eta::stated_end`).
+    stated: Option<f64>,
+    // ---- bug notes 2026-12-07T21-28-57 and 21-30-06: every provider's progress, log, counts and plan ----
+    /// When the agent's latest message came (`say`), and the latest reasoning's first sentence with its time.
+    say_at: f64,
+    thought: Option<(f64, String)>,
+    /// What the job did lately (`worklog`), and how many tool calls it made this run.
+    actions: std::collections::VecDeque<worklog::Action>,
+    tools: u32,
+    /// The worker's plan as last read: (step, `done`/`now`/`todo`).
+    plan: Vec<(String, String)>,
+    /// The edits in a row (first, newest), each within `EDIT_GAP_S` of the one before, reads between them or not.
+    edit_run: Option<(f64, f64)>,
 }
+
+/// Progress readings kept per run for its rate (`eta::rate_end`).
+pub const PROGRESS_SEEN: usize = 64;
 
 /// The stage as the compact history and the island agent's triggers name it: weak stages are one Preparing.
 pub fn key_stage(stage: &str) -> &str {
@@ -639,8 +736,8 @@ pub fn brief_of(text: &str) -> Option<String> {
     Some(b.trim().to_owned()).filter(|b| !b.is_empty())
 }
 
-/// Lines kept for the island agent's `recent`.
-pub const RECENT: usize = 12;
+/// Lines kept for the island agent's `recent` (reasoning lines joined them: bug note 2026-12-07T21-30-06).
+pub const RECENT: usize = 16;
 /// Characters of the user's brief the island agent gets.
 pub const BRIEF_CHARS: usize = 1600;
 
@@ -665,6 +762,9 @@ impl Reducer {
     }
 
     fn set_base(&mut self, stage: &str, at: f64) {
+        // A strong stage (a build, a test, a check) ends a run of edits: only reads between edits keep it going, so one
+        // edit after a build waits out its hold again (review of bug note 2026-12-07T21-28-57's fix).
+        if !WEAK.contains(&stage) { self.edit_run = None; }
         self.base = stage.to_owned();
         self.settle(at);
     }
@@ -682,6 +782,7 @@ impl Reducer {
         let text = it["text"].as_str().unwrap_or("");
         if let Some(p) = status_in(text) { self.status = Some(p) }
         let sig = classify(it);
+        if worklog::is_tool_call(it) { self.tools += 1 }
         // Counters first, as the prototype's snapshot does.
         match &sig {
             Sig::Draft(p) => { self.files.insert(p.clone()); }
@@ -710,10 +811,19 @@ impl Reducer {
             }
             Sig::Say(t) => {
                 let s = first_sentence(t);
-                if !s.is_empty() { self.say = Some(s.clone()); self.note(at, format!("said: {s}")) }
+                if !s.is_empty() { self.say = Some(s.clone()); self.say_at = at; self.note(at, format!("said: {s}")) }
                 // Lane R (bug note 2026-11-11T12-05-15): the report a final reply names.
                 if let Some(p) = super::kept_report::named_in(t) { self.delivered = Some(p) }
+                // Bug note 2026-12-07T14-32-33: its own estimate and its own count, for when the job should end.
+                if let Some(e) = super::eta::stated_end(t, at) { self.stated = Some(e) }
+                self.said_count = super::eta::counted(t);
+                self.observe_progress(at);
             }
+            Sig::Think(t) => {
+                let s = first_sentence(t);
+                if !s.is_empty() { self.thought = Some((at, s.clone())); self.note(at, format!("thought: {s}")) }
+            }
+            Sig::Plan(p) => if !p.is_empty() { self.plan = p.clone() },
             Sig::Owner => {
                 let t = text.trim();
                 if self.brief.is_some() { self.owner = Some(t.chars().take(400).collect()) }
@@ -723,6 +833,11 @@ impl Reducer {
                 else if let Some(b) = brief_of(t) { self.brief = Some(b.chars().take(BRIEF_CHARS).collect()) }
             }
             _ => {}
+        }
+        // What it did, in words (`worklog`): the island's rolling log and the island writer's `actions`.
+        if let Some((kind, obj)) = worklog::action_of(it, &sig) {
+            let passed = matches!(sig, Sig::Test).then(|| passed_counts(&split_command(text).1)).filter(|v| !v.is_empty()).map(|v| v.iter().sum());
+            worklog::push(&mut self.actions, at, kind, obj, passed);
         }
         // The stage signals the agent's log shows (`build: cargo build -p app`), and an open approval.
         let tag = match &sig {
@@ -743,6 +858,8 @@ impl Reducer {
         // Background commands and training hints.
         if it["type"] == "command_execution" {
             let (c, _) = split_command(text);
+            // A file a heredoc writes is touched, whatever else the command does (a write then a compile is Building).
+            if let Some(w) = written(&c) { self.files.insert(w); }
             if text.lines().skip(1).any(|l| l.contains("Command running in background with ID") || l.contains("was moved to the background")) {
                 self.background.push(at);
                 // The strongest stage among the open work: a monitor after a judge keeps Reviewing.
@@ -772,6 +889,15 @@ impl Reducer {
         // Answered: the next stage signal takes over at once (review: it waited for a strong stage or 45 s).
         if self.base == "Your answer" { self.asked = None; self.pending = None; self.set_base(stage, at); return }
         if (self.base == "Sub-agents" || self.base == "Reviewing" || self.held.as_deref() == Some(self.base.as_str())) && WEAK.contains(&stage) { return }
+        // Reads between edits are part of the editing (bug note 2026-12-07T21-28-57: Antigravity writes a file, reads its
+        // task log, writes the next; each read restarted the edit's hold, and the island read "Reading" through an hour
+        // of kernel writing). Edits that keep coming (each within `EDIT_GAP_S` of the last) for `WEAK_HOLD_S` are
+        // Editing, whatever was read between them; reads still take over after their own hold, as before.
+        if stage == "Editing" {
+            let since = match self.edit_run { Some((since, last)) if at - last <= EDIT_GAP_S => since, _ => at };
+            self.edit_run = Some((since, at));
+            if self.base != "Editing" && at - since >= WEAK_HOLD_S { self.pending = None; self.set_base(stage, at); return }
+        }
         if stage == self.base { self.pending = None; return }
         if WEAK.contains(&stage) {
             match &self.pending {
@@ -783,6 +909,12 @@ impl Reducer {
         }
         self.pending = None;
         self.set_base(stage, at);
+    }
+
+    /// The worker's plan item read again (a todo list changes in place, at its old position, so the pass that read
+    /// it first never sees it move): its steps now.
+    pub fn plan_item(&mut self, it: &Value) {
+        if let Sig::Plan(p) = classify(it) { if !p.is_empty() { self.plan = p } }
     }
 
     /// A test command's whole output, read after it finished (it was still running when its item was read).
@@ -863,11 +995,38 @@ impl Reducer {
     /// The latest picture the run named (not checked: the caller copies the first real one).
     pub fn pictures(&self) -> &[String] { &self.pictures }
 
+    /// The measured share now: a training run's steps, else the latest agent sentence's "N of M", else a count its
+    /// latest message named (`eta::counted`).
+    fn progress(&self) -> Option<(f64, f64)> {
+        self.train.as_ref().and_then(|t| Some((t.step? as f64, t.total? as f64))).filter(|(d, t)| *t > 0.0 && *d <= *t)
+            .or_else(|| self.say.as_deref().and_then(n_of_m))
+            .or(self.said_count)
+    }
+
+    /// A reading of the share at `at` when it changed (`progress_seen`).
+    fn observe_progress(&mut self, at: f64) {
+        let Some((d, t)) = self.progress().filter(|(_, t)| *t > 0.0) else { return };
+        let share = d / t;
+        if self.progress_seen.last().is_some_and(|(_, s)| *s == share) { return }
+        self.progress_seen.push((at, share));
+        if self.progress_seen.len() > PROGRESS_SEEN { self.progress_seen.remove(0); }
+    }
+
+    /// The worker's latest progress sentence: its newest message or reasoning, whichever came last.
+    fn progress_line(&self) -> Option<String> {
+        match (&self.say, &self.thought) {
+            (Some(_), Some((t, th))) if *t > self.say_at => Some(th.clone()),
+            (Some(s), _) => Some(s.clone()),
+            (None, Some((_, th))) => Some(th.clone()),
+            (None, None) => None,
+        }
+    }
+
     /// What the island shows now.
     pub fn signals(&self, now: f64) -> Signals {
         let open_bg = self.background.iter().filter(|t| now - **t < 3600.0).count();
-        let progress = self.train.as_ref().and_then(|t| Some((t.step? as f64, t.total? as f64))).filter(|(d, t)| *t > 0.0 && *d <= *t)
-            .or_else(|| self.say.as_deref().and_then(n_of_m));
+        let progress = self.progress();
+        let progress_eta = self.train.as_ref().and_then(super::eta::train_end).or_else(|| super::eta::rate_end(&self.progress_seen));
         Signals {
             run: self.run.clone(),
             started: self.started,
@@ -877,7 +1036,13 @@ impl Reducer {
             changes: self.changes.clone(),
             asked_since: self.asked,
             say: self.say.clone(),
-            summary: self.say.as_deref().and_then(short),
+            // The newest of the agent's message and its reasoning: what it is doing now, in its words (bug note
+            // 2026-12-07T21-28-57: Antigravity's account of its work is in its reasoning items).
+            summary: self.progress_line().as_deref().and_then(short),
+            thought: self.thought.as_ref().map(|(_, t)| t.clone()),
+            actions: self.actions.iter().map(|a| (a.at, a.line())).collect(),
+            tools: self.tools,
+            plan: self.plan.clone(),
             files: self.files.len(),
             commits: self.commits,
             passed: self.passed,
@@ -901,6 +1066,8 @@ impl Reducer {
             status: self.status.clone(),
             merged: self.merged.clone(),
             delivered: self.delivered.clone(),
+            progress_eta,
+            stated_eta: self.stated,
         }
     }
 }
@@ -987,6 +1154,20 @@ pub struct Signals {
     /// not in the island agent's input.
     #[serde(skip)]
     pub delivered: Option<String>,
+    /// When the run should end by its measured progress (`eta::train_end`, `eta::rate_end`), and by its own words
+    /// (`eta::stated_end`), epoch seconds. Code's own (`eta::estimate`), not in the island agent's input.
+    #[serde(skip)]
+    pub progress_eta: Option<f64>,
+    #[serde(skip)]
+    pub stated_eta: Option<f64>,
+    /// The latest reasoning item's first sentence (Antigravity's and Codex's account of the work, Claude's thinking).
+    pub thought: Option<String>,
+    /// What the job did lately, in words (`worklog`): (when, line), oldest first.
+    pub actions: Vec<(f64, String)>,
+    /// Tool calls this run (commands, tools, file changes, web searches).
+    pub tools: u32,
+    /// The worker's plan: (step, `done`/`now`/`todo`).
+    pub plan: Vec<(String, String)>,
 }
 
 /// How the island stands for its history: still at work, asking the user, or over.
@@ -1097,7 +1278,26 @@ impl Signals {
         let stand_in_over = helpers.is_empty() && self.subs_open.is_empty() && !lingering;
         let rows: Vec<Value> = if shown == Shown::Ended || stand_in_over { Vec::new() } else { super::helpers::band_rows(hs, self.now, HELPERS_LINGER, agent) };
         let working = hs.iter().filter(|h| h.state.open()).count();
-        json!({"type": "band", "code": true, "state": state, "segments": segs, "helpers": rows, "working": working, "counts": super::helpers::counts(hs)})
+        let mut b = json!({"type": "band", "code": true, "state": state, "segments": segs, "helpers": rows, "working": working, "counts": super::helpers::counts(hs)});
+        // Bug note 2026-12-07T21-30-06: what it did lately, the plan's step in hand (while it runs) and how much it did.
+        for (k, v) in self.card_extras(shown) { b[k] = v }
+        b
+    }
+
+    /// The card's extras on the band: `log` (the newest `worklog::LOG_ROWS` actions, oldest first) and `plan` (`{step,
+    /// total, title}`) while it runs; `tally` (`{tools, files}`, only what is there) always. Nothing empty.
+    pub fn card_extras(&self, shown: Shown) -> Vec<(&'static str, Value)> {
+        let mut out = Vec::new();
+        if shown == Shown::Running {
+            let log: Vec<&str> = self.actions.iter().rev().take(worklog::LOG_ROWS).rev().map(|(_, l)| l.as_str()).collect();
+            if !log.is_empty() { out.push(("log", json!(log))) }
+            if let Some((i, n, t)) = worklog::plan_now(&self.plan) { out.push(("plan", json!({"step": i, "total": n, "title": t}))) }
+        }
+        let mut tally = Map::new();
+        if self.tools > 0 { tally.insert("tools".into(), json!(self.tools)); }
+        if self.files > 0 { tally.insert("files".into(), json!(self.files)); }
+        if !tally.is_empty() { out.push(("tally", Value::Object(tally))) }
+        out
     }
 
     /// The stage list the island agent reads (`history`): [stage, minutes].

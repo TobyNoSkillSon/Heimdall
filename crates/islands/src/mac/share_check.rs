@@ -174,12 +174,20 @@ fn island_checks(out: PathBuf, lines: Lines, page: PathBuf, plain: PathBuf, bund
             // A click: pressed and released in place, as the view's mouse handlers do.
             h.press(crate::model::geometry::Point::new(0.0, 0.0));
             let took = h.released();
-            sys::after(0.15, move || {
+            // The page's words are read in its web view (bug note 2026-12-07T15-36-29): an answer, not at once.
+            sys::after(0.4, move || {
                 r.shot("titlebar-copied", None, Some(bar));
                 c.share_hover(false);
                 let got = share::read_files(&share::pasteboard());
-                let same = got.first().is_some_and(|p| std::fs::read(p).ok() == std::fs::read(&bundled).ok());
-                log(&lines, format!("click: took {took}, lab pasteboard holds {:?}, the bundled copy: {}", got, same));
+                let doc = share::read_document(&share::pasteboard());
+                let _ = &bundled;
+                log(&lines, format!(
+                    "click: took {took}, lab pasteboard files {:?}, text {} chars, HTML {} bytes, RTF {} bytes",
+                    got,
+                    doc.as_ref().map(|d| d.1.chars().count()).unwrap_or(0),
+                    doc.as_ref().map(|d| d.0.len()).unwrap_or(0),
+                    doc.as_ref().map(|d| d.2).unwrap_or(0)
+                ));
                 let (out3, lines3) = (out.clone(), lines.clone());
                 drag(&c, &h, &lines, "page", Box::new(move || plain_checks(out3, lines3, plain)));
             });
@@ -349,11 +357,13 @@ fn click_steps(steps: Rc<Vec<(&'static str, bool, bool)>>, i: usize, out: PathBu
             let hit = click_at(&c, p);
             sys::after(1.5, move || {
                 let got = share::read_files(&share::pasteboard());
-                let ok = got.len() == 1 && got[0] != Path::new("/dev/null") && got[0].exists();
+                // Bug note 2026-12-07T15-36-29: the page's words now, as text; the file only when they could not be read.
+                let words = share::read_document(&share::pasteboard()).map(|d| d.1.chars().count()).unwrap_or(0);
+                let ok = words > 0 || (got.len() == 1 && got[0] != Path::new("/dev/null") && got[0].exists());
                 if !ok {
                     misses.set(misses.get() + 1);
                 }
-                log(&lines, format!("{tag}: {} (hit {hit}), lab pasteboard holds {:?}", if ok { "copied" } else { "FAILED" }, got));
+                log(&lines, format!("{tag}: {} (hit {hit}), lab pasteboard holds {words} characters of text, files {:?}", if ok { "copied" } else { "FAILED" }, got));
                 c.share_hover(false);
                 click_steps(steps, i + 1, out, page, lines, misses);
             });
@@ -361,3 +371,88 @@ fn click_steps(steps: Rc<Vec<(&'static str, bool, bool)>>, i: usize, out: PathBu
     });
 }
 // ---- end night1203 islands ----
+
+// ---- bug note 2026-12-07T15-36-29 ----
+// "Napraw to, żeby to rzeczywiście skopiowało cały dokument do clipboarda." The copy button on a page
+// a script draws (the Atlas job report: spec.js and its rows) must copy the words the script drew, as HTML, RTF and
+// plain text, never only the file.
+//   FLOATING_ISLANDS_DIR=<lab dir> FloatingIslands --share-text-check <out dir> <page.html> <needles.txt>
+// A real viewer island on the page (offscreen); the handle clicked in code; the lab pasteboard (never the user's) read
+// back. Writes `<out>/copied.txt`, `<out>/copied.html` and `<out>/text-report.txt`; every line of the needles file must
+// be in the plain text and the HTML (`text: …` in the text only, `html: …` in the HTML only, `not: …` in neither), and no file URL may be beside it. Exit 1 on a miss.
+
+pub fn run_text(out: &str, page: &str, needles: &str) {
+    if std::env::var("FLOATING_ISLANDS_DIR").is_err() {
+        println!("share-text-check: needs FLOATING_ISLANDS_DIR");
+        std::process::exit(2);
+    }
+    let out = PathBuf::from(out);
+    let _ = std::fs::create_dir_all(&out);
+    let page = PathBuf::from(page).canonicalize().expect("page");
+    let needles: Vec<String> = std::fs::read_to_string(needles).expect("needles").lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect();
+    let lines: Lines = Rc::default();
+    clear_folder();
+    put("text-view", jobj! {"preset": "viewer", "title": "Report", "path": page.to_string_lossy(), "expanded": true});
+    sys::after(3.0, move || {
+        let o = out.clone();
+        let done = move |lines: &Lines, ok: bool| -> ! { text_done(&o, lines, ok) };
+        let Some(c) = app().ctl("text-view") else {
+            log(&lines, "island: FAILED (no viewer island)".into());
+            done(&lines, false)
+        };
+        let Some(h) = c.shown_share() else {
+            log(&lines, "handle: FAILED (no handle on the open viewer)".into());
+            done(&lines, false)
+        };
+        share::write_file(&share::pasteboard(), Path::new("/dev/null"));
+        h.press(crate::model::geometry::Point::new(0.0, 0.0));
+        let took = h.released();
+        let out2 = out.clone();
+        sys::after(1.5, move || {
+            let out = out2;
+            let done = |lines: &Lines, ok: bool| -> ! { text_done(&out, lines, ok) };
+            let files = share::read_files(&share::pasteboard());
+            let Some((html, text, rtf)) = share::read_document(&share::pasteboard()) else {
+                log(&lines, format!("click: took {took}, FAILED (no text on the pasteboard; files {files:?})"));
+                done(&lines, false)
+            };
+            let _ = std::fs::write(out.join("copied.txt"), &text);
+            let _ = std::fs::write(out.join("copied.html"), &html);
+            let handed = share::LAB_LAST.with(|l| l.borrow().clone()).map(|h| h.0);
+            log(&lines, format!("click: took {took}, handed {handed:?}, text {} chars in {} lines, HTML {} bytes, RTF {} bytes, files beside it {:?}", text.chars().count(), text.lines().count(), html.len(), rtf, files));
+            let mut ok = files.is_empty() && rtf > 0 && !html.contains("<script") && !html.contains("<style");
+            // A needle line is in the text and the HTML; `text: …` only in the text, `html: …` only in the HTML; `not: …` in neither.
+            for n in &needles {
+                if let Some(n) = n.strip_prefix("not:").map(str::trim) {
+                    let found = text.contains(n) || html.contains(n);
+                    ok &= !found;
+                    log(&lines, format!("left out {n:?}: {}", !found));
+                } else if let Some(n) = n.strip_prefix("html:").map(str::trim_start) {
+                    let in_html = html.contains(n);
+                    ok &= in_html;
+                    log(&lines, format!("needle {n:?}: html {in_html}"));
+                } else if let Some(n) = n.strip_prefix("text:").map(str::trim_start) {
+                    let in_text = text.contains(n);
+                    ok &= in_text;
+                    log(&lines, format!("needle {n:?}: text {in_text}"));
+                } else {
+                    let in_text = text.contains(n.as_str());
+                    let in_html = html.contains(n.replace('&', "&amp;").as_str());
+                    ok &= in_text && in_html;
+                    log(&lines, format!("needle {n:?}: text {in_text}, html {in_html}"));
+                }
+            }
+            done(&lines, ok)
+        });
+    });
+}
+fn text_done(out: &Path, lines: &Lines, ok: bool) -> ! {
+    log(lines, format!("share-text-check: {}", if ok { "PASS" } else { "FAILED" }));
+    let _ = std::fs::write(out.join("text-report.txt"), lines.borrow().join("\n") + "\n");
+    clear_folder();
+    if !ok {
+        std::process::exit(1);
+    }
+    super::terminate()
+}
+// ---- end bug note 2026-12-07T15-36-29 ----

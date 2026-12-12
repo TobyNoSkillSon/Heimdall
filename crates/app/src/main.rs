@@ -1,5 +1,6 @@
 // Night 1111 [input]: the composer's secret field.
 mod secrets;
+mod secret_ask; // night1206 secret: ask_secret, Heimdall's own secret card (bug note 2026-12-06T23-47-01)
 // Which secret store a run gets, and the island pill when the Keychain stops answering (crates/keychain).
 mod keychain_notice;
 mod launch_permissions; // the grants Setup got, checked at every launch: asked again or a pill (an update can drop them)
@@ -83,9 +84,11 @@ mod dns_clear; // fix1203 review: the one-tap clear of a Mac DNS cache stuck on 
 mod relay_catalog; // Agent ▸ Model ▸ Claude Code subscription's models and accounts, from T3's live catalog
 mod custom_opencode; // ---- pub1204 custom ---- the Custom provider in Heimdall T3: an OpenAI-compatible URL through OpenCode in T3 Code
 mod emergency; // Emergency mode: the agent failed, a T3 thread covers (docs/emergency.md)
+mod local_fallback; // ---- night1206 fallback ---- a local relay asks once before a cloud model stands in
 mod harness_autonomy; // every agent harness back in its no-prompt mode at each start (docs/harness-autonomy.md)
 #[cfg(not(feature = "public"))] // review 1203 #2: personal only (not part of this source release)
 mod transcript_prune; // ---- night1201 system ---- the daily prune of archived transcripts, off until the user's click
+mod power_parts; // W, CPU, GPU and disk writes per part of Heimdall every 10 min (bug notes 2026-12-05T15-54-06, 2026-12-07T22-26-50 #5)
 mod resource_watch; // swap growth and surges warn the agent; GPU time per part of Heimdall in a `gpu:` line
 mod swap_guard; // a swap surge pauses the crew's runaway process (bug note 2026-12-02T03-17-44)
 mod home_change; // the home folder: fixed at start, changed by the setup wizard (docs/home.md)
@@ -762,6 +765,20 @@ fn ui_action_callback(
         // later cannot change it. Every On has a newer latch generation.
         use agent::delivery::StopReason;
         match action {
+            // ---- night1206 secret ---- the secret card (secret_ask.rs): its value to a one-use file, Cancel or Esc
+            // as "cancelled"; it never answers on the agent's question path, and the value is never logged.
+            ui::UiAction::AskSecret { request_id, secret } => {
+                secret_ask::answered(request_id, secret);
+                return;
+            },
+            ui::UiAction::AgentNotice(ui::agent_notice::AgentNoticeAction::Dismiss { ref request_id }) if ui::agent_notice::is_secret_card(request_id) => {
+                secret_ask::cancelled(request_id.clone());
+                return;
+            },
+            ui::UiAction::AgentNotice(
+                ui::agent_notice::AgentNoticeAction::Answer { ref request_id, .. } | ui::agent_notice::AgentNoticeAction::Pick { ref request_id, .. },
+            ) if ui::agent_notice::is_secret_card(request_id) => return,
+            // ---- end ----
             // Friends' cards answer here, not on the agent's path (crates/app/src/friends.rs).
             ui::UiAction::AgentNotice(ui::agent_notice::AgentNoticeAction::Answer { request_id, answers, .. }) if friends::owns(&request_id) => {
                 // A friends card has one question: its answer is the label the user picked.

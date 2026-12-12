@@ -452,6 +452,48 @@ fn allow_provider(config: &mut Value, on: bool) {
     }
 }
 
+// ---- night1206 fallback ---- (bug note 2026-12-06T13-26-58 point 3)
+/// `config` with OpenCode's title model (`small_model`, which also writes its session summaries) set to `model`, a T3
+/// model id such as `heimdall-custom/qwen`, so a thread's title never goes to a model OpenCode picks for itself (older
+/// OpenCode took a small model of the same provider, else its own free cloud one; morgen, 6 Dec: "its using some random
+/// models in open code"). `None` (Disconnect) removes the Custom provider's own. Only a title model that is unset or a
+/// local one (`local_fallback::is_local_model`) is changed: one the user chose on a cloud provider stays. A 1.x key;
+/// OpenCode 2 reads the 1.x shape.
+pub fn with_small_model(config: Value, model: Option<&str>) -> Value {
+    let mut config = if config.is_object() { config } else { json!({}) };
+    let ours = config.get("small_model").is_none_or(|v| v.as_str().is_some_and(crate::local_fallback::is_local_model));
+    if !ours { return config; }
+    match model {
+        Some(m) => config["small_model"] = json!(m),
+        None if config["small_model"].as_str().is_some_and(is_custom_model) => { config.as_object_mut().map(|o| o.remove("small_model")); }
+        None => {}
+    }
+    config
+}
+/// The relay starts on the local model `model` (a T3 id, `heimdall-custom/…` or another local OpenCode provider):
+/// OpenCode's title model becomes it (`with_small_model`). Only an OpenCode settings file that exists is changed, and
+/// only when the value changes. True when written.
+pub fn set_title_model(env: &Env, model: &str) -> Result<bool, String> {
+    let config = opencode_config(&env.home);
+    if !config.exists() { return Ok(false); }
+    let (old, commented) = read_settings(&config)?;
+    let new = with_small_model(old.clone(), Some(model));
+    if new == old { return Ok(false); }
+    if commented { backup(&config, &env.backups())?; }
+    write_settings(&config, &new)?;
+    Ok(true)
+}
+/// `set_title_model` off the caller's thread, logged.
+pub fn title_model_in_background(model: String) {
+    let spawned = std::thread::Builder::new().name("opencode-title-model".into()).spawn(move || match set_title_model(&Env::current(), &model) {
+        Ok(true) => eprintln!("custom provider: OpenCode's title model is now {model}"),
+        Ok(false) => {}
+        Err(e) => eprintln!("custom provider: OpenCode's title model not set: {e}"),
+    });
+    if let Err(e) = spawned { eprintln!("custom provider: no thread: {e}"); }
+}
+// ---- end night1206 fallback ----
+
 /// `config` without the provider, in either shape (Disconnect).
 pub fn without_provider(config: Value) -> Value {
     let mut config = if config.is_object() { config } else { return config };
@@ -785,6 +827,9 @@ pub fn connect(env: &Env, url: &str, key: &str, host: &dyn Host) -> Result<Conne
     let (old, commented) = read_settings(&config)?;
     if commented || config.exists() { backup(&config, &env.backups())?; }
     let new = with_provider(old.clone(), generation, &base, &models, key_ref.as_deref());
+    // ---- night1206 fallback ---- OpenCode's titles on the endpoint, never a model OpenCode picks for itself; a title
+    // model already set stays (the relay's start names the model it runs, `set_title_model`).
+    let new = match test_pick(&models) { Some(m) if new.get("small_model").is_none() => with_small_model(new, Some(&Connected::slug(m))), _ => new };
     if new != old { write_settings(&config, &new)?; }
     lines.push(format!("custom provider: OpenCode settings {} ({}){}", if new != old { "written" } else { "unchanged" }, config.display(),
         if commented { ", its comments kept only in the backup" } else { "" }));
@@ -804,7 +849,7 @@ pub fn disconnect(env: &Env, host: &dyn Host) -> Result<Vec<String>, String> {
     let config = opencode_config(&env.home);
     if config.exists() {
         let (old, commented) = read_settings(&config)?;
-        let new = without_provider(old.clone());
+        let new = with_small_model(without_provider(old.clone()), None); // ---- night1206 fallback ----
         if new != old {
             if commented { backup(&config, &env.backups())?; }
             write_settings(&config, &new)?;

@@ -6,7 +6,10 @@ import MLXLMCommon
 import Tokenizers
 
 let modelID = "google/embeddinggemma-2"
+// Byte-identical through MLX 0.33, batching and in-memory media (embedding SPEC §1); Rust's MODEL_VERSION equals it.
 let modelVersion = "914f7f89142e33e77833254d9c9b90c3cef7303b:mlx-swift-c53d7d48:bf16:native-v2:input-v1"
+// What runs: MLX Swift release, the MLX Swift LM revision with its local 0.33 patch, precision. Rust's WORKER_RUNTIME.
+let runtimeVersion = "mlx-swift-0.33.0:mlx-swift-lm-c53d7d48-p033:bf16"
 
 @_silgen_name("proc_pid_rusage")
 private func processUsage(_ pid: Int32, _ flavor: Int32, _ info: UnsafeMutableRawPointer) -> Int32
@@ -51,11 +54,18 @@ struct MemoryState {
         return .init(free: pages * UInt64(vm_kernel_page_size), swap: swap.xsu_used)
     }
 }
+/// One input part. Media comes either in memory (`blob`: an index into the request's blobs, which follow its header
+/// line on stdin; see `StdinReader` and `crates/archive/src/embedding_media.rs`) or, as the fallback, from a file
+/// (`path`). An image with `width` and `height` is model-size RGB (3 bytes a pixel), else encoded image bytes; audio
+/// is mono 16 kHz little-endian f32 either way.
 struct Part: Codable {
     let type: String
     var text: String?
     let path: String?
     var frames: [String]?
+    var blob: Int? = nil
+    var width: Int? = nil
+    var height: Int? = nil
 }
 struct Input: Codable {
     var parts: [Part]
@@ -71,7 +81,11 @@ struct Request: Codable {
     /// Lab only (HEIMDALL_EMBED_LAB=1): mixed-precision spec / fast parts for this process.
     var quant: String? = nil
     var fast: String? = nil
+    /// Byte lengths of the blobs that follow this header line, in order.
+    var blobs: [Int]? = nil
 }
+/// The part of a header the reader needs before anything else: how many bytes follow it.
+struct Framing: Decodable { var blobs: [Int]? = nil }
 struct Stats: Codable { let seconds: Double; let tokens: Int; let windows: Int; var groups: Int? = nil }
 struct Reply: Codable {
     let id: UInt64?
@@ -85,6 +99,7 @@ struct Reply: Codable {
     var stats: Stats? = nil
     var model_id: String? = nil
     var model_version: String? = nil
+    var runtime: String? = nil
     var usage: Usage? = nil
     var error: String? = nil
 }
@@ -143,9 +158,10 @@ struct Prompt {
 
 /// MLX's buffer cache. MLX keeps freed GPU buffers for reuse up to `Memory.cacheLimit`, so between requests the helper
 /// held the last request's dead activations (up to the old 2 GiB cap) as GPU memory on top of the 1.5 GB of weights.
-/// Serving caps the cache at `capped` and returns it to the system after every request, so an idle helper holds the
-/// weights. HEIMDALL_EMBED_CACHE_MB (lab A/B only): a number of MB (still cleared after each request), or `legacy`
-/// for the old policy (min(2 GiB, max(256 MB, free/16)), never cleared).
+/// Serving caps the cache at `capped`. Within a warm burst (requests back to back) the cache is kept; once no request
+/// has arrived for `idleSeconds` it goes back to the system, so an idle helper holds the weights (embedding SPEC §3
+/// "Batching"; until 8 Dec it was cleared after every request). HEIMDALL_EMBED_CACHE_MB (lab A/B only): a number of MB,
+/// or `legacy` for the old policy (min(2 GiB, max(256 MB, free/16)), never cleared).
 enum CachePolicy: Equatable {
     case capped(Int)
     case legacy
@@ -153,6 +169,9 @@ enum CachePolicy: Equatable {
     /// nothing; a 2,853-token text took 66 ms against the old policy's 56 (64 MB: 92 ms, 1 GiB: 65 ms, no better);
     /// vectors bit-identical. The clear is what frees the memory; a larger cap only refills after it.
     static let defaultBytes = 256 << 20
+    /// No request for this long ends a burst. The app sends the next batch as soon as its media is ready (an HEVC
+    /// decode takes up to a few hundred ms), so a gap this long means the queue ran dry.
+    static let idleSeconds = 2.0
     static var current: CachePolicy { parse(ProcessInfo.processInfo.environment["HEIMDALL_EMBED_CACHE_MB"]) }
     static func parse(_ value: String?) -> CachePolicy {
         guard let value, !value.isEmpty else { return .capped(defaultBytes) }
@@ -165,7 +184,7 @@ enum CachePolicy: Equatable {
         case .legacy: return Int(min(2 << 30, max(256 << 20, free / 16)))
         }
     }
-    /// After a request: the cache goes back to the system (not under `legacy`).
+    /// After a burst: the cache goes back to the system (not under `legacy`).
     func release() { if self != .legacy { Memory.clearCache() } }
 }
 
@@ -198,6 +217,37 @@ final class Runtime {
     var compiledVision: (@Sendable (MLXArray) -> MLXArray)? = nil
     /// The first multi-row group of this process is compared with its B=1 vector.
     var batchChecked = false
+    /// The current request's blobs (`Part.blob` indexes them); replaced for every request.
+    var blobs: [Data] = []
+    func blob(_ part: Part) throws -> Data? {
+        guard let index = part.blob else { return nil }
+        guard index >= 0, index < blobs.count else { throw WorkerError.invalid("missing media blob") }
+        return blobs[index]
+    }
+    /// Mono 16 kHz samples of an audio part, from its blob or its file.
+    func audioSamples(_ part: Part) throws -> [Float] {
+        if let data = try blob(part) { return try Media.samples(data: data) }
+        guard let path = part.path else { throw WorkerError.invalid("missing audio path") }
+        return try Media.samples(path)
+    }
+    /// Sample count of an audio part without reading it (blob length or file size, 4 bytes a sample).
+    func audioSampleCount(_ part: Part) throws -> Int {
+        if let data = try blob(part) { return data.count / 4 }
+        guard let path = part.path else { throw WorkerError.invalid("missing audio path") }
+        return ((try FileManager.default.attributesOfItem(atPath: path)[.size] as? NSNumber)?.intValue ?? 0) / 4
+    }
+    func hasImage(_ part: Part) -> Bool { part.path != nil || part.blob != nil }
+    func imageSource(_ part: Part) throws -> Media.Source {
+        if let data = try blob(part) {
+            if let width = part.width, let height = part.height { return .pixels(data, width: width, height: height) }
+            return .encoded(data)
+        }
+        guard let path = part.path else { throw WorkerError.invalid("missing image path") }
+        if let width = part.width, let height = part.height {
+            return .pixels(try Data(contentsOf: URL(fileURLWithPath: path)), width: width, height: height)
+        }
+        return .path(path)
+    }
     init(directory: URL, tokenizer: any Tokenizers.Tokenizer) throws {
         let memory = try MemoryState.current()
         guard memory.free >= Self.admissionBytes else { throw WorkerError.invalid("embedding admission needs \(Self.admissionBytes >> 30) GiB free") }
@@ -285,9 +335,7 @@ final class Runtime {
                     parts.append((chunk, textTokens(chunk.text!).count)); start = low
                 }
             case "audio":
-                guard let path = part.path else { throw WorkerError.invalid("missing audio path") }
-                let bytes = (try FileManager.default.attributesOfItem(atPath: path)[.size] as? NSNumber)?.intValue ?? 0
-                parts.append((part, (bytes / 4 + 639) / 640 + 2))
+                parts.append((part, (try audioSampleCount(part) + 639) / 640 + 2))
             case "image": parts.append((part, 282))
             case "video":
                 guard let frames = part.frames, !frames.isEmpty, frames.count <= 256 else { throw WorkerError.invalid("invalid video frames") }
@@ -335,8 +383,7 @@ final class Runtime {
             var tokens: [Int] = []
             for part in input.parts where part.type == "audio" {
                 try admit()
-                guard let path = part.path else { throw WorkerError.invalid("missing audio path") }
-                let samples = try Media.samples(path)
+                let samples = try audioSamples(part)
                 Profile.mark("audio_read")
                 let frames = media.audio(samples).asType(.bfloat16)
                 Profile.mark("audio_mel", frames)
@@ -348,10 +395,10 @@ final class Runtime {
         let audio = try encodeAudio(mels)
         if !audio.isEmpty { Profile.mark("audio_encoder", audio.last!) }
         // Every image and video frame of the batch is decoded/resampled concurrently.
-        var imageRequests: [(String, Int)] = []
+        var imageRequests: [(Media.Source, Int)] = []
         for input in inputs { for part in input.parts {
-            if part.type == "image", let path = part.path { imageRequests.append((path, 280)) }
-            if part.type == "video", let frames = part.frames { imageRequests += frames.map { ($0, 140) } }
+            if part.type == "image", hasImage(part) { imageRequests.append((try imageSource(part), 280)) }
+            if part.type == "video", let frames = part.frames { imageRequests += frames.map { (Media.Source.path($0), 140) } }
         } }
         let decoded = try Media.imagePixels(imageRequests)
         var cursor = 0
@@ -365,7 +412,7 @@ final class Runtime {
         if fast.batch {
             var stills: [Int] = [], index = 0
             for input in inputs { for part in input.parts {
-                if part.type == "image" && part.path != nil { stills.append(index); index += 1 }
+                if part.type == "image" && hasImage(part) { stills.append(index); index += 1 }
                 if part.type == "video" { index += part.frames?.count ?? 0 }
             } }
             let groups = Dictionary(grouping: stills) { "\(decoded[$0].1)x\(decoded[$0].2)" }
@@ -388,7 +435,7 @@ final class Runtime {
                 switch part.type {
                 case "text": prompt.text(part.text ?? "")
                 case "image":
-                    guard part.path != nil else { throw WorkerError.invalid("missing image path") }
+                    guard hasImage(part) else { throw WorkerError.invalid("missing image path") }
                     let slot = cursor
                     let encoded: MLXArray
                     if let batched = stillFeatures[slot] {
@@ -445,7 +492,9 @@ final class Runtime {
         if fast.compiledVision {
             if compiledVision == nil {
                 let model = self.model
-                compiledVision = compile { pixels in (try? model.imageFeatures(pixels)) ?? MLXArray(Float.nan) }
+                // MLX Swift 0.33's compile takes a @Sendable body (the lab build's one change, embed-speed-1207).
+                let body: @Sendable (MLXArray) -> MLXArray = { pixels in (try? model.imageFeatures(pixels)) ?? MLXArray(Float.nan) }
+                compiledVision = MLX.compile(shapeless: false, body)
             }
             let encoded = compiledVision!(pixels)
             guard encoded.ndim == 3 else { throw WorkerError.invalid("vision encoder unavailable") }
@@ -539,8 +588,7 @@ final class Runtime {
             switch part.type {
             case "text": return total + (part.text?.utf8.count ?? 0) / 2 + 1
             case "audio":
-                let bytes = part.path.flatMap { (try? FileManager.default.attributesOfItem(atPath: $0)[.size] as? NSNumber)?.intValue } ?? 0
-                return total + (bytes / 4 + 639) / 640 + 2
+                return total + (((try? audioSampleCount(part)) ?? 0) + 639) / 640 + 2
             case "image": return total + 282
             case "video": return total + (part.frames?.count ?? 0) * 142
             default: return total + 8192
@@ -615,9 +663,7 @@ final class Runtime {
             var audioLowerBound = 0
             if item.parts.count > 3 {
                 for part in item.parts where part.type == "audio" {
-                    guard let path = part.path else { throw WorkerError.invalid("missing audio path") }
-                    let bytes = (try FileManager.default.attributesOfItem(atPath: path)[.size] as? NSNumber)?.intValue ?? 0
-                    let frames = max(0, (bytes / 4 + 160 - 321) / 160 + 1)
+                    let frames = max(0, (try audioSampleCount(part) + 160 - 321) / 160 + 1)
                     audioLowerBound += (frames + 3) / 4 + 2
                 }
             }
@@ -646,17 +692,101 @@ final class Runtime {
     }
 }
 
-@main struct Worker {
-    static func line(limit: Int = 1024 * 1024) throws -> Data? {
-        var data = Data()
+/// The framed request stream on stdin: a JSON header line, then the bytes of the blobs it lists (`Request.blobs`), back
+/// to back. Requests without blobs are the old JSONL lines. Its own buffer over fd 0, so it can tell whether the next
+/// request is already waiting (`waitReadable`), which decides when a burst ends.
+final class StdinReader {
+    static let maxBlobBytes = 256 << 20
+    private var buffer = [UInt8]()
+    private var start = 0
+    private var eof = false
+    var buffered: Int { buffer.count - start }
+    /// Reads what fd 0 has (blocking for at least one byte); false at end of input.
+    private func fill() throws -> Bool {
+        if eof { return false }
+        if start > 0 && start == buffer.count { buffer.removeAll(keepingCapacity: true); start = 0 }
+        var chunk = [UInt8](repeating: 0, count: 1 << 20)
         while true {
-            let byte = fgetc(stdin)
-            if byte == EOF { return data.isEmpty ? nil : data }
-            if byte == 10 { return data }
-            guard data.count < limit else { throw WorkerError.invalid("request exceeds protocol bound") }
-            data.append(UInt8(byte))
+            let n = chunk.withUnsafeMutableBytes { read(0, $0.baseAddress, $0.count) }
+            if n > 0 { buffer.append(contentsOf: chunk[0..<n]); return true }
+            if n == 0 { eof = true; return false }
+            if errno == EINTR { continue }
+            throw WorkerError.invalid("stdin read failed")
         }
     }
+    /// True when a request byte is buffered or arrives within `seconds`.
+    func waitReadable(_ seconds: Double) -> Bool {
+        if buffered > 0 || eof { return true }
+        var descriptor = pollfd(fd: 0, events: Int16(POLLIN), revents: 0)
+        let deadline = ProcessInfo.processInfo.systemUptime + seconds
+        while true {
+            let left = max(0, Int32((deadline - ProcessInfo.processInfo.systemUptime) * 1000))
+            let ready = poll(&descriptor, 1, left)
+            if ready >= 0 || errno != EINTR { return ready != 0 }
+        }
+    }
+    /// One header line without its newline; nil at end of input.
+    func line(limit: Int = 1024 * 1024) throws -> Data? {
+        // Bytes after `start` already searched (relative: `fill` may move the buffer).
+        var scanned = 0
+        while true {
+            if let newline = buffer[(start + scanned)...].firstIndex(of: 10) {
+                guard newline - start <= limit else { throw WorkerError.invalid("request exceeds protocol bound") }
+                let data = Data(buffer[start..<newline]); start = newline + 1
+                return data
+            }
+            scanned = buffered
+            guard buffered <= limit else { throw WorkerError.invalid("request exceeds protocol bound") }
+            if try !fill() {
+                guard buffered > 0 else { return nil }
+                let data = Data(buffer[start...]); start = buffer.count
+                return data
+            }
+        }
+    }
+    /// Exactly `count` bytes.
+    func bytes(_ count: Int) throws -> Data {
+        while buffered < count { guard try fill() else { throw WorkerError.invalid("media blob truncated") } }
+        let data = Data(buffer[start..<(start + count)]); start += count
+        return data
+    }
+    /// Discards exactly `count` bytes without keeping them.
+    func skip(_ count: Int) throws {
+        var left = count
+        while left > 0 {
+            if buffered == 0 { guard try fill() else { throw WorkerError.invalid("media blob truncated") } }
+            let n = min(left, buffered); start += n; left -= n
+        }
+    }
+    /// Between bursts: a large request leaves its peak capacity (up to `maxBlobBytes` and a megabyte) behind otherwise.
+    func release() {
+        if buffered == 0 { buffer = []; start = 0 }
+    }
+    /// The blobs a header announces. Read even when the rest of the request is invalid, so the stream stays framed;
+    /// blobs over the bound are read and dropped before the request is refused, for the same reason.
+    func blobs(_ header: Data) throws -> [Data] {
+        guard let lengths = (try? JSONDecoder().decode(Framing.self, from: header))?.blobs, !lengths.isEmpty else { return [] }
+        guard lengths.allSatisfy({ $0 >= 0 }) else { throw WorkerError.invalid("media blob length is negative") }
+        let total = lengths.reduce(0) { $0 > Int.max - $1 ? Int.max : $0 + $1 }
+        guard total <= Self.maxBlobBytes else {
+            try skip(total)
+            throw WorkerError.invalid("media blobs exceed protocol bound")
+        }
+        return try lengths.map { try bytes($0) }
+    }
+}
+
+/// FNV-1a 64 of some bytes (`--echo-frames`; Rust's test computes the same).
+func fnv1a(_ data: Data) -> String {
+    var hash: UInt64 = 0xcbf29ce484222325
+    for byte in data { hash = (hash ^ UInt64(byte)) &* 0x100000001b3 }
+    return String(format: "%016llx", hash)
+}
+
+@main struct Worker {
+    /// The one reader of stdin in this process (rerank mode reads its JSONL requests through `line`).
+    static let stdinReader = StdinReader()
+    static func line(limit: Int = 1024 * 1024) throws -> Data? { try stdinReader.line(limit: limit) }
     static func main() async {
         do {
             // No weights, no GPU work: the cache policy as MLX reports it back (the default test checks it).
@@ -671,9 +801,37 @@ final class Runtime {
                 await Rerank.main(directory: URL(fileURLWithPath: CommandLine.arguments[2]))
                 return
             }
+            // No weights, no GPU work: reads framed requests and answers what it parsed (parts, sizes, checksums), so
+            // the default Rust suite can check the framing against this reader.
+            if CommandLine.arguments.count == 2 && CommandLine.arguments[1] == "--echo-frames" {
+                let reader = stdinReader
+                while let header = try reader.line() {
+                    var reply: [String: Any] = [:]
+                    do {
+                        let blobs = try reader.blobs(header)
+                        let request = try JSONDecoder().decode(Request.self, from: header)
+                        reply["id"] = request.id
+                        let echo = EchoParts(blobs: blobs)
+                        let items = request.items ?? [request.inputs ?? []]
+                        reply["items"] = try items.map { inputs in try inputs.map { input in try input.parts.map { try echo.describe($0) } } }
+                    } catch { reply["error"] = error.localizedDescription }
+                    var output = try JSONSerialization.data(withJSONObject: reply, options: [.sortedKeys]); output.append(10)
+                    try FileHandle.standardOutput.write(contentsOf: output)
+                }
+                return
+            }
+            // Lab: the float tensor the in-memory pixel path feeds the vision tower (`--dump-image` is the file path's).
+            if CommandLine.arguments.count == 6 && CommandLine.arguments[1] == "--dump-pixels" {
+                let data = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[2]))
+                let (pixels, height, width) = try Media.imagePixels(.pixels(data, width: Int(CommandLine.arguments[3]) ?? 0,
+                    height: Int(CommandLine.arguments[4]) ?? 0), budget: 280)
+                try pixels.withUnsafeBytes { Data($0) }.write(to: URL(fileURLWithPath: CommandLine.arguments[5]))
+                print("1,3,\(height),\(width)"); return
+            }
             if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--tokenize" {
                 let tokenizer = try await AutoTokenizer.from(modelFolder: URL(fileURLWithPath: CommandLine.arguments[2]))
-                while let data = try line() {
+                let reader = stdinReader
+                while let data = try reader.line() {
                     let text = try JSONDecoder().decode(String.self, from: data)
                     let ids = tokenizer.encode(text: text, addSpecialTokens: true)
                     var output = try JSONEncoder().encode(ids); output.append(10)
@@ -710,15 +868,23 @@ final class Runtime {
             if lab, let spec = ProcessInfo.processInfo.environment["HEIMDALL_EMBED_QUANT"], !spec.isEmpty {
                 try runtime.applyQuant(Runtime.parseQuant(spec))
             }
-            while let data = try line() {
+            let reader = stdinReader
+            while true {
+                // A burst ends when no request arrives for `idleSeconds`: the MLX cache goes back to the system.
+                if !reader.waitReadable(CachePolicy.idleSeconds) { CachePolicy.current.release(); reader.release() }
+                guard let data = try reader.line() else { break }
                 autoreleasepool {
                     var reply = Reply(id: nil)
                     do {
+                        // Blobs first: the stream stays framed even if the header is otherwise invalid.
+                        runtime.blobs = []
+                        let blobs = try reader.blobs(data)
                         let request = try JSONDecoder().decode(Request.self, from: data)
                         reply = Reply(id: request.id)
+                        runtime.blobs = blobs
                         switch request.op {
                         case "usage":
-                            reply.usage = Usage.current(); reply.fast = runtime.fast.enabled
+                            reply.usage = Usage.current(); reply.fast = runtime.fast.enabled; reply.runtime = runtimeVersion
                             reply.mlx = ["active": Memory.activeMemory, "cache": Memory.cacheMemory, "peak": Memory.peakMemory]
                         case "trim":
                             // Idle: weights stay resident, scratch buffers and window plans go.
@@ -735,7 +901,7 @@ final class Runtime {
                                 return nil
                             }
                             reply.stats = stats
-                            reply.model_id = modelID; reply.model_version = modelVersion
+                            reply.model_id = modelID; reply.model_version = modelVersion; reply.runtime = runtimeVersion
                             reply.usage = Usage.current()
                         case "lab" where lab:
                             if let spec = request.quant { reply.quant_bytes = try runtime.applyQuant(Runtime.parseQuant(spec)); runtime.compiledVision = nil }
@@ -750,24 +916,48 @@ final class Runtime {
                         case nil:
                             let (vector, stats) = try runtime.guarded { try runtime.embed(request.inputs ?? [], dimensions: request.dimensions ?? 768) }
                             reply.vector = vector; reply.stats = stats
-                            reply.model_id = modelID; reply.model_version = modelVersion
+                            reply.model_id = modelID; reply.model_version = modelVersion; reply.runtime = runtimeVersion
                             reply.usage = Usage.current()
                         default: throw WorkerError.invalid("unsupported op")
                         }
                     } catch { reply.error = error.localizedDescription }
+                    runtime.blobs = []
                     do {
                         var output = try JSONEncoder().encode(reply); output.append(10)
                         try FileHandle.standardOutput.write(contentsOf: output)
                     } catch { fputs("embedding reply failed\n", stderr) }
                 }
-                // After the reply, and after the pool has released the request's arrays (cleared inside the
-                // pool, their buffers landed back in the cache afterwards).
-                CachePolicy.current.release()
+                // The cache is released at the top of the loop once the burst has ended (after the pool has
+                // released the request's arrays, so their buffers are in the cache by then).
             }
         } catch {
             fputs("EmbeddingGemma 2: \(error.localizedDescription)\n", stderr)
             // 75 (EX_TEMPFAIL): too little free memory to load; the host says "paused for low memory", not "crashed".
             exit(error.localizedDescription.hasPrefix("embedding admission needs") ? 75 : 1)
         }
+    }
+}
+
+/// `--echo-frames`: what the serving path would read from each part, without weights.
+struct EchoParts {
+    let blobs: [Data]
+    func describe(_ part: Part) throws -> [String: Any] {
+        var out: [String: Any] = ["type": part.type]
+        guard let index = part.blob else {
+            if let path = part.path { out["path"] = path }
+            if let text = part.text { out["text"] = text }
+            return out
+        }
+        guard index >= 0, index < blobs.count else { throw WorkerError.invalid("missing media blob") }
+        let data = blobs[index]
+        out["blob"] = index; out["bytes"] = data.count; out["fnv1a"] = fnv1a(data)
+        switch part.type {
+        case "audio": out["samples"] = try Media.samples(data: data).count
+        case "image" where part.width != nil:
+            let (pixels, height, width) = try Media.imagePixels(.pixels(data, width: part.width ?? 0, height: part.height ?? 0), budget: 280)
+            out["width"] = width; out["height"] = height; out["floats"] = pixels.count
+        default: break
+        }
+        return out
     }
 }

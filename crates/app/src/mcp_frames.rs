@@ -42,6 +42,8 @@ fn extract(
     cancellation: Arc<crate::index::SearchCancellation>,
 ) -> Result<Value> {
     permit.check()?;
+    // The screen recorder's last second waits in its batch (`video::Writer`): committed first, so "now" has its frame.
+    heimdall_archive::video::visible(&root);
     let _pin = heimdall_archive::compact::reader_lock(&root)?;
     let db = store::read_index(&root)?;
     crate::index::install_search_cancellation(&db, cancellation.clone(), permit.clone())?;

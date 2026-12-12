@@ -11,15 +11,17 @@ import pinned_models as pm
 class PinnedModels(unittest.TestCase):
     def test_the_shipped_deciders_are_pinned(self):
         pins = pm.pinned()
-        for version in ('v5', 'v6'):
-            for precision in ('', '-8bit', '-4bit'):
-                self.assertIn(f'decide/d1/d1-2B-heimdall-{version}{precision}/model.safetensors', pins)
+        for folder in ('v8-4bit', 'v7', 'v7-8bit', 'v7-4bit', 'v6', 'v6-8bit'):
+            self.assertIn(f'decide/d1/d1-2B-heimdall-{folder}/model.safetensors', pins)
+        # V5 and V6 4-bit were deleted on the user's yes (5 Dec 2026) and no longer ship.
+        for folder in ('v5', 'v5-8bit', 'v5-4bit', 'v6-4bit'):
+            self.assertNotIn(f'decide/d1/d1-2B-heimdall-{folder}/model.safetensors', pins)
 
     def test_a_cleanup_of_a_pinned_folder_is_caught(self):
         pins = pm.pinned()
-        self.assertTrue(pm.holds('decide/d1/d1-2B-heimdall-v5', pins))
+        self.assertTrue(pm.holds('decide/d1/d1-2B-heimdall-v7', pins))
         self.assertTrue(pm.holds('decide', pins), 'a parent folder holds pinned files')
-        self.assertTrue(pm.holds(str(pm.MODELS / 'decide/d1/d1-2B-heimdall-v6-4bit'), pins), 'absolute paths too')
+        self.assertTrue(pm.holds(str(pm.MODELS / 'decide/d1/d1-2B-heimdall-v6-8bit'), pins), 'absolute paths too')
         folder = next(p for p in pins if p.endswith('/'))
         self.assertTrue(pm.holds(folder + 'lib/x.py', pins), 'inside a pinned folder')
         self.assertFalse(pm.holds('decide/d1-train', pins))

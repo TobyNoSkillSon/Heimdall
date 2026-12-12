@@ -62,7 +62,7 @@ fn main() -> Result<()> {
                     let destination=output.join(format!("case-{}",cases.len()+failures.len()));
                     let start=std::time::Instant::now();
                     match heimdall_archive::embedding::prepare_chunk(&root,&c,&destination) {
-                        Ok(inputs)=>cases.push(serde_json::json!({"id":id,"kind":kind,"role":role,"group_count":count,"text":c.text,"inputs":inputs,"archive_prepare_s":start.elapsed().as_secs_f64()})),
+                        Ok(inputs)=>cases.push(serde_json::json!({"id":id,"kind":kind,"role":role,"group_count":count,"text":c.text,"inputs":heimdall_archive::embedding::files_json(&inputs)?,"archive_prepare_s":start.elapsed().as_secs_f64()})),
                         Err(e)=>failures.push(serde_json::json!({"id":id,"kind":kind,"role":role,"error":format!("{e:#}")})),
                     }
                 }
@@ -88,6 +88,7 @@ fn main() -> Result<()> {
             let mut p=heimdall_archive::embedding::MlxEmbedder::new(Path::new(&args[2]));
             q.vector=Some(serde_json::to_value(p.query(text,&mut ||true)?)?);
             let db=rusqlite::Connection::open_with_flags(Path::new(&args[1]).join(store::INDEX),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            ensure!(heimdall_archive::embed_v2::state::t_cut(&db)?.is_none(),"this archive searches by meaning through v2 only; the old index is retired (a vector search here would rebuild its copy)");
             println!("{}",serde_json::to_string(&timeline::search(&db,&q)?)?);
         }
         Some("chunk-live-cost") => {
@@ -102,6 +103,7 @@ fn main() -> Result<()> {
             ensure!(args.len()==3,"chunk-search ARCHIVE_ROOT SEARCH_JSON");
             let db=rusqlite::Connection::open_with_flags(Path::new(&args[1]).join(store::INDEX),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
             let q:timeline::Search=serde_json::from_str(&args[2])?;
+            ensure!(heimdall_archive::embed_v2::state::t_cut(&db)?.is_none() || q.vector.is_none(),"this archive searches by meaning through v2 only; the old index is retired (a vector search here would rebuild its copy)");
             println!("{}",serde_json::to_string(&timeline::search(&db,&q)?)?);
         }
         Some("vector-search-lab") => {
@@ -112,6 +114,7 @@ fn main() -> Result<()> {
             // rerank::fetch_for(N) rows are reranked as the app does, output in "reranked".
             ensure!(args.len()>=3,"vector-search-lab ARCHIVE_ROOT QUERIES_JSONL [--scan] [--rerank MODELS N]");
             let db=rusqlite::Connection::open_with_flags(Path::new(&args[1]).join(store::INDEX),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            ensure!(heimdall_archive::embed_v2::state::t_cut(&db)?.is_none(),"this archive searches by meaning through v2 only; the old index is retired (a vector search here would rebuild its copy)");
             let scan=args.iter().any(|a|a=="--scan");
             let rerank=args.iter().position(|a|a=="--rerank").map(|i|-> Result<_> {
                 Ok((heimdall_archive::rerank::service(Path::new(args.get(i+1).context("models folder")?)),args.get(i+2).context("count")?.parse::<usize>()?))

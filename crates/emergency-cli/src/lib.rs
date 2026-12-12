@@ -17,6 +17,8 @@ pub mod mcp;
 /// (review 1203 #2): it verifies against the owner's own archive tool, and grants are off in public anyway.
 #[cfg(not(feature = "public"))]
 pub mod prune;
+/// ---- night1206 relay ---- relay threads Heimdall replaced, told so when they call (bug note 2026-12-06T13-26-58).
+pub mod retired;
 /// ---- t3native ---- Heimdall T3 standing in for the installed Heimdall after a switchover (`switchover.json`).
 pub mod takeover;
 

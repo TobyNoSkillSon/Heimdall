@@ -1184,17 +1184,26 @@ mod tests {
         // check beside a training job, 4 Dec) the heartbeat's first claim came after the fixed 1.5 s this slept.
         let start = std::time::Instant::now();
         while !wakes.pending().unwrap().is_empty() {
-            assert!(start.elapsed() < std::time::Duration::from_secs(10), "the due wake was never claimed");
+            // 30 s, not 10 (night 1208 full check: the claim missed 10 s with the whole suite running; the 1 ms wake has no
+            // deadline of its own, so the budget only bounds a hang).
+            assert!(start.elapsed() < std::time::Duration::from_secs(30), "the due wake was never claimed");
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert!(agent.got.lock().unwrap().is_empty(), "the stalled agent took nothing");
-        // Long enough that the backoff has grown (1 s, 2 s, 4 s ...): only the ready signal explains a fast delivery.
-        tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
+        // The backoff grows with each failed attempt (1 s, 2 s, 4 s, 8 s ...). Bug note 2026-12-04T02-10-00: a fixed
+        // 2 s sleep left the next backoff retry 1 s after the ready signal, and a 900 ms budget failed under load. The
+        // test now waits for the fourth failed attempt: the next retry is 8 s after it, so a delivery within 4 s of the
+        // ready signal can only be the signal's, however slow the machine.
+        let attempts = || usize::MAX - agent.fail.load(Ordering::SeqCst);
+        while attempts() < 4 {
+            assert!(start.elapsed() < std::time::Duration::from_secs(60), "the retries stopped after {} attempts", attempts());
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         agent.fail.store(0, Ordering::SeqCst);
         let back = std::time::Instant::now();
         agent_ready();
         while agent.got.lock().unwrap().is_empty() {
-            assert!(back.elapsed() < std::time::Duration::from_millis(900), "not delivered at once after the agent was back");
+            assert!(back.elapsed() < std::time::Duration::from_secs(4), "not delivered at once after the agent was back");
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         let got = agent.got.lock().unwrap().clone();

@@ -621,6 +621,10 @@ fn drama3(p: &Value) -> Option<(String, Repeats)> {
             let held = plain(&p["held"]).map(|h| format!("; held for memory until it is back: {h}")).unwrap_or_else(|| "; loading".into());
             (format!("Jarvis wanted: {reason}{}{held}", in_use(p)), Kept)
         }
+        // night1208 voice (bug note 2026-12-07T23-06-34): the user chose Jarvis while he was held for memory.
+        "memory_pick" if p["outcome"] == "released" => (format!("Jarvis chosen: memory has room for him now ({} GB in use); loading without waiting out the hold",
+            speak::memory_line::gb(p["used_bytes"].as_u64().unwrap_or(0))), Kept),
+        "memory_pick" => (format!("Jarvis chosen but still held for memory: {reason}"), Kept),
         "memory_line" => return None,
         "memory_unload" => (format!("Jarvis exited for memory (exit 73, while {phase}): {reason}"), Folded),
         "failure" => (format!("Jarvis failed: {reason} [cause={}]", speak::drama3::fallback_cause(&reason)), Folded),
@@ -629,7 +633,7 @@ fn drama3(p: &Value) -> Option<(String, Repeats)> {
         _ => return None,
     })
 }
-/// " [needed by Vella Nemotron (angel-nemotron-wer.json)]" from a memory event's declared needs.
+/// " [needed by Vella Nemotron (robin-nemotron-wer.json)]" from a memory event's declared needs.
 fn needed_by(p: &Value) -> String {
     let by = p["needed_by"].as_array().map(|w| w.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default();
     if by.is_empty() { String::new() } else { format!(" [needed by {by}]") }
@@ -842,10 +846,10 @@ mod tests {
     #[test]
     fn give_way_hold_return_and_switch_unloads_each_say_why() {
         let gib = 1u64 << 30;
-        let reason = "Memory would pass 105 GB (46.0 GB in use plus 62.0 GB needed for Vella Nemotron (angel-nemotron-wer.json)). Jarvis unloaded to free memory; Phonon S speaks.";
+        let reason = "Memory would pass 105 GB (46.0 GB in use plus 62.0 GB needed for Vella Nemotron (robin-nemotron-wer.json)). Jarvis unloaded to free memory; Phonon S speaks.";
         let l = line_of("drama3", json!({"event":"memory_give_way","reason":reason,"used_bytes":46 * gib,"need_bytes":62 * gib,
-            "needed_by":["Vella Nemotron (angel-nemotron-wer.json)"],"hold_s":120.0}));
-        assert_eq!(l, format!("voice: Jarvis gives way to Phonon S: {reason} [needed by Vella Nemotron (angel-nemotron-wer.json)]; he returns once memory stays back for 2 min"));
+            "needed_by":["Vella Nemotron (robin-nemotron-wer.json)"],"hold_s":120.0}));
+        assert_eq!(l, format!("voice: Jarvis gives way to Phonon S: {reason} [needed by Vella Nemotron (robin-nemotron-wer.json)]; he returns once memory stays back for 2 min"));
         let l = line_of("drama3", json!({"event":"memory_hold","reason":"Not enough room under 105 GB for Jarvis (90.0 GB in use). Phonon S speaks.","used_bytes":90 * gib,"hold_s":60.0}));
         assert_eq!(l, "voice: Jarvis held out for memory: Not enough room under 105 GB for Jarvis (90.0 GB in use). Phonon S speaks.; he returns once memory stays back for 1 min");
         let l = line_of("drama3", json!({"event":"memory_return","used_bytes":48 * gib,"hold_s":60.0,"out_s":372.4,"released":true}));

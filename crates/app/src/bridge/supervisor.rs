@@ -91,7 +91,7 @@ impl AgentRuntime {
                     #[cfg(not(feature = "public"))]
                     if let Some(t)=loki_task.take(){crate::loki::app::stop_within(t,crate::loki::lane::STOP_WAIT).await;}
                 }}}
-                tools.emergency.configure(relay_options(&settings));
+                tools.emergency.configure(relay_options(&settings));tools.emergency.set_cloud_fallback(settings.local_cloud_fallback); // ---- night1206 fallback ----
                 // Claude Code subscription's models and accounts, for the menu and the settings tool before the menu first opens.
                 // A lab run has no T3 to ask (`McpActions::lab`).
                 if !tools.mcp_actions.lab(){
@@ -391,7 +391,8 @@ impl AgentRuntime {
                                             // The user's speech closes the question card he was answering, now (bridge/questions.rs).
                                             for line in tools.voice_closes(pending_through){instruction.push('\n');instruction.push_str(&line);}
                                             // His words make a line still waiting for him stale: dropped unsaid, shown as text, and the wake says so (bridge/hold.rs).
-                                            if pending_through.is_some()&&pending_speaker==agent::Speaker::Owner{if let Some(line)=tools.drop_held_speech(){instruction.push('\n');instruction.push_str(&line);}}
+                                            // ---- night1206 silentsend ---- unless they steer his open turn: then what waits for its end stays (bridge/hold.rs).
+                                            if pending_through.is_some()&&pending_speaker==agent::Speaker::Owner&&!pending_through.is_some_and(|t|tools.owner.take_steer(t)){if let Some(line)=tools.drop_held_speech(){instruction.push('\n');instruction.push_str(&line);}}
                                             // The instant acknowledgement already said for these words (pipeline/ack.rs): the agent knows, and doesn't repeat it.
                                             if pending_speaker==agent::Speaker::Owner{if let Some(line)=tools.take_ack_line(pending_through){instruction.push('\n');instruction.push_str(&line);}}
                                         }
@@ -547,7 +548,7 @@ impl AgentRuntime {
                                         if let Some(server)=server.take(){server.shutdown().await;}let _=b.shutdown().await;
                                         generation=gate.generation();reload=None;retry=None;failures=0;
                                         settings=edition_settings(s);
-                                        tools.emergency.configure(relay_options(&settings));
+                                        tools.emergency.configure(relay_options(&settings));tools.emergency.set_cloud_fallback(settings.local_cloud_fallback); // ---- night1206 fallback ----
                                         tools.emergency.model(settings.selected_api_model().cloned());detector=Default::default();
                                         if settings.dry_run{start=None;carried=None;}
                                         budget=agent::supervision::RestartBudget::reset(&data)?;

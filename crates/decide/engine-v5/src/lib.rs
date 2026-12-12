@@ -12,6 +12,7 @@ pub mod ffi;
 pub mod fused;
 pub mod mem;
 pub mod metal;
+pub mod mmbert;
 pub mod model;
 pub mod mpp;
 pub mod qmm;

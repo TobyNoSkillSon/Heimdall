@@ -44,7 +44,11 @@ pub fn question_v5() -> &'static Value {
 }
 /// The fitted v5 request for a snapshot: `question_v5` as trained, after the names header (`Snapshot::fit_v5`).
 pub fn fit_v5(snapshot: &Snapshot, tokens: impl FnMut(&str) -> Result<usize>) -> Result<Fitted> {
-    snapshot.fit_v5(&crate::names::current(), question_v5(), tokens)
+    fit_in(snapshot, crate::send::Window::D1, tokens)
+}
+/// `fit_v5` inside the loaded decider's window.
+pub fn fit_in(snapshot: &Snapshot, window: crate::send::Window, tokens: impl FnMut(&str) -> Result<usize>) -> Result<Fitted> {
+    snapshot.fit_in(&crate::names::current(), question_v5(), window, tokens)
 }
 
 /// The plain options; every other option of the question is an ack line.
@@ -73,7 +77,7 @@ pub fn parse_v5(value: Value) -> Result<Prediction> {
         *probabilities.get_mut(if PLAIN.contains(&k.as_str()) { k.as_str() } else { "send" }).unwrap() += p;
     }
     let input_tokens = value["usage"]["input_tokens"].as_u64().context("missing send token count")?;
-    ensure!(input_tokens <= crate::send::WINDOW as u64, "native send exceeded 2000 tokens");
+    ensure!(input_tokens <= crate::send::MAX_WINDOW as u64, "native send exceeded the window");
     Ok(Prediction { choice, probabilities, input_tokens, output: value, ack })
 }
 

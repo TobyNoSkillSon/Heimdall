@@ -1,8 +1,8 @@
 {
   "engine": "d1v5-engine 0.1.0 (crates/decide/engine-v5), mlx-rs 0.32.0, mlx-sys 0.6.0, MLX v0.32.2",
   "build": "scripts/build_decider_v5.sh: cargo build --release --offline at nice 19 with two jobs; MLX sources from target/deps-src (build/fetch-deps.sh)",
-  "platform": "macOS arm64, Metal; default path prune+fuse+compile+metal kernels with automatic fallback to plain MLX (D1E_FALLBACK=1 forces plain)",
-  "abi": "d1v5-engine@0.1.0;mlx-rs-0.32;text-only;json-v1;affine-q8q4-v1",
+  "platform": "macOS arm64, Metal; default path prune+fuse+compile+metal kernels with automatic fallback to plain MLX (D1E_FALLBACK=1 forces plain); Decider V9 mmBERT (a ModernBERT folder) runs as an encoder with heads, BF16 (src/mmbert.rs)",
+  "abi": "d1v5-engine@0.1.0;mlx-rs-0.32;text-only;json-v1;affine-q8q4-v1;mmbert-v1",
   "files": [
     {
       "path": "runtime-v5/libd1v5_engine.dylib",

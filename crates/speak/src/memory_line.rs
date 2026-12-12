@@ -152,6 +152,26 @@ pub fn back(sample: &Sample, jarvis: u64) -> bool {
         && sample.available.is_none_or(|free| free >= ADMISSION)
 }
 
+// ---- night1208 voice: the user's pick of Jarvis (bug note 2026-12-07T23-06-34) ----
+/// Why the engine would refuse to load Jarvis now (free + inactive under `ADMISSION`), if it would. 7 Dec 23:04:32: with
+/// 48.1 GB in use the line let a load start, and the engine refused it at once ("Need 55 GB available before loading
+/// Drama 3"); the load is no longer started, and the hold says why.
+pub fn no_admission(sample: &Sample) -> Option<String> {
+    sample.available.filter(|free| *free < ADMISSION).map(|free| format!(
+        "Not enough free memory for Jarvis ({} GB free, he needs {} GB). Phonon S speaks.", gb(free), gb(ADMISSION)))
+}
+/// What the user choosing Jarvis (the menu, the agent's settings tool, the phone) does to a memory hold (`Policy::pick`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Pick {
+    /// No hold: he loads as usual.
+    Free,
+    /// He was held, and memory has room for him now: the hold ends at once (no waiting out its hysteresis: the user asked).
+    Released,
+    /// Still no room: why, as the log and the island say it.
+    Held(String),
+}
+// ---- end ----
+
 #[derive(Debug, Default)]
 pub struct Policy {
     /// Why Jarvis is held out for memory.
@@ -189,7 +209,9 @@ impl Policy {
         if !(exiting && !resident && self.held.is_none()) {
             return self.decide_on(sample, resident, quiet_for, now);
         }
-        let own = Sample { used: sample.used.saturating_sub(self.jarvis_bytes()), ..sample.clone() };
+        // His leaving worker's memory is not free yet either (night1208: the admission check reads `available`).
+        let own = Sample { used: sample.used.saturating_sub(self.jarvis_bytes()),
+            available: sample.available.map(|a| a.saturating_add(self.jarvis_bytes())), ..sample.clone() };
         let action = self.decide_on(&own, resident, quiet_for, now);
         // A hold still found says what the Mac really reads, so the log and the island never show the lowered figure.
         if let (Some(_), Some(real)) = (&self.held, over_line(sample)) {
@@ -217,7 +239,8 @@ impl Policy {
         if self.held.is_none() {
             // Not loaded and not held: he loads as usual, unless loading him would itself pass the line (or pressure
             // is up), which would only unload him again.
-            match over_line(sample).or_else(|| no_room(sample, self.jarvis_bytes())) {
+            // night1208 voice (bug note 2026-12-07T23-06-34): nor would the engine's own admission refuse it.
+            match over_line(sample).or_else(|| no_room(sample, self.jarvis_bytes())).or_else(|| no_admission(sample)) {
                 Some(reason) => {
                     self.hold(reason, now);
                     self.held_need = sample.need;
@@ -264,6 +287,25 @@ impl Policy {
     pub fn held(&self) -> Option<&str> {
         self.held.as_deref()
     }
+    // ---- night1208 voice (bug note 2026-12-07T23-06-34) ----
+    /// The user chose Jarvis (7 Dec 23:05:06: he clicked Drama again while Jarvis was held, and nothing happened until the
+    /// hold had been waited out 45 s later; the lines between came in Phonon S). Held, with room for him now by the
+    /// same rule as a return (`back`), the hold ends at once; without room it stays, and says why.
+    pub fn pick(&mut self, sample: &Sample, now: Instant) -> Pick {
+        let Some(held) = self.held.clone() else { return Pick::Free };
+        if !back(sample, self.jarvis_bytes()) {
+            let why = over_line(sample).or_else(|| no_room(sample, self.jarvis_bytes() + RETURN_MARGIN)).or_else(|| no_admission(sample)).unwrap_or(held);
+            return Pick::Held(why);
+        }
+        self.last_return = Some((self.held_at.map_or(Duration::ZERO, |at| now.duration_since(at)), self.released(sample)));
+        self.held = None;
+        self.held_at = None;
+        self.held_need = 0;
+        self.back_since = None;
+        self.returned_at = Some(now);
+        Pick::Released
+    }
+    // ---- end ----
     /// How long the current hold has lasted.
     pub fn held_for(&self, now: Instant) -> Option<Duration> {
         self.held_at.map(|at| now.duration_since(at))
@@ -370,6 +412,25 @@ impl Gate {
         let sample = self.sampled.as_ref().map(|(_, s)| s.clone()).unwrap_or_default();
         self.policy.decide_exiting(&sample, resident, exiting, quiet_for, now)
     }
+    // ---- night1208 voice (bug note 2026-12-07T23-06-34) ----
+    /// The user chose Jarvis: a fresh reading, and the policy's `pick` on it. None when memory cannot be read (the hold
+    /// stays as it is).
+    pub fn pick(&mut self) -> Option<(Pick, Sample)> {
+        let now = self.now();
+        match self.source.sample() {
+            Ok(sample) => {
+                self.failing = None;
+                self.stale = false;
+                self.sampled = Some((now, sample.clone()));
+                Some((self.policy.pick(&sample, now), sample))
+            }
+            Err(error) => {
+                self.failing = Some(format!("{error:#}"));
+                None
+            }
+        }
+    }
+    // ---- end ----
     /// The last reading, for the log.
     pub fn last(&self) -> Option<&Sample> {
         self.sampled.as_ref().map(|(_, s)| s)

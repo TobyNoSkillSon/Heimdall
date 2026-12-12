@@ -119,7 +119,7 @@ pub(crate) fn card_trigger(explicit: Option<decide::send::Trigger>, card: CardSt
 /// Whether a wake trigger means the speech was for Heimdall (a counted line, module docs).
 pub(crate) fn for_heimdall(trigger: decide::send::Trigger) -> bool {
     use decide::send::Trigger;
-    matches!(trigger, Trigger::D1 | Trigger::Name | Trigger::SendIt | Trigger::OpenQuestion | Trigger::Typed | Trigger::Dropped | Trigger::PhonePress)
+    matches!(trigger, Trigger::D1 | Trigger::Name | Trigger::SendIt | Trigger::OpenQuestion | Trigger::Typed | Trigger::Dropped | Trigger::PhonePress | Trigger::OpenTurn)
 }
 /// Clicks remembered for the override check: a decision and a wake take well under this.
 pub(crate) const CLICK_MEMORY_NS: u64 = 120_000_000_000;

@@ -794,7 +794,6 @@ pub fn install_from_tap(brew: &Path, install: std::process::Command, app: &str, 
     run_brew(install, app, stage)
 }
 
-
 /// The one command the Install button runs.
 pub fn vella_install_command(brew: &Path) -> std::process::Command {
     let mut command = std::process::Command::new(brew);

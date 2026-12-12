@@ -34,6 +34,8 @@ mod composer_drop_tests;
 #[cfg(test)]
 mod secret_field_tests;
 #[cfg(test)]
+mod secret_card_tests; // night1206 secret
+#[cfg(test)]
 mod heard_exit_tests;
 #[cfg(test)]
 mod notch_tests;
@@ -393,6 +395,14 @@ pub enum Target {
     ComposerLock,
     /// The composer while locked: a secure field; Return hands its text to the app as a secret, never as a message.
     ComposerSecret,
+    // ---- night1206 secret ---- Heimdall's secret card (`agent_notice::SECRET_CARD_PREFIX`).
+    /// Its secure field: takes the keyboard; Return sends what it holds as the secret.
+    AskSecret(String),
+    /// Its OK: the host reads the secure field and sends it (`Event::AskSecretSent`).
+    AskSecretOk(String),
+    /// Its Cancel: the card closes as dismissed, and the agent is told it was cancelled.
+    AskSecretCancel(String),
+    // ---- end night1206 secret ----
     Dismiss(String),
     Connect(String),
     /// The problem's fix button ("Open Settings").
@@ -459,6 +469,8 @@ pub enum Output {
     /// Night 1111 [input]: a secret from the locked composer (`UiAction::Secret`): kept by the app, never shown to the
     /// agent or the transcript.
     Secret(crate::model::SecretText),
+    /// night1206 secret: the secret the user typed on secret card `id` (`UiAction::AskSecret`), once; never logged.
+    AskSecret { id: String, secret: crate::model::SecretText },
     /// The user pressed Stop while Heimdall spoke (`Target::StopSpeech`): cut the voice now (`UiAction::StopSpeaking`).
     StopSpeech,
     /// Capture the display with the user's ink; the island's keys retract with the light.
@@ -545,6 +557,12 @@ pub enum Event {
     /// Night 1111 [input]: Return in the locked composer: `text` goes to the app as a secret (`Output::Secret`), and the
     /// composer unlocks.
     SecretSent(crate::model::SecretText),
+    // ---- night1206 secret ----
+    /// Return in secret card `id`'s secure field, or its OK: the value goes to the app once and the card closes.
+    AskSecretSent { id: String, secret: crate::model::SecretText },
+    /// Secret card `id`'s field became empty (`true`) or not: its placeholder and OK follow.
+    AskSecretEmpty { id: String, empty: bool },
+    // ---- end night1206 secret ----
     /// ⌃⌘H: the conversation pulled down to type in, as the user's own pull-down, with its composer even
     /// when there is no turn or conversation to show yet.
     OpenChat,

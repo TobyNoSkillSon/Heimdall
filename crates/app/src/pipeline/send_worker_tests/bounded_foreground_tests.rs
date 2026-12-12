@@ -37,8 +37,10 @@
                 .task(2, move |s| {
                     began.send(()).unwrap();
                     let (_, tokens) = s.decider().unwrap().command_answer(&input).0.unwrap();
+                    // V8's tokenizer counts the largest fitted input at 1,700-2,000 tokens; V9 mmBERT (the default since
+                    // 7 Dec) counts the same text at about 3,575 (night 1208 model-test run). The wait bound below is the test.
                     assert!(
-                        tokens <= 2000 && tokens >= 1700,
+                        (1700..=2000).contains(&tokens) || (3300..=3900).contains(&tokens),
                         "largest foreground tokens={tokens}"
                     );
                     Box::new(move |_| {

@@ -349,6 +349,20 @@ pub struct ThreadView {
     /// model of its latest run. The island draws the provider's mark and the model (islands redesign, 22 Nov).
     pub provider: Option<String>,
     pub model: Option<String>,
+    /// When the current run started (T3's `startedAt`, else `requestedAt`; epoch seconds), so a result told for an
+    /// earlier turn of the same thread never ends this one (`told`).
+    pub run_started: Option<f64>,
+    /// The current run's result reached Heimdall (`Bindings::told_at` at or after `run_started`), set by `sync_one`.
+    /// Bug notes 2026-12-05T13-15-12 and 18-37-42: a crewmate's island stayed "Committing" for an hour after its turn
+    /// was told, held by the "may still be working" guesses below. Told and ended is done.
+    pub told: bool,
+    /// Background commands Claude killed after this run's turn ended (`t3::Workers::killed_after`: T3 restarted, the
+    /// session moved to another account): the work did not finish, so with nothing else left the island says Stopped
+    /// rather than Done (bug note 2026-12-07T14-32-33).
+    pub killed: u64,
+    /// When the background commands it still runs should end by past runs of the same commands
+    /// (`t3::Workers::background_eta`), epoch seconds: the island's estimate when nothing better gives one (`eta`).
+    pub history_eta: Option<f64>,
 }
 
 /// T3's secret and link cards still waiting, kept from the thread's items (an answered one changes in place).
@@ -478,7 +492,7 @@ fn parts_with(island: &Map<String, Value>, extra: Vec<Value>) -> Value {
     if parts.is_empty() { Value::Null } else { Value::Array(parts) }
 }
 
-/// A command as the island shows it: paths without the home folder ("~/…") and the Vault's own prefix, so what would
+/// A command as the island shows it: paths without the home folder ("~/…") and the Work's own prefix, so what would
 /// run fits the island's three lines (6 Nov: a 200-character `rm -rf /Users/…/Work/Assistant/…` was cut mid-word).
 pub fn short_paths(text: &str) -> String {
     let home = std::env::var("HOME").unwrap_or_default();
@@ -565,6 +579,21 @@ fn state_patch(island: &Map<String, Value>, view: &ThreadView) -> (Map<String, V
         ("waiting", json!("Needs you"), json!("waiting"), approval_parts(&Approval { text: None, link: view.link.clone() }), false)
     } else if ACTIVE.contains(&s) || s == "waiting" {
         ("running", running_stage("Working"), Value::Null, vec![], false)
+    } else if s == "completed" && view.killed > 0 && view.background == 0 && view.working_children == 0 && !marked {
+        // Bug note 2026-12-07T14-32-33: the work it left running was killed (T3 restarted, the session moved), and
+        // nothing of it runs now: not finished, so Stopped (a failure stays for the user to see), never Done.
+        ("failed", json!("Stopped"), Value::Null, vec![], true)
+    } else if s == "completed" && view.told && view.working_children == 0 && view.background == 0 && !marked {
+        // The turn ended and its result was told ("should have closed itself long ago"): done now,
+        // whatever the hour-long guesses below (recent sub-agents, background commands only the items suggest, the
+        // plan refresher's hour) would hold. `Retire` then takes the island off within `RESULT_GRACE`; a delivered file
+        // becomes its report island.
+        // Not while work really runs (bug note 2026-12-07T14-32-33: "completed" with `jobboard refresh --full` still
+        // going, and a crewmate's install mid-build, lost their islands): `background` is no guess but Heimdall's
+        // record of its background commands, each checked every pass by whether a process still writes its output
+        // (`t3::Workers::background_work`), with T3's own `pendingBackgroundTasks`; the task's notice says the same
+        // ("It still has background work running"). The island runs on below and is done once that work ends.
+        ("done", json!("Done"), Value::Null, vec![], true)
     } else if s == "completed" && view.working_children > 0 {
         // Its own turn ended, its sub-agents still work: not done, and not settled (and no wait on the user: bug note
         // 2026-11-21T20-08-01).
@@ -612,6 +641,10 @@ fn state_patch(island: &Map<String, Value>, view: &ThreadView) -> (Map<String, V
     let mut patch = Map::new();
     // Lane R: a file the user opened from the last run's done island says nothing about this run's report.
     if fresh && island.contains_key("opened") { patch.insert("opened".into(), Value::Null); }
+    // Bug note 2026-12-07T14-32-33: when a running job should end, only with a basis (`eta`); none once it is not running.
+    let est = (state == "running").then(|| super::eta::estimate(sig, view.history_eta, sig.map_or_else(now_epoch, |g| g.now))).flatten();
+    patch.insert("eta".into(), est.map_or(Value::Null, |e| json!(e.at)));
+    patch.insert("etaBasis".into(), est.map_or(Value::Null, |e| json!(e.basis.word())));
     patch.insert("state".into(), json!(state));
     patch.insert("stage".into(), stage);
     patch.insert("attention".into(), attention);
@@ -733,6 +766,8 @@ pub const TAIL_ITEMS: u64 = 200;
 /// Characters per item (a command's head; a test command's output tail is read on its own, `TEST_TAIL`).
 pub const ITEM_CHARS: u64 = 1200;
 pub const TEST_TAIL: usize = 600;
+/// Characters read of a todo list item when it is read again for the plan.
+pub const PLAN_CHARS: u64 = 4000;
 /// Items kept per thread for the island agent's digest.
 pub const RECENT_ITEMS: usize = 40;
 /// Characters read of a task's first message for its brief (the preamble is about 5,000).
@@ -758,6 +793,9 @@ struct Track {
     cards: Vec<Value>,
     /// The brief was looked for from the thread's start (`first_brief`), found or not: never again this session.
     brief_tried: bool,
+    /// The run's todo list item (Codex's and Antigravity's plan): it changes in place at its old position, so each read
+    /// takes it again by id (bug note 2026-12-07T21-30-06).
+    plan_item: Option<String>,
 }
 
 /// One `subagent` item into the thread's record: its latest copy by item id, `seenAt` kept from the first sight (a
@@ -804,6 +842,13 @@ impl T3Source {
                 _ => tr.tests.push(id),
             }
         }
+        // The plan as it stands now (a todo list item is updated in place).
+        if let Some(id) = tr.plan_item.clone() {
+            let args = json!({"threadId": thread, "view": "activity", "itemId": id, "limit": 1, "maxCharsPerItem": PLAN_CHARS, "runLimit": 1});
+            if let Ok(Ok(r)) = tokio::time::timeout(std::time::Duration::from_secs(8), c.call("t3_thread_read", args)).await {
+                if let Some(it) = r["items"].as_array().and_then(|a| a.first()) { tr.reducer.plan_item(it) }
+            }
+        }
         let mut after = tr.reducer.position.or_else(|| count.checked_sub(TAIL_ITEMS + 1));
         for _ in 0..PAGES {
             let mut args = json!({"threadId": thread, "view": "activity", "limit": PAGE_ITEMS, "maxCharsPerItem": ITEM_CHARS, "runLimit": 1});
@@ -826,6 +871,7 @@ impl T3Source {
                     if let Some(id) = it["itemId"].as_str() { tr.tests.push(id.to_owned()) }
                 }
                 if it["type"] == "subagent" { remember_native(&mut tr.native, &it) }
+                if it["type"] == "todo_list" { if let Some(id) = it["itemId"].as_str() { tr.plan_item = Some(id.to_owned()) } }
                 remember_card(&mut tr.cards, &it);
                 // The task's first message is cut at `ITEM_CHARS`, and Heimdall's preamble alone is longer: read it whole
                 // so the brief, not the preamble, is the island writer's goal (islands audit, 17 Nov).
@@ -953,6 +999,10 @@ impl ThreadSource for T3Source {
             link: t3::threads::app_link(t),
             provider: t["providerInstanceId"].as_str().map(str::to_owned),
             model: current.and_then(|run| run["model"].as_str()).or(t["model"].as_str()).map(str::to_owned),
+            run_started: current.and_then(|run| epoch(&run["startedAt"]).or_else(|| epoch(&run["requestedAt"]))),
+            told: false,
+            killed: 0,
+            history_eta: None,
         };
         // What really waits on the user, read before the stages use it (bug note 2026-11-21T20-08-01: "waiting" alone drew
         // "Your answer") and before the track is taken, so a failed read loses no stage history.
@@ -993,7 +1043,7 @@ impl ThreadSource for T3Source {
         let mut tr = taken.unwrap_or_else(|| {
             let mut reducer = stages::Reducer::new(&view.run, started);
             if let Some(b) = &brief { reducer.carry_brief(b) }
-            Track { reducer, count: 0, recent: Default::default(), children: vec![], listed: None, train: None, tests: vec![], native: carried, cards, brief_tried }
+            Track { reducer, count: 0, recent: Default::default(), children: vec![], listed: None, train: None, tests: vec![], native: carried, cards, brief_tried, plan_item: None }
         });
         let moved = tr.count != items;
         // No brief yet (Heimdall started while the thread ran: the read covers only the latest run's tail, whose first
@@ -1012,6 +1062,14 @@ impl ThreadSource for T3Source {
         let mut listed = false;
         if view.status == "completed" && !view.archived {
             view.background = self.workers.background_work(thread).unwrap_or(0) as u64;
+            // Killed after the turn ended (bug note 2026-12-07T14-32-33): its own stops before its final reply are no kill.
+            if let Some(ended) = current.and_then(|run| epoch(&run["completedAt"])) {
+                view.killed = self.workers.killed_after(thread, (ended * 1000.0) as u64).unwrap_or(0) as u64;
+            }
+        }
+        if !view.archived {
+            let now_ms = (now_epoch() * 1000.0) as u64;
+            view.history_eta = self.workers.background_eta(thread, now_ms).ok().flatten().map(|ms| ms as f64 / 1000.0);
         }
         if view.status == "completed" && !view.archived && !still_quiet {
             if let Some(project) = t["projectId"].as_str() {
@@ -1159,7 +1217,10 @@ pub async fn sync_one(root: &Root, bindings: &Bindings, src: &dyn ThreadSource, 
     // agent decides whether it is the moment's graphic (round 3: a picture older than 15 minutes is stale).
     let picture = view.signals.as_ref().and_then(|g| keep_picture(root, bindings, island, &g.pictures));
     let mut settled = false;
+    let told_at = bindings.told_at(&b.thread);
     let after = root.patch(island, |o| {
+        // Told for this run: after the run started by T3's clock, else after the island's own start.
+        view.told = told_at.is_some_and(|t| view.run_started.map_or_else(|| told_this_run(o, Some(t)), |s| t >= s));
         let (mut patch, s) = sync_patch(o, &view);
         settled = s;
         if view.signals.is_some() { bindings.only_new(island, &mut patch, o); }
@@ -2699,6 +2760,292 @@ mod tests {
         assert!(h.root.read("task-old").is_some(), "an earlier run's result does not close the current run's island");
         assert!(h.root.read("view-report.html").is_some(), "a viewer stays until User closes it");
     }
+
+    /// Bug notes 2026-12-05T13-15-12 and 18-37-42 ("the island attached to the thread for the worker
+    /// ... should have closed itself long ago. The report itself should stay."): a task whose turn ended inside the hour,
+    /// with recent sub-agents and Heimdall's background record still counting, is held running until its result is
+    /// told; told, it is done at once and leaves within `RESULT_GRACE`. A viewer island stays.
+    #[tokio::test]
+    async fn a_told_task_island_is_done_and_leaves_within_a_minute_and_the_report_stays() {
+        let d = tempfile::tempdir().unwrap();
+        let h = crate::islands::Host::new(Root(d.path().to_path_buf()), None);
+        task_island(&h, "th-task", "Energy report", "").unwrap();
+        h.root.put("view-energy.html", &obj(json!({"title": "Energy", "preset": "viewer", "path": "/tmp/energy.html"}))).unwrap();
+        crate::islands::files::write_atomic(&h.root.state(), &json!({"islands": {"task-energy-report": {"open": false}, "view-energy.html": {"open": true}}})).unwrap();
+        // The hour's guesses only: recent sub-agents and a turn that ended recently (real background work is another
+        // matter: `background_work_keeps_a_told_island_running_until_it_really_ends`).
+        let ended = ThreadView { run: "r1".into(), run_started: Some(1000.0), ended_recently: true, recent_children: 1, signals: Some(signals("Testing")), ..view("completed", 0, None) };
+        let fake = Fake { view: Mutex::new(ended), answered: Mutex::new(vec![]) };
+        sync_one(&h.root, &h.bindings, &fake, "task-energy-report").await.unwrap();
+        assert_eq!(h.root.read("task-energy-report").unwrap()["state"], "running", "not told yet: the hour's holds still apply");
+        h.bindings.told("th-task", 1500.0);
+        assert!(sync_one(&h.root, &h.bindings, &fake, "task-energy-report").await.unwrap(), "told: settled");
+        let o = h.root.read("task-energy-report").unwrap();
+        assert_eq!((o["state"].as_str(), o["stage"].as_str()), (Some("done"), Some("Done")));
+        let mut r = Retire::default();
+        let tick = std::time::Duration::from_secs(15);
+        for _ in 0..4 { assert!(r.tick(&h.root, &h.bindings, || false, tick).is_empty(), "within the grace") }
+        assert_eq!(r.tick(&h.root, &h.bindings, || false, tick), vec![("task-energy-report".to_string(), "th-task".to_string())]);
+        assert!(h.root.read("task-energy-report").is_none(), "gone a minute after it was told");
+        assert!(h.root.read("view-energy.html").is_some(), "the report's viewer stays");
+        // Sub-agents T3 still counts at work are the job going on: told or not, it runs.
+        task_island(&h, "th-subs", "Subs", "").unwrap();
+        let fake = Fake { view: Mutex::new(ThreadView { run: "r1".into(), run_started: Some(1000.0), working_children: 1, ..view("completed", 0, None) }), answered: Mutex::new(vec![]) };
+        h.bindings.told("th-subs", 1500.0);
+        sync_one(&h.root, &h.bindings, &fake, "task-subs").await.unwrap();
+        assert_eq!(h.root.read("task-subs").unwrap()["state"], "running");
+    }
+
+    /// The same for a crewmate (task-heimdall-t3 stayed "Committing" after its turns at 13:14 and 18:38 on 5 Dec): its
+    /// thread never closes or archives, yet its island drops once a turn is told. A result told for an earlier turn
+    /// never ends a later one: the new turn's island runs until its own result is told.
+    #[tokio::test]
+    async fn a_crewmate_island_drops_between_turns_and_an_old_told_never_ends_a_new_turn() {
+        let d = tempfile::tempdir().unwrap();
+        let h = crate::islands::Host::new(Root(d.path().to_path_buf()), None);
+        crate::islands::files::write_atomic(&h.root.state(), &json!({"islands": {"task-heimdall-t3": {"open": false}}})).unwrap();
+        // Turn 1 told at 1500; turn 2 started at 2000 and is still held by the hour's guesses.
+        h.root.put("task-heimdall-t3", &obj(json!({"title": "Heimdall T3", "state": "running", "stage": "Committing", "started": 900.0}))).unwrap();
+        h.bindings.bind("task-heimdall-t3", "th-crew");
+        h.bindings.told("th-crew", 1500.0);
+        let turn = |run: &str, started: f64| ThreadView { run: run.into(), run_started: Some(started), ended_recently: true, ..view("completed", 0, None) };
+        let fake = Fake { view: Mutex::new(turn("r2", 2000.0)), answered: Mutex::new(vec![]) };
+        sync_one(&h.root, &h.bindings, &fake, "task-heimdall-t3").await.unwrap();
+        assert_eq!(h.root.read("task-heimdall-t3").unwrap()["state"], "running", "turn 1's told does not end turn 2");
+        // Turn 2 told: done, and the island leaves within the grace though the thread stays open.
+        h.bindings.told("th-crew", 2600.0);
+        sync_one(&h.root, &h.bindings, &fake, "task-heimdall-t3").await.unwrap();
+        assert_eq!(h.root.read("task-heimdall-t3").unwrap()["state"], "done");
+        let mut r = Retire::default();
+        let gone: Vec<_> = (0..5).flat_map(|_| r.tick(&h.root, &h.bindings, || false, std::time::Duration::from_secs(15))).collect();
+        assert_eq!(gone, vec![("task-heimdall-t3".to_string(), "th-crew".to_string())]);
+        assert!(h.root.read("task-heimdall-t3").is_none() && h.bindings.get("task-heimdall-t3").is_none());
+        // A view with no run start falls back to the island's own start.
+        h.root.put("task-crew2", &obj(json!({"title": "Crew 2", "state": "running", "started": 3000.0}))).unwrap();
+        h.bindings.bind("task-crew2", "th-crew2");
+        h.bindings.told("th-crew2", 2900.0);
+        let fake = Fake { view: Mutex::new(ThreadView { run_started: None, ..turn("r1", 0.0) }), answered: Mutex::new(vec![]) };
+        sync_one(&h.root, &h.bindings, &fake, "task-crew2").await.unwrap();
+        assert_ne!(h.root.read("task-crew2").unwrap()["state"], "done", "told before this island's run started");
+    }
+
+    // ---- bug note 2026-12-07T14-32-33: background work keeps the job island up; when it should end ----
+    /// A bound island for `thread`, its file and binding, as `task_island` makes it.
+    fn job(h: &crate::islands::Host, id: &str, thread: &str) {
+        h.root.put(id, &obj(json!({"title": "Job", "state": "running", "stage": "Working", "started": 900.0, "thread": thread}))).unwrap();
+        h.bindings.bind(id, thread);
+        let mut state = h.root.screen_state();
+        state.entry("islands").or_insert_with(|| json!({}))[id] = json!({"open": false});
+        crate::islands::files::write_atomic(&h.root.state(), &Value::Object(state)).unwrap();
+    }
+    fn state_of(h: &crate::islands::Host, id: &str) -> (String, String) {
+        let o = h.root.read(id).unwrap();
+        (o["state"].as_str().unwrap_or("").to_owned(), o["stage"].as_str().unwrap_or("").to_owned())
+    }
+    /// Retire ticks of 15 s for `secs`: the islands that left.
+    fn retire_for(h: &crate::islands::Host, r: &mut Retire, secs: u64) -> Vec<(String, String)> {
+        (0..secs / 15).flat_map(|_| r.tick(&h.root, &h.bindings, || false, std::time::Duration::from_secs(15))).collect()
+    }
+    fn ended_with(background: u64) -> ThreadView {
+        ThreadView { run: "r1".into(), run_started: Some(1000.0), ended_recently: true, background, ..view("completed", 0, None) }
+    }
+
+    /// The job-search task (mcp:98d61e64, 7 Dec 14:31) said "completed" while `jobboard refresh --full` and a second
+    /// command still ran: told, it stays running through every Retire tick while any of them runs, and is done, then
+    /// gone within the grace, only once the last one ended. Several commands count as one job.
+    #[tokio::test]
+    async fn background_work_keeps_a_told_island_running_until_it_really_ends() {
+        let d = tempfile::tempdir().unwrap();
+        let h = crate::islands::Host::new(Root(d.path().to_path_buf()), None);
+        job(&h, "task-job-search", "th-jobs");
+        h.bindings.told("th-jobs", 1500.0);
+        let fake = Fake { view: Mutex::new(ended_with(2)), answered: Mutex::new(vec![]) };
+        let mut r = Retire::default();
+        for n in [2, 1] {
+            *fake.view.lock().unwrap() = ended_with(n);
+            assert!(!sync_one(&h.root, &h.bindings, &fake, "task-job-search").await.unwrap(), "{n} running: not settled");
+            assert_eq!(state_of(&h, "task-job-search").0, "running", "{n} background commands run");
+            assert!(retire_for(&h, &mut r, 300).is_empty(), "never retired while work runs");
+        }
+        // With signals the same holds, and the stage is the work's own, never Done.
+        *fake.view.lock().unwrap() = ThreadView { signals: Some(signals("Building")), ..ended_with(1) };
+        sync_one(&h.root, &h.bindings, &fake, "task-job-search").await.unwrap();
+        assert_ne!(state_of(&h, "task-job-search"), ("done".into(), "Done".into()));
+        assert_eq!(state_of(&h, "task-job-search").0, "running");
+        // The last command ended: done, and gone within the grace.
+        *fake.view.lock().unwrap() = ended_with(0);
+        assert!(sync_one(&h.root, &h.bindings, &fake, "task-job-search").await.unwrap());
+        assert_eq!(state_of(&h, "task-job-search"), ("done".into(), "Done".into()));
+        assert_eq!(retire_for(&h, &mut r, 90), vec![("task-job-search".to_string(), "th-jobs".to_string())]);
+    }
+
+    /// The work it left running was killed (T3 restarted the session, or the session moved to another account): not
+    /// finished, so Stopped, and it stays for the user to see instead of leaving as done. While another command still
+    /// runs, the job still runs.
+    #[tokio::test]
+    async fn killed_background_work_ends_the_island_stopped_not_done() {
+        let d = tempfile::tempdir().unwrap();
+        let h = crate::islands::Host::new(Root(d.path().to_path_buf()), None);
+        job(&h, "task-bench", "th-bench");
+        h.bindings.told("th-bench", 1500.0);
+        let fake = Fake { view: Mutex::new(ThreadView { killed: 1, ..ended_with(1) }), answered: Mutex::new(vec![]) };
+        sync_one(&h.root, &h.bindings, &fake, "task-bench").await.unwrap();
+        assert_eq!(state_of(&h, "task-bench").0, "running", "one killed, one still running");
+        *fake.view.lock().unwrap() = ThreadView { killed: 1, ..ended_with(0) };
+        assert!(sync_one(&h.root, &h.bindings, &fake, "task-bench").await.unwrap());
+        assert_eq!(state_of(&h, "task-bench"), ("failed".into(), "Stopped".into()));
+        let mut r = Retire::default();
+        assert!(retire_for(&h, &mut r, 600).is_empty(), "a stopped job stays for the user");
+        assert!(h.root.read("task-bench").is_some());
+    }
+
+    /// A crewmate's turn (the Heimdall app crewmate's install, mcp:d6f3af54, 7 Dec 14:31): its thread never closes,
+    /// its turn was told with the build still running in the background; the island runs until the build ends, then
+    /// drops between turns as before. The next turn's island runs again.
+    #[tokio::test]
+    async fn a_crewmate_island_stays_up_while_its_install_builds_in_the_background() {
+        let d = tempfile::tempdir().unwrap();
+        let h = crate::islands::Host::new(Root(d.path().to_path_buf()), None);
+        job(&h, "task-heimdall-app", "th-crew");
+        h.bindings.told("th-crew", 1500.0);
+        let fake = Fake { view: Mutex::new(ended_with(1)), answered: Mutex::new(vec![]) };
+        let mut r = Retire::default();
+        sync_one(&h.root, &h.bindings, &fake, "task-heimdall-app").await.unwrap();
+        assert_eq!(state_of(&h, "task-heimdall-app").0, "running");
+        assert!(retire_for(&h, &mut r, 600).is_empty());
+        *fake.view.lock().unwrap() = ended_with(0);
+        sync_one(&h.root, &h.bindings, &fake, "task-heimdall-app").await.unwrap();
+        assert_eq!(state_of(&h, "task-heimdall-app").0, "done");
+        assert_eq!(retire_for(&h, &mut r, 90).len(), 1);
+    }
+
+    /// A task resumed after its thread failed: the failed island follows the new run (running), keeps running while
+    /// that run's background work goes on after its told turn, and is done when it ends.
+    #[tokio::test]
+    async fn a_task_resumed_after_its_thread_failed_runs_again_through_its_background_work() {
+        let d = tempfile::tempdir().unwrap();
+        let h = crate::islands::Host::new(Root(d.path().to_path_buf()), None);
+        job(&h, "task-resume", "th-resume");
+        let fake = Fake { view: Mutex::new(ThreadView { run: "r1".into(), run_started: Some(1000.0), ..view("failed", 0, None) }), answered: Mutex::new(vec![]) };
+        sync_one(&h.root, &h.bindings, &fake, "task-resume").await.unwrap();
+        assert_eq!(state_of(&h, "task-resume"), ("failed".into(), "Failed".into()));
+        *fake.view.lock().unwrap() = ThreadView { run: "r2".into(), run_started: Some(2000.0), ..view("running", 0, None) };
+        sync_one(&h.root, &h.bindings, &fake, "task-resume").await.unwrap();
+        assert_eq!(state_of(&h, "task-resume").0, "running", "the resumed run");
+        h.bindings.told("th-resume", 2500.0);
+        *fake.view.lock().unwrap() = ThreadView { run: "r2".into(), run_started: Some(2000.0), background: 1, ..view("completed", 0, None) };
+        sync_one(&h.root, &h.bindings, &fake, "task-resume").await.unwrap();
+        assert_eq!(state_of(&h, "task-resume").0, "running", "told, its background work still runs");
+        *fake.view.lock().unwrap() = ThreadView { run: "r2".into(), run_started: Some(2000.0), ..view("completed", 0, None) };
+        sync_one(&h.root, &h.bindings, &fake, "task-resume").await.unwrap();
+        assert_eq!(state_of(&h, "task-resume").0, "done");
+    }
+
+    /// T3 restarting: while T3 cannot be read the island stays as it was (running, never done); a Heimdall restart
+    /// keeps the binding (`islands-bindings.json`), so the island goes on following its thread; the restart killed the
+    /// session's background work, so it ends Stopped.
+    #[tokio::test]
+    async fn a_t3_restart_neither_ends_nor_loses_a_running_job_island() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("islands-bindings.json");
+        let h = crate::islands::Host::new(Root(d.path().join("islands")), Some(file.clone()));
+        job(&h, "task-refresh", "th-refresh");
+        h.bindings.told("th-refresh", 1500.0);
+        let fake = Fake { view: Mutex::new(ended_with(1)), answered: Mutex::new(vec![]) };
+        sync_one(&h.root, &h.bindings, &fake, "task-refresh").await.unwrap();
+        assert!(sync_one(&h.root, &h.bindings, &Gone("T3 is not running (connection refused)"), "task-refresh").await.is_err());
+        assert_eq!(state_of(&h, "task-refresh").0, "running", "an unreadable T3 changes nothing");
+        // Heimdall restarts too: the binding is read back from its file.
+        let again = crate::islands::Host::new(Root(d.path().join("islands")), Some(file));
+        assert_eq!(again.bindings.get("task-refresh").map(|b| b.thread), Some("th-refresh".to_string()));
+        *fake.view.lock().unwrap() = ended_with(1);
+        sync_one(&again.root, &again.bindings, &fake, "task-refresh").await.unwrap();
+        assert_eq!(state_of(&again, "task-refresh").0, "running");
+        *fake.view.lock().unwrap() = ThreadView { killed: 1, ..ended_with(0) };
+        sync_one(&again.root, &again.bindings, &fake, "task-refresh").await.unwrap();
+        assert_eq!(state_of(&again, "task-refresh"), ("failed".into(), "Stopped".into()));
+    }
+
+    /// A session moved to another account: the move restarts the session and kills what it left running, so the
+    /// island says Stopped; the turn the move starts runs as a new run, and that run's own told end is done (the kill
+    /// came before its turn ended, so it no longer counts).
+    #[tokio::test]
+    async fn a_session_moved_to_another_account_stops_then_follows_its_next_turn() {
+        let d = tempfile::tempdir().unwrap();
+        let h = crate::islands::Host::new(Root(d.path().to_path_buf()), None);
+        job(&h, "task-moved", "th-moved");
+        h.bindings.told("th-moved", 1500.0);
+        let fake = Fake { view: Mutex::new(ThreadView { killed: 1, ..ended_with(0) }), answered: Mutex::new(vec![]) };
+        sync_one(&h.root, &h.bindings, &fake, "task-moved").await.unwrap();
+        assert_eq!(state_of(&h, "task-moved"), ("failed".into(), "Stopped".into()));
+        *fake.view.lock().unwrap() = ThreadView { run: "r2".into(), run_started: Some(3000.0), new_run: true, ..view("running", 0, None) };
+        sync_one(&h.root, &h.bindings, &fake, "task-moved").await.unwrap();
+        assert_eq!(state_of(&h, "task-moved").0, "running", "the moved session's next turn");
+        h.bindings.told("th-moved", 3600.0);
+        *fake.view.lock().unwrap() = ThreadView { run: "r2".into(), run_started: Some(3000.0), killed: 0, ..view("completed", 0, None) };
+        sync_one(&h.root, &h.bindings, &fake, "task-moved").await.unwrap();
+        assert_eq!(state_of(&h, "task-moved").0, "done");
+    }
+
+    /// An island the user closed by hand stays closed while the job's background work runs on: unbound, never written
+    /// again by the sync.
+    #[tokio::test]
+    async fn an_island_closed_by_hand_stays_closed_while_its_work_runs() {
+        let d = tempfile::tempdir().unwrap();
+        let h = crate::islands::Host::new(Root(d.path().to_path_buf()), None);
+        job(&h, "task-closed", "th-closed");
+        let fake = Fake { view: Mutex::new(ended_with(1)), answered: Mutex::new(vec![]) };
+        sync_one(&h.root, &h.bindings, &fake, "task-closed").await.unwrap();
+        std::fs::remove_file(h.root.file("task-closed")).unwrap();
+        assert!(sync_one(&h.root, &h.bindings, &fake, "task-closed").await.unwrap(), "unbound");
+        assert!(h.bindings.get("task-closed").is_none());
+        assert!(!sync_one(&h.root, &h.bindings, &fake, "task-closed").await.unwrap());
+        assert!(h.root.read("task-closed").is_none(), "not brought back");
+    }
+
+    /// When the job should end: the agent's own estimate when its message gives one ("about 5.5 hours", counted from
+    /// when it said it), then its measured progress once two counts are far enough apart (updated as it moves),
+    /// past runs of its commands when nothing else does, nothing without a basis, and nothing once it is done.
+    #[tokio::test]
+    async fn a_running_island_shows_an_estimated_end_only_with_a_basis_and_updates_it() {
+        let d = tempfile::tempdir().unwrap();
+        let h = crate::islands::Host::new(Root(d.path().to_path_buf()), None);
+        job(&h, "task-eta", "th-eta");
+        h.bindings.told("th-eta", 1500.0);
+        let at = |s: f64| chrono::DateTime::from_timestamp_millis(((1000.0 + s) * 1000.0) as i64).unwrap().to_rfc3339();
+        let mut r = stages::Reducer::new("r1", 1000.0);
+        r.item(&json!({"position": 1, "runId": "r1", "type": "command_execution", "text": "$ jobboard refresh --full\nCommand running in background with ID: b1", "updatedAt": at(10.0)}));
+        r.item(&json!({"position": 2, "runId": "r1", "type": "assistant_message", "text": "The full refresh takes about 5.5 hours; I'll report when it exits.", "updatedAt": at(20.0)}));
+        let fake = Fake { view: Mutex::new(ThreadView { signals: Some(r.signals(1600.0)), ..ended_with(1) }), answered: Mutex::new(vec![]) };
+        sync_one(&h.root, &h.bindings, &fake, "task-eta").await.unwrap();
+        let o = h.root.read("task-eta").unwrap();
+        assert_eq!(o["state"], "running");
+        assert_eq!((o["eta"].as_f64(), o["etaBasis"].as_str()), (Some(crate::islands::eta::round(1020.0 + 5.5 * 3600.0, 1600.0)), Some("stated")));
+        // Its counts: step 1,000 of 4,000 then 2,000 of 4,000 a thousand seconds later: the rate gives the end.
+        r.item(&json!({"position": 3, "runId": "r1", "type": "assistant_message", "text": "Scoring: step 1,000 of 4,000.", "updatedAt": at(2000.0)}));
+        r.item(&json!({"position": 4, "runId": "r1", "type": "assistant_message", "text": "Scoring: step 2,000 of 4,000.", "updatedAt": at(3000.0)}));
+        *fake.view.lock().unwrap() = ThreadView { signals: Some(r.signals(1000.0 + 3100.0)), ..ended_with(1) };
+        sync_one(&h.root, &h.bindings, &fake, "task-eta").await.unwrap();
+        let o = h.root.read("task-eta").unwrap();
+        assert_eq!((o["eta"].as_f64(), o["etaBasis"].as_str()), (Some(crate::islands::eta::round(1000.0 + 5000.0, 4100.0)), Some("progress")));
+        assert_eq!(o["progress"].as_f64(), Some(0.5));
+        // Without signals, only past runs of its commands give one; with none, nothing.
+        let soon = now_epoch() + 1800.0;
+        *fake.view.lock().unwrap() = ThreadView { history_eta: Some(soon), ..ended_with(1) };
+        sync_one(&h.root, &h.bindings, &fake, "task-eta").await.unwrap();
+        let o = h.root.read("task-eta").unwrap();
+        assert_eq!((o["eta"].as_f64(), o["etaBasis"].as_str()), (Some(crate::islands::eta::round(soon, now_epoch())), Some("history")));
+        *fake.view.lock().unwrap() = ended_with(1);
+        sync_one(&h.root, &h.bindings, &fake, "task-eta").await.unwrap();
+        assert!(h.root.read("task-eta").unwrap().get("eta").is_none_or(Value::is_null), "no basis, no estimate");
+        // Done: no estimate.
+        *fake.view.lock().unwrap() = ThreadView { history_eta: Some(soon), ..ended_with(0) };
+        sync_one(&h.root, &h.bindings, &fake, "task-eta").await.unwrap();
+        let o = h.root.read("task-eta").unwrap();
+        assert_eq!(o["state"], "done");
+        assert!(o.get("eta").is_none_or(Value::is_null) && o.get("etaBasis").is_none_or(Value::is_null));
+    }
+    // ---- end bug note 2026-12-07T14-32-33 ----
 
     /// Cleanup 14 Nov (ISL-17): with no island bound, a tick asks nothing (no idle query, no state.json), and a clock
     /// left from an unbound island is gone, so a later binding of the same id starts afresh.

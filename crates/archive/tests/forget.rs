@@ -32,7 +32,7 @@ fn png(value: u8) -> Result<Vec<u8>> {
     Ok(bytes.into_inner())
 }
 fn key() -> vector_index::Key {
-    vector_index::Key { model_id: MODEL.into(), model_version: "1".into(), dimensions: 4 }
+    vector_index::Key { model_id: MODEL.into(), model_version: "1".into(), dimensions: 768, scheme: vector_index::Scheme::Chunks }
 }
 fn settle(root: &Path) -> Result<()> {
     Queue::shared(root)?.call(|_| Ok(()))
@@ -104,17 +104,18 @@ fn fixture(closed_last: bool) -> Result<Fixture> {
     db.execute("UPDATE evidence SET wall_ns=?1 WHERE kind='screenshot'", [(W + 100 * S) as i64])?;
     // A detector state analysed through frames of the range.
     db.execute("INSERT INTO timeline_screen_detector VALUES(?1,1,?2,'{}')", params![session, (130 * S) as i64])?;
-    // An embedding for every chunk, each its own vector.
+    // An embedding for every chunk, each its own vector: 768 wide and of unit norm, as search vectors are (a forget
+    // deletes a vector only under the embedding v2 rule: 768 wide, unit, named by nothing).
     let chunks: Vec<(String, String)> = db
         .prepare("SELECT id,content_hash FROM timeline_chunks ORDER BY id")?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
     for (i, (id, hash)) in chunks.iter().enumerate() {
-        let values: Vec<f32> = (0..4).map(|k| ((i * 7 + k) % 5) as f32 + 1.0 + i as f32 * 0.001).collect();
+        let values = heimdall_archive::embed_v2::unit_from_seed(format!("forget fixture {i}").as_bytes());
         let bytes = heimdall_archive::audio::pcm_bytes(&values);
         let vector = heimdall_archive::hash(&bytes);
-        db.execute("INSERT OR IGNORE INTO vectors VALUES(?1,4,?2)", params![vector, zstd::bulk::compress(&bytes, 1)?])?;
-        db.execute("INSERT OR REPLACE INTO chunk_embeddings VALUES(?1,?2,'1',4,?3,?4,0)", params![id, MODEL, vector, hash])?;
+        db.execute("INSERT OR IGNORE INTO vectors VALUES(?1,768,?2)", params![vector, zstd::bulk::compress(&bytes, 1)?])?;
+        db.execute("INSERT OR REPLACE INTO chunk_embeddings VALUES(?1,?2,'1',768,?3,?4,0)", params![id, MODEL, vector, hash])?;
     }
     Ok(Fixture { dir, session, epochs, inside, outside })
 }
@@ -352,6 +353,45 @@ fn a_range_inside_an_epoch_splits_it_and_the_part_after_plays_and_is_indexed_aga
     assert_eq!(again.details["representative"]["segment"], json!(tail.id));
     assert!(frames_in(&db, from, to)?.is_empty());
     assert_eq!(forget::dry_run(root, &Request::new(from, to, &[], "test")?)?.total_rows(), 0);
+    Ok(())
+}
+
+/// Screen samples live once, in their epoch's file (`video_file`, 8 Dec): a forget zeroes the forgotten samples' bytes
+/// in place, keeps the file while a part split off it still plays from it, and removes the file once nothing names it.
+#[test]
+fn a_forget_zeroes_file_samples_in_place_and_the_file_goes_once_nothing_names_it() -> Result<()> {
+    let f = fixture(true)?;
+    let root = f.root();
+    let db = store::open(root)?;
+    let e2 = f.epochs[1];
+    let file = heimdall_archive::video_file::path(root, &heimdall_archive::video_file::of_epoch(root, e2).expect("the epoch's file"));
+    let mine = |db: &Connection, from: u64, to: u64| -> Result<Vec<(String, String)>> {
+        Ok(db
+            .prepare("SELECT v.pack,v.sha256 FROM video_samples v JOIN video_segments s ON s.id=v.segment WHERE s.wall_ns+(v.host_ns-s.start_ns)>=?1 AND s.wall_ns+(v.host_ns-s.start_ns)<?2")?
+            .query_map(params![from as i64, to as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    };
+    let all = mine(&db, W + 60 * S, W + 120 * S)?;
+    assert_eq!(all.len(), 60);
+    assert!(all.iter().all(|(p, _)| p.starts_with(&format!("hvs:{e2}-"))), "every frame of the epoch in its file: {:?}", &all[..2]);
+    let hot_frames: i64 = store::with_pack(root, store::HOT, |p| Ok(p.query_row("SELECT count(*) FROM blobs WHERE key LIKE 'v/%'", [], |r| r.get(0))?))?;
+    assert_eq!(hot_frames, 0, "no frame written a second time into the hot pack");
+    let (from, to) = (W + 70 * S, W + 100 * S);
+    let gone = mine(&db, from, to)?;
+    forget::run(root, &Request::new(from, to, &[], "test")?, true)?;
+    let bytes = std::fs::read(&file)?;
+    for (pack, _) in &gone {
+        let (_, offset, len) = heimdall_archive::video_file::parse(pack)?;
+        assert!(bytes[offset as usize..(offset + len) as usize].iter().all(|b| *b == 0), "forgotten frame {pack} zeroed");
+    }
+    let tail = video::segments(root, f.session)?.into_iter().find(|s| s.start_ns == 100 * S).expect("the part after the range");
+    decodes(&f, tail.id, 110 * S)?;
+    decodes(&f, e2, 65 * S)?;
+    // The rest of the epoch, both parts: the file goes.
+    forget::run(root, &Request::new(W + 60 * S, W + 120 * S, &[], "test")?, true)?;
+    assert!(!file.exists(), "the file of a wholly forgotten epoch is removed");
+    assert!(heimdall_archive::video_file::of_epoch(root, f.epochs[0]).is_some() && heimdall_archive::video_file::of_epoch(root, f.epochs[2]).is_some());
+    decodes(&f, f.epochs[2], 150 * S)?;
     Ok(())
 }
 

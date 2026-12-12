@@ -7,6 +7,11 @@ metadata:
 
 # Question cards
 
+A card is only for what needs a click: grants (deleting their data, launch agents and other system changes), sends
+and posts, secrets, choosing among items, and the quiet offers while they talk with others (`Investigate`, `Later`). A decision that comes out of a report, a task's result or the conversation is asked by voice
+in your reply, and their spoken answer decides. A card never
+shows before its explanation: `speak` what it is about first, then `ask`.
+
 ## Questions
 
 Related questions share one card: up to four in one call, each with a step chip, its options and `multiSelect` when

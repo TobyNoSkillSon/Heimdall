@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-pub const VERSION: &str = concat!("d1v5-engine@", env!("CARGO_PKG_VERSION"), ";mlx-rs-0.32;text-only;json-v1;affine-q8q4-v1\0");
+pub const VERSION: &str = concat!("d1v5-engine@", env!("CARGO_PKG_VERSION"), ";mlx-rs-0.32;text-only;json-v1;affine-q8q4-v1;mmbert-v1\0");
 pub const GPU_FAULT: &str = "HEIMDALL_GPU_FAULT";
 
 /// One lock for all MLX work in the process (MLX's streams and caches are process-wide).
@@ -34,8 +34,14 @@ fn mlx_lock() -> std::sync::MutexGuard<'static, ()> {
     MLX.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// What a handle runs: a d1-2B decider (V5 to V8) or Decider V9 mmBERT (`crate::mmbert`), from the folder's config.
+enum Model {
+    D1(Engine),
+    MmBert(crate::mmbert::MmBert),
+}
+
 struct Handle {
-    engine: Engine,
+    engine: Model,
     gpu: bool,
     fail_next: AtomicBool,
 }
@@ -119,7 +125,11 @@ pub extern "C" fn heimdall_d1_create_text_backend(
         }
         let path = unsafe { CStr::from_ptr(model) }.to_str()?.to_string();
         let _lock = mlx_lock();
-        let engine = run_on(gpu, || Engine::load(&path))?;
+        let engine = if crate::mmbert::is_mmbert(std::path::Path::new(&path)) {
+            Model::MmBert(run_on(gpu, || crate::mmbert::MmBert::load(std::path::Path::new(&path)))?)
+        } else {
+            Model::D1(run_on(gpu, || Engine::load(&path))?)
+        };
         Ok(Box::into_raw(Box::new(Handle { engine, gpu, fail_next: AtomicBool::new(false) })) as *mut c_void)
     }));
     match result {
@@ -170,7 +180,10 @@ fn decide_impl(handle: *mut c_void, request: *const c_char, timeout_ms: i32, err
                 None
             }
         };
-        let out = run_on(h.gpu, || answer(&h.engine, &body, &stop))?;
+        let out = match &h.engine {
+            Model::D1(engine) => run_on(h.gpu, || answer(engine, &body, &stop))?,
+            Model::MmBert(m) => run_on(h.gpu, || crate::mmbert::answer(m, &body, &stop))?,
+        };
         Ok(serde_json::to_string(&out)?)
     }));
     match result {
@@ -216,9 +229,17 @@ pub extern "C" fn heimdall_d1_tokens(handle: *mut c_void, text: *const c_char) -
         let h = unsafe { &*(handle as *const Handle) };
         // Counted as the prompt carries the text (`Prompt::plain`: special-token strings broken up), so Heimdall's
         // window fit sees the tokens the forward pass reads; a raw count undercounts "<|im_end|>" and the like.
-        match unsafe { CStr::from_ptr(text) }.to_str().ok().and_then(|t| h.engine.prompt.encode_text(&h.engine.prompt.plain(t)).ok()) {
-            Some(ids) => ids.len() as i32,
-            None => -1,
+        // Decider V9 mmBERT: the tokens its forward reads, `<bos>` and `<eos>` included (the training rows' count).
+        let text = unsafe { CStr::from_ptr(text) }.to_str().ok();
+        match &h.engine {
+            Model::D1(engine) => match text.and_then(|t| engine.prompt.encode_text(&engine.prompt.plain(t)).ok()) {
+                Some(ids) => ids.len() as i32,
+                None => -1,
+            },
+            Model::MmBert(m) => match text.and_then(|t| m.count(t).ok()) {
+                Some(n) => n as i32,
+                None => -1,
+            },
         }
     }))
     .unwrap_or(-1)

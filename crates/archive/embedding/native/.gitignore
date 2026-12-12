@@ -1,2 +1,4 @@
 .build/
 .swiftpm/
+# MLX Swift LM at its pinned revision with mlx-swift-lm-0.33.patch, fetched by scripts/build_embedding_native.py
+vendor/

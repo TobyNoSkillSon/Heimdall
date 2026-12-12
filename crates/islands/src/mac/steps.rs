@@ -4,6 +4,11 @@
 //! stage, widths by time, the stage in hand lit) and the step list (a glyph, the stage in words, past tense once
 //! finished, its length on the right; the newest at the bottom, the oldest leaving at the top).
 //!
+//! Bug note 2026-12-07T21-30-06 ("they should just have more details"): under the now line, the
+//! plan's step in hand (`plan`: "3/5  Benchmark 32 lines"), the last few things the job did (`log`: "Edited
+//! pocket_engine.mm"), one compact row each, and how much it did on the meta row beside the model (`tally`: "42 tools ·
+//! 6 files"). Each only when the band carries it; with a log the step list keeps at most three rows.
+//!
 //! Neutral like the band before it: white and greys; orange only while the user must answer, red for a
 //! failure, green once done. Each row, the meta row and the bar are keyed layers (`row:step<n>`, `row:meta`,
 //! `row:bar`), so an update slides kept rows, raises a new step in from below and cross-fades a row whose words
@@ -24,6 +29,8 @@ const META_H: f64 = 16.0;
 const BAR_H: f64 = 3.0;
 const BAR_GAP: f64 = 3.0;
 const ROW_H: f64 = 24.0;
+/// A plan or log row.
+const WORK_H: f64 = 19.0;
 /// One step's segment on the bar when no share is measured.
 const TALLY_W: f64 = 22.0;
 
@@ -147,10 +154,16 @@ pub fn build(island: &Island, p: &Json, root: &CALayer, y0: f64, w: f64, scale: 
         y += th + 10.0;
     }
     let mut y = helper_rows(p, root, y, w, scale);
-    let rows = steps(p, state, max);
+    y = work_rows(p, root, y, w, scale, body);
+    let has_log = j::arr(p.get("log")).is_some_and(|l| !l.is_empty());
+    let rows = steps(p, state, if has_log { max.min(3) } else { max });
     let question = island.raw.get("attention").and_then(serde_json::Value::as_str) == Some("question");
     // The meta row: the model on the left, how long on the right.
-    let label = island.model_label();
+    // How much it did beside the model ("Gemini 4 Neon · 42 tools · 6 files").
+    let label = match (island.model_label(), tally_words(p)) {
+        (Some(m), Some(t)) => Some(format!("{m} \u{b7} {t}")),
+        (m, t) => m.or(t),
+    };
     let len = length(island, born);
     if label.is_some() || len.is_some() {
         let meta_font = system(11.5, Weight::Regular);
@@ -158,7 +171,7 @@ pub fn build(island: &Island, p: &Json, root: &CALayer, y0: f64, w: f64, scale: 
         let clock_text = len.as_ref().map(|(f, _)| f()).unwrap_or_default();
         let row = keyed_row(root, body, "meta", format!("{}|{}", label.clone().unwrap_or_default(), len.as_ref().is_some_and(|(_, live)| *live)), y, w, META_H);
         if let Some(l) = &label {
-            let t = text1(l, &meta_font, &tint, w * 0.6, scale);
+            let t = text1(l, &meta_font, &tint, (w - 110.0).max(w * 0.6), scale);
             t.setPosition(pt(0.0, (META_H - t.bounds().size.height) / 2.0));
             row.addSublayer(&t);
         }
@@ -263,6 +276,70 @@ pub fn build(island: &Island, p: &Json, root: &CALayer, y0: f64, w: f64, scale: 
     y
 }
 
+/// The band's `tally` in words: "42 tools · 6 files" (one tool, one file), only what is there.
+pub fn tally_words(p: &Json) -> Option<String> {
+    let t = j::obj(p.get("tally"))?;
+    let mut parts = Vec::new();
+    for (k, one, many) in [("tools", "tool", "tools"), ("files", "file", "files")] {
+        if let Some(n) = j::num(t.get(k)).filter(|n| *n >= 1.0) {
+            parts.push(format!("{} {}", n as i64, if n as i64 == 1 { one } else { many }));
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(" \u{b7} "))
+}
+
+/// The plan's step in hand as its row says it: ("3/5", "Benchmark 32 lines").
+pub fn plan_words(p: &Json) -> Option<(String, String)> {
+    let pl = j::obj(p.get("plan"))?;
+    let title = j::nonempty(pl.get("title"))?.trim().to_owned();
+    let (i, n) = (j::num(pl.get("step"))?, j::num(pl.get("total"))?);
+    (i >= 1.0 && n >= i).then(|| (format!("{}/{}", i as i64, n as i64), title))
+}
+
+/// The band's `log`: its lines, oldest first, at most three.
+pub fn log_lines(p: &Json) -> Vec<String> {
+    let all: Vec<String> = j::arr(p.get("log")).map(|a| a.iter().filter_map(|v| v.as_str()).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect()).unwrap_or_default();
+    let skip = all.len().saturating_sub(3);
+    all.into_iter().skip(skip).collect()
+}
+
+/// The plan's step in hand and the last few actions, one compact row each (keyed `row:plan`, `row:log<n>`): the plan
+/// row a list glyph, its place in grey digits and the step in white; the log rows small and grey, the newest the
+/// brightest, under a hairline that starts each.
+fn work_rows(p: &Json, root: &CALayer, y0: f64, w: f64, scale: f64, body: &mut Body) -> f64 {
+    let mut y = y0;
+    if let Some((place, title)) = plan_words(p) {
+        let row = keyed_row(root, body, "plan", format!("{place}|{title}"), y, w, WORK_H);
+        let g = symbol_layer("list.bullet", 10.5, &[white(0.55)], Weight::Medium, scale);
+        g.setPosition(pt(7.0, WORK_H / 2.0));
+        row.addSublayer(&g);
+        let pf = digits(12.0, Weight::Medium);
+        let pt_ = text1(&place, &pf, &white(0.55), 60.0, scale);
+        pt_.setPosition(pt(22.0, (WORK_H - pt_.bounds().size.height) / 2.0));
+        row.addSublayer(&pt_);
+        let x = 22.0 + pt_.bounds().size.width + 7.0;
+        let t = text1(&title, &system(13.0, Weight::Regular), &white(0.88), w - x, scale);
+        t.setPosition(pt(x, (WORK_H - t.bounds().size.height) / 2.0));
+        row.addSublayer(&t);
+        y += WORK_H;
+    }
+    let lines = log_lines(p);
+    let n = lines.len();
+    for (k, line) in lines.iter().enumerate() {
+        // Oldest dimmest: the eye lands on the newest, at the bottom.
+        let a = match n - 1 - k { 0 => 0.72, 1 => 0.52, _ => 0.4 };
+        let row = keyed_row(root, body, &format!("log{k}"), line.clone(), y, w, WORK_H);
+        let tick = boxed(10.0, (WORK_H - 1.5) / 2.0, 5.0, 1.5, &white(a * 0.8), 0.75);
+        row.addSublayer(&tick);
+        let t = text1(line, &system(12.0, Weight::Regular), &white(a), w - 22.0, scale);
+        t.setPosition(pt(22.0, (WORK_H - t.bounds().size.height) / 2.0));
+        row.addSublayer(&t);
+        y += WORK_H;
+    }
+    if y > y0 { y += 9.0 }
+    y
+}
+
 /// The tone of the line under a job's title: the state at a glance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {
@@ -291,13 +368,29 @@ pub fn subtitle(island: &Island) -> Option<(String, Tone)> {
                 Some((d, old)) => (Some(d), if old { Tone::Old } else { Tone::Quiet }),
                 None => (stage, Tone::Quiet),
             };
-            match (island.progress(), line) {
-                (Some(v), Some(l)) => Some((format!("{}% \u{b7} {l}", (v * 100.0).round() as i64), tone)),
-                (Some(v), None) => Some((format!("{}%", (v * 100.0).round() as i64), tone)),
-                (None, l) => l.map(|l| (l, tone)),
+            let line = match (island.progress(), line) {
+                (Some(v), Some(l)) => Some(format!("{}% \u{b7} {l}", (v * 100.0).round() as i64)),
+                (Some(v), None) => Some(format!("{}%", (v * 100.0).round() as i64)),
+                (None, l) => l,
+            };
+            // When it should end, when Heimdall had a basis for it (bug note 2026-12-07T14-32-33).
+            let eta = island.eta().and_then(|(at, basis)| eta_words(at, &basis, time::now(), &crate::model::due::Cal::current()));
+            match (line, eta) {
+                (Some(l), Some(e)) => Some((format!("{l} \u{b7} {e}"), tone)),
+                (l, e) => l.or(e).map(|t| (t, tone)),
             }
         }
     }
+}
+
+/// A running job's expected end as the card says it: "done ~15:40" today, "done ~Tue 09:10" on a later day, "by past
+/// runs" when only past runs of its commands give it. Nothing once the time has passed (the job outran it).
+pub fn eta_words(at: f64, basis: &str, now: f64, cal: &crate::model::due::Cal) -> Option<String> {
+    if at <= now { return None }
+    let (h, m) = cal.hour_minute(at);
+    let day = if cal.days(now, at) >= 1 { format!("{} ", cal.weekday(at)) } else { String::new() };
+    let tail = if basis == "history" { " by past runs" } else { "" };
+    Some(format!("done ~{day}{h:02}:{m:02}{tail}"))
 }
 
 /// The second line of the stage in hand, and whether it is old (dimmed with its age, islands audit 17 Nov): the
@@ -383,6 +476,38 @@ mod tests {
         assert_eq!(subtitle(&i(wait)), Some(("git push".into(), Tone::Amber)));
         assert_eq!(subtitle(&i(crate::jobj! {"state": "done", "started": 1000.0, "ended": 1180.0})), Some(("Done in 3 min".into(), Tone::Green)));
         assert_eq!(subtitle(&i(crate::jobj! {"state": "failed", "summary": "The signing step refused"})), Some(("The signing step refused".into(), Tone::Red)));
+    }
+
+    /// Bug note 2026-12-07T14-32-33: a running job with a basis says when it should end; without one, or once that
+    /// time has passed, or once it is done, nothing is said.
+    #[test]
+    fn a_running_job_says_when_it_should_end_only_with_a_basis() {
+        let cal = crate::model::due::Cal::fixed("Europe/Warsaw", "en_GB");
+        // 7 Dec 2026 14:30 in Warsaw (13:30 UTC).
+        let now = 1_796_650_200.0;
+        assert_eq!(eta_words(now + 70.0 * 60.0, "progress", now, &cal).as_deref(), Some("done ~15:40"));
+        assert_eq!(eta_words(now + 30.0 * 60.0, "history", now, &cal).as_deref(), Some("done ~15:00 by past runs"));
+        assert!(eta_words(now + 24.0 * 3600.0, "stated", now, &cal).unwrap().starts_with("done ~"), "a later day names it");
+        assert_ne!(eta_words(now + 24.0 * 3600.0, "stated", now, &cal).as_deref(), Some("done ~14:30"));
+        assert_eq!(eta_words(now - 60.0, "stated", now, &cal), None, "passed: no estimate");
+        let i = |o: Json| Island::new("j", o);
+        let soon = time::now() + 3600.0;
+        let line = subtitle(&i(crate::jobj! {"state": "running", "stage": "Downloading", "progress": 0.42, "eta": soon, "etaBasis": "progress"})).unwrap().0;
+        assert!(line.starts_with("42% \u{b7} Downloading \u{b7} done ~"), "{line}");
+        assert_eq!(subtitle(&i(crate::jobj! {"state": "running", "stage": "Downloading"})).unwrap().0, "Downloading", "no basis, no estimate");
+        assert!(subtitle(&i(crate::jobj! {"state": "done", "started": 1000.0, "ended": 1180.0, "eta": soon})).unwrap().0.starts_with("Done in"));
+    }
+
+    /// Bug note 2026-12-07T21-30-06: the plan's step, the last actions and the counts read compactly, only when there.
+    #[test]
+    fn the_card_says_the_plan_step_the_last_actions_and_the_counts_only_when_there() {
+        let p = crate::jobj! {"type": "band", "plan": {"step": 3, "total": 5, "title": "Benchmark 32 lines"}, "tally": {"tools": 42, "files": 1},
+            "log": ["Read task-1.log", "Edited a.mm", "Compiled pocket_kernels.metal", "Edited pocket_engine.mm"]};
+        assert_eq!(plan_words(&p), Some(("3/5".into(), "Benchmark 32 lines".into())));
+        assert_eq!(tally_words(&p).as_deref(), Some("42 tools \u{b7} 1 file"));
+        assert_eq!(log_lines(&p), ["Edited a.mm", "Compiled pocket_kernels.metal", "Edited pocket_engine.mm"], "the newest three");
+        let empty = crate::jobj! {"type": "band", "plan": {"step": 0, "total": 5, "title": "x"}, "tally": {"tools": 0}, "log": []};
+        assert_eq!((plan_words(&empty), tally_words(&empty), log_lines(&empty).len()), (None, None, 0), "nothing empty");
     }
 
     #[test]

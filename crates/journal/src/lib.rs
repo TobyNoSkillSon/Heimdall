@@ -21,6 +21,7 @@ use serde_json::Value;
 pub mod capture;
 pub mod hook;
 pub mod images;
+pub mod index;
 pub mod reader;
 pub mod redact;
 pub mod salvage;
@@ -273,6 +274,11 @@ pub trait JournalRead: Send + Sync {
     fn tail(&self, kinds: &[Kind], n: usize) -> anyhow::Result<Vec<Record>> {
         self.query(&Query { kinds: kinds.to_vec(), last: Some(n), ..Query::default() })
     }
+    /// How many records this store has taken or dropped so far (appends, forgets), when it counts them: a reader that
+    /// saw the same count before has nothing new to read here (`None`: unknown, always read).
+    fn changes(&self) -> Option<u64> {
+        None
+    }
     /// Records since `from_ms` (the Goals and plan-refresher input since their last pass).
     fn since(&self, from_ms: u64) -> anyhow::Result<Vec<Record>> {
         self.query(&Query { from: Some(from_ms), ..Query::default() })
@@ -315,6 +321,9 @@ impl JournalRead for MemJournal {
             out.drain(..out.len().saturating_sub(n));
         }
         Ok(out)
+    }
+    fn changes(&self) -> Option<u64> {
+        Some(self.records.lock().unwrap().len() as u64)
     }
 }
 

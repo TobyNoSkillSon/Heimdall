@@ -1,0 +1,8 @@
+# The bundled SQLite (libsqlite3-sys) is built with SQLITE_ENABLE_MEMORY_MANAGEMENT, which makes every connection
+# in the process share one page cache behind one global mutex, and with memory statistics on, which takes a second
+# global mutex on every allocation. Heimdall uses neither sqlite3_release_memory nor the heap limits, and its reads
+# run on many threads (eight audio planning lanes for embeddings): on 8 Dec those lanes spent 64% of their time
+# waiting on these two mutexes. Each connection now has its own page cache and allocations take no global lock.
+# Guarded by crates/archive/tests/contention.rs (sqlite_is_built_without_the_global_cache_and_memory_locks).
+[env]
+LIBSQLITE3_FLAGS = "-USQLITE_ENABLE_MEMORY_MANAGEMENT -DSQLITE_DEFAULT_MEMSTATUS=0"

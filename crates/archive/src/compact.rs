@@ -228,7 +228,8 @@ pub fn compact_audio_while(root: &Path, now: u64, more: &mut dyn FnMut() -> bool
         }
     }
     result.reclaimed_objects += collect_all(&queue, root, more)?;
-    if result.audio_groups > 0 {
+    // Freed pages stay for reuse unless the disk is nearly full (`store::routine_reclaim`).
+    if result.audio_groups > 0 && store::routine_reclaim(root) {
         store::reclaim_pack(root, store::HOT, 8192 * (result.audio_groups as u32 + 1))?;
         reclaim_index(&queue, 2048 * (result.audio_groups as u32 + 1), more)?;
     }
@@ -422,6 +423,15 @@ fn publish_group(db: &Connection, root: &Path, g: &Group) -> Result<usize> {
         store::ensure_blob(root, &g.pack, &g.key, &g.bytes)?;
         db.prepare_cached("INSERT OR IGNORE INTO audio_objects VALUES(?1,?2,?3,?4,?5,?6,?7)")?
             .execute(params![id, g.rate, g.channels, g.frames, g.codec, g.pack, g.stored_sha])?;
+        // Since 8 Dec capture writes its hot objects in the kept form (`audio::encode_hot`): a group that is exactly one
+        // such object encodes to the same bytes and ID. The object is re-pointed to its month pack (the blob just
+        // ensured there) and its hot blob queued for collection, instead of staying catalogued in the hot pack.
+        let moved = db
+            .prepare_cached("UPDATE audio_objects SET pack=?2 WHERE id=?1 AND pack=?3 AND stored_sha256=?4")?
+            .execute(params![id, g.pack, store::HOT, g.stored_sha])?;
+        if moved == 1 && g.pack != store::HOT {
+            store::queue_gc(db, store::HOT, &store::audio_key(id))?;
+        }
         Ok(())
     };
     if let Some((old, old_quality, ratio)) = &g.equivalent {
@@ -717,7 +727,7 @@ fn compact_records_while(root: &Path, now: u64, more: &mut dyn FnMut() -> bool) 
         result.images += 1;
     }
     result.reclaimed_objects += collect_all(&queue, root, more)?;
-    if result.images > 0 {
+    if result.images > 0 && store::routine_reclaim(root) {
         store::reclaim_pack(root, store::HOT, 8192)?;
     }
     Ok(result)
@@ -1018,7 +1028,7 @@ pub fn compact_metadata_while(root: &Path, now: u64, audio: bool, more: &mut dyn
         }
         n += 1;
     }
-    if n > 0 {
+    if n > 0 && store::routine_reclaim(root) {
         reclaim_index(&queue, 2048 * n as u32, more)?;
     }
     Ok(n)

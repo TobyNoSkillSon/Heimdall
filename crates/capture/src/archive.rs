@@ -14,10 +14,12 @@ pub struct ArchivedBlock {
     pub samples: Vec<f32>,
     pub discontinuity: bool,
 }
-/// One capture timeline (segment) of a session in the archive store. Float32 + zstd level 1:
-/// bit-exact, no VAD gate, no quantization of quiet speech. Exactly +0.0 runs have only a frame
-/// count; -0 and every nonzero bit remain in compressed PCM. Callback rows are buffered and
-/// committed about once a second: hot blobs first, then one short index transaction by the store's writer
+/// One capture timeline (segment) of a session in the archive store. Since 8 Dec each source's PCM is written once, in
+/// the form the archive keeps (`audio::encode_hot`): 16-bit FLAC at the native rate and channels, the precision
+/// compaction kept it at after a day anyway, or lossless float for audio FLAC cannot hold at that precision (a value
+/// outside [-1, 1]). No VAD gate. Exactly +0.0 runs have only a frame count. Rows written before keep their float32
+/// objects (bit-exact, readable as before). Callback rows are buffered and committed about once a second: hot blobs
+/// first (one object per source per second), then one short index transaction by the store's writer
 /// (`heimdall_archive::live`), which the committer waits for.
 pub struct Archive {
     db: Connection,
@@ -30,8 +32,8 @@ pub struct Archive {
     ops: Vec<Op>,
     silence: HashMap<SourceId, Silence>,
     buffered: HashMap<SourceId, PendingPcm>,
-    /// Sealed one-second PCM batches awaiting their object commit at flush.
-    sealed: Vec<(String, NativeFormat, Vec<f32>)>,
+    /// Sealed one-second batches, encoded in their kept form, awaiting their object commit at flush.
+    sealed: Vec<audio::Encoded>,
     read_only: bool,
 }
 #[derive(Clone)]
@@ -234,22 +236,22 @@ impl Archive {
     pub(crate) fn commit_wait(&self) -> Option<std::time::Duration> {
         (self.pending > 0).then(|| std::time::Duration::from_secs(1).saturating_sub(self.last_commit.elapsed()))
     }
-    /// Turns a source's buffered PCM into one object reference for its rows. The object itself is
-    /// encoded and committed at flush.
+    /// Turns a source's buffered PCM into one object for its rows, encoded now in its kept form (its ID names the
+    /// stored bytes); it is committed at flush.
     fn seal_source(&mut self, id: &SourceId) -> Result<()> {
         let Some(p) = self.buffered.remove(id) else { return Ok(()) };
-        let object = audio::native_id(p.format.sample_rate, p.format.channels, &p.samples);
+        let object = audio::encode_hot(p.format.sample_rate, p.format.channels, &p.samples)?;
         for (index, offset) in &p.rows {
             if let Op::Block(row) = &mut self.ops[*index] {
-                row.object = Some(object.clone());
+                row.object = Some(object.id.clone());
                 row.offset = *offset;
             }
         }
-        self.sealed.push((object, p.format, p.samples));
+        self.sealed.push(object);
         Ok(())
     }
     /// A failed flush keeps everything for the next one, a second away on the commit clock (behind a held lock or a
-    /// failing disk, not on every callback, nor back to back on the committer: each attempt re-encodes the sealed audio).
+    /// failing disk, not on every callback, nor back to back on the committer).
     pub fn flush(&mut self) -> Result<()> {
         let result = self.commit();
         if result.is_err() {
@@ -280,11 +282,11 @@ impl Archive {
             // Read before the blobs are written: unchanged under the writer's lock, no collection removed them since,
             // and the writer catalogues them without reading the hot pack (`audio::publish_put`).
             collections = store::collections(&self.db)?;
-            for (id, format, samples) in &sealed {
-                if objects.iter().any(|o| o.id == *id) || audio::catalogued(&self.db, id)? {
+            for o in &sealed {
+                if objects.iter().any(|x: &audio::Encoded| x.id == o.id) || audio::catalogued(&self.db, &o.id)? {
                     continue;
                 }
-                objects.push(audio::encode_lossless(format.sample_rate, format.channels, samples)?);
+                objects.push(o.clone());
             }
             let items: Vec<(String, &[u8])> = objects.iter().map(|o| (store::audio_key(&o.id), o.bytes.as_slice())).collect();
             store::put(&self.root, store::HOT, &items)
@@ -364,7 +366,7 @@ struct Commit {
     /// Blobs this flush committed to the hot pack, and `store::collections` read before it did.
     objects: Vec<audio::Encoded>,
     collections: i64,
-    sealed: std::sync::Arc<Vec<(String, NativeFormat, Vec<f32>)>>,
+    sealed: std::sync::Arc<Vec<audio::Encoded>>,
     dirty: Vec<(i64, u64)>,
 }
 impl Commit {
@@ -372,9 +374,9 @@ impl Commit {
         audio::publish_put(db, &self.root, store::HOT, &self.objects, self.collections)?;
         // An object seen as catalogued before may have been collected since: its blob is written here.
         let mut late = vec![];
-        for (id, format, samples) in self.sealed.iter() {
-            if !self.objects.iter().any(|o| o.id == *id) && !late.iter().any(|o: &audio::Encoded| o.id == *id) && !audio::catalogued(db, id)? {
-                late.push(audio::encode_lossless(format.sample_rate, format.channels, samples)?);
+        for o in self.sealed.iter() {
+            if !self.objects.iter().any(|x| x.id == o.id) && !late.iter().any(|x: &audio::Encoded| x.id == o.id) && !audio::catalogued(db, &o.id)? {
+                late.push(o.clone());
             }
         }
         audio::publish(db, &self.root, store::HOT, &late)?;
@@ -447,6 +449,7 @@ impl Drop for Archive {
 mod tests {
     use super::*;
     use crate::SourceKind;
+    use heimdall_archive::compact;
     fn session(dir: &tempfile::TempDir) -> PathBuf {
         dir.path().join("session-capture-test")
     }
@@ -489,7 +492,8 @@ mod tests {
             };
             if !pcm.is_empty() {
                 a.append(&source.id, next_ns, next_format, &pcm, discontinuity).unwrap();
-                expected.extend_from_slice(&pcm);
+                // Sealed PCM is kept in its 16-bit form since 8 Dec: -0.0 is stored, and reads back, as 0.
+                expected.extend(pcm.iter().map(|x| audio::kept16(*x)));
             }
             // Clean finish must also persist the final partial PCM batch/zero run.
             drop(a);
@@ -506,6 +510,50 @@ mod tests {
             }
         }
     }
+    /// Bug note 2026-12-08T00-06-09 item 3: capture writes each source's second once, as 16-bit FLAC, the precision the
+    /// archive keeps after compaction. Every value comes back at that precision (quiet values, -0, the full scale), and
+    /// a day later compaction keeps the same values bit for bit (no second quantization), re-pointing the object to its
+    /// month pack when the group is that one object. A value outside [-1, 1] keeps the whole second float, bit-exact.
+    #[test]
+    fn capture_writes_the_kept_16_bit_form_once_and_compaction_keeps_its_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = Archive::create(&session(&dir)).unwrap();
+        let f = NativeFormat { sample_rate: 48000, channels: 2 };
+        let s = SourceInfo::new(SourceKind::InputDevice { name: "Synthetic".into(), uid: "kept16".into() }, f, 1);
+        a.add_source(&s, 0).unwrap();
+        let mut pcm: Vec<f32> = (0..48000 * 2).map(|i| ((i as f32 * 0.0137).sin() * 0.6) * if i % 7 == 0 { 1e-4 } else { 1. }).collect();
+        pcm[..8].copy_from_slice(&[1e-9, -0., 0.5, -0.2, f32::from_bits(1), -1., 1., 1.0 / 65536.]);
+        let callbacks = pcm.chunks(1024).collect::<Vec<_>>();
+        for (i, c) in callbacks.iter().enumerate() {
+            a.append(&s.id, i as u64 * 512 * 1_000_000_000 / 48000, f, c, false).unwrap();
+        }
+        a.flush().unwrap();
+        let codecs: Vec<String> = a.db.prepare("SELECT codec FROM audio_objects").unwrap().query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
+        assert_eq!(codecs, ["flac16"], "one object, in the kept form");
+        let kept: Vec<f32> = pcm.iter().map(|x| audio::kept16(*x)).collect();
+        let hot: Vec<f32> = a.read_blocks(&s.id).unwrap().into_iter().flat_map(|b| b.samples).collect();
+        assert_eq!(audio::pcm_bytes(&hot), audio::pcm_bytes(&kept), "every value at the kept precision");
+        assert_eq!(a.read_blocks(&s.id).unwrap().len(), callbacks.len(), "one row per callback, each with its own time");
+        // The same values as the flac16 compaction wrote from float before 8 Dec.
+        let cold_before = compact::encode_cold(&pcm, 48000, 2, &audio::mono_16k(&pcm, 48000, 2).unwrap(), true, false).unwrap();
+        assert_eq!(cold_before.codec, compact::COLD_CODEC);
+        let decoded = audio::decode_object(48000, 2, 48000, cold_before.codec, &cold_before.bytes).unwrap().samples;
+        assert_eq!(audio::pcm_bytes(&decoded), audio::pcm_bytes(&kept), "hot = what compaction kept from float");
+        // A day later: compacted without changing a value, the object moved to its month pack.
+        a.db.execute("UPDATE blocks SET wall_ns=1", []).unwrap();
+        let now = heimdall_archive::wall_ns() + heimdall_archive::DAY_NS;
+        assert_eq!(compact::compact_audio(dir.path(), now, 32000, 4).unwrap().audio_groups, 1);
+        let cold: Vec<f32> = a.read_blocks(&s.id).unwrap().into_iter().flat_map(|b| b.samples).collect();
+        assert_eq!(audio::pcm_bytes(&cold), audio::pcm_bytes(&kept), "compaction kept every value");
+        let (codec, pack): (String, String) = a.db.query_row("SELECT o.codec,o.pack FROM audio_objects o", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((codec.as_str(), pack == store::HOT), ("flac16", false), "re-pointed to the month pack: {pack}");
+        // Out of range: the second stays float, bit-exact.
+        let loud: Vec<f32> = (0..960).map(|i| if i == 5 { 1.5 } else { f32::from_bits(0x3c000001 + i) }).collect();
+        a.append(&s.id, 2_000_000_000, f, &loud, false).unwrap();
+        a.flush().unwrap();
+        let rows = a.read_blocks(&s.id).unwrap();
+        assert_eq!(audio::pcm_bytes(&rows.last().unwrap().samples), audio::pcm_bytes(&loud));
+    }
     #[test]
     fn callbacks_share_one_hot_object_without_changing_native_bits() {
         let dir = tempfile::tempdir().unwrap();
@@ -516,7 +564,8 @@ mod tests {
         let mut expected = vec![];
         for i in 0..32u64 {
             let pcm: Vec<f32> = (0..512).map(|n| f32::from_bits(0x3c000001 + n + i as u32 * 512)).collect();
-            expected.push(pcm.clone());
+            // Kept at 16 bits since 8 Dec (`audio::encode_hot`); these values are all inside [-1, 1].
+            expected.push(pcm.iter().map(|x| audio::kept16(*x)).collect::<Vec<_>>());
             a.append(&source.id, i * 512 * 1_000_000_000 / 48000, format, &pcm, false).unwrap();
         }
         a.flush().unwrap();
@@ -655,7 +704,8 @@ mod tests {
         let rows = a.read_blocks(&source.id).unwrap();
         assert_eq!(rows.iter().map(|r| r.samples.len()).collect::<Vec<_>>(), [6720, 640, 1280, 640]);
         assert_eq!(rows[2].format, stereo);
-        assert!(rows[3].samples.iter().all(|v| v.to_bits() == (-0_f32).to_bits()));
+        // -0.0 is sealed PCM, not part of the zero run; kept in its 16-bit form it reads back as 0.
+        assert!(rows[3].samples.iter().all(|v| v.to_bits() == audio::kept16(-0.).to_bits()));
         let removed: Option<i64> = a.db.query_row("SELECT removed_ns FROM sources WHERE id=?1", [&source.id.0], |r| r.get(0)).unwrap();
         assert_eq!(removed, Some(520_000_000));
         assert_eq!(a.db.query_row("SELECT count(*) FROM gaps", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
@@ -667,7 +717,8 @@ mod tests {
         let f = NativeFormat { sample_rate: 48000, channels: 2 };
         let s = SourceInfo::new(SourceKind::InputDevice { name: "Synthetic".into(), uid: "test".into() }, f, 1);
         a.add_source(&s, 100).unwrap();
-        let pcm = vec![1e-9, -0., 0.5, -0.2, f32::from_bits(1), -1.];
+        // Values outside [-1, 1] keep the second float and bit-exact (`audio::encode_hot`); inside, 16-bit since 8 Dec.
+        let pcm = vec![1e-9, -0., 0.5, -0.2, f32::from_bits(1), -1.5];
         a.append(&s.id, 100, f, &pcm, false).unwrap();
         a.append(&s.id, 1_000_000, f, &[0.; 960], false).unwrap();
         a.append(&s.id, 11_000_000, f, &[0.; 960], false).unwrap();
@@ -707,13 +758,15 @@ mod tests {
         a.db.execute("UPDATE blocks SET wall_ns=1", []).unwrap();
         let now = heimdall_archive::wall_ns() + heimdall_archive::DAY_NS;
         assert_eq!(heimdall_archive::compact::compact_audio(dir.path(), now, 32000, 1).unwrap().audio_groups, 1);
-        let id = audio::native_id(16000, 1, &pcm);
+        let id = audio::encode_hot(16000, 1, &pcm).unwrap().id;
         assert!(!store::has(dir.path(), store::HOT, &store::audio_key(&id)).unwrap());
-        // The same bits again (a replayed notification sound): a fresh hot object, readable.
+        // The same bits again (a replayed notification sound): the object, re-pointed to its month pack when it went
+        // cold (the kept form since 8 Dec), is referenced again, readable.
         a.append(&s.id, 2_000_000_000, f, &pcm, false).unwrap();
         a.flush().unwrap();
-        assert!(store::has(dir.path(), store::HOT, &store::audio_key(&id)).unwrap());
+        let pack: String = a.db.query_row("SELECT pack FROM audio_objects WHERE id=?1", [&id], |r| r.get(0)).unwrap();
+        assert!(store::has(dir.path(), &pack, &store::audio_key(&id)).unwrap());
         let rows = a.read_blocks(&s.id).unwrap();
-        assert_eq!(rows[1].samples, pcm);
+        assert_eq!(rows[1].samples, pcm.iter().map(|x| audio::kept16(*x)).collect::<Vec<_>>());
     }
 }

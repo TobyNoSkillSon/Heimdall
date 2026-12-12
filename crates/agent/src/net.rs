@@ -250,6 +250,13 @@ pub trait Path: Send + Sync {
         let link = self.link();
         Box::pin(async move { link })
     }
+    // ---- night1208 power ----
+    /// Resolves when the link may have changed: after `LINK_POLL` by default (the fakes in tests); the system's path
+    /// waits for configd's change notice instead (`SystemPath`).
+    fn changed(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(tokio::time::sleep(LINK_POLL))
+    }
+    // ---- end night1208 power ----
 }
 /// The real one: configd's `State:/Network/Global/IPv4` and `IPv6` (the primary interface) and `State:/Network/Global/DNS`
 /// (the default resolver). A local read, no network traffic.
@@ -260,6 +267,19 @@ impl Path for SystemPath {
     fn read(&self) -> Pin<Box<dyn Future<Output = Link> + Send + '_>> {
         Box::pin(async { tokio::task::spawn_blocking(sc::link).await.unwrap_or_default() })
     }
+    // ---- night1208 power ---- (bug note 2026-12-05T15-54-06: idle wakeups) The link was read every second: a wakeup,
+    // a blocking-thread hop and three configd requests a second for the life of the app. configd now tells us when one
+    // of the three keys changes (`sc::watch`), so it is read on that notice, and every `LINK_FALLBACK` in case a notice
+    // is lost. Where the notice cannot be registered, the one-second poll stays.
+    fn changed(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async {
+            match sc::watch() {
+                Some(notice) => { let _ = tokio::time::timeout(LINK_FALLBACK, notice.notified()).await; }
+                None => tokio::time::sleep(LINK_POLL).await,
+            }
+        })
+    }
+    // ---- end night1208 power ----
 }
 
 // ---- fix1203 review #3 ----
@@ -284,6 +304,8 @@ fn parse_resolver(s: &str, index: impl Fn(&str) -> u32) -> Option<SocketAddr> {
 /// How often the Mac's link is read, and how long after it is back (with a resolver) before the first probe: on 3 Dec at
 /// 17:51:32.285 a lookup landed 307 ms before en0 came up and 596 ms before the default resolver was published.
 pub const LINK_POLL: Duration = Duration::from_secs(1);
+/// ---- night1208 power ---- With configd's change notices, the link is still read this often in case one is lost.
+pub const LINK_FALLBACK: Duration = Duration::from_secs(10);
 pub const SETTLE: Duration = Duration::from_secs(2);
 /// While the Mac's DNS cache is stuck, its resolver is asked again this often (each ask is answered from the cache on
 /// this Mac, no packet goes out).
@@ -309,11 +331,14 @@ pub fn mac() -> &'static watch::Sender<Link> {
 }
 /// Whether the Mac itself has no network path now (as last read; `false` while nothing is known).
 pub fn mac_offline() -> bool { let l = mac().borrow(); l.known && !l.online }
-/// Reads the Mac's link every `LINK_POLL` into `mac()` until its task ends.
+/// Reads the Mac's link into `mac()` whenever it may have changed (`Path::changed`) until its task ends.
 pub async fn watch_mac(path: &dyn Path) {
+    watch_into(path, mac()).await
+}
+async fn watch_into(path: &dyn Path, into: &watch::Sender<Link>) {
     loop {
         let link = path.read().await;
-        mac().send_if_modified(|l| {
+        into.send_if_modified(|l| {
             if *l == link { return false; }
             if l.online != link.online || l.resolvers.is_empty() != link.resolvers.is_empty() {
                 eprintln!("network: the Mac is {} (interface {}, {} resolver(s))", if link.online { "online" } else { "offline" }, link.interface.as_deref().unwrap_or("none"), link.resolvers.len());
@@ -321,7 +346,7 @@ pub async fn watch_mac(path: &dyn Path) {
             *l = link;
             true
         });
-        tokio::time::sleep(LINK_POLL).await;
+        path.changed().await;
     }
 }
 
@@ -827,6 +852,49 @@ mod sc {
         })
     }
     // ---- end fix1203 review ----
+    // ---- night1208 power ----
+    unsafe extern "C" {
+        static kCFTypeArrayCallBacks: c_void;
+        fn CFArrayCreate(alloc: Ref, values: *const Ref, count: isize, callbacks: *const c_void) -> Ref;
+        fn dispatch_queue_create(label: *const c_char, attr: Ref) -> Ref;
+    }
+    #[link(name = "SystemConfiguration", kind = "framework")]
+    unsafe extern "C" {
+        fn SCDynamicStoreSetNotificationKeys(store: Ref, keys: Ref, patterns: Ref) -> u8;
+        fn SCDynamicStoreSetDispatchQueue(store: Ref, queue: Ref) -> u8;
+    }
+    /// The keys `read` reads.
+    pub const KEYS: [&str; 3] = ["State:/Network/Global/IPv4", "State:/Network/Global/IPv6", "State:/Network/Global/DNS"];
+    static NOTICE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+    extern "C" fn changed(_store: Ref, _keys: Ref, _info: *mut c_void) {
+        // A stored permit when nobody waits yet: a change between a read and the next wait is not missed.
+        NOTICE.notify_one();
+    }
+    /// configd's change notice for `KEYS`, registered once for the process on its own dispatch queue (the store and
+    /// queue live as long as the process). None when it cannot be registered.
+    pub fn watch() -> Option<&'static tokio::sync::Notify> {
+        struct Registered(bool);
+        static ONCE: std::sync::OnceLock<Registered> = std::sync::OnceLock::new();
+        ONCE.get_or_init(|| Registered(unsafe { register() })).0.then_some(&NOTICE)
+    }
+    unsafe fn register() -> bool {
+        unsafe {
+            let name = cfstr("heimdall-net-watch");
+            let store = SCDynamicStoreCreate(std::ptr::null(), name.0, changed as *const c_void, std::ptr::null());
+            if store.is_null() { return false; }
+            let keys: Vec<Owned> = KEYS.iter().map(|k| cfstr(k)).collect();
+            let refs: Vec<Ref> = keys.iter().map(|k| k.0).collect();
+            let array = Owned(CFArrayCreate(std::ptr::null(), refs.as_ptr(), refs.len() as isize, (&raw const kCFTypeArrayCallBacks).cast()));
+            let label = CString::new("heimdall.net.watch").unwrap_or_default();
+            let queue = dispatch_queue_create(label.as_ptr(), std::ptr::null());
+            let ok = !array.0.is_null() && !queue.is_null()
+                && SCDynamicStoreSetNotificationKeys(store, array.0, std::ptr::null()) != 0
+                && SCDynamicStoreSetDispatchQueue(store, queue) != 0;
+            if !ok { CFRelease(store); }
+            ok
+        }
+    }
+    // ---- end night1208 power ----
     fn read(store: Ref) -> Link {
         let interface = field(store, "State:/Network/Global/IPv4", "PrimaryInterface", string)
             .or_else(|| field(store, "State:/Network/Global/IPv6", "PrimaryInterface", string));
@@ -841,6 +909,7 @@ mod sc {
 #[cfg(not(target_os = "macos"))]
 mod sc {
     pub fn link() -> super::Link { super::Link::default() }
+    pub fn watch() -> Option<&'static tokio::sync::Notify> { None }
 }
 // ---- end fix1203 net ----
 
@@ -864,6 +933,44 @@ mod tests {
             Box::pin(async move { if up { Lookup::Connects } else { Lookup::Fails } })
         }
     }
+    // ---- night1208 power ----
+    /// A path that says when it changed, as configd's notice does.
+    struct Noticed { link: std::sync::Mutex<Link>, notice: Arc<tokio::sync::Notify>, reads: AtomicUsize }
+    impl Path for Noticed {
+        fn link(&self) -> Link { self.reads.fetch_add(1, Ordering::SeqCst); self.link.lock().unwrap().clone() }
+        fn changed(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            let n = self.notice.clone();
+            Box::pin(async move { n.notified().await })
+        }
+    }
+    /// Bug note 2026-12-05T15-54-06 (idle wakeups): the link is read once and then only on a change notice, not every
+    /// second; a change is in the watch at once.
+    #[tokio::test(start_paused = true)]
+    async fn the_link_is_read_on_a_change_notice_not_every_second() {
+        let path = Arc::new(Noticed { link: std::sync::Mutex::new(ready_link()), notice: Arc::new(tokio::sync::Notify::new()), reads: AtomicUsize::new(0) });
+        let into = Arc::new(watch::Sender::new(Link::default()));
+        let (p, i) = (path.clone(), into.clone());
+        let task = tokio::spawn(async move { watch_into(p.as_ref(), &i).await });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(*into.borrow(), ready_link());
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        assert_eq!(path.reads.load(Ordering::SeqCst), 1, "no reads without a notice");
+        let offline = Link { known: true, online: false, interface: None, resolvers: vec![] };
+        *path.link.lock().unwrap() = offline.clone();
+        path.notice.notify_one();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(*into.borrow(), offline);
+        assert_eq!(path.reads.load(Ordering::SeqCst), 2);
+        task.abort();
+    }
+    /// configd takes the registration for the three keys (a local, read-only request; no prompt).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn configd_change_notices_register() {
+        assert!(sc::watch().is_some());
+        assert!(sc::watch().is_some(), "registered once, then reused");
+    }
+    // ---- end night1208 power ----
     /// A link that is online with a resolver.
     fn ready_link() -> Link { Link { known: true, online: true, interface: Some("en0".into()), resolvers: vec!["172.20.10.1:53".parse().unwrap()] } }
 

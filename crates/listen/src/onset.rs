@@ -172,6 +172,34 @@ pub fn refine_with_energy(words: &mut [Word], audio: &[f32], audio_start_ns: u64
     }
 }
 
+// ---- night1208 voice: an utterance's span is its speech (bug note 2026-12-07T22-33-56) ----
+/// How far before its first word an utterance's span may start: the speech detector's onset leads the first word by a
+/// few hundred milliseconds (more after a snapped pre-roll word); two seconds keeps every real lead.
+pub const SPAN_LEAD_NS: u64 = 2_000_000_000;
+/// How far past its last word an utterance's span may end: the end of speech follows the last word by 300 ms, Smart
+/// Turn's final a little later.
+pub const SPAN_TAIL_NS: u64 = 2_000_000_000;
+
+/// An utterance's span (`start`, `end`, from its speech onset and its final) clamped to its words: never more than
+/// `SPAN_LEAD_NS` before its first word nor `SPAN_TAIL_NS` after its last. An onset that stayed open with no words of
+/// its own (noise, or speech whose final never came) was kept by the next utterance, which then began minutes or hours
+/// before its words (7 Dec: 601 s for "To", 40,036 s for one Polish line; 1,182 archived lines start over a minute
+/// before their first word). Without words, or with words wholly outside it, the span is as given. Word order is not trusted (some decodes run
+/// backwards): the earliest start and latest end count.
+pub fn speech_span(start: u64, end: u64, words: &[Word]) -> (u64, u64) {
+    let (Some(first), Some(last)) = (words.iter().map(|w| w.start_ns).min(), words.iter().map(|w| w.end_ns.max(w.start_ns)).max()) else {
+        return (start, end);
+    };
+    // Words wholly outside the span are on another clock (or wrong): nothing to clamp to.
+    if last < start || first > end {
+        return (start, end);
+    }
+    let start = start.max(first.saturating_sub(SPAN_LEAD_NS));
+    let end = end.min(last.saturating_add(SPAN_TAIL_NS)).max(start);
+    (start, end)
+}
+// ---- end ----
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -404,5 +432,27 @@ mod tests {
         // A discontinuous block starts over.
         h.push(10_000 * BLOCK_NS + 5, false);
         assert_eq!((h.voiced.len(), h.origin_ns), (1, 10_000 * BLOCK_NS + 5));
+    }
+
+    // ---- night1208 voice (bug note 2026-12-07T22-33-56) ----
+    /// A line whose onset stayed open for hours before its words keeps only its speech; a real lead and tail stay.
+    #[test]
+    fn an_utterance_span_is_clamped_to_its_words() {
+        const S: u64 = 1_000_000_000;
+        let w = |t: &str, a: u64, b: u64| Word { text: t.into(), start_ns: a, end_ns: b, confidence: 1. };
+        // 7 Dec: "To" with a 601 s span; the 11 h Polish line.
+        assert_eq!(speech_span(100 * S, 701 * S, &[w("To", 700 * S, 700 * S + 300_000_000)]), (698 * S, 701 * S));
+        let line = [w("Nie", 40_000 * S, 40_000 * S + 200_000_000), w("wiem", 40_001 * S, 40_002 * S)];
+        assert_eq!(speech_span(0, 40_003 * S, &line), (39_998 * S, 40_003 * S));
+        // A real onset 400 ms before the first word and an end 600 ms after the last: unchanged.
+        let ok = [w("hello", 10 * S, 10 * S + 500_000_000), w("there", 11 * S, 12 * S)];
+        assert_eq!(speech_span(10 * S - 400_000_000, 12 * S + 600_000_000, &ok), (10 * S - 400_000_000, 12 * S + 600_000_000));
+        // An end far past the last word is clamped too; backwards word times use the earliest start and latest end.
+        assert_eq!(speech_span(10 * S, 3_600 * S, &ok), (10 * S, 14 * S));
+        let backwards = [w("b", 11 * S, 12 * S), w("a", 10 * S, 10 * S + 1)];
+        assert_eq!(speech_span(0, 13 * S, &backwards), (8 * S, 13 * S));
+        // No words, or words wholly outside the span (another clock): as given.
+        assert_eq!(speech_span(5 * S, 900 * S, &[]), (5 * S, 900 * S));
+        assert_eq!(speech_span(500 * S, 900 * S, &ok), (500 * S, 900 * S));
     }
 }

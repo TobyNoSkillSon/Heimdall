@@ -355,7 +355,8 @@ fn schema_upgrade_retains_existing_tags_and_failed_recording_rolls_back_projecti
                 change: ScreenChange::VisualChange
             })
         )
-        .is_err());
+        .is_ok(), "batched: the sample's error comes at its epoch's hand-over");
+    assert!(w.close(id).is_err(), "the failed sample's error reaches its epoch's writer");
     assert_eq!(
         db.query_row("SELECT count(*) FROM video_samples", [], |r| r
             .get::<_, i64>(0))?,
@@ -502,11 +503,18 @@ fn recorded_representatives_prepare_screen_and_moment_hot_and_cold() -> Result<(
             for input in [c,&moment] {
                 let out=tempfile::tempdir()?;
                 let prepared=prepare_chunk(t.path(),input,out.path())?;
-                let paths:Vec<_>=prepared.iter().flat_map(|i|&i.parts).filter_map(|p|if let Part::Image{path}=p {Some(path)}else{None}).collect();
+                // The frame goes to the worker at the model's input size (`Media.targetSize` of 128×72 is 1056×576),
+                // as RGB; the file fallback holds those bytes.
+                let paths:Vec<_>=prepared.iter().flat_map(|i|&i.parts).filter_map(|p|if let Part::PixelsFile{path,width,height}=p {Some((path,*width,*height))}else{None}).collect();
                 assert_eq!(paths.len(),1);
-                let image=image::open(paths[0])?.to_rgb8();
-                assert_eq!(image.dimensions(),(128,72));
-                assert!(image.as_raw().iter().all(|v|v.abs_diff(80)<20));
+                assert_eq!((paths[0].1,paths[0].2),(1056,576));
+                let rgb=std::fs::read(paths[0].0)?;
+                assert_eq!(rgb.len(),1056*576*3);
+                assert!(rgb.iter().all(|v|v.abs_diff(80)<20));
+                // In memory (what the embedder sends), the same bytes.
+                let memory=heimdall_archive::embedding::prepare_chunk_memory(t.path(),input)?;
+                let pixels=memory.iter().flat_map(|i|&i.parts).find_map(|p|if let Part::Pixels{rgb,..}=p {Some(rgb.clone())}else{None}).unwrap();
+                assert_eq!(*pixels,rgb);
             }
         }
         // Tiering preserves the explicit uncovered interval inside this epoch.

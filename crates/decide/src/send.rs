@@ -6,6 +6,32 @@ use std::collections::{BTreeMap, VecDeque};
 use crate::names::Names;
 
 pub const WINDOW: usize = 2000;
+/// Decider V9 mmBERT's window: its training rows' ceiling, 3,584 tokens with `<bos>` and `<eos>` (datasets/v9-mmbert),
+/// counted by its engine's tokenizer as it reads them; no question text (its heads replace the questions).
+pub const WINDOW_V9: usize = 3584;
+/// The most tokens any decider's request may read (the answers' checks): V9's window and a screen-command marker.
+pub const MAX_WINDOW: usize = 3648;
+
+/// How a request is fitted for the loaded decider: the d1-2B deciders count the question text plus the template's
+/// envelope inside 2,000 tokens; V9 mmBERT reads the state alone inside 3,584 (`reserve`: a marker line it puts first).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Window {
+    pub tokens: usize,
+    pub question_overhead: bool,
+    pub reserve: usize,
+}
+impl Window {
+    pub const D1: Window = Window { tokens: WINDOW, question_overhead: true, reserve: 0 };
+    pub const ENCODER: Window = Window { tokens: WINDOW_V9, question_overhead: false, reserve: 0 };
+    /// V9's screen-command check: the marker line (`Screen question: take a screenshot`) comes before the state.
+    pub const ENCODER_COMMAND: Window = Window { tokens: WINDOW_V9, question_overhead: false, reserve: 16 };
+    /// The state's budget for this question.
+    pub fn budget(self, question: &Value, tokens: &mut impl FnMut(&str) -> Result<usize>) -> Result<usize> {
+        let overhead = if self.question_overhead { tokens(&question.to_string())? + 128 } else { self.reserve };
+        ensure!(overhead < self.tokens, "send question exceeds window");
+        Ok(self.tokens - overhead)
+    }
+}
 /// How long after Heimdall's voice its finish time is restored across a restart (`bridge::Tools`). There is no
 /// follow-up window any more (decision 33, 28 Oct 20:43): every sentence goes to the decider with its context.
 pub const FOLLOW_UP_NS: u64 = 30_000_000_000;
@@ -48,6 +74,10 @@ pub enum Trigger {
     /// The user's first line on a live phone stream he started with a press (13 Nov: streaming is the phone's only way to
     /// talk): addressed to Heimdall as a push-to-talk press is, whatever d1 would say (app/src/phone_mic.rs).
     PhonePress,
+    /// The user's line within his turn still open after a decider send (night1206 silentsend, bug note
+    /// 2026-12-06T21-17-24; app/src/bridge/hold.rs `open_turn`): his further words steer the run that send started,
+    /// whatever d1 says about them alone. The host decides it, never d1.
+    OpenTurn,
 }
 pub fn explicit_trigger(
     text: &str,
@@ -324,7 +354,7 @@ pub const FAREWELL_SLACK_NS: u64 = 5_000_000_000;
 /// minutes his lines to Heimdall, sent by V5 at 0.93, 0.82 and 0.72, were held as call chatter). A farewell, English or
 /// Polish, ends the line, followed by at most one word ("See ya, sir", "Bye, man"): "na razie nie wiem" ("so far") and
 /// "I gotta go check the logs" are not goodbyes (review 29 Oct). An unambiguous goodbye ending any sentence of the line
-/// counts too (bug 2026-11-04T17-48-24: Angel's "Sorry, bro, take care. Good luck." and the user's "Okay man, I gotta go. I
+/// counts too (bug 2026-11-04T17-48-24: Robin's "Sorry, bro, take care. Good luck." and the user's "Okay man, I gotta go. I
 /// will probably come back later. …" closed nothing, and Heimdall held his replies for two more minutes); "see you" and
 /// "na razie" only end the line ("Nice to see you. So, about the build", "Nie wiem na razie. Ale…").
 pub fn farewell(text: &str) -> bool {
@@ -412,7 +442,7 @@ pub fn addressed_by_name_for(n: &Names, text: &str) -> bool {
     false
 }
 /// The name at `i` is the subject of a statement about Heimdall, not an address: no punctuation after it and a
-/// third-person verb next ("Yeah, Heimdall is searching already.", the user to Angel in a call, bug 2026-11-05T02-32-17,
+/// third-person verb next ("Yeah, Heimdall is searching already.", the user to Robin in a call, bug 2026-11-05T02-32-17,
 /// 00:13:07: it woke the agent at once though d1 said not_for_heimdall 0.99). An inverted question stays an address
 /// ("Heimdall is it done?", "Heimdall did you see that"): a subject pronoun right after the verb. Modals ("Heimdall can
 /// you…") are never read as a statement.
@@ -787,11 +817,14 @@ impl Snapshot {
     /// names, and the question exactly as given. v5 learned its questions with Heimdall and the user in their words
     /// whatever the header says, so they are never renamed. Counts the complete serialized state and reserves the
     /// fixed question plus the native template envelope (the native receipt supplies the executed count).
-    pub fn fit_v5(&self, n: &Names, question: &Value, mut tokens: impl FnMut(&str) -> Result<usize>) -> Result<Fitted> {
+    pub fn fit_v5(&self, n: &Names, question: &Value, tokens: impl FnMut(&str) -> Result<usize>) -> Result<Fitted> {
+        self.fit_in(n, question, Window::D1, tokens)
+    }
+    /// `fit_v5` inside the loaded decider's window (`Window`): the same layout and the same order of cuts (oldest
+    /// conversation lines first, then the start of the pending speech), the rule V9's training rows were cut by.
+    pub fn fit_in(&self, n: &Names, question: &Value, window: Window, mut tokens: impl FnMut(&str) -> Result<usize>) -> Result<Fitted> {
         let header = format!("{}\n", n.header());
-        let overhead = tokens(&question.to_string())? + 128;
-        ensure!(overhead < WINDOW, "send question exceeds window");
-        let budget = WINDOW - overhead;
+        let budget = window.budget(question, &mut tokens)?;
         let mut history: Vec<_> = self.turns.iter().collect();
         let mut pending = self
             .pending
@@ -944,6 +977,28 @@ mod tests {
             }
         }
         assert_eq!(context.pending_text(), "User: A new thought");
+    }
+    /// Decider V9 mmBERT reads the state alone in 3,584 tokens (its training rows' ceiling), so it keeps more of the
+    /// conversation than the d1-2B deciders' 2,000 with the question; the layout and the cuts are the same.
+    #[test]
+    fn the_encoder_window_keeps_more_conversation_and_no_question() {
+        let mut c = Conversation::default();
+        for i in 0..400 {
+            c.append("Heimdall", &format!("earlier line number {i}"), false);
+        }
+        c.append("User", "what time is it", true);
+        let count = |s: &str| Ok(s.len() / 3);
+        let q = crate::send_v3::question_v5();
+        let d1 = c.snapshot().fit_in(&Names::default(), q, Window::D1, count).unwrap();
+        let enc = c.snapshot().fit_in(&Names::default(), q, Window::ENCODER, count).unwrap();
+        assert!(enc.dropped_turns < d1.dropped_turns, "{} vs {}", enc.dropped_turns, d1.dropped_turns);
+        assert!(enc.context_tokens <= WINDOW_V9 && enc.context_tokens > WINDOW, "{}", enc.context_tokens);
+        assert!(d1.context_tokens + count(&q.to_string()).unwrap() + 128 <= WINDOW);
+        let state = enc.request["state"].as_str().unwrap();
+        assert!(state.ends_with("Pending speech since last send (includes current sentence):\nUser: what time is it"));
+        assert_eq!(c.snapshot().fit_v5(&Names::default(), q, count).unwrap().request, d1.request, "fit_v5 is the d1 window");
+        // A screen-command check keeps room for its marker line.
+        assert_eq!(Window::ENCODER_COMMAND.budget(q, &mut |_: &str| Ok(1)).unwrap(), WINDOW_V9 - 16);
     }
     #[test]
     fn window_evicts_old_turns_before_pending_and_retains_full_delivery() {
@@ -1133,7 +1188,7 @@ mod tests {
         }
         // His sign-off to the call is not a goodbye phrase ("gonna go <verb>" is not, like "I gotta go check the logs"):
         // the address by name ends the call instead (app pipeline, `call_goodbye`).
-        assert!(!farewell("Anyways, Angel, I think I'm gonna go try to figure out something."));
+        assert!(!farewell("Anyways, Robin, I think I'm gonna go try to figure out something."));
         assert!(!farewell("So yeah guys."));
     }
     #[test]
@@ -1227,7 +1282,7 @@ mod night2_listen_tests {
             assert!(call_trigger_waits(Trigger::Name, text), "{text}");
         }
     }
-    /// Bug 2026-11-05T02-32-17. In the call with Angel (00:13:07) the user's "Yeah, Heimdall is searching already." woke the
+    /// Bug 2026-11-05T02-32-17. In the call with Robin (00:13:07) the user's "Yeah, Heimdall is searching already." woke the
     /// agent at once as an address, though d1 said not_for_heimdall 0.99; it is a statement about Heimdall, so in a call
     /// it now waits for d1. At 02:31:58 "…call you Heimdall like so often" was already a mention (d1 decided it).
     #[test]
@@ -1387,7 +1442,7 @@ mod farewell_tests {
     /// Bug 2026-11-04T17-48-24: the goodbyes of 17:46 sat mid-line, and the user then told Heimdall he was off the call.
     #[test]
     fn a_goodbye_mid_line_and_his_off_the_call_end_the_call() {
-        assert!(farewell("Sorry, bro, take care. Good luck."), "Angel, 17:46");
+        assert!(farewell("Sorry, bro, take care. Good luck."), "Robin, 17:46");
         assert!(farewell("God damn. Okay man, I gotta go. I will probably come back later. I need to finish this shit because I have six hours to send the fucking CV."), "User, 17:46");
         for t in ["I'll take care of it.", "Take care of the build first, then we talk.", "Bye is a word I said earlier. And then?",
             "Nice to see you. So, about the build.", "Nie wiem na razie. Ale zobaczymy.", "Okay, see ya. Wait, one more thing about the deploy."] {

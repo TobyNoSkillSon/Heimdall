@@ -334,6 +334,7 @@ impl Pipeline {
         // The public edition runs the decider its download at the chosen precision holds (V8 at 4 bits, V6 at 8 and 16).
         if let Some(m) = crate::settings::public_decider_model(next.decider_precision) { next.decider_model = m; }
         heimdall_archive::rerank::set_candidates(next.memory_rerank);
+        crate::embeddings::publish_v2(next.embedding_v2.as_ref()); // ---- embedding v2 ---- applied on the embedding thread
         // A removed selection leaves nothing chosen (never another model). The agent's model and the engine are
         // independent (30 Oct): a pick in Agent ▸ Model never runs or stops the engine; the Engine tile and section do.
         next.normalize_agent_model();
@@ -414,6 +415,7 @@ impl Pipeline {
         crate::background_model::publish_fallback_paid(self.settings.background_fallback_paid);
         // A task turned off or given another model leaves the fallback's sign now, not at its next call.
         crate::background_fallback::refresh_routes();
+        self.tools.emergency.set_cloud_fallback(self.settings.local_cloud_fallback); // ---- night1206 fallback ----
         // Claude Code subscription on or off is a change of agent like a model switch (docs/claude-relay.md).
         if old.dry_run != self.settings.dry_run || old.agent_model != self.settings.agent_model || model_changed || old.agent_relay != self.settings.agent_relay
             || (self.settings.agent_relay && (old.agent_relay_model != self.settings.agent_relay_model || old.agent_relay_account != self.settings.agent_relay_account)) {

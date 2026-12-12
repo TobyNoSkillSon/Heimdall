@@ -425,11 +425,21 @@ pub fn write_connection(data: &Path, url: &str, token: &str, thread: &str) -> Re
         f.write_all(body.as_bytes())?;
         f.sync_all()?;
     }
+    // ---- night1206 relay ---- the thread the grant leaves is remembered as replaced, so its late calls are told so.
+    // Recorded before the grant moves: the new grant is the last thing to appear, as before.
+    heimdall_emergency::retired::record_move(data, granted_thread(data).as_deref(), thread, crate::now_ms());
     std::fs::rename(&tmp, dir.join(CONNECTION)).context("emergency connection not written")?;
     Ok(())
 }
+/// ---- night1206 relay ---- The thread the grant names now, if any.
+fn granted_thread(data: &Path) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(data.join(DIR).join(CONNECTION)).ok()?).ok()?;
+    v["thread"].as_str().map(str::to_owned)
+}
 /// The token dies with emergency mode: the file goes (the server stops accepting it on its own).
 pub fn remove_connection(data: &Path) -> Result<()> {
+    // ---- night1206 relay ---- a relay thread whose grant ends is remembered as replaced once another one starts.
+    if let Some(old) = granted_thread(data) { heimdall_emergency::retired::record_move(data, Some(&old), "", crate::now_ms()); }
     match std::fs::remove_file(data.join(DIR).join(CONNECTION)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
         _ => Ok(()),

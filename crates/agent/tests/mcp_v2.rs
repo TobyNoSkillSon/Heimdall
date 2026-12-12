@@ -95,7 +95,8 @@ fn full_catalog_schema_snapshot() {
     // write_at_caret, both editions (16 Nov).
     // forget_range, both editions (17 Nov).
     // MCP rebuild (20 Nov): personalise and screen_frames hidden (still answered), `more` appended last; gaze personal only.
-    assert_eq!(list.len(), if cfg!(feature = "public") { 43 } else { 45 + GAZE_TAIL });
+    // ask_secret, both editions (night1206 secret, bug note 2026-12-06T23-47-01); personas personal only (EXC-PERSONA).
+    assert_eq!(list.len(), if cfg!(feature = "public") { 44 } else { 46 + GAZE_TAIL });
     let mut names = std::collections::HashSet::new();
     for t in list {
         assert!(names.insert(t["name"].as_str().unwrap()));
@@ -810,4 +811,30 @@ fn persona_tools_are_personal_only_last_and_strict() {
     }
     let d = tools().as_array().unwrap().iter().find(|t| t["name"] == "persona_message").unwrap()["description"].as_str().unwrap().to_owned();
     for must in ["never starts persona mode", "own session", "aloud true", "voice tag", "tell_heimdall"] { assert!(d.contains(must), "{must}: {d}") }
+}
+
+// ---- night1206 secret (bug note 2026-12-06T23-47-01) ----
+/// Heimdall's own secret card: `ask_secret`, right after `ask_close`, label and reason required, placeholder and
+/// command optional and bounded, nothing else accepted; it names the one-use file and steers away from T3's card.
+#[test]
+fn ask_secret_is_listed_after_ask_close_and_strict() {
+    let names: Vec<String> = tools().as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect();
+    let at = names.iter().position(|n| n == "ask_close").unwrap();
+    assert_eq!(names[at + 1], "ask_secret");
+    assert!(agent::mcp_contract::known("ask_secret"));
+    let ok = json!({"label":"Mac password","reason":"powermetrics needs sudo for the night energy run"});
+    assert!(validate_tool("ask_secret", &ok).is_ok());
+    assert!(validate_tool("ask_secret", &json!({"label":"Mac password","reason":"r","placeholder":"Password","command":"powermetrics -n 1"})).is_ok());
+    assert!(validate_tool("ask_secret", &json!({"label":"Mac password"})).is_err(), "reason is required");
+    assert!(validate_tool("ask_secret", &json!({"reason":"r"})).is_err(), "label is required");
+    assert!(validate_tool("ask_secret", &json!({"label":"x","reason":"r","value":"hunter2"})).is_err(), "no other field");
+    assert!(validate_tool("ask_secret", &json!({"label":"x".repeat(61),"reason":"r"})).is_err());
+    assert!(validate_tool("ask_secret", &json!({"label":"x","reason":"r","command":"x".repeat(201)})).is_err());
+    let t = tools().as_array().unwrap().iter().find(|t| t["name"] == "ask_secret").unwrap().clone();
+    let d = t["description"].as_str().unwrap();
+    for needed in ["one-use", "request_secret", "sudo -S -p '' <command> < <path>", "notch"] {
+        assert!(d.contains(needed), "description names {needed:?}: {d}");
+    }
+    assert_eq!(t["annotations"]["destructiveHint"], false);
+    assert!(!agent::mcp_contract::writes_state("ask_secret"));
 }

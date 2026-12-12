@@ -254,7 +254,10 @@
         let view = heimdall_archive::View::session(&a.session).unwrap();
         view.capture_span(&source,0,1_000_000_000).unwrap();
         let block: i64 = view.db.query_row("SELECT id FROM temp.blocks LIMIT 1",[],|r|r.get(0)).unwrap();
-        assert_eq!(heimdall_archive::audio::read_block(&view.db,block).unwrap().samples,captured);
+        // Kept at 16 bits since 8 Dec (capture writes the archive's kept FLAC form once): each value is the input at that
+        // precision, within one 16-bit step of it.
+        let kept: Vec<f32> = captured.iter().map(|x| heimdall_archive::audio::kept16(*x)).collect();
+        assert_eq!(heimdall_archive::audio::read_block(&view.db,block).unwrap().samples,kept);
         assert!(!a.sources.contains_key(&source));
         assert!(a.index.evidence.records().unwrap().iter().any(|r| r.kind == "speaker_segments_delta" && r.payload["segments"][0]["segment"]["end_time"] == 1.));
         assert_eq!(a.errors, 0);

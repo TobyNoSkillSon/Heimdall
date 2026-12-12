@@ -39,7 +39,7 @@ pub mod network;
 #[async_trait]
 pub trait CoverT3: Send + Sync {
     async fn catalog(&self) -> Result<Value>;
-    /// A full-access thread at the Vault's root with `message` as its first message: thread and run ids.
+    /// A full-access thread at the Work's root with `message` as its first message: thread and run ids.
     async fn launch(&self, title: &str, message: &str, harness: &Harness) -> Result<(String, Option<String>)>;
     /// A message into the thread: the run it started or joined.
     async fn send(&self, thread: &str, message: &str) -> Result<Option<String>>;
@@ -461,6 +461,11 @@ pub trait Side: Send + Sync {
     /// ---- t3native ---- The Claude accounts' own sign-in.
     #[cfg(feature = "relay-only")]
     fn accounts(&self) -> Arc<dyn crate::account_watch::Accounts> { Arc::new(crate::account_watch::NoAccounts) }
+    // ---- night1206 fallback ----
+    /// He said yes to a cloud model while the local relay model does not answer: remembered as a setting
+    /// (`Settings::local_cloud_fallback`), so later stalls fall back without asking.
+    fn remember_cloud_fallback(&self) {}
+    // ---- end ----
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -705,6 +710,17 @@ fn continue_installed_relay(state: &mut State, thread: &str, now: u64) -> bool {
 /// The longest a launched harness has to show it answers. It counts as answering at its first sign of life (a CLI
 /// call, a real assistant message); a quota-dead one fails in seconds (27 Oct 19:40: the full 90 s was waited).
 pub const ANSWER_WAIT: Duration = Duration::from_secs(90);
+// ---- night1206 relay (bug note 2026-12-06T13-26-58, point 1) ----
+/// The longest a launched relay thread that must check in by a Heimdall tool call (Codex, Grok, OpenCode, Antigravity)
+/// may keep its first turn running before Heimdall gives it up as hung. While T3 says that turn runs, no other relay
+/// thread starts: a local model on OpenCode (6 Dec, morgen: Qwen 4 35B, 8-bit) spends minutes reading the brief and
+/// about 100 tool schemas before its first call, and the old 90 s check dropped it and started thread after thread.
+/// A turn that failed is still given up at once, and one that ended without a call after `ANSWER_WAIT`. Shorter than the binding's
+/// `TTL_MS`, so the token is still good when the slow call comes.
+pub const FIRST_TURN_CAP: Duration = Duration::from_secs(20 * 60);
+/// The binding's token is still good when the slowest first call Heimdall waits for comes.
+const _: () = assert!(FIRST_TURN_CAP.as_millis() < heimdall_emergency::binding::TTL_MS as u128);
+// ---- end ----
 /// How often a starting thread is looked at.
 const ANSWER_POLL: Duration = if cfg!(test) { Duration::from_millis(50) } else { Duration::from_secs(2) };
 /// No harness answered: launch again after this.
@@ -895,6 +911,12 @@ pub struct Emergency {
     carried: Mutex<std::collections::HashMap<String, Vec<Relayed>>>,
     #[cfg(all(test, feature = "relay-only"))]
     test_owned: std::sync::atomic::AtomicBool,
+    // ---- night1206 relay ---- `ANSWER_WAIT` and `FIRST_TURN_CAP` in ms, shorter in tests (`set_answer_waits`).
+    answer_wait_ms: AtomicU64,
+    first_turn_ms: AtomicU64,
+    // ---- night1206 fallback ---- (bug note 2026-12-06T13-26-58 point 3) a local relay asks once before the cloud.
+    local_hold: Mutex<crate::local_fallback::Hold>,
+    // ---- end ----
 }
 impl Emergency {
     pub fn new(data: &Path, cli: String, docs: String) -> Arc<Self> {
@@ -916,8 +938,14 @@ impl Emergency {
             options: Mutex::new(Options { order: em::default_order(), skip_relay: false, relay_model: None, relay_account: None }), last_call_ms: AtomicU64::new(0),
             runs: AtomicUsize::new(0), generation: AtomicU64::new(0), replied: Mutex::new(HashSet::new()), sent: Mutex::new(Vec::new()), open: Mutex::new(Vec::new()), switched: Mutex::new(None),
             hold_max_ms: AtomicU64::new(HOLD_MAX_MS), #[cfg(feature = "relay-only")] stranded: Mutex::new(Vec::new()),
-            #[cfg(feature = "relay-only")] open_runs: Mutex::new(Default::default()), #[cfg(feature = "relay-only")] arrived: Mutex::new(Default::default()), #[cfg(feature = "relay-only")] carried: Mutex::new(Default::default()), #[cfg(all(test, feature = "relay-only"))] test_owned: Default::default(), #[cfg(all(test, feature = "relay-only"))] test_nets: Default::default() })
+            #[cfg(feature = "relay-only")] open_runs: Mutex::new(Default::default()), #[cfg(feature = "relay-only")] arrived: Mutex::new(Default::default()), #[cfg(feature = "relay-only")] carried: Mutex::new(Default::default()), #[cfg(all(test, feature = "relay-only"))] test_owned: Default::default(), #[cfg(all(test, feature = "relay-only"))] test_nets: Default::default(),
+            answer_wait_ms: AtomicU64::new(ANSWER_WAIT.as_millis() as u64), first_turn_ms: AtomicU64::new(FIRST_TURN_CAP.as_millis() as u64),
+            local_hold: Default::default() /* ---- night1206 fallback ---- */ })
     }
+    // ---- night1206 fallback ----
+    /// The remembered yes to a cloud model while the local relay model does not answer (`Settings::local_cloud_fallback`).
+    pub fn set_cloud_fallback(&self, on: bool) { self.local_hold.lock().unwrap().set_cloud_ok(on); }
+    // ---- end ----
     /// The CLI line for the relay agent: the bundled binary beside Heimdall's, with `--data-dir` off the default folder.
     pub fn cli_for(data: &Path) -> String {
         let bin = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.join("heimdall-emergency"))).filter(|p| p.exists())
@@ -1052,6 +1080,17 @@ impl Emergency {
         self.save(&s);
     }
     pub fn configure(&self, options: Options) { *self.options.lock().unwrap() = options; }
+    // ---- night1206 relay ----
+    fn answer_wait(&self) -> Duration { Duration::from_millis(self.answer_wait_ms.load(Ordering::Acquire)) }
+    #[cfg_attr(not(feature = "relay-only"), allow(dead_code))]
+    fn first_turn_cap(&self) -> Duration { Duration::from_millis(self.first_turn_ms.load(Ordering::Acquire)) }
+    /// Tests: `ANSWER_WAIT` and `FIRST_TURN_CAP` scaled down, so "over 90 s" runs in a fraction of a second.
+    #[cfg(test)]
+    pub(crate) fn set_answer_waits(&self, answer: Duration, first_turn: Duration) {
+        self.answer_wait_ms.store(answer.as_millis() as u64, Ordering::Release);
+        self.first_turn_ms.store(first_turn.as_millis() as u64, Ordering::Release);
+    }
+    // ---- end ----
     /// The controller's inbox for a new `run` after the old one died: queued messages went with it (logged).
     pub fn respawn(&self) {
         let mut rx = self.rx.lock().unwrap();
@@ -1129,7 +1168,7 @@ impl Emergency {
     pub async fn run(self: Arc<Self>, t3: Arc<dyn CoverT3>, probe: Arc<dyn MainProbe>, side: Arc<dyn Side>, host: Arc<dyn ToolHost>,
                      archive: Arc<dyn TranscriptSearch>, gate: Arc<agent::delivery::DeliveryGate>, mut stop: tokio::sync::watch::Receiver<bool>) {
         let Some(mut rx) = self.rx.lock().unwrap().take() else { return };
-        let mut run = Running { em: self.clone(), t3, probe, side, host, archive, gate, server: None, token: None, grace_until: None, pending: VecDeque::new(), relaunch_ms: None, retry_ms: None, switch: None, held_since: None, interrupted: HashSet::new(), hold_off: false, queue_all: false, saved_held: None, served_guard: agent::downgrade::Guard::new(), downgrade: None, #[cfg(feature = "relay-only")] call_needed: None, sends: SendLedger::default(), #[cfg(feature = "relay-only")] live: outage::Live::default(), #[cfg(feature = "relay-only")] handover: None, #[cfg(feature = "relay-only")] net: network::NetLive::default(), forcer: None };
+        let mut run = Running { em: self.clone(), t3, probe, side, host, archive, gate, server: None, token: None, grace_until: None, pending: VecDeque::new(), relaunch_ms: None, retry_ms: None, switch: None, held_since: None, interrupted: HashSet::new(), hold_off: false, queue_all: false, saved_held: None, served_guard: agent::downgrade::Guard::new(), downgrade: None, #[cfg(feature = "relay-only")] call_needed: None, sends: SendLedger::default(), #[cfg(feature = "relay-only")] live: outage::Live::default(), #[cfg(feature = "relay-only")] handover: None, #[cfg(feature = "relay-only")] net: network::NetLive::default(), forcer: None, stopping: stop.clone() };
         // Input held when the last controller stopped goes first (review n16).
         run.restore_held();
         #[cfg(feature = "relay-only")]
@@ -1228,6 +1267,10 @@ struct Running {
     /// ---- night1201 network ---- The relay's wait for the network (`network`).
     #[cfg(feature = "relay-only")]
     net: network::NetLive,
+    /// ---- night1206 relay ---- The controller's stop signal, seen inside a long wait for a slow first turn
+    /// (`answers`), so a stopped controller never waits it out.
+    #[cfg_attr(not(feature = "relay-only"), allow(dead_code))]
+    stopping: tokio::sync::watch::Receiver<bool>,
 }
 impl Running {
     /// Input kept for later; over the cap, the oldest notice makes room, never the user's own words.
@@ -1621,18 +1664,21 @@ impl Running {
         crate::harness_autonomy::ensure_relay_entry(&self.em.data, &h.instance);
         let since = agent::now_ms();
         let title = if self.em.reason() == Reason::Chosen { title_relay() } else { title() };
-        let attempt = match self.t3.launch(title, &brief, &h).await {
-            Err(e) => Err((None, format!("T3 did not open the thread ({})", bounded(&format!("{e:#}"), 200)))),
+        // ---- night1206 relay ---- the binding's token rides in the brief (no second message a slow model sees late).
+        let ahead = self.bind_ahead(&h.instance);
+        let (brief, issued) = match &ahead { Ok(Some(line)) => (format!("{brief}\n\n{line}"), true), _ => (brief, false) };
+        let launched = match ahead {
+            Err(e) => Err(e),
+            Ok(_) => self.t3.launch(title, &brief, &h).await.map_err(|e| format!("T3 did not open the thread ({})", bounded(&format!("{e:#}"), 200))),
+        };
+        let attempt = match launched {
+            Err(e) => Err((None, e)),
             Ok((thread, run)) => {
                 self.em.set(|st| st.trying = Some((thread.clone(), label.clone())));
                 if let (Some(server), Some(token)) = (&self.server, &self.token) {
                     if let Err(e) = em::write_connection(&self.em.data, &server.url, token, &thread) { eprintln!("emergency: CLI connection not written: {e:#}"); }
                 }
-                let bound = match self.bind_for(&thread, &h.instance) {
-                    Ok(Some(line)) => self.t3.send(&thread, &line).await.map(|_| ()).map_err(|e| format!("the binding did not reach it ({e:#})")),
-                    Ok(None) => Ok(()),
-                    Err(e) => Err(e),
-                };
+                let bound = self.bound_ahead(&thread, issued);
                 match bound {
                     Ok(()) => match self.answers(&thread, run.as_deref(), None, since).await { Ok(()) => Ok((thread, run)), Err(e) => Err((Some(thread), e)) },
                     Err(e) => Err((Some(thread), e)),
@@ -1764,14 +1810,31 @@ impl Running {
     /// completed, or a run still working after `ANSWER_WAIT`. A harness error fails it at once.
     async fn answers(&self, thread: &str, run: Option<&str>, before: Option<String>, since_ms: u64) -> std::result::Result<(), String> {
         let began = std::time::Instant::now();
+        let answer_wait = self.em.answer_wait();
         // ---- t3native ---- a relay bound on Codex or Grok answers by a Heimdall tool call only: a reply or a run that
         // ends proves nothing of its MCP connection, and a thread without one must never act as the agent (F02).
         #[cfg(feature = "relay-only")]
         if self.call_needed.as_deref() == Some(thread) {
+            // ---- night1206 relay (bug note 2026-12-06T13-26-58, point 1) ---- as on Claude, a first turn T3 says is
+            // still running is alive: it is waited for (up to `FIRST_TURN_CAP`), never replaced by another thread. A
+            // turn that failed is given up at once; one that ended, or a T3 that does not answer, after `ANSWER_WAIT`;
+            // one still running at the cap is stopped first, so its late calls cannot come.
+            let cap = self.em.first_turn_cap();
             loop {
                 if self.em.last_call_ms.load(Ordering::Acquire) >= since_ms { return Ok(()); }
-                if let Ok(Run::Failed(e)) = self.t3.outcome(thread, run, Duration::ZERO).await { return Err(e); }
-                if began.elapsed() >= ANSWER_WAIT { return Err("no Heimdall tool call came from it: its session did not bind to Heimdall's relay".into()); }
+                if *self.stopping.borrow() { return Err("Heimdall's relay controller stopped while it waited".into()); }
+                let working = match self.t3.outcome(thread, run, Duration::ZERO).await {
+                    Ok(Run::Failed(e)) => return Err(e),
+                    Ok(Run::Working) => true,
+                    Ok(Run::Completed(_)) | Err(_) => false,
+                };
+                if self.em.last_call_ms.load(Ordering::Acquire) >= since_ms { return Ok(()); }
+                let waited = began.elapsed();
+                if working && waited >= cap {
+                    let _ = self.t3.interrupt(thread).await;
+                    return Err(format!("its first turn ran {} minutes with no Heimdall tool call: it was stopped as hung", cap.as_secs() / 60));
+                }
+                if !working && waited >= answer_wait { return Err("no Heimdall tool call came from it: its session did not bind to Heimdall's relay".into()); }
                 tokio::time::sleep(ANSWER_POLL).await;
             }
         }
@@ -1786,10 +1849,10 @@ impl Running {
                         if Some(&reply) != before.as_ref() && !em::harness_error_reply(&reply) { return Ok(()); }
                     }
                 }
-                Err(e) if began.elapsed() >= ANSWER_WAIT => return Err(format!("{e:#}")),
+                Err(e) if began.elapsed() >= answer_wait => return Err(format!("{e:#}")),
                 Err(_) => {}
             }
-            if began.elapsed() >= ANSWER_WAIT { return Ok(()); }
+            if began.elapsed() >= answer_wait { return Ok(()); }
             if let Some(rest) = ANSWER_POLL.checked_sub(polled.elapsed()) { tokio::time::sleep(rest).await; }
         }
     }
@@ -1812,6 +1875,32 @@ impl Running {
             Err(e) => Err(format!("no binding for the relay on {}: {e}", t3::harness::name(instance))),
         }
     }
+    // ---- night1206 relay (bug note 2026-12-06T13-26-58, point 1) ----
+    /// `bind_for` before the launch: the binding is issued for the thread being launched (`mcp::PENDING`), and its line
+    /// goes at the end of the brief, the thread's first message. A second message after the launch reached a slow
+    /// model only after its first turn (T3 queues a message for a turn that is still reading), so its first Heimdall
+    /// call was refused and it told its user the relay was broken. `Ok(None)` on Claude and Antigravity, whose sessions
+    /// name their thread; the check-in by a tool call is still required of every harness but Claude (`call_needed`).
+    #[cfg(feature = "relay-only")]
+    fn bind_ahead(&mut self, instance: &str) -> std::result::Result<Option<String>, String> {
+        self.call_needed = None;
+        if t3::harness::is_claude(instance) { heimdall_emergency::binding::clear(&self.em.data); return Ok(None); }
+        self.call_needed = Some(heimdall_emergency::mcp::PENDING.to_owned());
+        if t3::harness::names_thread(instance) { heimdall_emergency::binding::clear(&self.em.data); return Ok(None); }
+        match heimdall_emergency::binding::issue(&self.em.data, heimdall_emergency::mcp::PENDING, instance, agent::now_ms()) {
+            Ok(token) => Ok(Some(format!("[Heimdall] This thread runs on {}, whose MCP sessions do not name their T3 thread.{}", t3::harness::name(instance), t3::harness::bind_line(&token)))),
+            Err(e) => Err(format!("no binding for the relay on {}: {e}", t3::harness::name(instance))),
+        }
+    }
+    /// After the launch, once the grant names `thread`: the check-in is `thread`'s, and a binding issued ahead
+    /// (`bind_ahead`) becomes its own. `Err` when the grant does not name it (the binding could never be adopted).
+    #[cfg(feature = "relay-only")]
+    fn bound_ahead(&mut self, thread: &str, issued: bool) -> std::result::Result<(), String> {
+        if self.call_needed.as_deref() == Some(heimdall_emergency::mcp::PENDING) { self.call_needed = Some(thread.to_owned()); }
+        if !issued { return Ok(()); }
+        heimdall_emergency::binding::adopt(&self.em.data, thread).map_err(|e| format!("no binding for the relay's thread: {e}"))
+    }
+    // ---- end ----
     /// Find a harness that answers: `list` when given (the user's pick, or the search order after a failure), else the last
     /// relay thread when it is recent, else the accounts in order (`agent::routing`: relay mode's account first, else
     /// the one whose quota resets soonest; after a failure the same model on another account first). None (or relays
@@ -1837,6 +1926,9 @@ impl Running {
             },
             None => list,
         };
+        // ---- night1206 fallback ---- what a local relay choice held back from this start (only a yes starts it).
+        let mut held_back: Option<Vec<Harness>> = None;
+        // ---- end ----
         if !(options.skip_relay && reason == Reason::Emergency && list.is_none()) {
             let brief = self.brief();
             // A recent thread on another model or account than relay mode's choice is not reused, nor one after a
@@ -1920,6 +2012,21 @@ impl Running {
                     Err(e) => { eprintln!("emergency: T3 unavailable: {e:#}"); vec![] }
                 },
             };
+            // ---- night1206 fallback ---- (bug note 2026-12-06T13-26-58 point 3) relay mode on a local model starts
+            // only there: another harness, or the OpenCode instance on another model, needs his yes (`local_stalled`).
+            let local = crate::local_fallback::local_choice(options.relay_model.as_deref(), options.relay_account.as_deref()).filter(|_| reason == Reason::Chosen);
+            // OpenCode titles the thread on that model too, never on one it picks for itself.
+            if let Some(model) = local { if !cfg!(test) { crate::custom_opencode::title_model_in_background(model.to_owned()); } }
+            let harnesses = match local {
+                Some(model) if reason == Reason::Chosen && !self.em.local_hold.lock().unwrap().cloud_ok() => {
+                    let (now, later) = crate::local_fallback::split(harnesses, model);
+                    if !later.is_empty() { eprintln!("emergency: relay mode runs a local model; held back without a yes: {}", later.iter().map(|h| format!("{} ({})", h.name, h.model)).collect::<Vec<_>>().join(", ")); }
+                    held_back = Some(later);
+                    now
+                }
+                _ => harnesses,
+            };
+            // ---- end ----
             for h in harnesses {
                 // A fresh token for each thread: one that never answered never holds a live grant.
                 self.issue("pending").await;
@@ -1927,6 +2034,14 @@ impl Running {
                 // ---- t3native ---- the harness it launches on has Heimdall's entry (Antigravity's is written no other way).
                 #[cfg(feature = "relay-only")]
                 crate::harness_autonomy::ensure_relay_entry(&self.em.data, &h.instance);
+                // ---- night1206 relay ---- on Codex, Grok or OpenCode the binding's token rides in the brief itself.
+                #[cfg(feature = "relay-only")]
+                let ahead = match self.bind_ahead(&h.instance) {
+                    Ok(line) => line,
+                    Err(e) => { eprintln!("emergency: {} ({}) not launched: {}", h.name, h.model, bounded(&e, 300)); continue; }
+                };
+                #[cfg(feature = "relay-only")]
+                let brief = match &ahead { Some(line) => format!("{brief}\n\n{line}"), None => brief.clone() };
                 let launched = self.t3.launch(if reason == Reason::Chosen { title_relay() } else { title() }, &brief, &h).await;
                 let (thread, run) = match launched {
                     Ok(t) => t,
@@ -1945,16 +2060,13 @@ impl Running {
                 if let (Some(server), Some(token)) = (&self.server, &self.token) {
                     if let Err(e) = em::write_connection(&self.em.data, &server.url, token, &thread) { eprintln!("emergency: CLI connection not written: {e:#}"); }
                 }
-                // ---- t3native ---- launched on Codex or Grok: the binding's token follows the brief at once (F02).
-                // Review r3 (neon S9): a binding that could not be issued or sent fails this attempt at once (the thread could
-                // never make the tool call that makes it the agent), rather than after `ANSWER_WAIT`.
+                // ---- t3native ---- launched on Codex or Grok: the binding's token was in the brief (F02; night1206 relay:
+                // no second message), and now names the thread. Review r3 (neon S9): a binding that could not be made
+                // the thread's fails this attempt at once (the thread could never make the tool call that makes it the
+                // agent), rather than after `ANSWER_WAIT`.
                 #[cfg(feature = "relay-only")]
                 {
-                    let bound = match self.bind_for(&thread, &h.instance) {
-                        Ok(Some(line)) => self.t3.send(&thread, &line).await.map(|_| ()).map_err(|e| format!("the binding did not reach it ({e:#})")),
-                        Ok(None) => Ok(()),
-                        Err(e) => Err(e),
-                    };
+                    let bound = self.bound_ahead(&thread, ahead.is_some());
                     if let Err(e) = bound {
                         eprintln!("emergency: {} ({}) failed: {}", h.name, h.model, bounded(&e, 300));
                         let _ = self.t3.archive(&thread).await;
@@ -1988,10 +2100,14 @@ impl Running {
         eprintln!("emergency: no T3 relay answered{}; trying again in 10 minutes", if options.skip_relay { " (relays skipped by the setting)" } else { "" });
         let s = self.em.set(|s| s.phase = Phase::NoCover);
         self.relaunch_ms = (!s.waiting && (!options.skip_relay || reason == Reason::Chosen)).then(|| agent::now_ms() + RELAUNCH_MS);
+        // ---- night1206 fallback ---- the local model did not answer: asked once, never moved to the cloud by itself.
+        if let Some(cloud) = held_back { if self.local_stalled(cloud) { return; } }
+        // ---- end ----
         self.side.no_relay(reset_of(&s));
     }
     async fn covering(&mut self, thread: String, harness: String, run: Option<String>, base: u64) {
         self.relaunch_ms = None;
+        self.local_answered(); // ---- night1206 fallback ----
         #[cfg(feature = "relay-only")]
         self.start_worked();
         // ---- t3native: journal ---- the relay is registered by its id, whatever its title (integrator wiring 1).
@@ -2582,6 +2698,9 @@ impl Running {
     /// recovery card with what can take over and a one-minute countdown; nothing usable: straight to the search's end
     /// (the no-relay offer). Input is held meanwhile.
     async fn offer(&mut self, failed: routing::Failed, why: &str) {
+        // ---- night1206 fallback ---- relay mode on a local model: no countdown to the cloud.
+        if self.local_offer(&failed).await { return; }
+        // ---- end ----
         let order_setting = self.em.options.lock().unwrap().order.clone();
         let catalog = match self.t3.catalog().await { Ok(c) => c, Err(e) => { eprintln!("emergency: T3 unavailable for the recovery scan: {e:#}"); json!({}) } };
         let now = agent::now_ms();
@@ -2634,6 +2753,9 @@ impl Running {
     }
     /// The user answered a card.
     async fn answer(&mut self, request_id: &str, label: &str) {
+        // ---- night1206 fallback ----
+        if request_id.starts_with(crate::local_fallback::PREFIX) { return self.local_answer(request_id, label).await; }
+        // ---- end ----
         #[cfg(feature = "relay-only")]
         if self.outage_answer(request_id, label) { return; }
         let s = self.em.state.lock().unwrap().clone();
@@ -3173,6 +3295,77 @@ impl Running {
         if let Some(server) = self.server.take() { server.shutdown().await; }
     }
 }
+// ---- night1206 fallback ---- (bug note 2026-12-06T13-26-58 point 3) relay mode on a local model never goes to the
+// cloud by itself: one ask per stall (`local_fallback`), a remembered yes falls back as any relay does.
+impl Running {
+    /// The local relay model did not answer: asked once in this stall (the card and one line); after a wait, the waiting
+    /// line only. False: the yes is remembered, and the caller goes on as for any relay.
+    fn local_stalled(&mut self, cloud: Vec<Harness>) -> bool {
+        let can = !cloud.is_empty();
+        let next = self.em.local_hold.lock().unwrap().stalled(agent::now_ms(), can, cloud);
+        match next {
+            crate::local_fallback::Next::Fallback => false,
+            crate::local_fallback::Next::Ask(id) => {
+                eprintln!("emergency: the local relay model does not answer; asking whether a cloud model stands in");
+                self.side.cue(ui::HealthCue::Notice { part: ui::Part::Agent, label: "Your local model isn't answering".into() });
+                self.side.say(crate::local_fallback::LINE);
+                self.side.notice(crate::local_fallback::card(&id, agent::now_ms()));
+                true
+            }
+            crate::local_fallback::Next::Wait => { self.side.notice(crate::local_fallback::waiting()); true }
+        }
+    }
+    /// The local relay model answers (it covers, or its outage is over): the stall ends, and an open card goes.
+    pub(super) fn local_answered(&self) {
+        let local = self.em.state.lock().unwrap().route.as_ref().is_some_and(|r| crate::local_fallback::is_local(&r.instance, &r.model));
+        if !local { return; }
+        if let Some(id) = self.em.local_hold.lock().unwrap().recovered() { self.side.dismiss(&id); }
+    }
+    /// The relay's account failed with relay mode on a local model and no yes: no recovery card counting down to the
+    /// cloud. The local model is tried again at the relaunch, and he is asked once. False: not such a relay.
+    async fn local_offer(&mut self, failed: &routing::Failed) -> bool {
+        let options = self.em.options.lock().unwrap().clone();
+        let Some(model) = crate::local_fallback::local_choice(options.relay_model.as_deref(), options.relay_account.as_deref()) else { return false };
+        if self.em.reason() != Reason::Chosen || self.em.local_hold.lock().unwrap().cloud_ok() { return false; }
+        let now = agent::now_ms();
+        let catalog = self.t3.catalog().await.unwrap_or_default();
+        let live = self.t3.quotas().await;
+        let quotas = { let s = self.em.state.lock().unwrap().clone(); s.with_spent(live, now) };
+        let (_, cloud) = crate::local_fallback::split(routing::failover(&catalog, &quotas, failed, &options.order, true), model);
+        eprintln!("emergency: relay mode's local model failed; trying it again at the relaunch, nothing else by itself");
+        self.em.set(|s| { s.phase = Phase::NoCover; s.choice = None; });
+        self.relaunch_ms = Some(now + RELAUNCH_MS);
+        self.side.indicator(self.em.indicator());
+        self.local_stalled(cloud)
+    }
+    /// His answer to the card ("" when he closed it: a wait).
+    async fn local_answer(&mut self, request_id: &str, label: &str) {
+        let answer = self.em.local_hold.lock().unwrap().answer(request_id, label);
+        self.side.dismiss(request_id);
+        match answer {
+            None => {}
+            Some(crate::local_fallback::Answer::Cloud(cloud)) => {
+                eprintln!("emergency: a cloud model may stand in for the local relay model, now and from now on");
+                self.side.remember_cloud_fallback();
+                #[cfg(feature = "relay-only")]
+                if self.local_outage_answer(true) { return; }
+                if self.em.phase() == Phase::NoCover {
+                    self.relaunch_ms = None;
+                    self.em.set(|s| s.phase = Phase::Starting);
+                    self.side.indicator(self.em.indicator());
+                    self.start(if cloud.is_empty() { None } else { Some(cloud) }).await;
+                }
+            }
+            Some(crate::local_fallback::Answer::Wait) => {
+                eprintln!("emergency: waiting for the local relay model");
+                #[cfg(feature = "relay-only")]
+                if self.local_outage_answer(false) { return; }
+                self.side.notice(crate::local_fallback::waiting());
+            }
+        }
+    }
+}
+// ---- end night1206 fallback ----
 
 /// The head of the tools note: a relayed input it opens is Heimdall's own message, never mirrored as the relay's.
 const TOOLS_NOTE: &str = "[Heimdall was updated]";
@@ -4235,6 +4428,11 @@ impl Side for AppSide {
         let model = (crate::edition::RELAY_ONLY || route.driver.to_ascii_lowercase().contains("claude")).then(|| route.model.clone());
         if let Some(t) = self.tools.upgrade() { t.emergency_select(ui::UiAction::SelectRelayRoute { model, account: route.instance.clone() }); }
     }
+    // ---- night1206 fallback ----
+    fn remember_cloud_fallback(&self) {
+        if let Some(t) = self.tools.upgrade() { t.emergency_select(ui::UiAction::SetLocalCloudFallback(true)); }
+    }
+    // ---- end ----
 }
 /// The relay's system prompt for this build and profile (`agent::relay_prompt`): Heimdall's own with Pi's fills, the
 /// profile's skills index, and the CLI line. The fills take this process's executable, as Pi's launch does.
@@ -4319,3 +4517,7 @@ pub fn plan_text(data: &Path) -> String {
 #[cfg(test)]
 #[path = "emergency_tests.rs"]
 mod tests;
+// ---- night1206 fallback ----
+#[cfg(test)]
+#[path = "emergency_local_fallback_tests.rs"]
+mod local_fallback_tests;

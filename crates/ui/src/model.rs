@@ -1761,6 +1761,9 @@ pub enum UiAction {
     /// Decider ▸ a precision confirmed, or Setup's Decider step left on another one: the decider hot-swaps to it
     /// (`DeciderOption::key`).
     SetDeciderPrecision(String),
+    /// The decider's version (`settings` tool `decider_model`: "v9", "v8", ..): the decider hot-swaps to it at the same
+    /// precision (`DeciderModel::key`).
+    SetDeciderModel(String),
     /// A menu section's header pressed: the whole list of folded sections after it, in menu order
     /// (`Settings::collapsed`), saved at once. One press, one save and one echo: a fold at a time made the app echo
     /// the in-between list (every section folded), and the open menu folded and grew again (31 Oct).
@@ -1829,6 +1832,9 @@ pub enum UiAction {
     /// ---- custom1204 allow ---- The user chose `instance` (connecting the Custom provider turns on T3's OpenCode
     /// instance): it joins the allowed accounts when a list is set and it is not on it; `why` is said in the line shown.
     AllowAccount { instance: String, why: String },
+    /// ---- night1206 fallback ---- His yes to a cloud model while the local relay model does not answer, remembered
+    /// (`Settings::local_cloud_fallback`): later stalls fall back without asking.
+    SetLocalCloudFallback(bool),
     /// ---- agent install ---- The Custom provider connected through `instance` and its test answered on `model` (a T3
     /// id, `heimdall-custom/<model>`): the main agent and Background Tasks take it where nothing is chosen yet.
     AdoptCustomModel { instance: String, model: String },
@@ -2027,6 +2033,12 @@ pub enum UiAction {
     /// directory and tells the agent only where it is (`crates/app/src/secrets.rs`). Never logged: `SecretText` prints
     /// as `<secret>`.
     Secret(SecretText),
+    // ---- night1206 secret ----
+    /// The user typed the secret Heimdall's agent asked for on secret card `request_id` (`ask_secret`, bug note
+    /// 2026-12-06T23-47-01): the app writes it to a one-use file and tells the agent only the path. Never logged:
+    /// `SecretText` prints as `<secret>`.
+    AskSecret { request_id: String, secret: SecretText },
+    // ---- end night1206 secret ----
 }
 
 // ---- Night 1111 [input]: a secret's text, never printed ----
@@ -2063,6 +2075,9 @@ mod secret_text_tests {
         assert_eq!(format!("{s:?}"), "<secret>");
         assert_eq!(format!("{:?}", super::UiAction::Secret(s.clone())), "Secret(<secret>)");
         assert_eq!(s.expose(), "sk-live-123");
+        // night1206 secret: the secret card's action neither.
+        let a = super::UiAction::AskSecret { request_id: "secret:1".into(), secret: s.clone() };
+        assert!(!format!("{a:?}").contains("sk-live-123"));
     }
 }
 

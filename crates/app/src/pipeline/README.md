@@ -20,6 +20,7 @@
 | `utterances.rs` | listen events into utterances, admission before commands, finals handed to the agent, waiting calls |
 | `commands.rs` | spoken commands: proposals from partials, window decodes and finals, the decider's verdict, execution, island cues |
 | `send_worker.rs` | the decider worker (send, wait, not for Heimdall) and its foreground bounds ([decision-chain.md](../../../../docs/decision-chain.md)) |
+| `silent_send.rs` | silent send: d1's send wakes the agent at once while the user's turn stays open; their further words steer that run, and the ack, the wake sound and speech wait for the turn's end ([decision-chain.md](../../../../docs/decision-chain.md#silent-send)) |
 | `decider.rs`, `decider_swap.rs` | the Decider section's state and the decider hot-swap (precision or version), ordered with every decision |
 | `hotkeys.rs` | the live decider label keys: ⌃⌘\ forces a wake, ⌃⌘' asks for a suggestion; both kept as labels |
 | `heard_twice.rs` | one utterance heard on two microphones reaches the decider and the agent once |

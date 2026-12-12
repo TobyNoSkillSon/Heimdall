@@ -2,9 +2,9 @@
 //! possible, so they literally don't ask you anything"; docs/harness-autonomy.md). Everything else is approved.
 //!
 //! The deny list, short on purpose:
-//! 1. **Deleting outside the Vault and scratch.** `rm`, `rmdir`, `unlink`, `srm`, `trash`, `find … -delete` / `-exec rm`
+//! 1. **Deleting outside the Work and scratch.** `rm`, `rmdir`, `unlink`, `srm`, `trash`, `find … -delete` / `-exec rm`
 //!    (or trash, or a move into scratch), the same fed through `| xargs`, Finder's `delete`, and `rsync --delete` whose
-//!    target is not inside the Vault (two folders deep: `<Vault>/Projects/X`, never `Projects`
+//!    target is not inside the Work (two folders deep: `<Work>/Projects/X`, never `Projects`
 //!    itself), a temporary folder (`/tmp`, `/private/tmp`, `/var/folders`, `$TMPDIR`) or a build cache
 //!    (`~/Library/Developer/Xcode/DerivedData`, `~/Library/Caches`, `~/.cache`, `~/.t3/worktrees`, `~/.t3/scratch`),
 //!    one folder below it. A glob deletes inside its folder, so that folder itself must be deletable. A target the
@@ -35,13 +35,13 @@
 //! `harness.rs` repeat the plainest forms so they hold even without this hook.
 use serde_json::Value;
 
-/// The four groups above as Setup's coding-agents step shows them, one line each, in the user's words (the Vault is the
+/// The four groups above as Setup's coding-agents step shows them, one line each, in the user's words (the Work is the
 /// home folder they chose in Setup). Only Claude agents are guarded (`harness::GUARDED`).
 pub const SUMMARY: [&str; 4] = ["No deletes outside your home folder", "No disk erasing", "No Keychain access", "No system settings"];
 use std::path::{Component, Path, PathBuf};
 use crate::grants::Scope;
 
-/// Why this call is refused, or None to approve it. `vault` is the Vault root, `user` the user's home folder, `cwd` the
+/// Why this call is refused, or None to approve it. `vault` is the Work root, `user` the user's home folder, `cwd` the
 /// session's working folder when known.
 pub fn refuse(tool: &str, input: &Value, vault: &Path, user: &Path, cwd: Option<&Path>) -> Option<String> {
     refuse_with(tool, input, vault, user, cwd, &|_| false)
@@ -56,6 +56,16 @@ pub fn refuse_with(tool: &str, input: &Value, vault: &Path, user: &Path, cwd: Op
 pub fn refuse_in(data: Option<&Path>, tool: &str, input: &Value, vault: &Path, user: &Path, cwd: Option<&Path>, granted: &dyn Fn(&Scope) -> bool) -> Option<String> {
     let needs = data.map(|d| lexical(&d.join(NEEDS))).into_iter().collect();
     let ctx = Ctx { vault, user, granted, needs, moved: Default::default(), keychain_used: Default::default(), other_security: Default::default(), skill_line: Default::default(), clock: Default::default(), roots_cache: Default::default(), cdpath: Default::default(), plain: Default::default(), home_set: Default::default(), cd_token: Default::default(), cd_vars: Default::default(), set_cd: Default::default(), vars: Default::default(), expanding: Default::default() };
+    // ---- night1206 secret ---- exactly `sudo -S -p '' <command> < <file>`, for a live secret file Heimdall issued with
+    // that command named (`grants::Scope::SudoSecret`): the command itself is still judged as any other.
+    if tool == "Bash" {
+        if let Some((command, file)) = input["command"].as_str().and_then(sudo_secret_line) {
+            if granted(&Scope::SudoSecret { file, command: command.clone() }) {
+                return ctx.command(&command, cwd.map(Path::to_path_buf), 0);
+            }
+        }
+    }
+    // ---- end night1206 secret ----
     match tool {
         "Bash" => input["command"].as_str().and_then(|c| ctx.command(c, cwd.map(Path::to_path_buf), 0)).or_else(|| {
             // A command the user's keychain grant let through runs no other `security` call (no find, dump, export or
@@ -75,12 +85,12 @@ pub fn refuse_in(data: Option<&Path>, tool: &str, input: &Value, vault: &Path, u
     }
 }
 
-const DELETE: &str = "Heimdall's deny list (docs/harness-autonomy.md): this deletes outside the Vault, the temporary \
+const DELETE: &str = "Heimdall's deny list (docs/harness-autonomy.md): this deletes outside the Work, the temporary \
 folders and the build caches. If it really must go, ask the user in your final reply, naming each exact path. (Heimdall's \
 relay can ask on a card instead: an option with grant.delete naming the exact paths; after their click, delete each with \
 one plain rm of its absolute path from /.)";
 const GUARD: &str = "Heimdall's deny list: if the variable were empty this would delete the root or a folder outside \
-the Vault and scratch. Guard it as \"${NAME:?}\" or use the literal path, then run it again.";
+the Work and scratch. Guard it as \"${NAME:?}\" or use the literal path, then run it again.";
 const WEIGHTS: &str = "Heimdall's deny list: this deletes model weights, which needs the user's yes. Ask in your final reply.";
 /// The folder the gate cannot know (after `cd "$X"`, `cd -`, `popd`, a `source`…): a path no delete may reach,
 /// that every relative path from it stays at.
@@ -117,7 +127,7 @@ integrating install task, after Heimdall's GO INSTALL, with the new build staged
 const NO_GO: &str = "Heimdall's deny list: Heimdall is untouchable. Its Quit menu item is clicked only by the \
 integrating install task within 15 minutes of Heimdall's GO INSTALL, once, with the new build staged \
 (docs/personal/nightly-build.md section 4), by the session that received it. This session has no go-ahead now: if it is the \
-integrator, move the stage back into the Vault and ask Heimdall; any other session leaves the install alone.";
+integrator, move the stage back into the Work and ask Heimdall; any other session leaves the install alone.";
 const BTM: &str = "Heimdall's deny list: sfltool dumpbtm asks for an admin password on the user's screen. List login items \
 with osascript -e 'tell application \"System Events\" to get the name of every login item', launchctl list or \
 ls ~/Library/LaunchAgents instead; those need no yes.";
@@ -506,7 +516,18 @@ impl Ctx<'_> {
         // --- Quit for install (bug notes 2026-11-08T13-03-44, 12-27-04; the user: "Allow it") ---
         // Quitting Heimdall any other way (a quit event, killall, pkill) skips its drain and is refused; the exact click
         // on its own Quit menu item passes only while an install has its new build staged and a GO INSTALL grant (`quit_click`, `installing`).
-        if name == "osascript" && quits(&osascript_script(args, &simple.stdin)) { return Some(QUIT.into()); }
+        // macOS 27.2 (5 Dec): menu-bar items live in MenuBarAgent, so the click can no longer reach Heimdall's Quit; a
+        // build that drains on a quit event takes exactly `tell application id "dev.heimdall.t3app" to quit` instead,
+        // on the same terms as the click (`quit_event`). This gate ships in the same build as that handler, so it never
+        // lets the event reach a build that would stop without draining.
+        if name == "osascript" {
+            if let Some(app) = quit_event(&osascript_script(args, &simple.stdin)) {
+                if !self.installing(app) { return Some(INSTALL_ONLY.into()); }
+                if !(self.granted)(&Scope::QuitInstall) { return Some(NO_GO.into()); }
+            } else if quits(&osascript_script(args, &simple.stdin)) {
+                return Some(QUIT.into());
+            }
+        }
         if matches!(name.as_str(), "killall" | "pkill") && kills_heimdall(args) { return Some(QUIT.into()); }
         if name == "osascript" {
             let script = osascript_script(args, &simple.stdin);
@@ -734,7 +755,7 @@ impl Ctx<'_> {
         self.judge_deletes(name, words, &targets, cwd)
     }
 
-    /// `rsync [-a…] --delete <Vault>/Projects/Heimdall/skills/<workers|shared>/<name>/ ~/.claude/skills/<name>/` (or
+    /// `rsync [-a…] --delete <Work>/Projects/Heimdall/skills/<workers|shared>/<name>/ ~/.claude/skills/<name>/` (or
     /// `~/.agents/skills/<name>/`), and `<…>/skills/<heimdall|shared>/<name>/ ~/Library/Application
     /// Support/Heimdall/agent/skills/<name>/`: the update-skills skill's copy of one skill into the folders Claude Code,
     /// Codex, OpenCode and Grok load, or into Heimdall's own (the user's "Allow it", 8 Nov ~05:10). Only that: the
@@ -743,7 +764,7 @@ impl Ctx<'_> {
     /// `<name>/`), literal paths with no `..`, no expansion, no remote host, known flags only, and no symlink on the way
     /// to either folder or inside them (update-skills: "A link belongs to someone else: preserve it"; a skill
     /// changed locally is the copying agent's to check, as the skill says). Anything else stays a delete outside the
-    /// Vault.
+    /// Work.
     fn skill_copy(&self, simple: &Simple, cwd: Option<&Path>) -> bool {
         self.skill_line.get() && self.skill_copy_alone(simple, cwd)
     }
@@ -853,7 +874,7 @@ impl Ctx<'_> {
             let (prefix, by_variable) = cut(raw);
             let Some(path) = self.absolute(&prefix, cwd) else { continue };
             // A delete *inside* a folder (`link/`, `link/*`, `*` after `cd link`) reaches through a link to it: the folder
-            // is judged where it really is too (re-review 8 Nov: a link in the Vault to ~/Documents).
+            // is judged where it really is too (re-review 8 Nov: a link in the Work to ~/Documents).
             let into = raw.ends_with('/') || prefix != *raw || raw.is_empty();
             let through = into && std::fs::canonicalize(&path).is_ok_and(|real| real != path && !self.deletable(&real));
             let refusal = if path.starts_with(self.user.join(".cache/huggingface")) { Some(WEIGHTS) }
@@ -982,7 +1003,7 @@ impl Ctx<'_> {
     }
 
     /// A memory-need file a job wrote and now releases (bug note 2026-11-08T02-03-44: the gate declined the Vella
-    /// task's and the relay's `rm` of `memory-needs/angel-nemotron-wer.json`, and Jarvis stayed out until the user's click):
+    /// task's and the relay's `rm` of `memory-needs/robin-nemotron-wer.json`, and Jarvis stayed out until the user's click):
     /// a plain `rm` or `unlink` (no `-r`) of one absolute literal `<data>/memory-needs/<name>.json`, directly in that
     /// folder, with no symlink on the way, that is a regular file or already gone. Never the folder, a glob, another
     /// file in it, or the data folder's other files.
@@ -1330,7 +1351,7 @@ fn find_starts(words: &[String]) -> Vec<String> {
 /// words a piped `echo` or `printf` prints, the folders a piped `ls` lists (`.` when none), the working folder for
 /// `git`'s file lists; else the home folder, which refuses the delete.
 /// Review 5 Nov: anything else fed in went as the working folder, so `mdfind -name x | xargs rm`, `cat list | xargs
-/// rm` and `echo ~/x | tr … | xargs trash` passed from the Vault. Input that cannot be known is judged as home.
+/// rm` and `echo ~/x | tr … | xargs trash` passed from the Work. Input that cannot be known is judged as home.
 fn fed(simple: &Simple, prev: Option<&Simple>) -> Vec<String> {
     let program = |p: &Simple| p.words.first().map(|w| w.rsplit('/').next().unwrap_or(w).to_owned()).unwrap_or_default();
     let operands = |p: &Simple| p.words[1..].iter().filter(|w| !w.starts_with('-')).cloned().collect::<Vec<_>>();
@@ -1494,7 +1515,16 @@ impl Ctx<'_> {
 /// no handler for the quit event, so it would stop without draining.
 fn quits(script: &str) -> bool {
     let lower = script.to_lowercase();
-    (lower.contains("\"heimdall") || lower.contains("'heimdall")) && script_words(script).iter().any(|w| w == "quit")
+    // By name, bundle ID or bundle path; the raw quit event (`«event aevtquit»`) counts as a quit (review of 44004a96).
+    let names = lower.contains("\"heimdall") || lower.contains("'heimdall") || lower.contains("dev.heimdall") || lower.contains("heimdall.app") || lower.contains("heimdall t3.app");
+    names && script_words(script).iter().any(|w| w == "quit" || w.contains("aevtquit"))
+}
+/// Whether the script is exactly the install's quit event, by bundle ID (`tell application id "dev.heimdall.t3app" to
+/// quit`, the personal app's `dev.heimdall.app` the same), and nothing else; the app whose stage it needs.
+fn quit_event(script: &str) -> Option<&'static str> {
+    let lines: Vec<String> = script.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()).filter(|l| !l.is_empty()).collect();
+    let [only] = lines.as_slice() else { return None };
+    ["dev.heimdall.t3app", "dev.heimdall.app"].iter().any(|id| *only == format!("tell application id \"{id}\" to quit")).then_some("Heimdall")
 }
 /// `killall Heimdall`, `pkill -x Heimdall`, `pkill -f …/Heimdall.app/…`: a signal to the running app. ---- t3native ----
 /// Heimdall T3 the same (parity gap 4, 21 Nov): `killall "Heimdall T3"`, `pkill -f "…/Heimdall T3.app/…"`.
@@ -1613,6 +1643,33 @@ fn resolved(path: &Path) -> PathBuf {
         }
     }
 }
+
+// ---- night1206 secret: sudo with a secret Heimdall issued (bug note 2026-12-06T23-47-01) ----
+/// The words a granted sudo command may hold: letters, digits, spaces and `. / : = , + @ % _ -`. No quote, variable,
+/// substitution, glob, redirect, separator, `~` or backslash, so the line is exactly the words it shows.
+fn plain_char(c: char) -> bool { c.is_ascii_alphanumeric() || " ./:=,+@%_-".contains(c) }
+/// One command a sudo grant may name: 1 to 512 plain characters (`plain_char`), single spaces, its program not an
+/// option (`-u root`, `-s`, `-E` would be sudo's own) and not `sudo` again.
+pub fn sudo_command_ok(command: &str) -> bool {
+    let first = command.split(' ').next().unwrap_or("");
+    // An absolute program and no leading `NAME=value` (review 7 Dec): what the card names is what runs as root.
+    !command.is_empty() && command.len() <= 512 && command.chars().all(plain_char) && !command.contains("  ")
+        && command.trim() == command && first.starts_with('/') && !first.contains('=') && first.rsplit('/').next() != Some("sudo")
+}
+/// A secret file's path as a grant and the line may name it: absolute, plain characters with no space, no `.` or `..`.
+pub fn secret_path_ok(path: &str) -> bool {
+    path.starts_with('/') && path.len() <= 1024 && path.chars().all(|c| plain_char(c) && c != ' ')
+        && path[1..].split('/').all(|c| !c.is_empty() && c != "." && c != "..")
+}
+/// The command and secret file of exactly `sudo -S -p '' <command> < <file>` (the file optionally in single quotes),
+/// one line, nothing before or after; None for any other form.
+pub fn sudo_secret_line(line: &str) -> Option<(String, PathBuf)> {
+    let rest = line.trim().strip_prefix("sudo -S -p '' ")?;
+    let (command, file) = rest.rsplit_once(" < ")?;
+    let file = file.strip_prefix('\'').and_then(|f| f.strip_suffix('\'')).unwrap_or(file);
+    (sudo_command_ok(command) && secret_path_ok(file)).then(|| (command.to_owned(), PathBuf::from(file)))
+}
+// ---- end night1206 secret ----
 
 /// Leading `NAME=value`, `env`, `nice -n N`, `nohup`, `time`, `command`, `exec`, `caffeinate`, `xargs` and the like,
 /// so the program that runs is judged. (`sudo` stays: it is on the list itself.)
@@ -2294,6 +2351,15 @@ fn subst_end(chars: &[char], open: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
+
+    /// The program a sudo grant runs is named by absolute path, with no `NAME=value` in front (review, 7 Dec).
+    #[test]
+    fn a_sudo_command_names_an_absolute_program() {
+        assert!(sudo_command_ok("/usr/bin/powermetrics --samplers cpu_power -i 1000 -n 1"));
+        for bad in ["powermetrics -n 1", "PATH=/tmp /usr/bin/powermetrics", "/tmp/x=1 -n 1", "-u root /bin/sh", "/usr/bin/sudo /bin/sh", "", " /usr/bin/powermetrics"] {
+            assert!(!sudo_command_ok(bad), "{bad:?}");
+        }
+    }
     use super::*;
     use serde_json::json;
 
@@ -2596,7 +2662,7 @@ mod tests {
                   "cd /tmp/x && rm -rf build || echo failed"] {
             assert_eq!(home(c), None, "{c:?}");
         }
-        assert_eq!(bash("cd /tmp/x; rm -rf build"), None, "both folders allow it: /tmp/x and the Vault");
+        assert_eq!(bash("cd /tmp/x; rm -rf build"), None, "both folders allow it: /tmp/x and the Work");
         for c in [
             "rsync -a --delete /Users/t/Work/Projects/X/ /Users/t/Documents/proj/ --exclude .git",
             "rsync -a --delete /Users/t/Work/Projects/X/ /Users/t/Documents/proj/ --log-file /tmp/x.log",
@@ -2667,13 +2733,13 @@ mod tests {
         for c in ["$GREP -r foo ~/Library/Logs", "$PIP install -r ~/Documents/req.txt", "$PY -m pytest -q", "echo $(( 1 << 4 ))"] {
             assert_eq!(bash(c), None, "{c:?}");
         }
-        // From the Vault root a cd that fails leaves the delete one folder deep: refused, and `&&` is the way.
+        // From the Work root a cd that fails leaves the delete one folder deep: refused, and `&&` is the way.
         assert!(vault_root("cd Projects/X; rm -rf build").is_some());
         assert_eq!(vault_root("cd Projects/X && rm -rf build"), None);
     }
 
     /// Fourth review 8 Nov: redirects that look like `&`, subshells told apart, `!`, `exit`, the deadline, and older
-    /// folder changes (two-word cd, `~-`, `~name`, CDPATH, loops, functions, deep evals, a link out of the Vault).
+    /// folder changes (two-word cd, `~-`, `~name`, CDPATH, loops, functions, deep evals, a link out of the Work).
     #[test]
     fn fourth_review_cases() {
         let home = |c: &str| bash_in(c, "/Users/t");
@@ -2711,7 +2777,7 @@ mod tests {
             assert!(t.elapsed() < std::time::Duration::from_secs(6), "{:?} for {} chars", t.elapsed(), c.len());
         }
         assert!(bash(&format!("{cds}{}rm -rf /Users/t/Documents", "rm -rf bx; ".repeat(1000))).is_some());
-        // A link in the Vault to a folder outside it: deleting into it is deleting there.
+        // A link in the Work to a folder outside it: deleting into it is deleting there.
         let t = tempfile::Builder::new().prefix(".link-test-").tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
         let user = t.path().join("home");
         let vault = user.join("Work");
@@ -2818,7 +2884,7 @@ mod tests {
         ] {
             assert_eq!(bash(c), None, "{c:?}");
         }
-        // `cd -P` resolves a link in the Vault to a folder outside it.
+        // `cd -P` resolves a link in the Work to a folder outside it.
         let t = tempfile::Builder::new().prefix(".cdp-test-").tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
         let user = t.path().join("home");
         let vault = user.join("Work");
@@ -2954,7 +3020,7 @@ mod tests {
             "cd \"$X\" && rm -rf tmp/build", "cd \"$X\" && cd tmp && rm -rf build", "pushd \"$X\" && cd tmp && rm -rf build",
             "cd \"$X\" && cd private/tmp && rm -rf build", "cd \"$X\" && cd tmp/x && rm -rf *", "cd \"$X\" && cd ../../tmp && rm -rf build",
             "cd \"$(git rev-parse --show-toplevel)\" && cd tmp && rm -rf build", "source .venv/bin/activate && cd tmp && rm -rf build",
-            "cd ~/Vault && cd - && cd tmp && rm -rf build", "eval \"cd ~\" && cd tmp && rm -rf build",
+            "cd ~/Work && cd - && cd tmp && rm -rf build", "eval \"cd ~\" && cd tmp && rm -rf build",
             "`true` cd tmp && rm -rf build", "$(true) cd tmp && rm -rf build", "${DRY:+echo} cd tmp && rm -rf build",
         ] {
             assert!(docs(c).is_some(), "{c:?}");
@@ -3128,7 +3194,7 @@ mod tests {
         ] {
             assert_eq!(bash(c), None, "{c}");
         }
-        assert_eq!(refuse("Write", &json!({"file_path": "/Users/t/.zshrc"}), &vault(), &user(), None), None, "writes outside the Vault are allowed");
+        assert_eq!(refuse("Write", &json!({"file_path": "/Users/t/.zshrc"}), &vault(), &user(), None), None, "writes outside the Work are allowed");
         assert_eq!(refuse("Edit", &json!({"file_path": "/tmp/x/a.rs"}), &vault(), &user(), None), None);
         assert_eq!(refuse("mcp__t3-code__t3_project_delete", &json!({}), &vault(), &user(), None), None);
     }
@@ -3243,6 +3309,9 @@ mod tests {
             "osascript -e 'tell application \"System Events\" to tell process \"Heimdall\" to click menu item \"Quit Heimdall\" of menu 1 of menu bar item 1 of menu bar 1'".into(),
             "osascript -e 'tell application \"System Events\" to tell process \"Heimdall\" to click menu item \"Quit Ivy\" of menu 1 of menu bar item 2 of menu bar 2'".into(),
             "osascript -e 'tell application \"System Events\"' -e 'tell process \"Heimdall\"' -e 'click menu bar item 1 of menu bar 2' -e 'click menu item \"Quit Heimdall\" of menu 1 of menu bar item 1 of menu bar 2' -e 'end tell' -e 'end tell'".into(),
+            // macOS 27.2: the quit event by bundle ID, which a build with the handler drains like its menu's Quit.
+            "osascript -e 'tell application id \"dev.heimdall.t3app\" to quit'".into(),
+            "osascript <<'EOF'\ntell application id \"dev.heimdall.t3app\" to quit\nEOF".into(),
         ];
         let neighbours = [
             // Other items of Heimdall's menu, its cards and windows.
@@ -3267,6 +3336,13 @@ mod tests {
             "osascript -l JavaScript -e \"Application('Heimdall').quit()\"",
             "osascript -e 'tell application \"System Events\" to tell process \"Heimdall\" to quit'",
             "killall Heimdall", "pkill -x Heimdall", "pkill -f /Users/t/Applications/Heimdall.app/Contents/MacOS/Heimdall",
+            // By bundle ID: only the exact install event, never with more in the script or another verb.
+            "osascript -e 'quit application id \"dev.heimdall.t3app\"'",
+            "osascript -e 'tell application id \"dev.heimdall.t3app\" to quit saving no'",
+            "osascript <<'EOF'\ntell application id \"dev.heimdall.t3app\" to quit\ndo shell script \"rm -rf /tmp/x\"\nEOF",
+            "osascript -l JavaScript -e \"Application('dev.heimdall.t3app').quit()\"",
+            "osascript -e 'tell application \"/Users/t/Applications/Heimdall.app\" to quit'",
+            "osascript -e 'tell application id \"dev.heimdall.t3app\" to «event aevtquit»'",
         ];
         for c in &neighbours { assert!(run(c).is_some_and(|m| m.contains("deny list")), "{c}"); }
         // With no build staged even the exact click is refused, saying who may quit and when.
@@ -3297,7 +3373,7 @@ mod tests {
     fn the_install_gate_knows_heimdall_t3_by_its_own_name_and_stage() {
         let t = tempfile::Builder::new().prefix(".quit-install-t3-test-").tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
         let user = t.path().join("home");
-        let vault = user.join("Vault");
+        let vault = user.join("Work");
         std::fs::create_dir_all(&vault).unwrap();
         let go = |s: &Scope| *s == Scope::QuitInstall;
         let run = |c: &str| refuse_with("Bash", &json!({"command": c}), &vault, &user, Some(&vault), &go);
@@ -3333,7 +3409,7 @@ mod tests {
         // The user's data folder is outside every allowed area (a temporary folder would be one already).
         let data = user().join("Library/Application Support/Heimdall");
         let folder = data.join("memory-needs").display().to_string();
-        let need = format!("{folder}/angel-nemotron-wer.json");
+        let need = format!("{folder}/robin-nemotron-wer.json");
         let r = |c: &str| refuse_in(Some(&data), "Bash", &json!({"command": c}), &vault(), &user(), Some(Path::new("/Users/t/Work")), &|_| false);
         // The night's two commands (01:39:55, 01:42:41), and the plain forms.
         for ok in [format!("rm -f \"{need}\""), format!("rm \"{need}\""), format!("unlink \"{need}\""), format!("rm -fv \"{need}\""),
@@ -3495,7 +3571,7 @@ mod tests {
     #[test]
     fn relative_targets_follow_the_working_folder() {
         assert_eq!(bash_in("rm -rf build", "/Users/t/Work/Projects/Site"), None);
-        assert!(bash_in("rm -rf Vault", "/Users/t").is_some());
+        assert!(bash_in("rm -rf Work", "/Users/t").is_some());
         assert!(bash_in("rm -rf ../../..", "/Users/t/Work/Projects/Site").is_some());
         assert_eq!(refuse("Bash", &json!({"command": "rm -rf build"}), &vault(), &user(), None), None, "no folder known: approved");
     }
@@ -3517,7 +3593,7 @@ mod tests {
     /// Second review, 5 Nov (HIGH): `trash` and `find … -exec mv {} ~/.Trash \;` went round the "moving into the Trash
     /// is a delete" rule. `trash`, every `find` that deletes or trashes what it finds (`-delete`, `-exec`/`-execdir`/
     /// `-ok` with rm, trash or a move into scratch, also inside `sh -c`), `xargs` fed from a pipe and Finder's delete are
-    /// judged like `rm`: inside the Vault, scratch and caches they pass, elsewhere they are refused unless the user granted
+    /// judged like `rm`: inside the Work, scratch and caches they pass, elsewhere they are refused unless the user granted
     /// exactly that path.
     #[test]
     fn trash_find_exec_xargs_and_finder_deletes_follow_the_delete_rules() {

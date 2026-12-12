@@ -30,8 +30,28 @@ pub struct D1 {
     version: String,
     pub(crate) last_output: Option<Value>,
     pub last_send_request: Option<crate::send::Fitted>,
+    /// Decider V9 mmBERT (a ModernBERT folder) rather than a d1-2B decider: its window and fit (`send::Window`).
+    encoder: bool,
+}
+/// Whether a decider folder holds Decider V9 mmBERT (config.json `model_type` "modernbert"): the engine runs it as an
+/// encoder with heads, and the app fits its requests in `send::Window::ENCODER`.
+pub fn is_encoder_folder(model: &Path) -> bool {
+    std::fs::read_to_string(model.join("config.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .is_some_and(|v| v["model_type"] == "modernbert")
 }
 impl D1 {
+    /// The window this decider's requests are fitted in.
+    pub fn window(&self) -> crate::send::Window {
+        if self.encoder { crate::send::Window::ENCODER } else { crate::send::Window::D1 }
+    }
+    fn command_window(&self) -> crate::send::Window {
+        if self.encoder { crate::send::Window::ENCODER_COMMAND } else { crate::send::Window::D1 }
+    }
+    pub fn is_encoder(&self) -> bool {
+        self.encoder
+    }
     pub fn load_default(library: impl AsRef<Path>, models: impl AsRef<Path>) -> Result<Self> {
         Self::load(library, models.as_ref().join(DEFAULT_MODEL))
     }
@@ -47,7 +67,9 @@ impl D1 {
         let runtime = unsafe { Library::new(&paths[0])? };
         let native = NativeD1::load(&paths[0], &paths[1], true)?;
         let version = native.version.clone();
+        let encoder = is_encoder_folder(&paths[1]);
         Ok(Self {
+            encoder,
             state: crate::gpu_recovery::Recovery::new(native, true),
             paths,
             version,
@@ -68,6 +90,7 @@ impl D1 {
         urgent: &std::sync::atomic::AtomicUsize,
     ) -> Result<(crate::send::Fitted, crate::send::Prediction)> {
         let paths = &self.paths;
+        let window = self.window();
         self.last_send_request = None;
         let request = &mut self.last_send_request;
         self.state.run(
@@ -89,7 +112,7 @@ impl D1 {
                 NativeD1::load(&paths[0], &paths[1], gpu)
             },
             |model| {
-                let fitted = crate::send_v3::fit_v5(snapshot, |text| model.tokens(text))?;
+                let fitted = crate::send_v3::fit_in(snapshot, window, |text| model.tokens(text))?;
                 *request = Some(fitted.clone());
                 ensure!(
                     urgent.load(std::sync::atomic::Ordering::Acquire) == 0,
@@ -136,6 +159,7 @@ impl D1 {
         urgent: &std::sync::atomic::AtomicUsize,
     ) -> Result<(crate::send::Fitted, crate::suggest::Suggestion)> {
         let paths = &self.paths;
+        let window = self.window();
         self.state.run(
             |gpu| {
                 if gpu {
@@ -150,7 +174,7 @@ impl D1 {
                 NativeD1::load(&paths[0], &paths[1], gpu)
             },
             |model| {
-                let fitted = crate::suggest::fit(snapshot, |text| model.tokens(text))?;
+                let fitted = crate::suggest::fit_in(snapshot, window, |text| model.tokens(text))?;
                 ensure!(urgent.load(std::sync::atomic::Ordering::Acquire) == 0, "suggest preempted");
                 let value = model.raw_request_interruptible(&fitted.request, Some(urgent))?;
                 Ok((fitted, crate::suggest::parse(value)?))
@@ -168,6 +192,7 @@ impl D1 {
     }
     pub fn answer(&mut self, input: &DecisionInput) -> Result<(Vec<Answer>, u64)> {
         self.last_output = None;
+        let window = self.command_window();
         let result = self.state.run(
             |gpu| {
                 if gpu {
@@ -186,7 +211,7 @@ impl D1 {
                 }
                 NativeD1::load(&self.paths[0], &self.paths[1], gpu)
             },
-            |model| model.answer(input),
+            |model| model.answer(input, window),
         );
         self.last_output = self
             .state
@@ -216,7 +241,8 @@ impl NativeD1 {
         model: impl AsRef<Path>,
         gpu: bool,
     ) -> Result<Self> {
-        let model = CString::new(model.as_ref().as_os_str().as_encoded_bytes())?;
+        let model_path = model.as_ref();
+        let model = CString::new(model_path.as_os_str().as_encoded_bytes())?;
         // An empty projector path leaves the native audio/image frontend unloaded.
         let proj = CString::new("")?;
         // Safety: fixed C ABI, copied function pointers kept alive by _library; exclusive calls via &mut self.
@@ -236,6 +262,12 @@ impl NativeD1 {
                 *lib.get::<unsafe extern "C" fn() -> *const c_char>(b"heimdall_d1_version\0")?;
             let version = CStr::from_ptr(version_fn()).to_string_lossy().into_owned();
             check_version(&version)?;
+            // A V9 encoder folder needs an engine that knows ModernBERT; an older dylib would try it as a d1-2B and
+            // fail confusingly, so refuse here and let the precision fallback load V8.
+            ensure!(
+                !is_encoder_folder(model_path) || version.contains("mmbert-v1"),
+                "this engine ({version}) cannot run the mmBERT decider"
+            );
             let mut error = std::ptr::null_mut();
             let ptr = create(model.as_ptr(), proj.as_ptr(), 2, gpu, &mut error);
             if !error.is_null() {
@@ -296,17 +328,17 @@ impl NativeD1 {
         Value::Object(map)
     }
     /// Exposed for parity/evaluation of the same narrow request; no public arbitrary native route.
-    pub fn answer(&mut self, input: &DecisionInput) -> Result<(Vec<Answer>, u64)> {
+    pub fn answer(&mut self, input: &DecisionInput, window: crate::send::Window) -> Result<(Vec<Answer>, u64)> {
         // A refused current utterance must never inherit an earlier answer in
         // its training evidence.
         self.last_output = None;
-        let request = input.fit_text(|text| self.tokens(text))?;
+        let request = input.fit_text_in(window, |text| self.tokens(text))?;
         let mut value = self.raw_request_interruptible(&request, None)?;
         // Exact executed prompt, also carried through the command journal.
         value["heimdall_request"] = request;
         self.last_output = Some(value.clone());
         let result=Self::parse(input, &value)?;
-        ensure!(result.1 <= crate::send::WINDOW as u64,"native question exceeded 2000 tokens");
+        ensure!(result.1 <= window.tokens as u64 + 64,"native question exceeded the window");
         Ok(result)
     }
     pub(crate) fn parse(input: &DecisionInput, value: &Value) -> Result<(Vec<Answer>, u64)> {
@@ -468,6 +500,7 @@ mod version_tests {
         let llama = "llama.cpp@62a6f74bab748b1755f4cd8dfc0871caf865c6c8;F16;native-ownership-v1;async-owner-v1;text-window-v1";
         assert!(super::check_version(llama).is_err());
         assert!(super::check_version("d1v4-engine@0.1.0").is_err());
+        assert!(super::check_version("d1v5-engine@0.1.0;affine-q8q4-v1;mmbert-v1").is_ok());
     }
 }
 

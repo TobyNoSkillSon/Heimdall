@@ -354,6 +354,8 @@ pub struct Card {
     pub countdown: Option<crate::agent_notice::Countdown>,
     /// How far the user scrolled each grant list, by question and option (bug note 2026-11-17T12-10-53).
     pub well_scroll: Vec<(usize, usize, f64)>,
+    /// night1206 secret: a secret card's field holds something (its placeholder goes and OK lights).
+    pub secret_typed: bool,
 }
 
 /// What the reader's centre shows.
@@ -730,7 +732,8 @@ impl B<'_> {
         let (lines, _) = wrap(self.m, &q.text, Font::Question, q_w, 4);
         let head = if n > 1 { ASK_HEAD + 16.0 } else { 0.0 };
         let first = top + ASK_PAD_TOP + head + ASK_Q_LINE / 2.0;
-        let symbol = if dim { Glyph::new("clock").colors(&[Rgba::white(0.55)]) } else { Glyph::new("questionmark.circle.fill").colors(&[Rgba::WHITE, Rgba::ORANGE]) };
+        let secret = crate::agent_notice::is_secret_card(id); // night1206 secret
+        let symbol = if dim { Glyph::new("clock").colors(&[Rgba::white(0.55)]) } else if secret { Glyph::new("lock.circle.fill").colors(&[Rgba::WHITE, Rgba::ORANGE]) } else { Glyph::new("questionmark.circle.fill").colors(&[Rgba::WHITE, Rgba::ORANGE]) };
         self.glyph(&format!("{name}.symbol"), &symbol, ASK_SYMBOL, left + ASK_SYMBOL * 1.15 / 2.0, first);
         if let Some(c) = card.countdown {
             // Live: each second's numerals and ring cut in place, never a motion.
@@ -763,7 +766,8 @@ impl B<'_> {
             Some(c) => {
                 // Two lines hold the longest the agent may send (`CONTEXT_CHARS`, 100): cut at one line, the 22 Nov card's
                 // "go to their…" lost what mattered (render, 26 Nov).
-                let (lines, _) = wrap(self.m, c, Font::Describe, q_w, 2);
+                // night1206 secret: a secret card's line carries the sudo command it is for, written out whole.
+                let (lines, _) = wrap(self.m, c, Font::Describe, q_w, if secret { 8 } else { 2 });
                 let w = lines.iter().map(|l| self.width(l, Font::Describe)).fold(1.0, f64::max).clamp(1.0, q_w);
                 let h = ASK_CONTEXT_LINE * lines.len().max(1) as f64;
                 let cid = if dim { format!("{name}.context.dim") } else { format!("{name}.context") };
@@ -774,6 +778,12 @@ impl B<'_> {
             None => qbottom,
         };
         // ---- end night1126 mic-neon-cards ----
+        // ---- night1206 secret ---- Heimdall's secret card: a secure field, then Cancel and OK.
+        if secret && !dim {
+            if open { self.secret_rows(name, id, q, card.secret_typed, left, right, qbottom + 14.0); }
+            return (ASK_W, self.ask_bottom(from, top));
+        }
+        // ---- end night1206 secret ----
         // An expired or unavailable card keeps its question and offers Dismiss alone.
         if dim {
             let rect = self.capsule(&format!("{name}.dismiss"), "Dismiss", None, None, Capsule::Quiet, right - 45.0, first, 90.0, 30.0);
@@ -939,6 +949,45 @@ impl B<'_> {
         self.targets.push((Target::AskOther { id: id.into(), question: tab }, Rect::new(left, oy, ASK_INNER, ASK_OPT_H)));
         oy + ASK_OPT_H
     }
+    // ---- night1206 secret ----
+    /// A secret card's rows at `y` (bug note 2026-12-06T23-47-01): the secure field in the Other row's shape with a key
+    /// on its tile and its placeholder drawn while empty, then Cancel (quiet) and OK (accent once something is typed)
+    /// at the right. The field's text lives only in the native secure field.
+    #[allow(clippy::too_many_arguments)]
+    fn secret_rows(&mut self, name: &str, id: &str, q: &AskQuestion, typed: bool, left: f64, right: f64, y: f64) {
+        let cy = y + ASK_OPT_H / 2.0;
+        let row = Rect::new(left, y, ASK_INNER, ASK_OPT_H);
+        self.push(&format!("{name}.secret.row"), Content::Panel { fill: Rgba::white(if typed { 0.11 } else { 0.06 }), ring: None, radius: 11.0 }, row);
+        let tile = Rect::new(left + 4.0, cy - 11.0, ASK_SYMBOL, 22.0);
+        self.glyph(&format!("{name}.secret.key"), &Glyph::new("key.fill").colors(&[Rgba::white(0.55)]), 12.0, tile.x + ASK_SYMBOL / 2.0, cy).free = true;
+        let field_x = left + ASK_SYMBOL_ROOM;
+        let field = Rect::new(field_x, cy - 11.0, right - 16.0 - field_x, 22.0);
+        self.push(&format!("{name}.secret.field"), Content::Field { font: Font::OptionLabel, owner: Target::AskSecret(id.into()), text: None, focus_until_ms: 0 }, field);
+        if !typed {
+            let placeholder = q.field.as_ref().map_or(crate::agent_notice::SECRET_CARD_PLACEHOLDER, |f| f.placeholder.as_str());
+            let pw = self.width(placeholder, Font::OptionLabel).clamp(1.0, field.w);
+            self.push(&format!("{name}.secret.placeholder"), Content::Text { lines: vec![placeholder.into()], font: Font::OptionLabel, color: Rgba::white(0.56), line_h: 22.0 }, Rect::new(field_x, cy - 11.0, pw, 22.0)).free = true;
+        }
+        self.targets.push((Target::AskSecret(id.into()), row));
+        // Cancel and OK, right-aligned under the field.
+        let by = y + ASK_OPT_H + 12.0;
+        let pill = |b: &mut Self, label: &str, key: &str, x_right: f64, fill: Rgba, ink: Rgba| -> Rect {
+            let lw = b.width(label, Font::Button).max(1.0);
+            let w = (lw + 2.0 * NAME_AFTER_PAD).max(76.0);
+            let rect = Rect::new(x_right - w, by, w, NAME_AFTER_H);
+            b.push(&format!("{name}.secret.{key}"), Content::Panel { fill, ring: None, radius: NAME_AFTER_H / 2.0 }, rect);
+            b.push(&format!("{name}.secret.{key}.label"), Content::Text { lines: vec![label.into()], font: Font::Button, color: ink, line_h: NAME_AFTER_H }, Rect::new(rect.x + (w - lw) / 2.0, by, lw, NAME_AFTER_H));
+            rect
+        };
+        let (ok_fill, ok_ink, ok_key) = if typed { (ASK_BLUE, Rgba::WHITE, "ok.lit") } else { (Rgba::white(0.10), Rgba::white(0.35), "ok.dim") };
+        let ok = pill(self, "OK", ok_key, right, ok_fill, ok_ink);
+        if typed {
+            self.targets.push((Target::AskSecretOk(id.into()), ok));
+        }
+        let cancel = pill(self, "Cancel", "cancel", ok.x - NAME_CHIP_GAP - 2.0, Rgba::white(0.07), Rgba::white(0.7));
+        self.targets.push((Target::AskSecretCancel(id.into()), cancel));
+    }
+    // ---- end night1206 secret ----
     /// The card's bottom: its lowest element (from `from`) and the bottom padding, never less than the top edge.
     /// Every element of the card is `free` and clipped by the outline: the card is a left-aligned block (rows, Other,
     /// foot) that fades in element by element, so its centring holds only once it has all arrived (its width is fixed

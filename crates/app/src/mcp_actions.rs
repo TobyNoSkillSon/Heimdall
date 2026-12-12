@@ -781,6 +781,9 @@ impl Host {
                     "Question pending: request_id {id}. Their click arrives at once; when they talk to you instead, the card stays open, and you call ask_close once their words answer it."
                 ))
             }
+            // ---- night1206 secret ---- Heimdall's own secret card (secret_ask.rs, bug note 2026-12-06T23-47-01).
+            "ask_secret" => crate::secret_ask::start(tools, actions, &args, op, p),
+            // ---- end ----
             "fast_read" => crate::fast_read::start(tools, actions, &args, op, p),
             // Pointing and drawing mode (drawing.rs).
             "point" => crate::drawing::point(tools, &args, p),

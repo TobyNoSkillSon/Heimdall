@@ -196,6 +196,69 @@ pub(crate) fn render(dir: &Path) -> Vec<String> {
     w.set_decider(&missing);
     w.choose_decider(0);
     setup_shot("setup-decider-16bit-missing", &w, w.decider_choice.as_deref() == Some("8bit"), &mut check);
+    versions(&renders, &mut check, &shoot, &header, &lit, &confirm_shown, mtm);
+    let mut wv = super::setup::SetupWindow::new(&target, mtm);
+    {
+        use objc2_app_kit::{NSAppearance, NSAppearanceCustomization as _, NSAppearanceNameDarkAqua};
+        wv.window.setAppearance(NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).as_deref());
+    }
+    wv.set_decider(&version_status(DeciderState::Ready, "v9", Some("v9")));
+    wv.go_to(crate::model::SetupStep::Decider);
+    setup_shot("setup-decider-versions-v9", &wv, super::setup::decider_checked(&wv.decider, None) == "v9", &mut check);
     super::controls::STILL_SPINNERS.with(|c| c.set(false));
     failures
+}
+
+// [night1208-ui] Decider version picker (bug note 2026-12-07T14-57-40): the personal edition's rows are the versions,
+// V9 mmBERT (always 16-bit, its own memory) and V8 4-bit, with no 16/8/4-bit rows.
+fn version_status(state: DeciderState, chosen: &str, running: Option<&str>) -> DeciderStatus {
+    use crate::model::DeciderOption;
+    let o = |key: &str, label: &str, disk: u64, mem: u64| DeciderOption { key: key.into(), label: label.into(), disk_bytes: disk, memory_bytes: mem, present: true };
+    let version = if running.unwrap_or(chosen) == "v8" { "Decider V8" } else { "Decider V9 mmBERT" };
+    DeciderStatus {
+        version: version.into(),
+        options: vec![o("v9", "V9 mmBERT", 636_249_157, 2_037_000_000), o("v8", "V8 4-bit", 1_367_819_811, 2_350_000_000)],
+        chosen: chosen.into(),
+        running: running.map(Into::into),
+        fallback: None,
+        reason: None,
+        state,
+        downloadable: false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn versions(
+    _renders: &Path,
+    check: &mut dyn FnMut(&str, bool, String),
+    shoot: &dyn Fn(&str, &mut super::State, &mut dyn FnMut(&str, bool, String)),
+    header: &dyn Fn(&super::State) -> Option<(String, StatusTone)>,
+    lit: &dyn Fn(&super::State) -> Vec<String>,
+    confirm_shown: &dyn Fn(&super::State) -> bool,
+    mtm: MainThreadMarker,
+) {
+    let shown = |s: &super::State| s.decider_rows.header.as_ref().and_then(|h| h.status()).map(|(t, _)| t);
+    let (mut state, sent) = open_state(mtm, version_status(DeciderState::Ready, "v9", Some("v9")), |_| {});
+    let labels: Vec<String> = state.decider_rows.options.iter().map(|(i, _, _)| i.title().to_string()).collect();
+    check("versions: the rows are V9 mmBERT and V8, no 16/8/4-bit", labels == ["V9 mmBERT", "V8 4-bit"], format!("{labels:?}"));
+    let details: Vec<String> = state.decider.options.iter().map(|o| super::setup::size_text(o.memory_bytes)).collect();
+    check("versions: each row shows its own memory", details == ["2.0 GB", "2.4 GB"], format!("{details:?}"));
+    check("versions, open: the header names V9 once, the V9 row lit", shown(&state).as_deref() == Some("V9 mmBERT") && lit(&state) == ["v9"], format!("{:?} {:?}", shown(&state), lit(&state)));
+    shoot("section-versions-v9", &mut state, check);
+    let folded = {
+        let (st, _) = open_state(mtm, version_status(DeciderState::Ready, "v9", Some("v9")), |s| s.settings_value.collapsed = MenuSection::ALL.to_vec());
+        super::decider_section::sync(&st);
+        shown(&st)
+    };
+    check("versions, folded: \"V9 mmBERT\", said once", folded.as_deref() == Some("V9 mmBERT"), format!("{folded:?}"));
+    state.pick_decider(1);
+    check("versions: V8 clicked is marked with Confirm, nothing sent", state.decider_pending.as_deref() == Some("v8") && confirm_shown(&state) && sent.borrow().is_empty(), format!("{:?}", state.decider_pending));
+    shoot("section-versions-pending-v8", &mut state, check);
+    state.confirm_decider();
+    check("versions: Confirm sends v8 once", sent.borrow().as_slice() == [UiAction::SetDeciderPrecision("v8".into())], format!("{:?}", sent.borrow()));
+    check("versions: swapping spins on V8", header(&state).is_some_and(|(t, _)| t == "V8 4-bit"), format!("{:?}", header(&state)));
+    shoot("section-versions-swapping-v8", &mut state, check);
+    let (mut state, _) = open_state(mtm, version_status(DeciderState::Ready, "v8", Some("v8")), |_| {});
+    check("versions: V8 running, its row lit", lit(&state) == ["v8"] && shown(&state).as_deref() == Some("V8"), format!("{:?} {:?}", lit(&state), shown(&state)));
+    shoot("section-versions-v8", &mut state, check);
 }

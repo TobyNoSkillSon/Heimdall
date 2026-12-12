@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.2.2 (13 Dec 2026)
+
+**Memory search on a new index.** Search over what Heimdall saw and heard now runs on one new index, built as you
+record, with better matches for screens and sounds. After the update, Heimdall moves your earlier history into it once,
+in the background; search finds older moments again as that pass gets to them.
+
+**Recording writes far less to disk.** Screen and camera samples are written once, to one file per stretch of time, and
+audio is kept in its final 16-bit form from the start, instead of being copied between databases.
+
+**Updating reconnects T3 Code in one click.** The app is ad-hoc signed, so after an update macOS no longer lets it
+read the saved T3 Code connection. Setup now opens once on Connect T3 Code; click Connect and the agent answers again.
+Before, the agent went quiet behind a "Saved key unreadable" notice.
+
+**Setup downloads three models at once,** the listening ones first, so Heimdall can hear you sooner.
+
+**Your agent installs it, and checks it.** The install guide for agents is interactive: it asks before it acts, then
+runs a checklist that tests the install end to end and says the fix under each failure.
+
+**Your own model server, more reliably.** A relay on OpenCode with a local model binds like the other agents, waits up
+to 20 minutes for a slow first turn, and says what to do when it is refused. A local relay never moves to a cloud model
+by itself: when it stalls, Heimdall asks you once, and remembers a yes. OpenCode titles threads with your local model.
+
+**Secrets asked in the notch.** When the agent needs a password or key, Heimdall shows a secure card in the notch. The
+value goes to the agent through a one-use file and is never logged, archived or shown in the conversation.
+
+**Job islands show their work:** the plan step, recent actions, counts, a progress line and an estimated finish. A job
+island stays while its background work runs and leaves within a minute of the result. Copy on an island copies the
+rendered page, not a file link.
+
+**Fixes.** A message sent while the agent is working steers into its current turn. Sending a line clears speech the
+decider had pending. Talking over Heimdall stops it only when the speaker check agrees. A line you pushed through with
+the hotkey shows as your bubble. Replayed lines keep their real time. Long texts no longer crash the embedding worker.
+Heimdall wakes the Mac less when nothing changes, and Quit works from a plain quit event on macOS 27.2.
+
 ## 0.2.1 (5 Dec 2026)
 
 **Setup's Vella and Arsenal installs work on Homebrew 7.** Homebrew 7 loads casks only from taps you trust, so Add

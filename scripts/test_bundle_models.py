@@ -96,18 +96,29 @@ class EngineFreshness(unittest.TestCase):
 
 
 class DefaultDecider(unittest.TestCase):
-    """4 Dec 2026 (User, 10:53: "we will start using V8"; 09:48: "for use we will only use 4 bit versions"): both
-    editions run Decider V8 4-bit by default (decide::precision::Pick::DEFAULT). The personal bundle ships its folder,
-    and V7 4-bit beside it as the rollback; the public edition downloads it."""
+    """7 Dec 2026: the personal and T3 editions
+    run Decider V9 mmBERT by default (decide::precision::Pick::DEFAULT) and bundle its folder, with V8 4-bit beside it
+    as the rollback. The public edition stays on V8 4-bit (4 Dec, 10:53: "we will start using V8") and downloads it;
+    V7 4-bit still ships as the older rollback."""
+    V9 = "d1/mmbert-heimdall-v9"
     FOLDER = "d1/d1-2B-heimdall-v8-4bit"
     ROLLBACK = "d1/d1-2B-heimdall-v7-4bit"
     FILES = ["calibration.json", "config.json", "model.safetensors", "tokenizer.json", "tokenizer_config.json"]
 
-    def test_the_default_pick_is_v8_4_bit(self):
+    def test_the_default_pick_is_v9_and_the_public_edition_stays_on_v8_4_bit(self):
         source = (b.ROOT / "crates/decide/src/precision.rs").read_text()
-        self.assertIn("pub const DEFAULT: DeciderModel = DeciderModel::V8;", source)
+        self.assertIn("pub const DEFAULT: DeciderModel = DeciderModel::V9;", source)
         self.assertIn("pub const DEFAULT: Precision = Precision::Int4;", source)
+        self.assertIn(f'"{self.V9}"', source)
         self.assertIn('"d1/d1-2B-heimdall-v8-4bit"', source)
+        settings = (b.ROOT / "crates/app/src/settings.rs").read_text()
+        self.assertIn("crate::edition::PUBLIC.then_some(if p == Precision::Int4 { DeciderModel::V8 }", settings)
+
+    def test_the_personal_bundle_ships_the_v9_folder(self):
+        lock = json.loads((b.ROOT / "crates/decide/scripts/models.lock.json").read_text())
+        rows = [r for r in lock["files"] if r["path"].startswith(self.V9 + "/")]
+        self.assertEqual(sorted(Path(r["path"]).name for r in rows), self.FILES)
+        self.assertTrue(all(r.get("bundle", True) for r in rows), "every file of the default decider ships")
 
     def test_v8_ships_in_4_bit_only_and_v7_4_bit_stays_as_the_rollback(self):
         lock = json.loads((b.ROOT / "crates/decide/scripts/models.lock.json").read_text())

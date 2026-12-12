@@ -21,7 +21,11 @@ pub fn question() -> &'static Value {
 }
 /// The fitted suggest request for a snapshot: V5's layout, the suggest question under `KEY`.
 pub fn fit(snapshot: &Snapshot, tokens: impl FnMut(&str) -> Result<usize>) -> Result<Fitted> {
-    let mut fitted = snapshot.fit_v5(&crate::names::current(), question(), tokens)?;
+    fit_in(snapshot, crate::send::Window::D1, tokens)
+}
+/// `fit` inside the loaded decider's window.
+pub fn fit_in(snapshot: &Snapshot, window: crate::send::Window, tokens: impl FnMut(&str) -> Result<usize>) -> Result<Fitted> {
+    let mut fitted = snapshot.fit_in(&crate::names::current(), question(), window, tokens)?;
     fitted.request["questions"] = json!({ KEY: question() });
     Ok(fitted)
 }
@@ -41,7 +45,7 @@ pub fn parse(value: Value) -> Result<Suggestion> {
     let chosen = a["choice"].as_str().context("missing suggest choice")?;
     crate::d1::ensure_max(chosen, &p)?;
     let input_tokens = value["usage"]["input_tokens"].as_u64().context("missing suggest token count")?;
-    ensure!(input_tokens <= crate::send::WINDOW as u64, "native suggest exceeded 2000 tokens");
+    ensure!(input_tokens <= crate::send::MAX_WINDOW as u64, "native suggest exceeded the window");
     Ok(Suggestion { yes: p["yes"], choice: chosen == "yes", input_tokens, output: value })
 }
 

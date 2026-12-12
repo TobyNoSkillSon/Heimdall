@@ -116,7 +116,7 @@ use objc2::{define_class, msg_send, sel, MainThreadOnly, Message};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceNameDarkAqua, NSApplication, NSApplicationActivationPolicy, NSButton, NSMenu,
     NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusItem, NSTextField, NSWindowDelegate,
-    NSVariableStatusItemLength, NSWindow, NSAlertSecondButtonReturn, NSModalResponse,
+    NSApplicationDelegate, NSApplicationTerminateReply, NSVariableStatusItemLength, NSWindow, NSAlertSecondButtonReturn, NSModalResponse,
 };
 use objc2_foundation::{MainThreadMarker, NSObject, NSObjectProtocol, NSTimer};
 
@@ -415,7 +415,24 @@ fn terminate(mtm: MainThreadMarker) {
         });
         return;
     }
-    app.terminate(None);
+    TERMINATING.set(true);
+    // A quit from outside (an Apple Event, a logout) waits on `TerminateLater`: answer it; else end now.
+    if QUIT_ASKED.get() { app.replyToApplicationShouldTerminate(true) } else { app.terminate(None) }
+}
+
+thread_local! {
+    /// The drained Quit is ending the app (`terminate`): AppKit's own terminate may go through now.
+    static TERMINATING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A quit asked from outside the menu is waiting on the drain (`applicationShouldTerminate:`).
+    static QUIT_ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// What AppKit's terminate request gets (`applicationShouldTerminate:`), and whether the menu's Quit starts now.
+/// macOS 27.2 moved menu-bar items into MenuBarAgent, so the install could no longer click Heimdall's Quit through
+/// System Events: a plain quit event (`tell application id …
+/// to quit`, a logout) now runs that same Quit, with the drain, and AppKit ends the app only once it answers.
+fn should_terminate(terminating: bool, asked: bool) -> (NSApplicationTerminateReply, bool) {
+    if terminating { (NSApplicationTerminateReply::TerminateNow, false) } else { (NSApplicationTerminateReply::TerminateLater, !asked) }
 }
 
 /// Moves main-thread-only values into a main-queue block. Only ever sent from the main thread to the main queue.
@@ -472,6 +489,8 @@ pub(crate) fn run(options: Options, on_action: Box<dyn Fn(UiAction)>) -> ! {
     let menu = NSMenu::new(mtm);
     menu.setAutoenablesItems(false);
     menu.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
+    // A lab instance too: its quit event drains like the user's (`should_terminate`). The state keeps the controller.
+    app.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
     if let Some(item) = &status_item {
         item.setMenu(Some(&menu));
     }
@@ -700,10 +719,13 @@ impl State {
         self.emit(UiAction::Quit);
         // A real client must drain audio and durable deliveries before Terminate.
         // Keep the fallback only for the looks-only demo, which has no components.
+        // In the common modes: a quit event's `TerminateLater` runs the loop in the modal-panel mode, where a default-mode
+        // timer never fires (review of 44004a96: a lab or replay instance hung on a quit event).
         if self.options.fake_permissions { unsafe {
-            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+            let timer = NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
                 2.0, &self.controller, sel!(quitFallback:), None, false,
             );
+            objc2_foundation::NSRunLoop::mainRunLoop().addTimer_forMode(&timer, objc2_foundation::NSRunLoopCommonModes);
         }}
     }
 
@@ -1988,6 +2010,19 @@ define_class!(
         }
     }
 
+    /// The app's delegate for one thing: a quit from outside the menu drains like the menu's Quit (`should_terminate`).
+    unsafe impl NSApplicationDelegate for Controller {
+        #[unsafe(method(applicationShouldTerminate:))]
+        fn application_should_terminate(&self, _sender: &NSApplication) -> NSApplicationTerminateReply {
+            let (reply, start) = should_terminate(TERMINATING.get(), QUIT_ASKED.get());
+            if start {
+                QUIT_ASKED.set(true);
+                with_state(|s| s.quit());
+            }
+            reply
+        }
+    }
+
     unsafe impl NSMenuDelegate for Controller {
         #[unsafe(method(menuNeedsUpdate:))]
         fn menu_needs_update(&self, menu: &NSMenu) {
@@ -2804,7 +2839,7 @@ define_class!(
 
         #[unsafe(method(quitFallback:))]
         fn quit_fallback(&self, _timer: &NSTimer) {
-            NSApplication::sharedApplication(self.mtm()).terminate(None);
+            terminate(self.mtm());
         }
 
         // The floating name entry's typed name.
@@ -3424,6 +3459,21 @@ fn clock_now() -> String {
     let formatter = objc2_foundation::NSDateFormatter::new();
     formatter.setDateFormat(Some(&util::ns("HH:mm")));
     formatter.stringFromDate(&date).to_string()
+}
+
+#[cfg(test)]
+mod quit_event_tests {
+    use super::{should_terminate, NSApplicationTerminateReply as R};
+
+    /// 5 Dec (macOS 27.2: no menu to click from outside): a quit event starts the menu's drained Quit once and waits;
+    /// a second event while it drains starts nothing more; the drained Quit's own terminate goes through.
+    #[test]
+    fn a_quit_event_runs_the_drained_quit_once_and_only_its_end_terminates() {
+        assert_eq!(should_terminate(false, false), (R::TerminateLater, true));
+        assert_eq!(should_terminate(false, true), (R::TerminateLater, false));
+        assert_eq!(should_terminate(true, false), (R::TerminateNow, false));
+        assert_eq!(should_terminate(true, true), (R::TerminateNow, false));
+    }
 }
 
 #[cfg(test)]

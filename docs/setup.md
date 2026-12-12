@@ -105,8 +105,9 @@ memory search and islands keep working meanwhile; Getting ready's Agent row is g
 
 Continue on step 4 starts the downloads (`model_store::first_run_groups`). They come from the official Hugging Face
 repositories at pinned revisions (`crates/app/src/model_downloads.lock.json`), go into `<home>/.heimdall/models`, and
-each file is checked against its SHA-256. One at a time, resumed after a dropped connection, retried by itself after a
-failure.
+each file is checked against its SHA-256. Three models download at once, Parakeet, the speakers and the decider first (what
+listening waits for); each resumes after a dropped connection and retries by itself after a failure, and a failed one
+never holds up the rest.
 
 Parakeet, the speaker models, the decider, MossFormer2, EmbeddingGemma 2 and the reranker: 4.98 GB at the default
 precision. Each model, its size and its pin:

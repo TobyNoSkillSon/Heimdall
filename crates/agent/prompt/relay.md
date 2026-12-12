@@ -23,6 +23,11 @@ refuses their calls. Your own sub-agents are not the relay: call Heimdall's tool
 - Moving a thread to another account or model restarts its session and kills its running background commands and
   sub-agents. Move one only through `mcp__heimdall__t3_call` (`t3_thread_configure`), which refuses while its work runs,
   never with `mcp__t3-code__t3_thread_configure`.
+- Decisions from a report, a task's result or your conversation are asked by voice in your spoken reply (the prompt's
+  "Decisions by voice"). The few that need a click (grants, sends, secrets, choosing among items, the quiet offers while they talk with others) go on Heimdall's own cards in the notch,
+  where they get a notification, after you have said what they are about: a question with `ask`, a password, key or
+  token with `ask_secret`. Never T3 Code's `mcp__t3-code__request_secret` or Claude's AskUserQuestion: those open a
+  card inside the T3 window that they never see, and Heimdall's hook refuses them here.
 - `reload_me` reloads Heimdall's built-in agent, not you; you read skills from their files whenever you need them.
 - No `mcp__heimdall__` tools in your list (a harness without Heimdall's server): run the same tools from bash through
   his CLI, by the same names. `HEIMDALL_RELAY_CLI tools` lists them, `HEIMDALL_RELAY_CLI call <tool> '<json>'` runs

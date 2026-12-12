@@ -27,6 +27,10 @@ path = "src/bin/abbench.rs"
 name = "memcheck"
 path = "src/bin/memcheck.rs"
 
+[[bin]]
+name = "mmbert_parity"
+path = "src/bin/mmbert_parity.rs"
+
 [dependencies]
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }

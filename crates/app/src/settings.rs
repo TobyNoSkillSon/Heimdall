@@ -375,6 +375,10 @@ pub struct Settings {
     /// (`public_decider_model`).
     #[serde(deserialize_with = "lenient_model")]
     pub decider_model: decide::precision::DeciderModel,
+    /// Decider V9 mmBERT became the default (7 Dec 2026): a personal file from before it that ran V8 (the default then) moves to V9 once; this marks it done,
+    /// so a later choice of V8 (the rollback) sticks.
+    #[serde(default)]
+    pub decider_v9_adopted: bool,
     /// The T3 harnesses a relay tries, in order, by driver kind (`*` the rest, `-x` never; docs/claude-relay.md).
     /// Empty: the edition's (`agent::emergency::default_order`). Written only when set.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -437,6 +441,21 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "is_false")]
     pub swap_guard_off: bool,
     // ---- end night1203 system ----
+    // ---- night1206 fallback ---- (bug note 2026-12-06T13-26-58 point 3)
+    /// He said yes once to a cloud model while his local relay model did not answer: from then on the relay falls back
+    /// to the cloud by itself without asking (`local_fallback`; "If they say yes once, remember it").
+    /// Off by default: a local choice never goes to the cloud by itself. No menu row; written only when true.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub local_cloud_fallback: bool,
+    // ---- end night1206 fallback ----
+    // ---- embedding v2 ---- (lab/embedding-map-1207/SPEC.md; docs/embedding-v2.md)
+    /// Hidden: the conductor's control block for embedding scheme v2 (`T_cut` flip, search switch, parameters, night
+    /// ops), applied live by the embedding thread (`embeddings::publish_v2`). Absent: v2 dark, today's path unchanged.
+    /// Written only when set. Kept as the raw JSON the conductor wrote: a malformed block never fails settings loading
+    /// (the app must start whatever the block says); `control::apply` parses it and refuses in its status file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding_v2: Option<serde_json::Value>,
+    // ---- end embedding v2 ----
     /// ---- t3native ---- What the file on disk said that Heimdall T3 only pins in memory (`Kept`). Never serialized.
     #[serde(skip)]
     pub t3_kept: Kept,
@@ -591,6 +610,7 @@ impl Settings {
             menu_collapsed: vec![],
             decider_precision: decide::precision::Precision::DEFAULT,
             decider_model: default_decider_model(),
+            decider_v9_adopted: true,
             relay_order: vec![],
             relay_skip: false,
             private_agent: true,
@@ -604,6 +624,8 @@ impl Settings {
             allowed_accounts: vec![],   // ---- night1130 accounts-routing ----
             background_all_off: false,  // ---- night1130 accounts-routing ----
             swap_guard_off: false,      // ---- night1203 system ----
+            local_cloud_fallback: false, // ---- night1206 fallback ----
+            embedding_v2: None,          // ---- embedding v2 ----
             t3_kept: Kept::default(), // task account failover (bug note 2026-11-06T12-26-36)
             background_chosen: Chosen(false),
             background_model_picked: false,
@@ -636,8 +658,8 @@ fn lenient_precision<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Res
         decide::precision::Precision::DEFAULT
     }))
 }
-/// The decider a file without `decider_model` runs: Decider V8 in every edition (4 Dec 2026), at the default 4-bit
-/// precision (the public edition's 4-bit download, `public_decider_model`; the personal bundle's d1-2B-heimdall-v8-4bit).
+/// The decider a file without `decider_model` runs: Decider V9 mmBERT in the personal editions (7 Dec 2026), Decider
+/// V8 at the public edition's 4-bit download (`public_decider_model`; V9 is not published).
 pub fn default_decider_model() -> decide::precision::DeciderModel {
     public_decider_model(decide::precision::Precision::DEFAULT).unwrap_or(decide::precision::DeciderModel::DEFAULT)
 }
@@ -654,7 +676,7 @@ fn lenient_model<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<
     let value = serde_json::Value::deserialize(d)?;
     Ok(value.as_str().and_then(decide::precision::DeciderModel::from_key).unwrap_or_else(|| {
         let default = default_decider_model();
-        eprintln!("settings: decider_model {value} is not v6, v5, v7 or v8; {} runs", default.label());
+        eprintln!("settings: decider_model {value} is not v5 to v9; {} runs", default.label());
         default
     }))
 }
@@ -716,6 +738,15 @@ impl Settings {
             // "v7" at 4 bits) moves to V8, so an upgrade runs the decider it downloads.
             if let Some(m) = public_decider_model(s.decider_precision).filter(|m| *m != s.decider_model) {
                 s.decider_model = m;
+                migrated = true;
+            }
+            // Decider V9 mmBERT is the personal default (7 Dec 2026): a file that ran V8, the default before it, moves
+            // to V9 once; any other chosen version (V7, V6, V5) stays.
+            if !s.decider_v9_adopted {
+                if !crate::edition::PUBLIC && s.decider_model == decide::precision::DeciderModel::V8 {
+                    s.decider_model = decide::precision::DeciderModel::V9;
+                }
+                s.decider_v9_adopted = true;
                 migrated = true;
             }
             if before_tasks {
@@ -1270,33 +1301,38 @@ mod control_tests {
     /// default 4-bit, in every edition; a personal file that names "v7", "v6" or "v5" keeps it; a value
     /// this build does not know reads as V8 rather than failing the file.
     #[test]
-    fn decider_model_defaults_to_v8_and_a_chosen_version_stays() {
+    fn decider_model_defaults_to_v9_moves_v8_once_and_a_chosen_version_stays() {
         use decide::precision::{DeciderModel, Precision};
         let d=tempfile::tempdir().unwrap();let path=d.path().join("settings.json");
         let load=|bytes:&[u8]| { std::fs::write(&path,bytes).unwrap(); Settings::load_and_migrate(&path).unwrap() };
-        // The personal editions read the file's version; the public one runs its download's (public_decider_model):
-        // V8 at 4 bits, V6 at 8 and 16, whatever the file says.
         let edition = |personal: DeciderModel, public: DeciderModel| if crate::edition::PUBLIC { public } else { personal };
-        let default = DeciderModel::V8;
-        assert_eq!(super::default_decider_model(), default, "V8 in every edition");
+        let default = edition(DeciderModel::V9, DeciderModel::V8);
+        assert_eq!(super::default_decider_model(), default);
         assert_eq!(Settings::default().decider_precision, Precision::Int4, "at 4 bits");
         assert_eq!(super::public_decider_model(Precision::Int8), crate::edition::PUBLIC.then_some(DeciderModel::V6));
-        assert_eq!(load(br#"{"decider_precision":"4bit","wake_sound":true}"#).decider_model, default, "a file that never chose a version: V8");
+        assert_eq!(load(br#"{"decider_precision":"4bit","wake_sound":true}"#).decider_model, default, "a file that never chose a version");
         assert_eq!(Settings::default().decider_model, default);
         assert_eq!(load(br#"{"decider_model":"v5"}"#).decider_model, edition(DeciderModel::V5, DeciderModel::V8));
-        assert_eq!(load(br#"{"decider_model":"v9","wake_sound":false}"#).decider_model, default);
+        assert_eq!(load(br#"{"decider_model":"v10","wake_sound":false}"#).decider_model, default);
         assert!(!Settings::load(&path).unwrap().wake_sound, "the rest of the file still reads");
         assert_eq!(load(br#"{"decider_model":5}"#).decider_model, default);
-        assert_eq!(load(br#"{"decider_model":"v8"}"#).decider_model, DeciderModel::V8);
-        // A file that chose V7 (the rollback) keeps it in the personal editions; the public one runs its 4-bit download, V8.
+        assert_eq!(load(br#"{"decider_model":"v9"}"#).decider_model, default);
+        // The user's file on 7 Dec: "v8" at 4 bits, from before V9. It moves to V9 once, and the move is saved with its marker.
+        let moved = load(br#"{"decider_model":"v8","decider_precision":"4bit"}"#);
+        assert_eq!(moved.decider_model, default);
+        let saved=serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!((saved["decider_model"].as_str(), saved["decider_v9_adopted"].as_bool()), (Some(default.key()), Some(true)));
+        // Then V8 chosen as the rollback: it sticks.
+        assert_eq!(load(br#"{"decider_model":"v8","decider_precision":"4bit","decider_v9_adopted":true}"#).decider_model, DeciderModel::V8);
+        let mut s=Settings::default();s.decider_model=DeciderModel::V8;s.save(&path).unwrap();
+        assert_eq!(Settings::load_and_migrate(&path).unwrap().decider_model, DeciderModel::V8, "a saved rollback stays V8");
+        // A file that chose V7 keeps it in the personal editions; the public one runs its 4-bit download, V8.
         assert_eq!(load(br#"{"decider_model":"v7","decider_precision":"4bit"}"#).decider_model, edition(DeciderModel::V7, DeciderModel::V8));
-        // A file that chose V6 keeps it in the personal editions; an alpha file ("v6" at 4 bits) runs V8 in the public one.
         assert_eq!(load(br#"{"decider_model":"v6","decider_precision":"4bit"}"#).decider_model, edition(DeciderModel::V6, DeciderModel::V8));
         assert_eq!(load(br#"{"decider_model":"v6","decider_precision":"16bit"}"#).decider_model, DeciderModel::V6, "an explicit V6 16-bit stays");
         assert_eq!(load(br#"{"decider_model":"v6","decider_precision":"16bit"}"#).decider_precision, Precision::Bf16);
-        // A file with neither field (every file before 30 Oct) runs V8 4-bit.
         let none = load(br#"{"wake_sound":true}"#);
-        assert_eq!((none.decider_model, none.decider_precision), (DeciderModel::V8, Precision::Int4));
+        assert_eq!((none.decider_model, none.decider_precision), (default, Precision::Int4));
         assert_eq!(load(br#"{"decider_model":"v7","decider_precision":"8bit"}"#).decider_model, edition(DeciderModel::V7, DeciderModel::V6));
         let mut s=Settings::default();s.decider_model=DeciderModel::V5;s.save(&path).unwrap();
         let saved=serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap();
@@ -2025,6 +2061,50 @@ mod t3_kept_tests {
     }
 }
 
+// ---- embedding v2 ---- (lab/embedding-map-1207/SPEC.md; docs/embedding-v2.md)
+/// The `embedding_v2` block is kept raw (`Settings::embedding_v2`); its keys are documented in docs/embedding-v2.md and
+/// parsed by `heimdall_archive::embed_v2::control` on the embedding thread, which reports refusals in
+/// `<archive>/embedding-v2/status.json`, never as a settings error the user would see.
+#[cfg(test)]
+mod embedding_v2_tests {
+    use super::*;
+    const BLOCK: &str = r#"{"memory_rerank":5,"embedding_v2":{"on":true,"allow_file_media":false,"search_all_v2":false,"params":{"chunk_ns":10000000000,"detector":"and"},"params_file":"/x/params.json","future_key":7,"op":{"id":"a4-1","name":"cleanup","dry_run":false,"expected":173104,"backup":"/b/heimdall.sqlite","questions":"/q.json","note":"kept"}}}"#;
+    /// The app rewrites settings.json from the struct: the block (unknown keys too) survives load, save and reload.
+    #[test]
+    fn the_block_round_trips_through_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(&path, BLOCK).unwrap();
+        let s = Settings::load(&path).unwrap();
+        let v2 = s.embedding_v2.clone().expect("block read");
+        assert_eq!((v2["on"].as_bool(), v2["op"]["expected"].as_u64()), (Some(true), Some(173104)));
+        s.save(&path).unwrap();
+        let back = Settings::load(&path).unwrap();
+        assert_eq!(back.embedding_v2, s.embedding_v2);
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let want: serde_json::Value = serde_json::from_str(BLOCK).unwrap();
+        assert_eq!(saved["embedding_v2"], want["embedding_v2"], "byte-for-byte the conductor's block");
+    }
+    /// Without the block nothing is written (dark), and a default profile has none.
+    #[test]
+    fn no_block_writes_nothing() {
+        assert!(Settings::default().embedding_v2.is_none());
+        let v = serde_json::to_value(Settings::default()).unwrap();
+        assert!(v.get("embedding_v2").is_none());
+    }
+    /// Review finding 6 (8 Dec): a malformed block (wrong types) never stops settings loading or validation: the app
+    /// starts and the block's own control refuses it in the status file.
+    #[test]
+    fn a_malformed_block_never_fails_loading() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(&path, r#"{"embedding_v2":{"on":"yes","params":[1],"op":{"expected":"173104"}}}"#).unwrap();
+        let s = Settings::load(&path).unwrap();
+        s.validate().unwrap();
+        assert_eq!(s.embedding_v2.unwrap()["params"], serde_json::json!([1]));
+    }
+}
+// ---- end embedding v2 ----
 // ---- agent install ----
 #[cfg(test)]
 mod agent_setup_tests {

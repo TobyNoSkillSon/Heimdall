@@ -131,6 +131,12 @@ impl Pipeline {
         // His key is his address (bug note 2026-11-05T02-32-17, night 1111): on 9 Nov 14:16:14 and 14:23:36 the replies to his
         // ⌃⌘\ wakes in a Discord call were held silent "in a call" and dropped stale; they may answer aloud, in a gap.
         if woke { self.tools.speech_policy.addressed_wake(); }
+        // Bug note 2026-12-06T21-17-22 (20:53:53, a `held_not_user` line he pushed through): the line he meant reached
+        // the agent, so the chat shows it as his turn, with the `wait` words just before it, like a decider's send.
+        if woke && labelled.speaker == "User" {
+            if let Err(e) = self.index.carried(&id_of(&labelled), "wake_key") { eprintln!("hotkey: carried mark not written: {e:#}"); }
+            crate::chat_history::voice_decided(agent::now_ms());
+        }
         let others: Vec<String> = unsent.iter().filter(|t| t.seq != labelled.seq).map(id_of).collect();
         self.index.evidence.event("hotkey", "heimdall", &[id_of(&labelled)], capture::host_now_ns(),
             json!({"schema":1,"key":"wake","woke":woke,"through":last.seq,"lines":unsent.len()}))?;

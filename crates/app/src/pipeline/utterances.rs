@@ -298,7 +298,7 @@ impl Pipeline {
                     .sources
                     .get(&source)
                     .map_or_else(|| display_name_from_id(&source), display_name);
-                let stamp = spoken_wall_ms(end_ns);
+                let stamp = spoken_wall_ms(end_ns, self.replay);
                 let observation = agent::protocol::Observation {
                     id: format!(
                         "{}:{}",
@@ -681,7 +681,7 @@ impl Pipeline {
         };
         let observation = agent::protocol::Observation {
             id: id.clone(),
-            timestamp_ms: spoken_wall_ms(*end_ns),
+            timestamp_ms: spoken_wall_ms(*end_ns, self.replay),
             source: self
                 .sources
                 .get(source)
@@ -787,6 +787,10 @@ impl Pipeline {
         &mut self,
         final_: AgentFinal,
     ) -> Result<(Option<agent::delivery::DeliveryPermit>, u64)> {
+        // ---- night1206 silentsend ---- his turn after a decider send, read as Smart Turn's final for this line comes
+        // in (pipeline/silent_send.rs): while it is open, his line steers that run.
+        let turn_open = self.turn_at_final(&final_.source);
+        // ---- end ----
         // night1110 phone-core (bug note 2026-11-09T07-09-44): while a phone turn is pressed or in flight, the Mac
         // microphone's speech is archived only: it never reaches the decider or the agent, so the Mac hearing what
         // The user says into the phone cannot wake on it, ack it or take the turn from it (remote.rs). The phone's own live
@@ -999,6 +1003,13 @@ impl Pipeline {
         let explicit = if joined.is_empty() { heard_trigger } else { Some(decide::send::Trigger::Dropped) };
         // Persona mode: a line that is not his (a listened guest's name, say) never wakes the agent (`persona_on`).
         let explicit = explicit.filter(|_| !self.persona_on());
+        // ---- night1206 silentsend ---- his own line within his turn still open after a decider send steers that run,
+        // with no ack or sound of its own: at once when it wakes by itself (his name, "send it", a drop), else once d1
+        // has judged it send or wait (`complete_send`); a line d1 calls not_for_heimdall is kept as before.
+        // A call that began after the turn opened ends its steering (review 7 Dec): in a call the old behaviour stays.
+        let steering = turn_open && self.owner_line(&source, &observation.id) && !self.own_audio(&source) && !self.persona_on()
+            && !self.in_call_at(end_ns);
+        // ---- end ----
         self.pending_text = self
             .tools
             .send_context
@@ -1040,7 +1051,13 @@ impl Pipeline {
             let for_heimdall = explicit.is_some_and(crate::bridge::questions::for_heimdall);
             let speaker = if self.owner_line(&source, &observation.id) { agent::Speaker::Owner } else { agent::Speaker::Other };
             let before = self.dispatched_through;
-            let ack = self.ack_plan_for(None, trigger_text.as_deref().unwrap_or(&observation.text));
+            let ack = if steering {
+                // ---- night1206 silentsend ---- its wake drops no line waiting for the turn's end (bridge/hold.rs).
+                self.tools.owner.mark_steer(snapshot.through);
+                super::ack::AckPlan::Silent(super::silent_send::TURN_STEER)
+            } else {
+                self.ack_plan_for(None, trigger_text.as_deref().unwrap_or(&observation.text))
+            };
             self.dispatch_pending(&source, &observation.text, snapshot.through, &observation.id, speaker, permit.clone(), for_heimdall, ack)?;
             // The user's own words may be answered aloud on a call: `dispatch_pending` (night 1115).
             // A listened guest addressed Heimdall by name: it may answer them aloud during the call, as it may the user.
@@ -1077,6 +1094,7 @@ impl Pipeline {
             permit: permit.clone(),
             audio,
             admitted: Instant::now(),
+            steers: steering && explicit.is_none(), // night1206 silentsend
         };
         #[cfg(test)]
         let injected = (|| -> Option<send_worker::Answer> {
@@ -1275,7 +1293,12 @@ fn persona_card_spoken(_: &str) -> bool { false }
 /// transcribed late (a backlog, a slow model) keeps the time it was said, not the time it arrived (bug note
 /// 2026-12-01T15-22-26). The host clock stops while the Mac sleeps, so this holds unless it slept between the speech
 /// and its final.
-fn spoken_wall_ms(end_ns: u64) -> u64 {
+/// A replay's speech ends on its own clock (a recording's, a test's from zero), never the Mac's since-boot clock, so
+/// it keeps its arrival time. Back-dating it read its end as "uptime ago": in the first six hours after a boot that is
+/// under `SPOKEN_LAG_MAX_NS`, so a replayed line was dated up to hours back and dropped from the wake as older than 30
+/// minutes (5 Dec 2026: nine pipeline tests failed from half an hour after the 17:32 reboot).
+fn spoken_wall_ms(end_ns: u64, replay: bool) -> u64 {
+    if replay { return agent::now_ms(); }
     spoken_wall_at(agent::now_ms(), capture::host_now_ns(), end_ns)
 }
 /// The longest a final may trail its speech and still be back-dated: an end further back is not on this host clock (a
@@ -1300,5 +1323,18 @@ mod spoken_wall_tests {
         assert_eq!(super::spoken_wall_at(now_ms, host_now, host_now + 5_000_000_000), now_ms);
         // An end that is not on this host clock (a replay, a fake clock days back) keeps the arrival time.
         assert_eq!(super::spoken_wall_at(now_ms, host_now, 30_000_000_000), now_ms);
+    }
+
+    /// 5 Dec 2026: 54 minutes after a reboot, a replay's line that ended 2.5 s into its own clock read as said 54 minutes
+    /// ago (the lag guard only catches six hours and more) and the wake dropped it as older than 30 minutes. A replay
+    /// pipeline keeps the arrival time whatever the uptime; live capture still back-dates.
+    #[test]
+    fn a_replay_keeps_its_arrival_time_whatever_the_uptime() {
+        let now_ms = 1_796_491_297_000;
+        let uptime = 54 * 60 * 1_000_000_000; // the since-boot clock 54 minutes after a boot
+        assert_eq!(super::spoken_wall_at(now_ms, uptime, 2_500_000_000), now_ms - (uptime - 2_500_000_000) / 1_000_000, "why a replay must not go through it");
+        let before = agent::now_ms();
+        let stamp = super::spoken_wall_ms(2_500_000_000, true);
+        assert!(stamp >= before && stamp <= agent::now_ms(), "{stamp} not the arrival time");
     }
 }

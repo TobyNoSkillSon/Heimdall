@@ -174,7 +174,7 @@ pub struct Report {
     packs: BTreeSet<String>,
 }
 impl Report {
-    fn count(&mut self, table: &str, rows: u64, bytes: u64) {
+    pub(crate) fn count(&mut self, table: &str, rows: u64, bytes: u64) {
         if rows > 0 || bytes > 0 {
             let c = self.tables.entry(table.to_owned()).or_default();
             c.rows += rows;
@@ -244,6 +244,7 @@ pub fn dry_run(root: &Path, request: &Request) -> Result<Report> {
     if !store::exists(root) {
         return Ok(Report { dry_run: true, start_wall_ns: from, end_wall_ns: to, kinds: request.kinds.clone(), ..Default::default() });
     }
+    crate::video::visible(root);
     let queue = crate::live::Queue::shared(root)?;
     let clear = legacy_clear(&store::read_index(root)?, root, from, to)?;
     let (r, req) = (root.to_path_buf(), request.clone());
@@ -271,6 +272,9 @@ pub fn dry_run(root: &Path, request: &Request) -> Result<Report> {
 /// nothing left and records a row with zero counts.
 pub fn run(root: &Path, request: &Request, collect: bool) -> Result<Report> {
     ensure!(store::exists(root), "no archive at {}", root.display());
+    // The screen recorder's batched frames (about a second, `video::Batch`) committed first: a frame taken before the
+    // forget is forgotten with the rest, never committed after it.
+    crate::video::visible(root);
     let (from, to) = request.clamped(wall_ns())?;
     let queue = crate::live::Queue::shared(root)?;
     let clear = legacy_clear(&store::read_index(root)?, root, from, to)?;
@@ -429,6 +433,9 @@ fn plan(db: &Connection, from: u64, to: u64) -> Result<Vec<Cut>> {
 
 /// Bytes of one blob as stored, without reading it (SQLite's `length` of a BLOB reads only its header); 0 when gone.
 fn blob_len(root: &Path, pack: &str, key: &str) -> Result<u64> {
+    if crate::video_file::is_location(pack) {
+        return crate::video_file::stored_len(root, pack);
+    }
     if !store::pack_path(root, pack)?.is_file() {
         return Ok(0);
     }
@@ -644,7 +651,10 @@ fn catalogue(db: &Connection, root: &Path, request: &Request, from: u64, to: u64
             let key = video::key(&f.sha);
             if queued.insert((f.pack.clone(), key.clone())) {
                 store::queue_gc(db, &f.pack, &key)?;
-                report.packs.insert(f.pack.clone());
+                // A sample in an epoch's file is zeroed in place by the collection; there are no pack pages to give back.
+                if !crate::video_file::is_location(&f.pack) {
+                    report.packs.insert(f.pack.clone());
+                }
             }
             db.prepare_cached("DELETE FROM video_samples WHERE segment=?1 AND host_ns=?2")?.execute(params![c.id, f.host_ns as i64])?;
         }
@@ -772,16 +782,12 @@ fn catalogue(db: &Connection, root: &Path, request: &Request, from: u64, to: u64
         }
     }
     report.count("chunk_embeddings", gone, 0);
-    if !vectors.is_empty() {
-        let referenced: BTreeSet<String> = db.prepare("SELECT DISTINCT vector_id FROM chunk_embeddings")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-        for v in vectors.difference(&referenced) {
-            let bytes: Option<i64> = db.query_row("SELECT length(data) FROM vectors WHERE id=?1", [v], |r| r.get(0)).optional()?;
-            if let Some(bytes) = bytes {
-                db.execute("DELETE FROM vectors WHERE id=?1", [v])?;
-                report.count("vectors", 1, bytes as u64);
-            }
-        }
-    }
+    // Both schemes in this one transaction (embedding v2 SPEC §3 "Forget"): the v2 items of the range, then the blobs
+    // whose old embeddings went. A vector goes only under the full rule: 768 wide, unit norm, named by no
+    // `chunk_embeddings` row, no `embed_vectors` row and no evidence (`embed_v2::cleanup::GUARD_SQL`), so evidence
+    // tensors and speaker vectors in `vectors` are never touched.
+    crate::embed_v2::forget::forget_range(db, from, to, &request.kinds, &mut report)?;
+    crate::embed_v2::forget::forget_old_vectors(db, &vectors, &mut report)?;
     report.blobs_queued = queued.len() as u64;
     db.execute("UPDATE forgotten_ranges SET counts=?2 WHERE id=?1", params![range_id, serde_json::to_string(&report)?])?;
     Ok(report)
@@ -793,7 +799,7 @@ fn drop_vector_copies(root: &Path) -> Result<usize> {
     let db = store::read_index(root)?;
     let keys: Vec<crate::vector_index::Key> = db
         .prepare("SELECT DISTINCT model_id,model_version,dimensions FROM chunk_embeddings")?
-        .query_map([], |r| Ok(crate::vector_index::Key { model_id: r.get(0)?, model_version: r.get(1)?, dimensions: r.get::<_, i64>(2)? as usize }))?
+        .query_map([], |r| Ok(crate::vector_index::Key { model_id: r.get(0)?, model_version: r.get(1)?, dimensions: r.get::<_, i64>(2)? as usize, scheme: crate::vector_index::Scheme::Chunks }))?
         .collect::<rusqlite::Result<_>>()?;
     Ok(crate::vector_index::drop_copies(&index, &keys))
 }
@@ -828,6 +834,9 @@ fn collect_blobs(root: &Path, queue: &crate::live::Queue) -> Result<(u64, u64)> 
 
 /// Gives a pack's free pages back to the disk and checkpoints its WAL, so the zeroed pages replace the old ones.
 fn give_back(root: &Path, pack: &str) -> Result<()> {
+    if crate::video_file::is_location(pack) {
+        return Ok(());
+    }
     store::reclaim_pack(root, pack, u32::MAX)?;
     if store::pack_path(root, pack)?.is_file() {
         // TRUNCATE: the zeroed pages replace the old ones in the pack and the WAL, which may still hold frames of the

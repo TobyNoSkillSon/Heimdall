@@ -28,6 +28,9 @@ def opt(name):
  raise ValueError(name)
 root=pathlib.Path(opt('--cache-dir')).parent
 (root/'starts').open('a').write('start\n')
+class Handler(http.server.BaseHTTPRequestHandler): pass
+# Bound before the native child starts: a lost bind orphans nothing (bug note 2026-12-04T02-10-00).
+server=http.server.HTTPServer(('127.0.0.1',int(opt('--port'))),Handler)
 child=subprocess.Popen([opt('--binary'),'serve-native','/resolved model dir','auto',
                         '51539607552','107374182400','--cache-dir',opt('--cache-dir')])
 (root/'child.pid').write_text(str(child.pid))
@@ -41,13 +44,34 @@ class Handler(http.server.BaseHTTPRequestHandler):
   self.send_response(code); self.end_headers(); self.wfile.write(json.dumps(body).encode())
 if (root/'ignore-term').exists(): signal.signal(signal.SIGTERM,signal.SIG_IGN)
 else: signal.signal(signal.SIGTERM,lambda *_:sys.exit(0))
-http.server.HTTPServer(('127.0.0.1',int(opt('--port'))),Handler).serve_forever()
+server.RequestHandlerClass=Handler
+server.serve_forever()
 "#;
 const NATIVE: &str = r#"#!/usr/bin/env python3
 import signal,time
 signal.signal(signal.SIGTERM,signal.SIG_IGN)
 time.sleep(300)
 "#;
+/// A port no other test of this file is using (bug note 2026-12-04T02-10-00). The port is free when picked, but the
+/// fake server binds it only later; under load two tests (each its own process) were handed the same port, one fake
+/// server lost the bind and died, its native child was orphaned, and `ready` passed on the other test's server: "orphaned
+/// native engine holds the cache". Each port is claimed with a lock file every fixture checks, held until the test
+/// process ends.
+fn free_port() -> u16 {
+    use std::os::fd::AsRawFd;
+    let dir = std::env::temp_dir().join("heimdall-engine-test-ports");
+    fs::create_dir_all(&dir).unwrap();
+    loop {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let claim = fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(port.to_string())).unwrap();
+        if unsafe { libc::flock(claim.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            // Held for the life of the test process (a test binary run by `cargo test` keeps them all: none is reused).
+            std::mem::forget(claim);
+            return port;
+        }
+    }
+}
 fn fixture() -> (TempDir, Config, Paths) {
     let t = TempDir::new().unwrap();
     fs::create_dir(t.path().join("bin")).unwrap();
@@ -62,8 +86,7 @@ fn fixture() -> (TempDir, Config, Paths) {
     for path in [&executable, &native] {
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let port = free_port();
     let mut config = Config::bundled();
     config.executable = executable;
     config.port = port;

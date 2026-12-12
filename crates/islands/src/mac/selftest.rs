@@ -382,7 +382,8 @@ pub fn run() {
                 format!("{before:?} → {moved:?}"),
             );
             k.check("viewer place is stored", read("st-view").is_some_and(|o| o.contains_key("openPosition")), "");
-            // Its drag handle clicked: the file on the lab's own pasteboard, the viewer still open and in place.
+            // Its drag handle clicked: the file's words on the lab's own pasteboard (bug note 2026-12-07T15-36-29: as
+            // text, not a file URL), the viewer still open and in place.
             match v.shown_share() {
                 Some(h) => {
                     super::share::write_file(&super::share::pasteboard(), std::path::Path::new("/dev/null"));
@@ -393,14 +394,15 @@ pub fn run() {
                     let before = v.shape_rect();
                     send_screen(v, NSEventType::LeftMouseDown, p);
                     send_screen(v, NSEventType::LeftMouseUp, p);
-                    let got = super::share::read_files(&super::share::pasteboard());
+                    let files = super::share::read_files(&super::share::pasteboard());
+                    let got = super::share::read_document(&super::share::pasteboard()).map(|(_, text, _)| text).unwrap_or_default();
                     k.check(
-                        "viewer handle click copies its file",
-                        got.len() == 1 && got[0].ends_with("selftest-view.md") && v.expanded() && v.shape_rect() == before,
-                        format!("{got:?}"),
+                        "viewer handle click copies its words",
+                        files.is_empty() && got.contains("Viewer") && got.contains("markdown") && got.contains("two") && v.expanded() && v.shape_rect() == before,
+                        format!("files {files:?}, text {got:?}"),
                     );
                 }
-                None => k.check("viewer handle click copies its file", false, "no handle"),
+                None => k.check("viewer handle click copies its words", false, "no handle"),
             }
             Ctl::close_viewer(v);
             k.check(

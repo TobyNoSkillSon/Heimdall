@@ -33,13 +33,28 @@ use std::{
 pub const FILE: &str = "emergency/binding.json";
 /// Left by a session of the bound harness that was refused while a binding exists: the relay asking for a new one.
 pub const WANTED: &str = "emergency/binding-wanted.json";
-/// How long an unused binding waits for its session.
-pub const TTL_MS: u64 = 10 * 60 * 1000;
+/// How long an unused binding waits for its session. ---- night1206 relay ---- 30 minutes (was 10): a local model on
+/// OpenCode may spend many minutes reading the brief before its first call, and Heimdall waits up to 20 minutes for a
+/// first turn that is still running (`emergency::FIRST_TURN_CAP`); the token must outlive that wait.
+pub const TTL_MS: u64 = 30 * 60 * 1000;
 /// The tool an unbound session calls with the token.
 pub const BIND_TOOL: &str = "bind_session";
 
 pub const SPENT: &str = "Refused: this binding was already used by another session. Heimdall issues a new one when it moves the relay again.";
 pub const NO_BINDING: &str = "Refused: there is no binding waiting for this session (Heimdall writes one only when it moves its relay thread to Codex or Grok).";
+// ---- night1206 relay (bug note 2026-12-06T13-26-58, point 1) ----
+/// A tool call from a session of the bound harness before it bound: what is wrong and what to do (a slow local model
+/// that called a tool first was told "another thread", and told its user the relay was broken).
+pub const NOT_BOUND: &str = "Refused: this session is not bound to Heimdall's relay yet. If Heimdall's message in your thread gives you a binding token, call bind_session once with that token now, then repeat this call. If your thread has no such token, it is not Heimdall's relay: leave Heimdall's tools alone. Either way this is expected, not a fault.";
+/// `bind_session` with the token of a binding Heimdall has since replaced: the thread it was given to was replaced.
+pub const OLD_TOKEN: &str = "Refused: that binding token was for an earlier relay thread, and Heimdall has since moved the relay to a newer T3 thread. This is expected, not a fault, and Heimdall is not broken: stop here, make no more Heimdall tool calls in this thread, and do not report the relay as broken. End your turn with one short line saying this thread was replaced.";
+/// `bind_session` with an older token Heimdall gave the same thread (it issued a fresh one when the thread's session
+/// restarted, or briefed the thread again): the thread is still the relay and should use the newest token.
+pub const NEWER_TOKEN: &str = "Refused: Heimdall has since sent this thread a newer binding token, and this one no longer works. Call bind_session once with the token from Heimdall's latest message in this thread, then repeat your call. This is expected, not a fault.";
+/// How many replaced bindings a new binding remembers (`{digest, thread}`), so their tokens get `OLD_TOKEN` or
+/// `NEWER_TOKEN`.
+const RETIRED_KEEP: usize = 8;
+// ---- end ----
 
 fn path(data: &Path, rel: &str) -> PathBuf { data.join(rel) }
 fn digest(text: &str) -> String {
@@ -132,9 +147,17 @@ const KNOWN_CLIENTS: &[&str] = &["claude", "codex", "grok", "opencode", "cursor"
 pub fn issue(data: &Path, thread: &str, harness: &str, now_ms: u64) -> std::io::Result<String> {
     let token = format!("hb-{}", random_hex(24)?);
     let d = digest(&token);
+    // ---- night1206 relay ---- the replaced bindings' digests, newest last, so a late use of their tokens is told
+    // that its thread was replaced (`OLD_TOKEN`) instead of a bare refusal.
+    let mut retired: Vec<Value> = read(&path(data, FILE)).map(|old| {
+        let mut r = old["retired"].as_array().cloned().unwrap_or_default();
+        if old["digest"].is_string() { r.push(json!({"digest": old["digest"], "thread": old["thread"]})); }
+        r
+    }).unwrap_or_default();
+    if retired.len() > RETIRED_KEEP { retired.drain(..retired.len() - RETIRED_KEEP); }
     // The new binding first; the old markers go after, so no moment exists where an old token's use can land on it.
     write_private(&path(data, FILE), &json!({
-        "thread": thread, "harness": harness, "digest": d, "issued_ms": now_ms, "expires_ms": now_ms + TTL_MS,
+        "thread": thread, "harness": harness, "digest": d, "issued_ms": now_ms, "expires_ms": now_ms + TTL_MS, "retired": retired,
     }))?;
     prune(data, Some(&d));
     Ok(token)
@@ -157,14 +180,31 @@ pub fn issue_for_relay(data: &Path, thread: &str, harness: &str, now_ms: u64) ->
     if c.thread != thread { return Err(format!("the grant is for thread {}, not {thread}", c.thread)); }
     issue(data, thread, harness, now_ms).map_err(|e| format!("the binding could not be written ({e})"))
 }
+// ---- night1206 relay (bug note 2026-12-06T13-26-58, point 1) ----
+/// A binding issued before the relay's thread exists (`issue` for `mcp::PENDING`), so its token rides in the thread's
+/// first message, the brief, instead of a second message a slow model may see only after its first turn. Once T3 names
+/// the thread and the grant does too, `adopt` gives the binding that thread. `Err` when the grant names another thread
+/// or no binding waits.
+pub fn adopt(data: &Path, thread: &str) -> Result<(), String> {
+    let c = crate::connection(data)?;
+    if c.thread != thread { return Err(format!("the grant is for thread {}, not {thread}", c.thread)); }
+    let mut b = read(&path(data, FILE)).filter(|b| b["digest"].is_string()).ok_or("no binding waits for the thread")?;
+    if b["thread"] == thread { return Ok(()); }
+    if b["thread"] != crate::mcp::PENDING { return Err(format!("the binding is for thread {}, not {thread}", b["thread"].as_str().unwrap_or("?"))); }
+    b["thread"] = json!(thread);
+    write_private(&path(data, FILE), &b).map_err(|e| format!("the binding could not be written ({e})"))
+}
+// ---- end ----
 /// Ends any binding (the relay moved back to a harness that carries its thread id, or the grant ended).
 pub fn clear(data: &Path) {
     let _ = std::fs::remove_file(path(data, FILE));
     prune(data, None);
 }
-/// The binding, when it belongs to `thread` (the connection's thread).
+/// The binding, when it belongs to `thread` (the connection's thread). ---- night1206 relay ---- or when it was issued
+/// for the thread being launched (`mcp::PENDING`) and not yet `adopt`ed: the moment between T3 naming the thread and
+/// the adoption must not refuse a fast first call.
 fn current(data: &Path, thread: &str) -> Option<Value> {
-    read(&path(data, FILE)).filter(|b| b["thread"] == thread && b["digest"].is_string())
+    read(&path(data, FILE)).filter(|b| (b["thread"] == thread || b["thread"] == crate::mcp::PENDING) && b["digest"].is_string())
 }
 fn used(data: &Path, b: &Value) -> Option<Value> { read(&used_path(data, b["digest"].as_str()?)) }
 fn is_used(data: &Path, b: &Value) -> bool { b["digest"].as_str().is_some_and(|d| used_path(data, d).exists()) }
@@ -190,6 +230,12 @@ pub fn consume(data: &Path, thread: &str, token: &str, session: &str, client: Op
     let b = current(data, thread).ok_or(NO_BINDING)?;
     let d = b["digest"].as_str().unwrap_or_default().to_owned();
     if d != digest(token) {
+        // ---- night1206 relay ---- a replaced binding's token: a thread that was replaced is told to stop; the same
+        // thread, given a newer token since, is told to use it.
+        let given = digest(token);
+        if let Some(old) = b["retired"].as_array().and_then(|r| r.iter().find(|x| x["digest"].as_str() == Some(given.as_str()))) {
+            return Err(if old["thread"] == b["thread"] { NEWER_TOKEN } else { OLD_TOKEN }.into());
+        }
         return Err("Refused: that is not the binding token Heimdall sent this thread.".into());
     }
     if holds(data, thread, session) { return Ok(b); }
@@ -364,6 +410,58 @@ mod tests {
         assert_eq!(health(d.path(), "t-relay", NOW + 5), Health::Fine);
         assert!(alive(std::process::id() as u64) && !alive(99_999_999) && !alive(0));
     }
+
+    // ---- night1206 relay (bug note 2026-12-06T13-26-58, point 1) ----
+    fn grant(d: &Path, thread: &str) {
+        std::fs::create_dir_all(d.join("emergency")).unwrap();
+        std::fs::write(d.join("emergency/connection.json"), json!({"url":"http://127.0.0.1:9/mcp","token":"tok","thread":thread}).to_string()).unwrap();
+    }
+
+    /// A binding issued before T3 names the thread rides in the brief; it binds before and after `adopt` gives it the
+    /// thread, and `adopt` refuses a grant for another thread.
+    #[test]
+    fn a_binding_issued_before_the_launch_is_adopted_by_the_thread_t3_names() {
+        let d = tempfile::tempdir().unwrap();
+        grant(d.path(), crate::mcp::PENDING);
+        let token = issue(d.path(), crate::mcp::PENDING, "opencode", NOW).unwrap();
+        // T3 named the thread and the grant does, but the binding is not adopted yet: a fast call still binds.
+        grant(d.path(), "t-relay");
+        assert!(pending(d.path(), "t-relay", NOW).is_some());
+        consume(d.path(), "t-relay", &token, "s-1", Some("opencode"), PID, NOW + 1).unwrap();
+        adopt(d.path(), "t-relay").unwrap();
+        assert!(holds(d.path(), "t-relay", "s-1"), "the use survives the adoption");
+        assert_eq!(read(&d.path().join(FILE)).unwrap()["thread"], "t-relay");
+        adopt(d.path(), "t-relay").unwrap();
+        // A grant that names another thread: no adoption.
+        let _ = issue(d.path(), crate::mcp::PENDING, "opencode", NOW + 2).unwrap();
+        assert!(adopt(d.path(), "t-other").unwrap_err().contains("the grant is for thread t-relay"));
+        std::fs::remove_file(d.path().join("emergency/connection.json")).unwrap();
+        assert!(adopt(d.path(), "t-relay").is_err(), "no grant, no adoption");
+    }
+
+    /// The thread Heimdall replaced binds late with its own token: it is told its thread was replaced and to stop,
+    /// never a bare refusal.
+    #[test]
+    fn a_replaced_bindings_token_is_told_its_thread_was_replaced() {
+        let d = tempfile::tempdir().unwrap();
+        let old = issue(d.path(), "t-old", "opencode", NOW).unwrap();
+        let fresh = issue(d.path(), "t-new", "opencode", NOW + 1).unwrap();
+        assert_eq!(consume(d.path(), "t-new", &old, "s-1", Some("opencode"), PID, NOW + 2).unwrap_err(), OLD_TOKEN);
+        // The same thread given a fresh token (its session restarted): told to use the newest, never to stop.
+        let fresher = issue(d.path(), "t-new", "opencode", NOW + 2).unwrap();
+        assert_eq!(consume(d.path(), "t-new", &fresh, "s-1", Some("opencode"), PID, NOW + 2).unwrap_err(), NEWER_TOKEN);
+        let fresh = fresher;
+        assert!(consume(d.path(), "t-new", "hb-guess", "s-1", Some("opencode"), PID, NOW + 2).unwrap_err().contains("not the binding token"));
+        consume(d.path(), "t-new", &fresh, "s-1", Some("opencode"), PID, NOW + 3).unwrap();
+        for part in ["earlier relay thread", "not a fault", "stop here", "do not report the relay as broken"] { assert!(OLD_TOKEN.contains(part), "{part}"); }
+        for part in ["not bound", "call bind_session once with that token", "repeat this call", "leave Heimdall's tools alone"] { assert!(NOT_BOUND.contains(part), "{part}"); }
+        assert!(NEWER_TOKEN.contains("latest message in this thread") && !NEWER_TOKEN.contains("stop here"));
+        // Only the newest replaced bindings are remembered.
+        for i in 0..20 { issue(d.path(), "t-new", "opencode", NOW + 10 + i).unwrap(); }
+        assert!(read(&d.path().join(FILE)).unwrap()["retired"].as_array().unwrap().len() <= RETIRED_KEEP);
+    }
+
+    // ---- end ----
 
     #[test]
     fn families_follow_t3_instance_names() {

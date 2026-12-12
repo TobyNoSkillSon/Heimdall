@@ -1715,8 +1715,11 @@ impl Ctl {
             "parts", "chosen", "progress", "width", "stage", "value", "summary", "steps", "items", "goals", "kv", "image", "open", "state", "preset",
             "updated", "started", "ended", "title", "details",
         ];
-        let body_changed = old.look() != new.look() || shown_keys.iter().any(|k| !j::opt_eq(old.raw.get(*k), new.raw.get(*k)));
-        if ["task", "waiting"].contains(&new.look()) && old.look() == new.look() && body_changed {
+        let moved = old.look() != new.look() || shown_keys.iter().any(|k| !j::opt_eq(old.raw.get(*k), new.raw.get(*k)));
+        // A new estimate of the end (bug note 2026-12-07T14-32-33) redraws the card but never nudges the island: it
+        // can move a minute at a time.
+        let body_changed = moved || !j::opt_eq(old.raw.get("eta"), new.raw.get("eta"));
+        if ["task", "waiting"].contains(&new.look()) && old.look() == new.look() && moved {
             self.nudge();
         }
         if new.look() == "todo" && !self.expanded() && (!j::opt_eq(old.raw.get("items"), new.raw.get("items")) || !j::opt_eq(old.raw.get("goals"), new.raw.get("goals"))) {
@@ -4021,6 +4024,12 @@ impl Ctl {
                     o.teardown(&self.view);
                 }
                 let h = Rc::new(super::share::Handle::new(&path, self.scale()));
+                // A click copies what the viewer draws now (bug note 2026-12-07T15-36-29), asked at the click.
+                let me = self.me();
+                h.set_source(Box::new(move || {
+                    let v = me.upgrade().and_then(|c| c.file_viewer());
+                    super::share::Source { web: v.as_ref().and_then(|v| v.web_view()), text: v.as_ref().and_then(|v| v.text_view()) }
+                }));
                 h.layer.setOpacity(0.0);
                 self.st.borrow_mut().share = Some(h.clone());
                 h

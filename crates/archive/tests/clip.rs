@@ -108,6 +108,8 @@ fn archive(root: &Path) {
         let id = *segment.get_or_insert_with(|| writer.begin(&video::Geometry { display: 1, x: 0., y: 0., width: 64, height: 32 }, &format, host + 1, WALL + host, 5).unwrap());
         writer.append(id, &sample).unwrap();
     }
+    // The recorder's last batched second committed before the tests hold the write lock.
+    assert!(heimdall_archive::live::settle(root, std::time::Duration::from_secs(10)));
 }
 
 #[test]
@@ -225,12 +227,16 @@ fn a_window_becomes_one_movie_with_a_track_per_source_and_subtitles() {
     assert!(left.is_empty(), "{left:?}");
 
     // A damaged screen sample and a damaged audio object cost their own stretch, not the clip.
-    let (video_sha, audio_id): (String, String) = {
+    let (video_sha, video_pack, audio_id): (String, String, String) = {
         let db = store::open(&root).unwrap();
-        let v = db.query_row("SELECT sha256 FROM video_samples ORDER BY host_ns LIMIT 1 OFFSET 4", [], |r| r.get(0)).unwrap();
+        let (v, p) = db.query_row("SELECT sha256,pack FROM video_samples ORDER BY host_ns LIMIT 1 OFFSET 4", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         let a = db.query_row("SELECT object_id FROM blocks WHERE source_id='mic' AND host_ns>=2000000000 LIMIT 1", [], |r| r.get(0)).unwrap();
-        (v, a)
+        (v, p, a)
     };
+    // The screen sample in its epoch's file (8 Dec), the audio object in the hot pack.
+    if heimdall_archive::video_file::is_location(&video_pack) {
+        heimdall_archive::video_file::zero(&root, &video_pack).unwrap();
+    }
     store::with_pack(&root, store::HOT, |p| {
         p.execute("UPDATE blobs SET data=x'00' WHERE key=?1", [video::key(&video_sha)])?;
         p.execute("UPDATE blobs SET data=x'00' WHERE key=?1", [store::audio_key(&audio_id)])?;

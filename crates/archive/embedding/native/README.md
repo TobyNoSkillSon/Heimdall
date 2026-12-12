@@ -23,13 +23,15 @@ Code: `crates/archive/embedding/native/Sources/EmbeddingWorker/`, the Rust clien
 | `Quant.swift` | mixed-precision spec, lab only |
 | `Rerank.swift` | the Qwen3 reranker graph and its protocol |
 | `BPEHeap.swift.inc` | the tokenizer patch (below) |
-| `Package.swift`, `Package.resolved` | pinned SwiftPM sources: MLX Swift LM `c53d7d480147684f42dac9d959f648dc35f021d0`, MLX Swift 0.32.3 |
+| `Package.swift`, `Package.resolved` | pinned SwiftPM sources: MLX Swift 0.33.0, MLX Swift LM `c53d7d480147684f42dac9d959f648dc35f021d0` by path (`vendor/`) |
+| `mlx-swift-lm-0.33.patch` | the two changes MLX Swift LM `c53d7d48` needs on MLX Swift 0.33.0 (its Sendable `compile` API; Swift 5 mode), applied by the build script |
 | `rerank_parity.py` | opt-in reranker parity check (model inference) |
 
 ## Build it
 
-1. `python3 scripts/build_embedding_native.py`. It builds no app, installs nothing, downloads no model and runs no
-   inference. It compiles the MLX Metal sources with fast math off, carries tokenizer resource bundles, and updates the
+1. `python3 scripts/build_embedding_native.py`. It fetches MLX Swift LM at its pinned revision into `vendor/` and
+   applies `mlx-swift-lm-0.33.patch`, then builds with every core. It builds no app, installs nothing, downloads no
+   model and runs no inference. It compiles the MLX Metal sources with fast math off, carries tokenizer resource bundles, and updates the
    runtime tree hash that `scripts/bundle_models.py` checks.
 2. Rebuild the tree and the lock together after any source or compiler change.
 3. Check: `cargo test -p heimdall-archive --test embedding_native` (the cache-policy test runs the built helper
@@ -56,7 +58,8 @@ Code: `crates/archive/embedding/native/Sources/EmbeddingWorker/`, the Rust clien
 
 ## Memory
 
-- The MLX buffer cache is capped at 256 MB (`CachePolicy.defaultBytes`) and cleared after every reply.
+- The MLX buffer cache is capped at 256 MB (`CachePolicy.defaultBytes`). It is kept through a warm burst of requests
+  and cleared once no request has arrived for 2 s (`CachePolicy.idleSeconds`), and on `{"op":"trim"}`.
 - `--cache-policy` prints the limit without loading weights. `HEIMDALL_EMBED_CACHE_MB` (MB, or `legacy` for the old
   uncleared `min(2 GiB, max(256 MB, free/16))`) is the lab A/B switch.
 
@@ -83,6 +86,20 @@ full-prompt tokenisation.
 timing on stderr), `HEIMDALL_EMBED_FAST=plain|part,part`, and with `HEIMDALL_EMBED_LAB=1` the `{"op":"lab"}` request
 and `HEIMDALL_EMBED_QUANT`. Protocol: `{"op":"batch","items":[[Input..]..]}` returns `vectors`/`errors` per item (up
 to 8 chunks, length groups padded and masked); `{"op":"trim"}` frees the MLX cache and keeps the weights.
+
+## Media in memory (framed requests, 8 Dec)
+
+- A request is one JSON header line and then the bytes of the blobs its `"blobs"` array lists, back to back; parts
+  name a blob by index. A request without blobs is the old JSONL line. Full format: `crates/archive/src/embedding_media.rs`.
+- Image parts with `width`/`height` are RGB already at the model size: the app resizes frames with a bit-exact port of
+  `Media.imagePixels`' integer bicubic, so the worker gets the bytes its own resize of the old PNG made (fixture test
+  `tests/embedding_media.rs`). Image parts without them are encoded bytes; audio parts are mono 16 kHz f32.
+- File paths (`"path"`) stay accepted as the fallback; the app never sends them by default, and the self-test builds
+  its inputs in memory. Nothing is written to `$TMPDIR` (the PNG and `.f32` temporaries were about 170 GB a day).
+- Replies carry `runtime` (`runtimeVersion`: MLX Swift release, MLX Swift LM revision and patch, precision) beside
+  the unchanged `model_version`.
+- `--echo-frames` (no weights) answers what it parsed from each framed request, for the default test suite;
+  `--dump-pixels <rgb> <w> <h> <out>` writes the float tensor of the in-memory pixel path (lab).
 
 ## Rerank mode
 

@@ -435,6 +435,13 @@ impl Island {
         j::num(self.get("progress")).map(|p| p.clamp(0.0, 1.0))
     }
 
+    /// When a running job should end (`eta`, epoch seconds, written by Heimdall only with a basis) and the basis
+    /// (`etaBasis`: `progress`, `stated` or `history`). Bug note 2026-12-07T14-32-33.
+    pub fn eta(&self) -> Option<(f64, String)> {
+        let at = j::num(self.get("eta")).filter(|t| *t > 0.0)?;
+        Some((at, j::str(self.get("etaBasis")).unwrap_or("").to_owned()))
+    }
+
     pub fn value(&self) -> Option<String> {
         match self.get("value")? {
             Value::String(s) => Some(s.clone()),

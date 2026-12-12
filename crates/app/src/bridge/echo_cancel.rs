@@ -19,6 +19,14 @@ use std::time::Duration;
 
 /// How often the wanted state is looked at: atomics only, and one route read while it is wanted.
 const TICK: Duration = Duration::from_millis(100);
+/// While echo cancellation is switched off in settings (the shipped default) and the unit is down, only that switch
+/// can change the answer: looked at this often instead (bug note 2026-12-05T15-54-06: 10 wakeups a second at rest).
+const OFF_TICK: Duration = Duration::from_secs(1);
+
+/// The wait before the next look: `TICK` whenever echo cancellation is switched on, asked for or running.
+pub(crate) fn next_tick(switched_on: bool, asked: bool, running: bool) -> Duration {
+    if switched_on || asked || running { TICK } else { OFF_TICK }
+}
 
 /// Heimdall is about to make a sound or is making one, and echo cancellation is not switched off (`wanted`'s first
 /// half; atomics only).
@@ -40,6 +48,7 @@ pub(crate) fn spawn(control: capture::EchoControl, tools: Weak<super::Tools>, st
         let mut reported = capture::EchoCancel::Off;
         while !stop.load(Ordering::Acquire) {
             let Some(t) = tools.upgrade() else { break };
+            let switched_on = t.speech_policy.echo_cancel_on();
             let soon = heimdall_sounding_soon(&t);
             let want = wanted(soon, || {
                 crate::pipeline::output_route::current() == crate::pipeline::output_route::Route::Speakers
@@ -51,11 +60,12 @@ pub(crate) fn spawn(control: capture::EchoControl, tools: Weak<super::Tools>, st
                 asked = want;
             }
             let state = control.echo_cancellation();
+            let running = state != capture::EchoCancel::Off;
             if state != reported {
                 eprintln!("voice: echo cancellation {state:?}");
                 reported = state;
             }
-            std::thread::sleep(TICK);
+            std::thread::sleep(next_tick(switched_on, asked, running));
         }
         control.set_echo_cancellation(false);
     })
@@ -70,6 +80,14 @@ mod tests {
         let mut read = false;
         assert!(!super::wanted(false, || { read = true; true }));
         assert!(!read, "the route is not read while Heimdall is quiet");
+    }
+    #[test]
+    fn switched_off_and_down_it_looks_once_a_second_otherwise_ten_times() {
+        use super::{next_tick, OFF_TICK, TICK};
+        assert_eq!(next_tick(false, false, false), OFF_TICK);
+        assert_eq!(next_tick(true, false, false), TICK, "switched on: ready for the next sound");
+        assert_eq!(next_tick(false, true, false), TICK);
+        assert_eq!(next_tick(false, false, true), TICK, "a unit still running is followed down");
     }
     /// Review 23 Oct, finding 3: an ack waiting out the user's 2.5 s already wants the unit, so it is up when the ack
     /// plays, not after it ended. Echo cancellation switched off (settings `echo_cancel_off`, the shipped default

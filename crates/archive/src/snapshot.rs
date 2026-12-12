@@ -29,7 +29,8 @@ impl View {
     pub fn session(session: &Path) -> Result<Self> {
         Self::open(session, true)
     }
-    /// For a caller that already holds the exclusive lifetime lock (migration).
+    /// For a caller that already holds the exclusive lifetime lock (migration), or one that takes the reader lock
+    /// around each use itself (the v2 audio planner, which keeps a view for a burst).
     pub(crate) fn session_locked(session: &Path) -> Result<Self> {
         Self::open(session, false)
     }
@@ -167,18 +168,33 @@ impl View {
     }
     pub fn capture_span_while(&self, source:&str, start:u64, end:u64, more:&mut (impl FnMut()->bool + ?Sized)) -> Result<()> {
         anyhow::ensure!(more(),"capture span cancelled");
-        anyhow::ensure!(!self.capture.get(),"capture span requires a fresh view");
-        self.db.execute_batch("CREATE TEMP TABLE blocks(id INTEGER PRIMARY KEY,segment INTEGER,source_id TEXT,host_ns INTEGER,rate INTEGER,channels INTEGER,frames INTEGER,codec TEXT,discontinuity INTEGER,object_id TEXT,offset_frames INTEGER,gain REAL,wall_ns INTEGER);
-            CREATE INDEX temp.view_block_timeline ON blocks(source_id,host_ns);")?;
+        anyhow::ensure!(!self.capture.get(),"capture span requires a fresh view (or `reset_capture`)");
+        // A view reused through `reset_capture` keeps its table; rows a failed capture left are cleared first.
+        self.db.execute_batch("CREATE TEMP TABLE IF NOT EXISTS blocks(id INTEGER PRIMARY KEY,segment INTEGER,source_id TEXT,host_ns INTEGER,rate INTEGER,channels INTEGER,frames INTEGER,codec TEXT,discontinuity INTEGER,object_id TEXT,offset_frames INTEGER,gain REAL,wall_ns INTEGER);
+            CREATE INDEX IF NOT EXISTS temp.view_block_timeline ON blocks(source_id,host_ns);
+            DELETE FROM temp.blocks;")?;
         self.db.execute("INSERT INTO temp.blocks SELECT b.* FROM main.blocks b JOIN main.segments s ON s.id=b.segment WHERE s.session=?1 AND b.source_id=?2 AND b.host_ns<?4 AND b.host_ns+b.frames*1000000000/b.rate>?3",params![self.session,source,start as i64,end as i64])?;
         anyhow::ensure!(!self.db.query_row(SPAN_BACKFILL_PENDING,[self.session],|r|r.get::<_,bool>(0))?,"capture span catalogue backfill pending");
-        let ids:Vec<i64>=self.db.prepare(SPAN_CHUNKS)?.query_map(params![self.session,source,start as i64,end as i64],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        let ids:Vec<i64>=self.db.prepare_cached(SPAN_CHUNKS)?.query_map(params![self.session,source,start as i64,end as i64],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?;
         for id in ids {
             anyhow::ensure!(more(),"capture span cancelled");
-            chunks::insert_rows(&self.db,&chunks::load(&self.db,&self.root,id)?,"blocks","temp.blocks")?;
-            self.db.execute("DELETE FROM temp.blocks WHERE source_id<>?1 OR host_ns>=?3 OR host_ns+frames*1000000000/rate<=?2",params![source,start as i64,end as i64])?;
+            let mut tables=chunks::load(&self.db,&self.root,id)?;
+            chunks::retain_block_span(&mut tables,source,start,end);
+            chunks::insert_rows(&self.db,&tables,"blocks","temp.blocks")?;
         }
+        // The SQL rule decides the rows `retain_block_span` keeps without reading (it keeps what it cannot judge), once
+        // after every chunk: run per chunk it scanned all of temp.blocks each time, quadratic over an 11-hour span (8 Dec).
+        self.db.execute("DELETE FROM temp.blocks WHERE source_id<>?1 OR host_ns>=?3 OR host_ns+frames*1000000000/rate<=?2",params![source,start as i64,end as i64])?;
         self.capture.set(true);Ok(())
+    }
+    /// Lets one view capture another span after `capture_span_while` (one connection for many spans: opening a view
+    /// parses the archive schema, a third of an audio chunk's planning on 8 Dec). Only for span captures.
+    pub fn reset_capture(&self) -> Result<()> {
+        if self.capture.get() {
+            self.db.execute("DELETE FROM temp.blocks", [])?;
+            self.capture.set(false);
+        }
+        Ok(())
     }
     /// Bounded callback-row window used by model-free timeline catch-up.
     pub fn capture_window(&self,after:i64,through:i64) -> Result<()> {
@@ -205,11 +221,13 @@ impl View {
                 .query_map(params![segment,after,through], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
             for chunk in chunk_ids {
-                let tables = chunks::load(db, &self.root, chunk)?;
+                let mut tables = chunks::load(db, &self.root, chunk)?;
+                chunks::retain_id_window(&mut tables, "blocks", after, through);
                 chunks::insert_rows(db, &tables, "blocks", "temp.blocks")?;
-                db.execute("DELETE FROM temp.blocks WHERE id<=?1 OR id>?2",params![after,through])?;
             }
         }
+        // Once, after every chunk (as in `capture_span_while`).
+        db.execute("DELETE FROM temp.blocks WHERE id<=?1 OR id>?2", params![after, through])?;
         self.capture.set(true);
         Ok(())
     }
@@ -241,7 +259,7 @@ impl View {
             .db
             .query_row("SELECT complete_wall_ns IS NOT NULL FROM main.sessions WHERE id=?1", [self.session], |r| r.get(0))?)
     }
-    /// Every record of the session in append order.
+    /// Every record of the session in append order (voice-detector frames stored in blocks by their wall time).
     pub fn for_each_record(&self, mut consume: impl FnMut(crate::Record) -> Result<()>) -> Result<()> {
         self.for_each_record_identified(|_, record| consume(record))
     }
@@ -262,7 +280,25 @@ impl View {
         let mut rows = stmt.query(params![after,kinds])?;
         let mut dec = zstd::bulk::Decompressor::with_dictionary(DICTIONARY)?;
         let mut n = 0usize;
+        // Voice-detector frames stored in blocks (vad.rs) join the rows by wall time, each as the record its evidence
+        // row was; their ids are synthetic (`vad::frame_id`). A resumed scan skips frames up to the wall time of `after`.
+        let mut frames = if kinds.is_empty() || kinds.contains(",model_output,") {
+            let after_wall: Option<u64> = if after > 0 {
+                self.db.query_row("SELECT max(wall_ns) FROM temp.evidence WHERE id<=?1", [after], |r| r.get::<_, Option<i64>>(0))?.map(|w| w as u64)
+            } else {
+                None
+            };
+            Some(crate::vad::Frames::new(&self.db, self.session, after_wall)?)
+        } else {
+            None
+        };
         while let Some(r) = rows.next()? {
+            if let Some(frames) = &mut frames {
+                let wall = r.get::<_, i64>(4)? as u64;
+                while let Some((id, record)) = frames.next_before(&self.db, Some(wall))? {
+                    if !consume(id, record)? { return Ok(()); }
+                }
+            }
             let id: String = r.get(5)?;
             let body = crate::records::payload_body(&self.db, &self.root, &id, r.get::<_, i64>(6)? as usize, &r.get::<_, String>(8)?, r.get(7)?, &mut dec)?;
             if !consume(r.get(9)?, crate::Record {
@@ -274,6 +310,11 @@ impl View {
                 payload: serde_json::from_slice(&body)?,
             })? { return Ok(()); }
             n += 1;
+        }
+        if let Some(frames) = &mut frames {
+            while let Some((id, record)) = frames.next_before(&self.db, None)? {
+                if !consume(id, record)? { return Ok(()); }
+            }
         }
         let total: i64 = self.db.query_row("SELECT count(*) FROM temp.evidence WHERE id>?1 AND (?2='' OR instr(?2,','||kind||',')>0)", params![after,kinds], |r| r.get(0))?;
         anyhow::ensure!(n as i64 == total, "{} evidence rows have no payload body", total - n as i64);
